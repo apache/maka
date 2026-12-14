@@ -31,7 +31,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Button, ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
+import { ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
 import { tr } from './locale';
 import { appearance, colorThemes } from './appearance';
 import {
@@ -41,7 +41,10 @@ import {
   fontChoice,
   fontChoices,
   fontFamilies,
+  lookChoice,
+  lookElevation,
   lookIds,
+  lookRadius,
   lookShadow,
   lookTokens,
   minimumContrast,
@@ -51,12 +54,15 @@ import {
   readable,
   readThemeBlock,
   sameLook,
-  scaledRadius,
-  shadowPresets,
+  hardShadow,
   shapeLimits,
   shapeValue,
   unchanged,
   writeThemeBlock,
+  type ButtonFill,
+  type Contrast,
+  type ControlShape,
+  type Depth,
   type FontChoice,
   type Look,
   type LookColor,
@@ -80,16 +86,19 @@ import {
 } from './SettingsPage';
 import { errorText, renderText } from './text';
 import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
-import { Specimen } from './ThemeSpecimen';
+import { MiniWindow, Specimen } from './ThemeSpecimen';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
   defaultColors,
   floatingStyle,
   lineWidth,
+  PILL,
   radius,
   secondaryTextStyle,
+  stateLayer,
 } from './ui';
 
 export const lookLabel = (id: LookId) =>
@@ -102,6 +111,7 @@ export const lookLabel = (id: LookId) =>
     blueprint: tr('Blueprint'),
     bauhaus: tr('Bauhaus'),
     brutalist: tr('Neo-brutalism'),
+    contrast: tr('High contrast'),
   })[id];
 
 const colorLabel = (key: LookColor) =>
@@ -156,7 +166,7 @@ function effective(look: Look, key: LookColor): string {
   const colors = look.cssVars[mode()];
   const picked = colors[key];
   if (picked !== undefined) return picked;
-  const tokens = lookTokens(colors);
+  const tokens = lookTokens(colors, look);
   return key === 'card' ? tokens.sidebar : key === 'border' ? tokens.line : tokens.muted;
 }
 
@@ -218,18 +228,40 @@ export function ThemeEditor() {
       </SettingsSection>
       <If when={layout().kind === 'inline'}>
         <SettingsSection title={tr('Preview')}>
-          <Specimen look={previewLook} />
+          <MiniWindow look={previewLook} />
         </SettingsSection>
       </If>
       <SettingsSection title={tr('Colors')}>
         <Each of={[...pickedColors, ...derivedColors]} key={(key) => key}>
           {(key) => <ColorRow color={key()} picking={picking} />}
         </Each>
+        <SettingsSelect
+          label={tr('Contrast')}
+          value={lookChoice(appearance.shown(), 'contrast')}
+          choices={[
+            { value: 'standard', title: tr('Standard') },
+            { value: 'high', title: tr('High') },
+          ]}
+          change={(value) =>
+            appearance.changeLook(withTheme({ contrast: value as Contrast }), true)
+          }
+        />
+        <SettingsSelect
+          label={tr('Button color')}
+          value={lookChoice(appearance.shown(), 'button-fill')}
+          choices={[
+            { value: 'ink', title: tr('Text') },
+            { value: 'accent', title: tr('Accent') },
+          ]}
+          change={(value) =>
+            appearance.changeLook(withTheme({ 'button-fill': value as ButtonFill }), true)
+          }
+        />
       </SettingsSection>
       <SettingsSection title={tr('Shape')}>
         <ShapeRows picking={picking} />
       </SettingsSection>
-      <SettingsSection title={tr('Shadow')}>
+      <SettingsSection title={tr('Depth')}>
         <ShadowRows picking={picking} />
       </SettingsSection>
       <SettingsSection title={tr('Font')}>
@@ -254,12 +286,12 @@ export function ThemeEditor() {
             paddingTop: 12,
             paddingBottom: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
           }}
         >
           <View style={settingsColumnStyle()}>
             <View style={{ borderRadius: radius(12), overflow: 'hidden' }}>
-              <Specimen look={previewLook} compact />
+              <Specimen look={previewLook} />
             </View>
           </View>
         </View>
@@ -286,7 +318,9 @@ export function ThemeEditor() {
               }}
             >
               <SettingsSection title={tr('Preview')}>
-                <Specimen look={previewLook} compact={column().compact} />
+                <If when={column().compact} else={<MiniWindow look={previewLook} />}>
+                  <Specimen look={previewLook} />
+                </If>
               </SettingsSection>
             </View>
           )}
@@ -385,6 +419,7 @@ function ThemeStatus() {
         opacity: disabled() ? 0.5 : 1,
       }}
       hoverStyle={{ backgroundColor: fixed().raised }}
+      activeStyle={{ backgroundColor: fixed().pressed }}
     >
       <Text style={{ ...captionTextStyle, color: fixed().text }}>{label}</Text>
     </Button>
@@ -429,8 +464,8 @@ function ThemeStatus() {
 function PresetCard(props: { id: LookId }) {
   const preset = presetLooks[props.id];
   const colors = () => preset.cssVars[mode()];
-  const tokens = () => lookTokens(colors());
-  const corner = (n: number) => scaledRadius(n, shapeValue(preset, 'radius'));
+  const tokens = () => lookTokens(colors(), preset);
+  const corner = (n: number) => lookRadius(preset, n);
   const selected = () => appearance.shown().base === props.id;
   return (
     <SettingsPreset
@@ -452,7 +487,7 @@ function PresetCard(props: { id: LookId }) {
               style={{
                 height: 12,
                 width: 32,
-                borderRadius: corner(4),
+                borderRadius: corner(PILL),
                 backgroundColor: tokens().accent,
                 ...(() => {
                   const shadow = lookShadow(preset, mode() === 'dark', 0.5);
@@ -464,7 +499,7 @@ function PresetCard(props: { id: LookId }) {
               style={{
                 height: 12,
                 width: 20,
-                borderRadius: corner(4),
+                borderRadius: corner(PILL),
                 borderWidth: shapeValue(preset, 'border-width'),
                 borderColor: tokens().line,
               }}
@@ -578,11 +613,10 @@ function ColorWell(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
           >
             <Text style={{ ...captionTextStyle, ...codeTextStyle, color: C.secondary }}>
               {props.value}
@@ -761,6 +795,17 @@ function ShapeRows(props: { picking: Picking }) {
     <>
       <ShapeSlider label={tr('Corners')} shape="radius" step={1} picking={props.picking} />
       <SettingsSelect
+        label={tr('Buttons')}
+        value={lookChoice(appearance.shown(), 'control-shape')}
+        choices={[
+          { value: 'pill', title: tr('Pill') },
+          { value: 'rounded', title: tr('Rounded rectangle') },
+        ]}
+        change={(value) =>
+          appearance.changeLook(withTheme({ 'control-shape': value as ControlShape }), true)
+        }
+      />
+      <SettingsSelect
         label={tr('Line width')}
         value={String(shapeValue(appearance.shown(), 'border-width'))}
         choices={lineWidths.map((width) => ({ value: String(width), title: points(width) }))}
@@ -772,7 +817,7 @@ function ShapeRows(props: { picking: Picking }) {
   );
 }
 
-type ShadowChoice = 'none' | 'soft' | 'hard' | 'custom';
+type ShadowChoice = Depth | 'hard' | 'custom';
 const shadowKeys: ShapeKey[] = [
   'shadow-x',
   'shadow-y',
@@ -781,19 +826,22 @@ const shadowKeys: ShapeKey[] = [
   'shadow-opacity',
 ];
 const shadowLabel = (choice: ShadowChoice) =>
-  ({ none: tr('None'), soft: tr('Soft'), hard: tr('Hard'), custom: tr('Custom') })[choice];
-/** The starting point a look's shadow is, or custom once changed from one. */
+  ({ flat: tr('Flat'), lifted: tr('Lifted'), hard: tr('Hard'), custom: tr('Custom') })[choice];
+/** How a look sets things apart: flat or lifted without a shadow of its own, else the starting
+ * point its shadow is, or custom once changed from it. */
 function shadowChoice(look: Look): ShadowChoice {
-  if (shapeValue(look, 'shadow-opacity') <= 0) return 'none';
-  const matches = (start: LookShape) =>
-    shadowKeys.every((key) => shapeValue(look, key) === (start[key] ?? 0));
-  return matches(shadowPresets.soft) ? 'soft' : matches(shadowPresets.hard) ? 'hard' : 'custom';
+  const elevation = lookElevation(look);
+  if (elevation !== 'own') return elevation;
+  const hard: LookShape = hardShadow;
+  return shadowKeys.every((key) => shapeValue(look, key) === (hard[key] ?? 0)) ? 'hard' : 'custom';
 }
-/** The shown look with its shadow started over: none, a soft one, or a hard one in the text's
+/** The shown look with its shadow started over: none, flat or lifted, or a hard one in the text's
  * color (a dark gray on a dark background). */
 function withShadow(choice: Exclude<ShadowChoice, 'custom'>): Look {
   const cleared = Object.fromEntries(shadowKeys.map((key) => [key, undefined]));
-  const look = withTheme({ ...cleared, ...(choice === 'none' ? {} : shadowPresets[choice]) });
+  const look = withTheme(
+    choice === 'hard' ? { ...cleared, ...hardShadow } : { ...cleared, depth: choice },
+  );
   const color = (colors: Look['cssVars']['light']) => {
     const { 'shadow-color': _, ...rest } = colors;
     if (choice !== 'hard') return rest;
@@ -819,11 +867,11 @@ function withShadowColor(value: string): Look {
 function ShadowRows(props: { picking: Picking }) {
   const choice = () => shadowChoice(appearance.shown());
   const choices = (): ShadowChoice[] =>
-    choice() === 'custom' ? ['none', 'soft', 'hard', 'custom'] : ['none', 'soft', 'hard'];
+    choice() === 'custom' ? ['flat', 'lifted', 'hard', 'custom'] : ['flat', 'lifted', 'hard'];
   return (
     <>
       <SettingsSelect
-        label={tr('Shadow')}
+        label={tr('Depth')}
         value={choice()}
         choices={choices().map((value) => ({ value, title: shadowLabel(value) }))}
         change={(value) => {
@@ -831,7 +879,7 @@ function ShadowRows(props: { picking: Picking }) {
             appearance.changeLook(withShadow(value as Exclude<ShadowChoice, 'custom'>), true);
         }}
       />
-      <If when={choice() !== 'none'}>
+      <If when={choice() === 'hard' || choice() === 'custom'}>
         <ShapeSlider
           label={tr('Horizontal offset')}
           shape="shadow-x"

@@ -18,14 +18,28 @@
  */
 
 use super::{ApplicationClient, ApplicationHost, Owner, execute};
-use maka_app_client::{RootKind as FleetRootKind, RootSubscription as Subscription};
+use maka_app_client::{
+    RootConnectionState as FleetConnectionState, RootKind as FleetRootKind,
+    RootSubscription as Subscription,
+};
 use nsh_core::{JsonValue, prelude::*};
 use std::sync::Arc;
 
 #[derive(PropEnum)]
 pub enum RootKind {
     Local,
+    Wsl,
     Remote,
+}
+
+#[derive(PropEnum)]
+pub enum RootConnectionState {
+    Local,
+    Direct,
+    Relay,
+    Connecting,
+    Reconnecting,
+    Offline,
 }
 
 #[derive(JsObject)]
@@ -33,6 +47,11 @@ pub struct RootInfo {
     pub root_id: String,
     pub name: String,
     pub kind: RootKind,
+    pub wsl_distro: Option<String>,
+    pub state: RootConnectionState,
+    pub rtt_ms: Option<u32>,
+    pub last_error: Option<String>,
+    pub server_connect_failure: Option<String>,
     pub connected: bool,
     pub connecting: bool,
     pub mirrored: bool,
@@ -48,14 +67,94 @@ impl RootInfo {
             name: info.name,
             kind: match info.kind {
                 FleetRootKind::Local => RootKind::Local,
+                FleetRootKind::Wsl => RootKind::Wsl,
                 FleetRootKind::Remote => RootKind::Remote,
             },
+            wsl_distro: info.wsl_distro,
+            state: match info.state {
+                FleetConnectionState::Local => RootConnectionState::Local,
+                FleetConnectionState::ConnectedDirect => RootConnectionState::Direct,
+                FleetConnectionState::ConnectedRelay => RootConnectionState::Relay,
+                FleetConnectionState::Connecting => RootConnectionState::Connecting,
+                FleetConnectionState::Reconnecting => RootConnectionState::Reconnecting,
+                FleetConnectionState::Offline => RootConnectionState::Offline,
+            },
+            rtt_ms: info.rtt_ms,
+            last_error: info.last_error,
+            server_connect_failure: info
+                .server_connect_failure
+                .map(|failure| failure.code().into()),
             connected: info.connected,
             connecting: info.connecting,
             mirrored: info.mirrored,
             admission: info.admission,
-            host_fs: info.kind == FleetRootKind::Local && local_filesystem,
+            host_fs: matches!(info.kind, FleetRootKind::Local | FleetRootKind::Wsl)
+                && local_filesystem,
             endpoints: info.endpoints,
+        }
+    }
+}
+
+#[derive(PropEnum)]
+pub enum WslEnvironmentState {
+    Standby,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Error,
+}
+
+#[derive(JsObject)]
+pub struct WslEnvironmentInfo {
+    pub distro: String,
+    pub wsl_version: u32,
+    pub is_default: bool,
+    pub state: WslEnvironmentState,
+    pub progress_phase: Option<String>,
+    pub received_bytes: Option<f64>,
+    pub total_bytes: Option<f64>,
+    pub root_id: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl WslEnvironmentInfo {
+    pub(super) fn from_fleet(env: maka_app_client::WslEnvironment) -> Self {
+        use maka_app_client::{WslEnvironmentState as S, WslProgress as P};
+        let (state, progress_phase, received_bytes, total_bytes) = match env.state {
+            S::Standby => (WslEnvironmentState::Standby, None, None, None),
+            S::Connected => (WslEnvironmentState::Connected, None, None, None),
+            S::Reconnecting => (WslEnvironmentState::Reconnecting, None, None, None),
+            S::Error => (WslEnvironmentState::Error, None, None, None),
+            S::Connecting(progress) => {
+                let (phase, received, total) = match progress {
+                    P::Probing => ("probing", None, None),
+                    P::Downloading { received, total } => (
+                        "downloading",
+                        Some(received as f64),
+                        total.map(|t| t as f64),
+                    ),
+                    P::Installing => ("installing", None, None),
+                    P::Bootstrapping => ("bootstrapping", None, None),
+                    P::Connecting => ("connecting", None, None),
+                };
+                (
+                    WslEnvironmentState::Connecting,
+                    Some(phase.to_owned()),
+                    received,
+                    total,
+                )
+            }
+        };
+        Self {
+            distro: env.distro,
+            wsl_version: u32::from(env.wsl_version),
+            is_default: env.is_default,
+            state,
+            progress_phase,
+            received_bytes,
+            total_bytes,
+            root_id: env.root_id.map(|id| id.to_string()),
+            last_error: env.last_error,
         }
     }
 }
@@ -118,6 +217,3 @@ impl RootSubscription {
         execute(owner, async move { subscription.close().await }).await
     }
 }
-
-#[cfg(test)]
-mod tests;

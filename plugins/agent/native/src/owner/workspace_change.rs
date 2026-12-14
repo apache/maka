@@ -35,13 +35,7 @@ impl Owner {
     ) -> Result<bool, String> {
         require_workspace_client(scope)?;
         let session = self.session(&input.session_id).await?;
-        match workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        {
+        match workspace::validate(&session.configuration.workspace, &self.managed_worktrees).await {
             Ok(()) => Ok(true),
             Err(error) if error == "agent_workspace_unavailable" => Ok(false),
             Err(error) => Err(error),

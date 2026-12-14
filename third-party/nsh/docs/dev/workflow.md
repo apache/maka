@@ -27,6 +27,9 @@ Details and examples: "Commits and pull requests" in `CONTRIBUTING.md`.
   utilities, `nsh.json` keys, CLI flags, SDK APIs) lists every item under `## Public API` with its signature and one
   line on its purpose; changes to existing items also go under `## Breaking Changes` with `diff` blocks
   (`.github/pull_request_template.md`).
+- Every PR fills in `## Design record`: the `longbridge/nsh-docs` change that records a new or altered core
+  mechanism, `None` with the reason, or `Maintainers` when the author has no access (`repository-map.md` "Two homes
+  for documentation"). A review by someone with access checks it: a core change without its record is not approved.
 - A PR review presents, in order: the PR's purpose (the problem and the scope of the changes), whether the requirement
   and approach are reasonable, then concrete findings, the validation performed and its limits.
 - **Scope comes first.** NSH stays a lightweight GUI framework, not an all-in-one platform. Fixes, performance,
@@ -82,8 +85,8 @@ and caches the dependencies' builds (`~/.cargo/targets/shared-deps`) with the re
 `main` and restored by pull requests. It builds without incremental state or debug info and ignores the toolchain
 file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from outside its
 directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
-self-hosted runners (a job's `runs-on` says where); the jobs that hold write tokens or build what users download run
-only on GitHub's runners (`docs/dev/tooling.md` "Runners").
+self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's
+runners as their fallback (`docs/dev/tooling.md` "Runners").
 
 ## Parallel agents
 

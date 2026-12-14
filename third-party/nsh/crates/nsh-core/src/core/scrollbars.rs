@@ -21,9 +21,6 @@ use crate::{
     NodeId, ScrollbarSetting, element::BuiltInScrollbar, geometry::Points, text::TextEngine,
 };
 
-/// How far a bar's sticky range reaches: past any content.
-const BAR_RANGE: f32 = 1.0e9;
-
 impl<M: TextEngine> Core<M> {
     /// The app draws the bar of every view whose `scrollbar` is `true` with
     /// the built-in one the source makes of the theme, or (`None`) with the
@@ -65,7 +62,10 @@ impl<M: TextEngine> Core<M> {
             };
             let own = match node.kind {
                 // A list in its parent's viewport scrolls with that view.
-                Kind::Scroll | Kind::List => node.list.as_ref().is_none_or(|l| !l.parent),
+                Kind::Scroll | Kind::List => {
+                    node.list.as_ref().is_none_or(|l| !l.parent)
+                        && !node.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
+                }
                 // A multiline input's bar is its sibling, among a view's
                 // children (not a text's, nor a list's cells).
                 Kind::Input => {
@@ -154,13 +154,14 @@ impl<M: TextEngine> Core<M> {
         };
         // A bar from its first render: never one of the view's children.
         let made = self.make_component(el, |core, id| {
-            if let Ok(bar) = core.key(id) {
-                let bar = &mut core.nodes[bar as usize];
+            if let Ok(bar_key) = core.key(id) {
+                let bar = &mut core.nodes[bar_key as usize];
                 bar.decoration = true;
                 if input {
-                    bar.beside = key;
+                    bar.set_rare(key, |r| &mut r.beside);
                     bar.z_index = z_index;
                 }
+                core.sync_reclaim_self(bar_key);
             }
         });
         let Some(id) = made else {
@@ -242,7 +243,7 @@ impl<M: TextEngine> Core<M> {
             }
             // An input's bar follows the input where it moves.
             let bar_node = &self.nodes[bar as usize];
-            let moved = (bar_node.beside != NO_KEY && bar_node.frame.origin != origin)
+            let moved = (bar_node.rare().beside != NO_KEY && bar_node.frame.origin != origin)
                 || self.layout.unrounded_layout(layout).location != at;
             if restyled || moved || self.layout.dirty(layout) {
                 self.layout_root(
@@ -270,8 +271,9 @@ impl<M: TextEngine> Core<M> {
                 StickyRange {
                     cell: *cell,
                     start: 0.0,
-                    end: BAR_RANGE,
+                    end: 0.0,
                     offset: None,
+                    pinned: true,
                 },
             ))
         })

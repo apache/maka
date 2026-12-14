@@ -53,6 +53,15 @@ macro_rules! parts {
     };
 }
 
+impl DataTableStyles {
+    /// Whether one of `parts`' styles has typed styles (a Rust app's).
+    pub(crate) fn any_typed(&self, parts: &[DataTablePart]) -> bool {
+        parts
+            .iter()
+            .any(|p| self.get(*p).is_some_and(Style::is_typed))
+    }
+}
+
 parts! {
     /// The table's box: its border, radius and background.
     root => Root,

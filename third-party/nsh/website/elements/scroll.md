@@ -168,7 +168,7 @@ zooms).
 
 | Method | Rust | Description |
 |---|---|---|
-| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | Scrolls to an offset. |
+| `scrollTo({ x?, y?, animated? })` | `scroll_to(point(x, y), animated)` | Scrolls to an offset. While an animated command moves a snapping scroll view, it travels through the intermediate offsets before snapping resumes. |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, Some(point(x, y)), animated)` | Zooms to `scale` (clamped to the limits) with the content point (`x`, `y`, unzoomed points) in the middle of the viewport, or around the middle. E.g. a double tap zooming in on the tapped point. |
 
 ```tsx tabs

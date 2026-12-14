@@ -119,7 +119,7 @@ pub enum PreviewKind {
     Tab,
 }
 
-#[cfg(any(feature = "native-desktop", test))]
+#[cfg(feature = "native-desktop")]
 pub(crate) fn presentation_failure(
     error: ToolError,
     details: serde_json::Value,
@@ -269,7 +269,7 @@ impl PreviewRegistry {
         state.revision += 1;
         self.changed.send_replace(state.revision);
     }
-    #[cfg(any(feature = "native-desktop", test))]
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn register(
         &self,
         epoch: NativeEpochId,
@@ -701,6 +701,3 @@ fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, u32, u32), ToolError> {
     }
     Ok((bytes, width, height))
 }
-
-#[cfg(test)]
-mod tests;

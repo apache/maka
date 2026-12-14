@@ -17,17 +17,18 @@
  * under the License.
  */
 
-import { cleanup, computed, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX } from 'nsh';
+import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
+import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
+import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import { ThemeCard } from './ThemeCard';
-import { ShimmerText } from './Loading';
-import { workerLabel, workerStatus, shownWorkers } from './botWorkerStatus';
-import { botPartPrefix, type ActiveWorker } from './botTranscriptCore';
+import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import type { replyMetrics } from './replyDetails';
@@ -36,14 +37,31 @@ export { BotWorking } from './BotWorking';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
-import { createMessageSelection } from './messageSelection';
 import {
+  createMessageExporter,
+  isMessageExportSupported,
+  MessageExportButton,
+  MessageExportSubmenu,
+  resolveBotExportMessages,
+} from './MessageExportMenu';
+import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
+import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
+import { createMessageSelection } from './messageSelection';
+import { isQuickQaSelectionAvailable } from './quickQaAvailability';
+import { quickQaSelection } from './quickQaSelection';
+import { SelectionToolbar } from './SelectionToolbar';
+import type { SideMark } from './sideQuestions';
+import {
+  Button,
   C,
+  IconButton,
   captionTextStyle,
   chatBodyTextStyle,
   floatingStyle,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
+  radius,
 } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
@@ -55,11 +73,32 @@ export function BotReply(props: {
   metrics?(at: number): ReturnType<typeof replyMetrics>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
-  quote?(message: BotTranscriptMessage, text: string): void;
+  quote?(message: BotTranscriptMessage, text: string): boolean | void;
+  comment?(message: BotTranscriptMessage, text: string): boolean | void;
+  askBeside?(message: BotTranscriptMessage, text: string | null): boolean | void;
+  sideMarks?(message: BotTranscriptMessage): readonly SideMark[];
+  openSide?(sessionId: string): void;
+  replyNotes?(marked: () => ReadonlySet<string>): JSX.Element;
+  scrollTick?(): number;
   openInvestigation?(sessionId: string): void;
   /** The worker whose finished run this reply reports, when the Turn was started by one. */
   worker?: { title: () => string; exists: () => boolean; open(): void };
+  conversationTitle?: () => string | undefined;
+  multiSelect?: MessageMultiSelectHandle;
+  previewImage?(image: ImagePreview): void;
+  openAttachment?(attachment: AttachmentFilePreview): void;
 }) {
+  const marked = signal<ReadonlySet<string>>(new Set());
+  const segmentMatches = new Map<string, readonly string[]>();
+  const sameIds = (a: readonly string[] | undefined, b: readonly string[]) =>
+    (a?.length ?? 0) === b.length && b.every((id, index) => a?.[index] === id);
+  const reportMatches = () => {
+    const matched = new Set<string>();
+    for (const ids of segmentMatches.values()) for (const id of ids) matched.add(id);
+    const prev = untracked(marked);
+    if (matched.size === prev.size && [...matched].every((id) => prev.has(id))) return;
+    marked.set(matched);
+  };
   const recordLabel = () => {
     const title = props.worker?.title().trim() ?? '';
     return title
@@ -73,147 +112,326 @@ export function BotReply(props: {
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
           const segments = computed(() => splitSpecMarkdown(message().text));
-          return (
-            <View
-              class={props.metrics ? 'group' : undefined}
-              style={{ width: '100%', gap: props.metrics ? 0 : 16 }}
-            >
+          const hasText = () => isBotMessageExportable(message());
+          const canExport = () => isMessageExportSupported() && hasText();
+          const showExportButton = () => canExport() && !props.multiSelect?.active();
+          const selectionId = () => botSelectionId(message().sequence);
+          const isSelecting = () => Boolean(props.multiSelect?.active() && canExport());
+          const isSelected = () =>
+            Boolean(isSelecting() && props.multiSelect?.isSelected(selectionId()));
+          const exporter = createMessageExporter(
+            () => resolveBotExportMessages(message(), props.conversationTitle?.()),
+            props.conversationTitle,
+            props.multiSelect
+              ? {
+                  selectMultiple: {
+                    active: () => props.multiSelect!.active(),
+                    available: () => isMessageExportSupported() && !props.multiSelect!.active(),
+                    enter: () => props.multiSelect!.enter(selectionId()),
+                  },
+                }
+              : undefined,
+          );
+          const selection = createMessageSelection();
+          if (props.scrollTick) {
+            let lastTick = props.scrollTick();
+            effect(() => {
+              const nextTick = props.scrollTick!();
+              if (nextTick !== lastTick) {
+                lastTick = nextTick;
+                selection.dismissFloating();
+              }
+            });
+          }
+          const copyText = (text: string) =>
+            void writeClipboardText(text).catch(reportClipboardError);
+          const copySelection = () => {
+            const passage = selection.current();
+            return passage ? () => copyText(passage) : null;
+          };
+          const askQuickQa = () => {
+            if (!isQuickQaSelectionAvailable()) return null;
+            const passage = selection.current();
+            if (!passage || !/\S/.test(passage)) return null;
+            return () => {
+              if (quickQaSelection.open(passage)) selection.clear();
+            };
+          };
+          const quoteLabel = () =>
+            selection.current()?.trim() ? tr('Quote selection') : tr('Quote message');
+          const askLabel = () =>
+            selection.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
+          const runQuote = (selected: string | null) => {
+            if (!props.quote) return;
+            const trimmed = selected?.trim();
+            const text = trimmed ? selected! : message().text;
+            if (!text.trim()) return;
+            if (props.quote(message(), text) !== false && trimmed) selection.clear();
+          };
+          const runComment = (selected: string | null) => {
+            if (!props.comment || !selected?.trim()) return;
+            if (props.comment(message(), selected) !== false) selection.clear();
+          };
+          const runAskBeside = (selected: string | null) => {
+            if (!props.askBeside) return;
+            const passage = selected?.trim() ? selected! : null;
+            if (props.askBeside(message(), passage) !== false) selection.clear();
+          };
+          const quotePress = selection.bindPress(runQuote);
+          const askPress = selection.bindPress(runAskBeside);
+          const marks = () => props.sideMarks?.(message()) ?? [];
+          const itemBody = (
+            <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
               <View style={{ gap: 16 }}>
                 <If when={!!message().discovery}>
                   <Text style={{ ...captionTextStyle, color: C.muted }}>
                     {tr('Proactive discovery')}
                   </Text>
                 </If>
-                <Each of={segments()} key={(seg) => seg.key}>
-                  {(seg) => {
-                    const selection = createMessageSelection();
-                    const copyText = (text: string) =>
-                      void writeClipboardText(text).catch(reportClipboardError);
-                    const copySelection = () => {
-                      const passage = selection.current();
-                      return passage ? () => copyText(passage) : null;
-                    };
-                    const initialSeg = seg();
-                    const toc =
-                      initialSeg.kind === 'markdown'
-                        ? props.bindToc?.(
-                            `${botPartPrefix(message().sequence)}${initialSeg.key}`,
-                            message().sequence * 1e9 + initialSeg.start,
-                          )
-                        : undefined;
-                    if (toc) cleanup(() => toc.dispose());
-                    return (
-                      <If
-                        when={seg().kind === 'spec'}
-                        else={
-                          <ContextMenu
-                            offset={4}
-                            margin={8}
-                            popupStyle={floatingStyle()}
-                            onOpenChange={({ open }) => selection.holdForMenu(open)}
-                            trigger={
-                              <View
-                                ref={(node) => selection.bindArea('markdown', node)}
-                                selectable
-                                onSelectionChange={({ text }) => selection.set(text, 'markdown')}
-                              >
-                                <TextView
-                                  ref={toc ? (node) => toc.onRef(node) : undefined}
-                                  onHeadingsChange={
-                                    toc ? (event) => toc.onHeadingsChange(event) : undefined
+                <If when={message().text.trim().length > 0}>
+                  <Each of={segments()} key={(seg) => seg.key}>
+                    {(seg) => {
+                      const initialSeg = seg();
+                      const segKey = initialSeg.key;
+                      const matchKey = `${message().sequence}:${segKey}`;
+                      cleanup(() => {
+                        if (segmentMatches.delete(matchKey)) reportMatches();
+                      });
+                      const toc =
+                        initialSeg.kind === 'markdown'
+                          ? props.bindToc?.(
+                              `${botPartPrefix(message().sequence)}${initialSeg.key}`,
+                              message().sequence * 1e9 + initialSeg.start,
+                            )
+                          : undefined;
+                      if (toc) cleanup(() => toc.dispose());
+                      return (
+                        <If
+                          when={seg().kind === 'spec'}
+                          else={
+                            <ContextMenu
+                              offset={4}
+                              margin={8}
+                              popupStyle={floatingStyle()}
+                              onOpenChange={({ open }) => selection.holdForMenu(open)}
+                              trigger={
+                                <View
+                                  ref={(node) => selection.bindArea(segKey, node)}
+                                  selectable
+                                  onSelectionChange={(event) =>
+                                    selection.set(event.text, segKey, {
+                                      pageBounds: event.pageBounds,
+                                      dragging: event.dragging,
+                                    })
                                   }
-                                  onVisibleBlocksChange={
-                                    toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
-                                  }
-                                  markdown={(() => {
-                                    const s = seg();
-                                    return s.kind === 'markdown' ? s.text : '';
-                                  })()}
-                                  extensions={markdownExtensions}
-                                  renderCustom={(node) =>
-                                    node.name === 'maka-theme' ? (
-                                      <ThemeCard source={() => node.text ?? ''} />
-                                    ) : node.name === 'spec' ? (
-                                      <SpecView
-                                        source={() => node.text ?? ''}
-                                        sessionId={props.sessionId}
-                                        openLink={props.openLink}
-                                      />
-                                    ) : (
-                                      <MermaidView source={() => node.text ?? ''} />
-                                    )
-                                  }
-                                  sourceId={(() => {
-                                    const s = seg();
-                                    return s.kind === 'markdown' && s.start === 0
-                                      ? `bot/${message().sequence}`
-                                      : undefined;
-                                  })()}
-                                  contentStyle={{ rowGap: 16 }}
-                                  options={{ preserveLineBreaks: true }}
-                                  labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
-                                  onScrollIntent={props.userScroll}
-                                  onLinkPress={(event) => {
-                                    const target = event.target;
-                                    if (!target || target.isLive()) {
-                                      void props.openLink(event.url, () =>
-                                        target ? target.focus() : false,
-                                      );
+                                >
+                                  <TextView
+                                    ref={toc ? (node) => toc.onRef(node) : undefined}
+                                    onHeadingsChange={
+                                      toc ? (event) => toc.onHeadingsChange(event) : undefined
                                     }
-                                  }}
-                                  renderImage={
-                                    props.sessionId
-                                      ? (image, context) => (
-                                          <Each
-                                            of={[
-                                              props.imageSession?.(image.src) ?? props.sessionId!,
-                                            ]}
-                                            key={(id) => id}
-                                          >
-                                            {(id) => (
-                                              <MarkdownImageView
-                                                image={() => image}
-                                                sessionId={id()}
-                                                linked={context.link != null}
-                                                flow={context.flow}
-                                                lineHeight={context.lineHeight}
-                                              />
-                                            )}
-                                          </Each>
-                                        )
-                                      : undefined
-                                  }
-                                  codeBlockActions={codeBlockActions()}
-                                  renderCodeBlockAction={(action) => (
-                                    <CodeBlockAction action={action} />
-                                  )}
-                                  styles={{
-                                    ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
-                                    root: { ...chatBodyTextStyle(), color: C.text },
-                                    paragraph: chatBodyTextStyle(),
-                                    link: {
-                                      color: C.accentText,
-                                      textDecorationColor: C.accentText,
-                                    },
-                                    code: { color: C.accentHover, backgroundColor: C.card },
-                                  }}
-                                />
-                              </View>
-                            }
-                          >
-                            <If when={copySelection() !== null}>
+                                    onVisibleBlocksChange={
+                                      toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
+                                    }
+                                    markdown={(() => {
+                                      const s = seg();
+                                      return s.kind === 'markdown' ? s.text : '';
+                                    })()}
+                                    extensions={markdownExtensions}
+                                    marks={marks().map((mark) => ({
+                                      id: mark.id,
+                                      title: mark.title,
+                                      quotes: [...mark.quotes],
+                                      active: mark.open,
+                                    }))}
+                                    onMarkPress={({ id }) => props.openSide?.(id)}
+                                    onMarksMatch={({ ids }) => {
+                                      const prev = segmentMatches.get(matchKey);
+                                      if (ids.length > 0) {
+                                        if (sameIds(prev, ids)) return;
+                                        segmentMatches.set(matchKey, ids);
+                                      } else {
+                                        if (prev === undefined) return;
+                                        segmentMatches.delete(matchKey);
+                                      }
+                                      reportMatches();
+                                    }}
+                                    renderCustom={(node) =>
+                                      node.name === 'maka-theme' ? (
+                                        <ThemeCard source={() => node.text ?? ''} />
+                                      ) : node.name === 'spec' ? (
+                                        <SpecView
+                                          source={() => node.text ?? ''}
+                                          sessionId={props.sessionId}
+                                          openLink={props.openLink}
+                                        />
+                                      ) : (
+                                        <MermaidView source={() => node.text ?? ''} />
+                                      )
+                                    }
+                                    sourceId={(() => {
+                                      const s = seg();
+                                      return s.kind === 'markdown' && s.start === 0
+                                        ? `bot/${message().sequence}`
+                                        : undefined;
+                                    })()}
+                                    contentStyle={{ rowGap: 16 }}
+                                    options={{ preserveLineBreaks: true }}
+                                    labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
+                                    contextMenu={textViewLinkContextMenu({ selection })}
+                                    onContextMenuSelect={(event) =>
+                                      handleTextViewLinkContextMenuSelect(event, { selection })
+                                    }
+                                    onScrollIntent={props.userScroll}
+                                    onLinkPress={(event) => {
+                                      const target = event.target;
+                                      if (!target || target.isLive()) {
+                                        void props.openLink(event.url, () =>
+                                          target ? target.focus() : false,
+                                        );
+                                      }
+                                    }}
+                                    renderImage={
+                                      props.sessionId
+                                        ? (image, context) => (
+                                            <Each
+                                              of={[
+                                                props.imageSession?.(image.src) ?? props.sessionId!,
+                                              ]}
+                                              key={(id) => id}
+                                            >
+                                              {(id) => (
+                                                <MarkdownImageView
+                                                  image={() => image}
+                                                  sessionId={id()}
+                                                  linked={context.link != null}
+                                                  flow={context.flow}
+                                                  lineHeight={context.lineHeight}
+                                                />
+                                              )}
+                                            </Each>
+                                          )
+                                        : undefined
+                                    }
+                                    codeBlockActions={codeBlockActions()}
+                                    renderCodeBlockAction={(action) => (
+                                      <CodeBlockAction action={action} />
+                                    )}
+                                    styles={{
+                                      ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
+                                      root: { ...chatBodyTextStyle(), color: C.text },
+                                      paragraph: chatBodyTextStyle(),
+                                      link: {
+                                        color: C.accentText,
+                                        textDecorationColor: C.accentText,
+                                      },
+                                      code: { color: C.accentHover, backgroundColor: C.card },
+                                    }}
+                                  />
+                                </View>
+                              }
+                            >
+                              <If when={copySelection() !== null}>
+                                <MenuItem
+                                  accessibilityLabel={tr('Copy selection')}
+                                  onSelect={() => copySelection()?.()}
+                                  style={{ ...menuRowStyle(), minWidth: 160 }}
+                                  hoverStyle={menuRowHoverStyle()}
+                                  focusStyle={menuRowHoverStyle()}
+                                >
+                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    {tr('Copy selection')}
+                                  </Text>
+                                </MenuItem>
+                              </If>
+                              <If when={askQuickQa() !== null}>
+                                <MenuItem
+                                  accessibilityLabel={tr('Quick Q&A')}
+                                  onSelect={() => askQuickQa()?.()}
+                                  style={{ ...menuRowStyle(), minWidth: 160 }}
+                                  hoverStyle={menuRowHoverStyle()}
+                                  focusStyle={menuRowHoverStyle()}
+                                >
+                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    {tr('Quick Q&A')}
+                                  </Text>
+                                </MenuItem>
+                              </If>
                               <MenuItem
-                                accessibilityLabel={tr('Copy selection')}
-                                onSelect={() => copySelection()?.()}
+                                accessibilityLabel={tr('Copy message')}
+                                onSelect={() => copyText(message().text)}
                                 style={{ ...menuRowStyle(), minWidth: 160 }}
                                 hoverStyle={menuRowHoverStyle()}
                                 focusStyle={menuRowHoverStyle()}
                               >
                                 <Text style={{ ...captionTextStyle, color: C.text }}>
-                                  {tr('Copy selection')}
+                                  {tr('Copy message')}
                                 </Text>
                               </MenuItem>
-                            </If>
+                              <If when={canExport()}>
+                                <MessageExportSubmenu exporter={exporter} />
+                              </If>
+                              <If
+                                when={!!props.quote && (!!selection.current()?.trim() || hasText())}
+                              >
+                                <MenuItem
+                                  accessibilityLabel={quoteLabel()}
+                                  onSelect={() => runQuote(selection.current())}
+                                  style={{ ...menuRowStyle(), minWidth: 160 }}
+                                  hoverStyle={menuRowHoverStyle()}
+                                  focusStyle={menuRowHoverStyle()}
+                                >
+                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    {quoteLabel()}
+                                  </Text>
+                                </MenuItem>
+                              </If>
+                              <If when={!!props.comment && !!selection.current()?.trim()}>
+                                <MenuItem
+                                  accessibilityLabel={tr('Comment on selection…')}
+                                  onSelect={() => runComment(selection.current())}
+                                  style={{ ...menuRowStyle(), minWidth: 160 }}
+                                  hoverStyle={menuRowHoverStyle()}
+                                  focusStyle={menuRowHoverStyle()}
+                                >
+                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    {tr('Comment on selection…')}
+                                  </Text>
+                                </MenuItem>
+                              </If>
+                              <If when={!!props.askBeside}>
+                                <MenuItem
+                                  accessibilityLabel={askLabel()}
+                                  onSelect={() => runAskBeside(selection.current())}
+                                  style={{ ...menuRowStyle(), minWidth: 160 }}
+                                  hoverStyle={menuRowHoverStyle()}
+                                  focusStyle={menuRowHoverStyle()}
+                                >
+                                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                                    {askLabel()}
+                                  </Text>
+                                </MenuItem>
+                              </If>
+                            </ContextMenu>
+                          }
+                        >
+                          <ContextMenu
+                            offset={4}
+                            margin={8}
+                            popupStyle={floatingStyle()}
+                            trigger={
+                              <View>
+                                <SpecView
+                                  source={() => {
+                                    const current = seg();
+                                    return current.kind === 'spec' ? current.source : '';
+                                  }}
+                                  sessionId={props.sessionId}
+                                  openLink={props.openLink}
+                                />
+                              </View>
+                            }
+                          >
                             <MenuItem
                               accessibilityLabel={tr('Copy message')}
                               onSelect={() => copyText(message().text)}
@@ -225,37 +443,50 @@ export function BotReply(props: {
                                 {tr('Copy message')}
                               </Text>
                             </MenuItem>
-                            <If when={!!props.quote && !!selection.current()?.trim()}>
+                            <If when={canExport()}>
+                              <MessageExportSubmenu exporter={exporter} />
+                            </If>
+                            <If when={!!props.quote && hasText()}>
                               <MenuItem
-                                accessibilityLabel={tr('Quote selection')}
-                                onSelect={() => {
-                                  const passage = selection.current();
-                                  if (passage) props.quote?.(message(), passage);
-                                }}
+                                accessibilityLabel={tr('Quote message')}
+                                onSelect={() => runQuote(null)}
                                 style={{ ...menuRowStyle(), minWidth: 160 }}
                                 hoverStyle={menuRowHoverStyle()}
                                 focusStyle={menuRowHoverStyle()}
                               >
                                 <Text style={{ ...captionTextStyle, color: C.text }}>
-                                  {tr('Quote selection')}
+                                  {tr('Quote message')}
+                                </Text>
+                              </MenuItem>
+                            </If>
+                            <If when={!!props.askBeside}>
+                              <MenuItem
+                                accessibilityLabel={tr('Ask beside')}
+                                onSelect={() => runAskBeside(null)}
+                                style={{ ...menuRowStyle(), minWidth: 160 }}
+                                hoverStyle={menuRowHoverStyle()}
+                                focusStyle={menuRowHoverStyle()}
+                              >
+                                <Text style={{ ...captionTextStyle, color: C.text }}>
+                                  {tr('Ask beside')}
                                 </Text>
                               </MenuItem>
                             </If>
                           </ContextMenu>
-                        }
-                      >
-                        <SpecView
-                          source={() => {
-                            const current = seg();
-                            return current.kind === 'spec' ? current.source : '';
-                          }}
-                          sessionId={props.sessionId}
-                          openLink={props.openLink}
-                        />
-                      </If>
-                    );
-                  }}
-                </Each>
+                        </If>
+                      );
+                    }}
+                  </Each>
+                </If>
+                <If when={!!props.sessionId && (message().attachments?.length ?? 0) > 0}>
+                  <ArtifactAttachments
+                    sessionId={props.sessionId!}
+                    attachments={message().attachments!}
+                    preview={props.previewImage}
+                    openAttachment={props.openAttachment}
+                    userScroll={props.userScroll}
+                  />
+                </If>
                 <If when={!!message().discovery && !!props.openInvestigation}>
                   <Button
                     accessibilityLabel={tr('Open investigation')}
@@ -274,7 +505,49 @@ export function BotReply(props: {
                   </Button>
                 </If>
               </View>
-              <If when={props.metrics}>
+              <If
+                when={props.metrics}
+                else={
+                  <If when={hasText()}>
+                    <View
+                      class={
+                        platform.idiom === 'terminal' || isTouchIdiom()
+                          ? undefined
+                          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                      }
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 4,
+                        marginLeft: compactCopyInset,
+                      }}
+                    >
+                      <LocalMessageCopy text={() => message().text} />
+                      <If when={showExportButton()}>
+                        <MessageExportButton compact exporter={exporter} />
+                      </If>
+                      <If when={!!props.quote}>
+                        <IconButton
+                          compact
+                          label={quoteLabel()}
+                          icon="snippet"
+                          focusable={selection.current()?.trim() ? false : undefined}
+                          {...quotePress}
+                        />
+                      </If>
+                      <If when={!!props.askBeside}>
+                        <IconButton
+                          compact
+                          label={askLabel()}
+                          icon="ask"
+                          focusable={selection.current()?.trim() ? false : undefined}
+                          {...askPress}
+                        />
+                      </If>
+                    </View>
+                  </If>
+                }
+              >
                 <View
                   class="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                   style={{ marginLeft: compactCopyInset }}
@@ -282,14 +555,67 @@ export function BotReply(props: {
                   <CompactReplyFooter
                     at={message().at}
                     metrics={() => props.metrics!(message().at)}
-                    copy={<LocalMessageCopy text={() => message().text} />}
+                    copy={
+                      <If when={hasText()}>
+                        <LocalMessageCopy text={() => message().text} />
+                      </If>
+                    }
+                    extra={
+                      <If when={showExportButton()}>
+                        <MessageExportButton compact exporter={exporter} />
+                      </If>
+                    }
                   />
                 </View>
               </If>
+              <If when={platform.idiom !== 'terminal'}>
+                <SelectionToolbar
+                  selection={selection}
+                  onQuote={
+                    props.quote
+                      ? (passage) => props.quote?.(message(), passage) !== false
+                      : undefined
+                  }
+                  onComment={
+                    props.comment
+                      ? (passage) => props.comment?.(message(), passage) !== false
+                      : undefined
+                  }
+                  onAsk={
+                    props.askBeside ? (passage) => props.askBeside?.(message(), passage) : undefined
+                  }
+                />
+              </If>
+            </View>
+          );
+          if (!props.multiSelect) return itemBody;
+          return (
+            <View
+              style={{
+                alignSelf: 'stretch',
+                flexDirection: 'row',
+                alignItems: 'flex-start',
+                gap: isSelecting() ? 8 : 0,
+                borderRadius: radius(12),
+                backgroundColor: isSelected() ? C.accent + '12' : undefined,
+                paddingHorizontal: isSelecting() ? 6 : 0,
+                marginHorizontal: isSelecting() ? -6 : 0,
+              }}
+            >
+              <If when={isSelecting()}>
+                <MessageSelectCheckbox
+                  selected={isSelected}
+                  disabled={props.multiSelect!.busy()}
+                  onToggle={() => props.multiSelect!.toggle(selectionId())}
+                  style={{ marginTop: 2 }}
+                />
+              </If>
+              <View style={{ flex: 1, minWidth: 0 }}>{itemBody}</View>
             </View>
           );
         }}
       </Each>
+      <If when={props.replyNotes !== undefined && !props.metrics}>{props.replyNotes?.(marked)}</If>
       <If when={props.worker?.exists() && !props.messages().some((message) => !!message.discovery)}>
         <Button
           accessibilityLabel={recordLabel()}
@@ -311,106 +637,6 @@ export function BotReply(props: {
           >
             {recordLabel()}
           </Text>
-        </Button>
-      </If>
-    </View>
-  );
-}
-
-/** Shown at the end of the Bot's Chat for a conversation it created that is running or waits. */
-export function BotWaiting(props: {
-  workers: () => readonly ActiveWorker[];
-  open?(id: string): void;
-}) {
-  const expanded = signal(false);
-  const toggleLabel = () =>
-    expanded()
-      ? tr('Collapse tasks')
-      : tr('Show {count} more tasks', { count: props.workers().length - 2 });
-  return (
-    <View style={{ width: '100%', paddingVertical: 8, gap: 8 }}>
-      <Each of={shownWorkers(props.workers(), expanded())} key={(worker) => worker.id}>
-        {(worker) => {
-          const status = () => workerStatus(worker(), tr);
-          const hasTitle = () => !!worker().title.trim() && worker().title.trim() !== status();
-          const marker = () => {
-            switch (worker().activity) {
-              case 'completed':
-                return { name: 'check', color: C.success } as const;
-              case 'cancelled':
-                return { name: 'stop', color: C.muted } as const;
-              case 'blocked':
-                return { name: 'lock', color: C.danger } as const;
-              case 'failed':
-                return { name: 'close', color: C.danger } as const;
-              case 'retrying':
-              case 'awaitingAccess':
-              case 'waiting':
-                return { name: 'pause', color: C.warning } as const;
-              default:
-                return { name: 'activity', color: C.accentText } as const;
-            }
-          };
-          return (
-            <Button
-              disabled={!props.open}
-              accessibilityLabel={workerLabel(worker(), tr)}
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-                width: '100%',
-                minWidth: 0,
-                maxWidth: '100%',
-              }}
-              onPress={() => props.open?.(worker().id)}
-            >
-              <View
-                style={{ top: platform.os === 'macos' && platform.idiom === 'desktop' ? 1 : 0 }}
-              >
-                <Icon name={marker().name} size={14} color={marker().color} />
-              </View>
-              <If when={hasTitle()}>
-                <Text
-                  style={[
-                    { ...captionTextStyle, color: C.muted, minWidth: 0, flexShrink: 1 },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
-                >
-                  {worker().title.trim()}
-                </Text>
-                <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
-              </If>
-              <View style={{ maxWidth: hasTitle() ? '63%' : '90%', minWidth: 0, flexShrink: 0 }}>
-                <If
-                  when={worker().activity === 'working'}
-                  else={
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.text, flexShrink: 1, minWidth: 0 },
-                        { numberOfLines: 1, textOverflow: 'ellipsis' },
-                      ]}
-                    >
-                      {status()}
-                    </Text>
-                  }
-                >
-                  <ShimmerText text={status()} style={captionTextStyle} />
-                </If>
-              </View>
-            </Button>
-          );
-        }}
-      </Each>
-      <If when={props.workers().length > 2}>
-        <Button
-          accessibilityLabel={toggleLabel()}
-          style={{ alignSelf: 'flex-start' }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
-          onPress={() => expanded.set(!expanded())}
-        >
-          <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>
         </Button>
       </If>
     </View>

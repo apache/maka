@@ -41,6 +41,82 @@ pub enum ModelModality {
     Video,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputModalities {
+    pub image: bool,
+    pub audio: bool,
+    pub video: bool,
+    pub pdf: bool,
+}
+
+impl Default for InputModalities {
+    fn default() -> Self {
+        Self {
+            image: true,
+            audio: false,
+            video: false,
+            pdf: true,
+        }
+    }
+}
+
+impl InputModalities {
+    pub fn resolve(
+        modalities: Option<&ModelModalities>,
+        capabilities: Option<&super::ModelCapabilities>,
+    ) -> Self {
+        let vision_cap = capabilities.and_then(|c| c.vision);
+        let input = modalities.map(|m| m.input.as_slice());
+        let image = match vision_cap {
+            Some(false) => false,
+            Some(true) => true,
+            None => input.is_none_or(|items| items.contains(&ModelModality::Image)),
+        };
+        let audio = input.is_some_and(|items| items.contains(&ModelModality::Audio));
+        let video = input.is_some_and(|items| items.contains(&ModelModality::Video));
+        let pdf = input.is_none_or(|items| items.contains(&ModelModality::Pdf));
+        Self {
+            image,
+            audio,
+            video,
+            pdf,
+        }
+    }
+
+    pub fn allows_mime(self, mime: &str) -> bool {
+        let normalized = crate::attachment::normalize_media_mime(mime);
+        if normalized.starts_with("image/") {
+            self.image
+        } else if normalized.starts_with("audio/") {
+            self.audio
+        } else if normalized.starts_with("video/") {
+            self.video
+        } else if normalized == "application/pdf" {
+            self.pdf
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTransportCapabilities {
+    #[serde(default)]
+    pub files_api: bool,
+    #[serde(default)]
+    pub server_video_read: bool,
+    #[serde(default)]
+    pub inline_video_file: bool,
+}
+
+impl MediaTransportCapabilities {
+    pub fn is_default(&self) -> bool {
+        !self.files_api && !self.server_video_read && !self.inline_video_file
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
 )]

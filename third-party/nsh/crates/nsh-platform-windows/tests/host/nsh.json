@@ -1,0 +1,7 @@
+{
+  "name": "Windows Host WebView",
+  "id": "com.example.windows-host-webview",
+  "capabilities": {
+    "webview": { "input": true }
+  }
+}

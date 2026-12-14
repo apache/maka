@@ -75,6 +75,9 @@ nsh package App.tsx --target windows [--run]   # a TSX app
 
 Writes a directory, the same as an archive, and an installer:
 
+File and directory names use the app's name without the characters Windows forbids in file names, trailing dots
+and spaces dropped, a device name such as `NUL` prefixed with `_`; display metadata keeps the name as written.
+
 ```text
 .nsh\out\<Name>\
   <Name>.exe             the executable, with the app's icon: a Rust app's own runner, built with its crate; nsh's release runner for TSX
@@ -94,7 +97,10 @@ JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs
 and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is never touched, by upgrades or by the
 uninstaller, which removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
-it uninstalls. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
+it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
+class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
+does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
+`--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
 without any extra tools; packaging on another system keeps the default icon. The app id groups the app's windows in
 the taskbar. `--run` launches the app after packaging it. The executable is not signed: sign it with your own
 certificate (`signtool`) to distribute it.
@@ -167,6 +173,10 @@ value of the current user's `Run` key named by `app_id`, starting this executabl
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
+window's edges, each in a popup window of its own over it, as the system's menus show. The popups belong to your
+top-level window and follow it.
+
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).
@@ -200,7 +210,9 @@ follows Settings > Personalization > Colors live, `fontScale()` the Text size se
 effects setting and the locale the user's regional format. See [Device and environment](./device-and-environment.md).
 
 The `cursor` style follows updates while the mouse rests over a view. When a batch changes the cursor,
-Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer.
+Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
+the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
+or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a
@@ -221,7 +233,7 @@ closes only that window, and closing the last one quits only when the app's quit
 | Ctrl+arrows, Home / End, Ctrl+Home / End, with Shift; Ctrl+Backspace / Delete | Move, select and delete by word and line in a field, as in every Windows app |
 | Ctrl+Z, Ctrl+Y, Ctrl+X / C / V / A; Shift+Delete, Ctrl+Insert, Shift+Insert | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Ctrl+A / Ctrl+C select and copy selectable text |
 | Arrows; Page Up / Down, Space, Shift+Space; Home / End, Ctrl+Home / End | Scroll the scroll view around the focused view or under the mouse by a line, a page, to the start / end (not while a field has the focus) |
-| F11, Alt+F4 | Full screen, close the window (`nsh package` and `nsh run` apps) |
+| F11, Alt+F4 | Full screen for the window with the keyboard focus, if it can be resized and maximized; close the window (`nsh package` and `nsh run` apps) |
 | Ctrl+R, F5 | Reload the latest build (`nsh run`) |
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).

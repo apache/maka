@@ -2,7 +2,7 @@
 // libraries its link reads, rustc's metadata taken out of each rlib, and
 // `link.rsp`, the `ld.lld` arguments with `${KIT}` for the kit's directory,
 // so that `nsh package` links the runner again with `rust-lld -flavor gnu`
-// alone (crates/nsh-cli/src/windows_link.rs).
+// alone (crates/nsh-cli/src/runner_link.rs).
 //
 //   cargo rustc --release -p nsh-windows-app --bin nsh-windows-app \
 //     --target x86_64-pc-windows-gnullvm -- -C save-temps --print link-args > linkargs.txt
@@ -37,8 +37,12 @@ const take = src => {
   const out = path.join(lib, name);
   fs.copyFileSync(src, out);
   if (src.endsWith('.rlib')) {
-    const r = spawnSync('llvm-ar', ['d', out, 'lib.rmeta'], { encoding: 'utf8' });
-    if (r.status) { console.error(src, r.stderr); process.exit(1); }
+    const list = spawnSync('llvm-ar', ['t', out], { encoding: 'utf8' });
+    if (list.status) { console.error(src, list.stderr); process.exit(1); }
+    if (list.stdout.split(/\r?\n/).includes('lib.rmeta')) {
+      const r = spawnSync('llvm-ar', ['d', out, 'lib.rmeta'], { encoding: 'utf8' });
+      if (r.status) { console.error(src, r.stderr); process.exit(1); }
+    }
   }
   size += fs.statSync(out).size;
   return '${KIT}/lib/' + name;

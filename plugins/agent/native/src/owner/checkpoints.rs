@@ -80,7 +80,6 @@ impl Owner {
         }
         let physical = if capture_workspace {
             let directory = workspace::open_workspace(
-                &self.workspace_roots,
                 &session.configuration.workspace,
                 &self.managed_worktrees,
             )
@@ -139,6 +138,8 @@ impl Owner {
                     },
                     needs_you_only: false,
                     side: maka_agent_state::session_catalog::SideQuestions::Any,
+                    exclude_incognito: false,
+                    grouped_only: false,
                 },
                 1,
             )

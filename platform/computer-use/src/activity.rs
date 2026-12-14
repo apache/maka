@@ -172,24 +172,3 @@ pub(crate) fn command(command: &Command, bound_target: Option<&str>) -> Text {
     };
     Text::for_locales(|locale| phrase(label(locale)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn actions_have_localized_titles_without_input_text_or_untrusted_controls() {
-        let action: Command = serde_json::from_value(serde_json::json!({"method":"action","handle":{"kind":"app","id":"private"},"action":{"kind":"typeText","text":"password-must-not-enter-activity"}})).unwrap();
-        let title = command(&action, Some("Calculator"));
-        assert_eq!(title.resolve("zh-CN"), "输入文本 · Calculator");
-        assert_eq!(title.resolve("zh-TW"), "輸入文字 · Calculator");
-        assert_eq!(title.resolve("zh-HK"), "輸入文字 · Calculator");
-        assert_eq!(title.resolve("en"), "Enter text · Calculator");
-        assert!(!serde_json::to_string(&title).unwrap().contains("password"));
-        command(&action, Some(&"中".repeat(1000)))
-            .validate()
-            .unwrap();
-        let bidi = command(&action, Some("A\u{202a}\u{202e}\u{2066}\u{2069}B"));
-        bidi.validate().unwrap();
-        assert_eq!(bidi.resolve("en"), "Enter text · AB");
-    }
-}

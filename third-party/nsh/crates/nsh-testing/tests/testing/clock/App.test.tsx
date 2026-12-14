@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 
 const START = new Date("2026-01-01T09:00:00.000Z");
+/** A display frame on the manual clock, in ms. */
+const FRAME = 1000 / 60;
 
 test("time stands still until the test moves it", async () => {
   const app = await open("./App.tsx", { clock: { time: START } });
@@ -85,4 +87,113 @@ test("waitUntil moves a manual clock between its looks", async () => {
     code: "ETIMEDOUT",
   });
   expect(app.shows("Ticks: 4")).toBe(true);
+});
+
+test("pause leaves the clock still under steps", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.press("Move");
+  // The 1.5 s animation holds still: no frame moved the clock.
+  expect(app.shows("Moved: still")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Today: 2026-01-01T09:00:00.000Z")).toBe(true);
+  expect(app.shows("Ticks: 0")).toBe(true);
+  // An explicit step moves it, frame by frame, and it stays paused after.
+  await app.clock!.runFor(1600);
+  expect(app.shows("Moved: done")).toBe(true);
+  expect(app.shows("Ticks: 1")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Today: 2026-01-01T09:00:01.600Z")).toBe(true);
+});
+
+test("a frame asked for while paused waits for the next move", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.press("Frame");
+  expect(app.shows("Frames: 0")).toBe(true);
+  // One display frame of the move runs one frame; the clock stays paused
+  // after it, so the frame the first one asked for waits again.
+  await app.clock!.runFor(16);
+  expect(app.shows("Frames: 1")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Frames: 1")).toBe(true);
+  await app.clock!.fastForward(1);
+  expect(app.shows("Frames: 2")).toBe(true);
+});
+
+test("a paused waitUntil looks again while it waits", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  const started = Date.now();
+  await app.waitUntil(() => Date.now() - started >= 200, { timeout: 2000 });
+  expect(Date.now() - started).toBeLessThan(1000);
+});
+
+test("waits on a paused clock wait in real time only", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  // Unpaused, each would move the clock past the first tick.
+  let started = Date.now();
+  await app.wait(1100);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+  expect(app.shows("Ticks: 0")).toBe(true);
+  started = Date.now();
+  await expect(() => app.waitFor("Ticks: 1", { timeout: 1100 })).rejects.toThrow("Ticks: 1");
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+  started = Date.now();
+  await expect(() => app.waitUntil(() => app.shows("Ticks: 1"), { timeout: 1100 })).rejects.toThrow("never held");
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+  expect(app.shows("Ticks: 0")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Today: 2026-01-01T09:00:00.000Z")).toBe(true);
+});
+
+test("resume lets steps move the clock again", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.press("Move");
+  expect(app.shows("Moved: still")).toBe(true);
+  app.clock!.resume();
+  await app.press("Now");
+  expect(app.shows("Moved: done")).toBe(true);
+});
+
+test("performance.now() in the test reads the app's clock, as the app does", async () => {
+  const app = await open("./Frames.tsx", { clock: { time: START } });
+  expect(app.shows("Frames: 12")).toBe(true);
+  // Each frame the app asked for while it opened moved the clock a display frame.
+  const now = performance.now();
+  expect(Math.abs(now - 12 * FRAME)).toBeLessThan(0.01);
+  // The app read the same time at its last frame.
+  expect(app.shows(`Now: ${now}`)).toBe(true);
+});
+
+test("runFor from performance.now() lands on a timer's moment", async () => {
+  const app = await open("./Frames.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.clock!.runFor(499 - performance.now());
+  expect(app.shows("Due: not yet")).toBe(true);
+  await app.clock!.runFor(500 - performance.now());
+  expect(app.shows("Due: fired")).toBe(true);
+  expect(Math.abs(performance.now() - 500)).toBeLessThan(0.01);
+});
+
+test("performance.now() in the test is unrounded, and setSystemTime leaves it as it is", async () => {
+  const app = await open("./Frames.tsx", { clock: { time: START } });
+  await app.clock!.runFor(FRAME);
+  const moved = performance.now();
+  expect(Math.abs(moved - 13 * FRAME)).toBeLessThan(0.01);
+  expect(moved % 1).toBeGreaterThan(0.1);
+  app.clock!.setSystemTime(new Date(START.getTime() + 60_000));
+  expect(performance.now()).toBe(moved);
+});
+
+test("performance.now() in the test reads the newest app's clock", async () => {
+  const first = await open("./Frames.tsx", { clock: { time: START } });
+  first.clock!.pause();
+  await first.clock!.runFor(1000);
+  expect(Math.abs(performance.now() - (12 * FRAME + 1000))).toBeLessThan(0.01);
+  const second = await open("./Frames.tsx", { clock: { time: START } });
+  expect(second.shows("Frames: 12")).toBe(true);
+  expect(Math.abs(performance.now() - 12 * FRAME)).toBeLessThan(0.01);
 });

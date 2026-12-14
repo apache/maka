@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.calculator',
   displayName: 'Calculator',
+  icon: 'calculator',
   description: 'Calculate and convert units in the quick launcher, then copy the result.',
   application: {
     ui: {

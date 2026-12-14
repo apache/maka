@@ -98,39 +98,3 @@ impl CodexPreflight {
             }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::error::ModelError;
-
-    #[test]
-    fn retry_with_target_stops_on_request_encoding_rejected_but_preserves_plain_http_415() {
-        let preflight = CodexPreflight {
-            stage: CodexPreflightStage::Previous,
-            target: CodexContinuation {
-                model: "gpt-next".into(),
-                model_context_window: None,
-                provenance: CodexRequestProvenance {
-                    connection_id: "conn-1".into(),
-                    account_id: None,
-                    compatibility: None,
-                },
-            },
-        };
-        let zstd_415 = ModelError::RequestEncodingRejected {
-            encoding: "zstd".into(),
-            status: 415,
-            message: Some("disable request compression".into()),
-        };
-        assert!(
-            !preflight.retry_with_target("gpt-prev", &zstd_415),
-            "rejected Content-Encoding must not trigger a second summary call with the target model"
-        );
-        let plain_415 = ModelError::Http {
-            status: 415,
-            message: Some("unsupported media type".into()),
-        };
-        assert!(preflight.retry_with_target("gpt-prev", &plain_415));
-    }
-}

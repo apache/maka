@@ -57,7 +57,17 @@ mount(() => {
   const page = () => ({
     kind: 'page',
     revision,
-    tasks: detail ? [{ ...detail.task, revision: detail.revision, approved: detail.approved }] : [],
+    tasks: detail
+      ? [
+          {
+            ...detail.task,
+            revision: detail.revision,
+            approved: detail.approved,
+            timezone: detail.timezone,
+            pendingFire: detail.pendingFire,
+          },
+        ]
+      : [],
     nextCursor: null,
   });
   const catalog = (profile: string) => {
@@ -123,6 +133,17 @@ mount(() => {
         return { kind: 'task', detail: JSON.parse(JSON.stringify(detail)) };
       }
       return page();
+    },
+    async control(method: string, input: any) {
+      const value = await control(method, input);
+      return {
+        reply: {
+          receipt: {
+            kind: 'recorded',
+            outcome: { kind: 'returned', result: { kind: 'success', value } },
+          },
+        },
+      };
     },
     async subscribe() {
       let first = true,
@@ -356,7 +377,6 @@ mount(() => {
       <DiscoveryPanel
         host={host}
         sessionId="bot"
-        control={control}
         selection={async () => (disabledModel ? null : { model, thinkingLevel: null })}
         openWorker={opened.set}
         chooseModel={() => {

@@ -99,9 +99,16 @@ pub(crate) enum OperationReceipt {
         reference: Value,
         result: Result<Value, String>,
     },
+    CleanupNotExecuted {
+        diagnostic: String,
+        reference: Value,
+    },
     CleanupUnconfirmed {
         reference: Value,
         result: Result<Value, String>,
+    },
+    CleanupUnconfirmedNotExecuted {
+        reference: Value,
     },
 }
 
@@ -117,24 +124,27 @@ impl OperationReceipt {
                 diagnostic,
                 reference,
                 result,
-            }) => {
-                let result = match *result {
-                    Ok(value) => Ok(value),
-                    Err(RemoteClientError::HostRejected(error)) => Err(error),
-                    Err(error) => {
-                        return Err(RemoteClientError::MutationCleanup {
-                            diagnostic,
-                            reference,
-                            result: Box::new(Err(error)),
-                        });
-                    }
-                };
-                Ok(Self::Cleanup {
+            }) => match *result {
+                Ok(value) => Ok(Self::Cleanup {
                     diagnostic,
                     reference,
-                    result,
-                })
-            }
+                    result: Ok(value),
+                }),
+                Err(RemoteClientError::HostRejected(error)) => Ok(Self::Cleanup {
+                    diagnostic,
+                    reference,
+                    result: Err(error),
+                }),
+                Err(RemoteClientError::MutationNotExecuted) => Ok(Self::CleanupNotExecuted {
+                    diagnostic,
+                    reference,
+                }),
+                Err(error) => Err(RemoteClientError::MutationCleanup {
+                    diagnostic,
+                    reference,
+                    result: Box::new(Err(error)),
+                }),
+            },
             Err(RemoteClientError::MutationCleanupUnconfirmed { reference, result }) => {
                 match *result {
                     Ok(value) => Ok(Self::CleanupUnconfirmed {
@@ -145,6 +155,9 @@ impl OperationReceipt {
                         reference,
                         result: Err(error),
                     }),
+                    Err(RemoteClientError::MutationNotExecuted) => {
+                        Ok(Self::CleanupUnconfirmedNotExecuted { reference })
+                    }
                     Err(error) => Err(RemoteClientError::MutationCleanupUnconfirmed {
                         reference,
                         result: Box::new(Err(error)),
@@ -157,11 +170,14 @@ impl OperationReceipt {
 
     fn state(&self) -> OperationState {
         match self {
-            Self::CleanupUnconfirmed { .. } => OperationState::Uncertain,
-            Self::Success(_) | Self::Cleanup { result: Ok(_), .. } => OperationState::Settled,
-            Self::Rejected(_) | Self::NotExecuted | Self::Cleanup { result: Err(_), .. } => {
-                OperationState::Failed
+            Self::CleanupUnconfirmed { .. } | Self::CleanupUnconfirmedNotExecuted { .. } => {
+                OperationState::Uncertain
             }
+            Self::Success(_) | Self::Cleanup { result: Ok(_), .. } => OperationState::Settled,
+            Self::Rejected(_)
+            | Self::NotExecuted
+            | Self::Cleanup { result: Err(_), .. }
+            | Self::CleanupNotExecuted { .. } => OperationState::Failed,
         }
     }
 
@@ -179,10 +195,24 @@ impl OperationReceipt {
                 reference,
                 result: Box::new(result.map_err(RemoteClientError::HostRejected)),
             }),
+            Self::CleanupNotExecuted {
+                diagnostic,
+                reference,
+            } => Err(RemoteClientError::MutationCleanup {
+                diagnostic,
+                reference,
+                result: Box::new(Err(RemoteClientError::MutationNotExecuted)),
+            }),
             Self::CleanupUnconfirmed { reference, result } => {
                 Err(RemoteClientError::MutationCleanupUnconfirmed {
                     reference,
                     result: Box::new(result.map_err(RemoteClientError::HostRejected)),
+                })
+            }
+            Self::CleanupUnconfirmedNotExecuted { reference } => {
+                Err(RemoteClientError::MutationCleanupUnconfirmed {
+                    reference,
+                    result: Box::new(Err(RemoteClientError::MutationNotExecuted)),
                 })
             }
         }
@@ -442,11 +472,12 @@ impl PendingOperationJournal {
         self.run(move |database| {
             let state = receipt.state() as i64;
             let cleanup_confirmed = match &receipt {
-                OperationReceipt::Success(_) | OperationReceipt::NotExecuted => Some(true),
-                OperationReceipt::Cleanup { .. } | OperationReceipt::CleanupUnconfirmed { .. } => {
-                    Some(false)
-                }
-                OperationReceipt::Rejected(_) => None,
+                OperationReceipt::Success(_) => Some(true),
+                OperationReceipt::Cleanup { .. }
+                | OperationReceipt::CleanupNotExecuted { .. }
+                | OperationReceipt::CleanupUnconfirmed { .. }
+                | OperationReceipt::CleanupUnconfirmedNotExecuted { .. } => Some(false),
+                OperationReceipt::Rejected(_) | OperationReceipt::NotExecuted => None,
             };
             let receipt_json = serde_json::to_string(&receipt)?;
             let id = op_id.to_string();

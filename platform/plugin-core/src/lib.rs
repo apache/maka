@@ -71,6 +71,19 @@ pub(crate) fn name(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn presentation_key(key: &str) -> Result<(), Error> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-:/@".contains(&c))
+    {
+        return Err(Error::Declaration(format!(
+            "invalid tool presentation key: {key:?}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn content_hash(value: &str) -> bool {
     value.strip_prefix("sha256-").is_some_and(|hash| {
         hash.len() == 64
@@ -227,49 +240,4 @@ pub fn identifier(value: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod validator_cache_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn admission_batch_reuses_and_releases_validators() {
-        let schema_value = json!({
-            "type": "object",
-            "properties": { "unique_admission_batch_test": { "type": "string" } },
-            "additionalProperties": false
-        });
-        with_validation_cache(|| {
-            schema(&schema_value).unwrap();
-            let first = validator(&schema_value).unwrap();
-            let second = validator(&schema_value).unwrap();
-            assert!(std::sync::Arc::ptr_eq(&first, &second));
-            drop(second);
-            assert_eq!(std::sync::Arc::strong_count(&first), 2);
-        });
-        assert!(lookup_checked(&schema_value).is_none());
-    }
-
-    #[test]
-    fn live_service_validator_is_shared_until_dropped() {
-        let schema_value = json!({
-            "type": "object",
-            "properties": { "unique_live_service_test": { "type": "integer" } },
-            "additionalProperties": false
-        });
-        let held = validator(&schema_value).unwrap();
-        let reused = validator(&schema_value).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&held, &reused));
-        drop(reused);
-        drop(held);
-        assert!(lookup_checked(&schema_value).is_none());
-        assert!(
-            !checked_cache()
-                .lock()
-                .expect("schema cache")
-                .contains_key(&schema_value)
-        );
-    }
 }

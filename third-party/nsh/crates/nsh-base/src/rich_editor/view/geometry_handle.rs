@@ -1,22 +1,3 @@
-/*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
-
 //! A session's transferable geometry proxy; its payload stays with the view.
 
 use std::{
@@ -61,9 +42,18 @@ struct GeometryHandle {
 }
 
 /// Removes the payload on the view's thread, even if its proxy outlives it.
-pub(super) struct GeometryLease {
+struct GeometryLease {
     id: u64,
     _thread: PhantomData<Rc<()>>,
+}
+
+/// Unsubscribes the proxy and removes its payload on the view's thread,
+/// whether the owning cleanup closure runs or is dropped unrun on teardown.
+pub(super) struct GeometryRegistration {
+    subscription: Option<(EditorSession, SubscriptionId)>,
+    // Field drop order matters: unsubscribe before removing and dropping
+    // the local payload so payload destructors cannot re-observe this view.
+    _lease: GeometryLease,
 }
 
 const _: fn() = || {
@@ -76,10 +66,12 @@ const _: fn() = || {
     impl<T: ?Sized> AmbiguousIfSend<()> for T {}
     impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
     let _ = GeometryLease::check;
+    let _ = GeometryRegistration::check;
 };
 
-/// The lease belongs to the view's cleanup, never to the shared session.
-pub(super) fn register_geometry(local: LocalGeometry) -> (Arc<dyn ViewGeometry>, GeometryLease) {
+/// Registers `local` on the current thread and returns its transferable proxy
+/// paired with the `!Send` lease that cleans up the thread-local entry.
+fn register_geometry(local: LocalGeometry) -> (Arc<dyn ViewGeometry>, GeometryLease) {
     let id = NEXT_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("RichEditor geometry IDs exhausted");
@@ -100,10 +92,26 @@ pub(super) fn register_geometry(local: LocalGeometry) -> (Arc<dyn ViewGeometry>,
     )
 }
 
-/// Stops advertising this view before its payload's destructors query the session.
-pub(super) fn retire_geometry(session: &EditorSession, id: SubscriptionId, lease: GeometryLease) {
-    session.unsubscribe(id);
-    drop(lease);
+/// Attaches a transferable geometry proxy to `session`. Dropping the returned
+/// registration unsubscribes the proxy before dropping the thread-local payload.
+pub(super) fn attach_geometry(
+    session: &EditorSession,
+    local: LocalGeometry,
+) -> GeometryRegistration {
+    let (proxy, lease) = register_geometry(local);
+    let id = session.attach_geometry(proxy);
+    GeometryRegistration {
+        subscription: Some((session.clone(), id)),
+        _lease: lease,
+    }
+}
+
+impl Drop for GeometryRegistration {
+    fn drop(&mut self) {
+        if let Some((session, id)) = self.subscription.take() {
+            session.unsubscribe(id);
+        }
+    }
 }
 
 impl Drop for GeometryLease {
@@ -138,6 +146,13 @@ impl ViewGeometry for GeometryHandle {
         })
     }
 
+    fn table_viewport(&self, pos: usize) -> Option<Bounds<Points>> {
+        self.with(|local| {
+            let id = local.tree.borrow().id_at(pos)?;
+            local.geo.borrow().table_viewport(id)
+        })
+    }
+
     fn node_rect(&self, pos: usize) -> Option<Bounds<Points>> {
         self.with(|local| {
             let tree = local.tree.borrow();
@@ -158,18 +173,24 @@ impl ViewGeometry for GeometryHandle {
 
     fn selection_rect(&self) -> Option<Bounds<Points>> {
         self.with(|local| {
-            let state = local.state.borrow();
-            let selection = state.selection();
-            let geo = local.geo.borrow();
-            if selection.as_node().is_some() {
+            let (from, to, node) = {
+                let state = local.state.borrow();
+                let selection = state.selection();
+                (
+                    selection.from(),
+                    selection.to(),
+                    selection.as_node().is_some(),
+                )
+            };
+            if node {
                 return super::controller::node_box(
                     &local.tree.borrow(),
-                    &geo,
-                    &state,
-                    selection.from(),
+                    &local.geo.borrow(),
+                    &local.state.borrow(),
+                    from,
                 );
             }
-            let (from, to) = (selection.from(), selection.to());
+            let geo = local.geo.borrow();
             if from == to {
                 return geo.caret_rect(from, Affinity::Downstream);
             }
@@ -182,12 +203,22 @@ impl ViewGeometry for GeometryHandle {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use serde_json::Value;
 
     use super::*;
     use crate::rich_editor::{
         extensions::starter,
-        state::{EditorStateConfig, Plugin, PluginSpec, TextSelection},
+        model::{Node, ResolvedPos},
+        state::{
+            CustomSelection, EditorStateConfig, Plugin, PluginSpec, Selection, SelectionBookmark,
+            SelectionRange, TextSelection,
+        },
+        transform::Mappable,
         view::{EditorSession, NodeViews, geometry::TextGeo},
     };
 
@@ -204,8 +235,8 @@ mod tests {
         let mut tree = Tree::default();
         let mut geo = Geometry::default();
         for (id, pos, y) in [(1, 1, 0.0), (2, 3, 30.0)] {
-            tree.positions.insert(id, pos - 1);
-            tree.by_pos.insert(pos - 1, id);
+            tree.positions.insert(id, (pos - 1, 0));
+            tree.by_pos.push((pos - 1, id));
             tree.children
                 .entry(0)
                 .or_default()
@@ -258,6 +289,21 @@ mod tests {
             ))
         );
         assert_eq!(proxy.node_rect(99), None);
+        assert_eq!(proxy.table_viewport(0), None);
+
+        local
+            .geo
+            .borrow_mut()
+            .table_scroll
+            .insert(1, (px(12.0), px(40.0)));
+        assert_eq!(
+            proxy.table_viewport(0),
+            Some(Bounds::new(
+                Point::new(px(22.0), px(0.0)),
+                Size::new(px(40.0), px(12.0))
+            ))
+        );
+        assert_eq!(proxy.table_viewport(99), None);
 
         local
             .pointer
@@ -268,6 +314,7 @@ mod tests {
         thread::spawn(move || {
             assert_eq!(foreign.coords_at_pos(1), None);
             assert_eq!(foreign.page_shift(), None);
+            assert_eq!(foreign.table_viewport(0), None);
             assert_eq!(foreign.node_rect(0), None);
             assert_eq!(foreign.pos_at_coords(Point::default()), None);
             assert_eq!(foreign.selection_rect(), None);
@@ -374,6 +421,7 @@ mod tests {
         assert_eq!(first_proxy.coords_at_pos(1), None);
         assert_eq!(first_proxy.pos_at_coords(Point::default()), None);
         assert_eq!(first_proxy.selection_rect(), None);
+        assert_eq!(first_proxy.table_viewport(0), None);
         assert_eq!(session.coords_at_pos(1), None);
 
         let replacement = fixture(30.0, vec![]);
@@ -407,8 +455,7 @@ mod tests {
     fn retirement_reveals_the_previous_view_before_payload_destructors_run() {
         let first = fixture(10.0, vec![]);
         let session = EditorSession::new(first.state.borrow().clone(), NodeViews::new());
-        let (first_proxy, _first_lease) = register_geometry(first);
-        session.attach_geometry(first_proxy);
+        let _first_reg = attach_geometry(&session, first);
 
         let observed = Arc::new(Mutex::new(Vec::new()));
         let second = fixture(
@@ -418,11 +465,40 @@ mod tests {
                 observed: observed.clone(),
             })],
         );
-        let (second_proxy, second_lease) = register_geometry(second);
-        let id = session.attach_geometry(second_proxy);
+        let second_reg = attach_geometry(&session, second);
         assert_eq!(session.selection_rect(), Some(caret(20.0, 0.0)));
 
-        retire_geometry(&session, id, second_lease);
+        drop(second_reg);
+        assert_eq!(*observed.lock().unwrap(), [Some(caret(10.0, 0.0))]);
+        assert_eq!(session.selection_rect(), Some(caret(10.0, 0.0)));
+    }
+
+    #[test]
+    fn dropping_an_unrun_cleanup_unsubscribes_and_reveals_the_previous_view() {
+        let first = fixture(10.0, vec![]);
+        let session = EditorSession::new(first.state.borrow().clone(), NodeViews::new());
+        let _first_reg = attach_geometry(&session, first);
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let second = fixture(
+            20.0,
+            vec![Arc::new(SessionDropProbe {
+                session: session.clone(),
+                observed: observed.clone(),
+            })],
+        );
+        let weak_geo = Rc::downgrade(&second.geo);
+        let second_reg = attach_geometry(&session, second);
+        assert_eq!(session.selection_rect(), Some(caret(20.0, 0.0)));
+
+        // Mimic runtime teardown (Graph::free_all) dropping a cleanup closure
+        // without invoking it: the RAII registration still unsubscribes first.
+        let unrun_cleanup: Box<dyn FnOnce()> = Box::new(move || {
+            drop(second_reg);
+        });
+        drop(unrun_cleanup);
+
+        assert!(weak_geo.upgrade().is_none());
         assert_eq!(*observed.lock().unwrap(), [Some(caret(10.0, 0.0))]);
         assert_eq!(session.selection_rect(), Some(caret(10.0, 0.0)));
     }
@@ -442,5 +518,85 @@ mod tests {
         assert!(weak_geo.upgrade().is_none());
         assert!(weak_state.upgrade().is_none());
         assert_eq!(held.unwrap().coords_at_pos(1), None);
+    }
+
+    thread_local! {
+        static GEO_BORROW_PROBE: RefCell<Option<Rc<RefCell<Geometry>>>> = const { RefCell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct GeoMutatingSelection {
+        ranges: Vec<SelectionRange>,
+        touched: Arc<AtomicBool>,
+    }
+
+    impl CustomSelection for GeoMutatingSelection {
+        fn json_id(&self) -> &str {
+            "geo_mutating_probe"
+        }
+
+        fn anchor(&self) -> &ResolvedPos {
+            &self.ranges[0].from
+        }
+
+        fn head(&self) -> &ResolvedPos {
+            &self.ranges[0].to
+        }
+
+        fn ranges(&self) -> &[SelectionRange] {
+            GEO_BORROW_PROBE.with(|slot| {
+                if let Some(geo) = slot.borrow().as_ref() {
+                    let _guard = geo.borrow_mut();
+                    self.touched.store(true, Ordering::SeqCst);
+                }
+            });
+            &self.ranges
+        }
+
+        fn map(&self, doc: &Node, _mapping: &dyn Mappable) -> Selection {
+            TextSelection::create(doc, 1, None)
+        }
+
+        fn eq(&self, other: &Selection) -> bool {
+            other.as_custom::<Self>().is_some()
+        }
+
+        fn to_json(&self) -> Value {
+            serde_json::json!({ "type": self.json_id() })
+        }
+
+        fn bookmark(&self) -> SelectionBookmark {
+            SelectionBookmark::Text {
+                anchor: 1,
+                head: 1,
+                affinity: Affinity::Downstream,
+            }
+        }
+    }
+
+    #[test]
+    fn selection_rect_does_not_hold_geometry_borrow_across_custom_selection_ranges() {
+        let local = fixture(10.0, vec![]);
+        let touched = Arc::new(AtomicBool::new(false));
+        let before = local.state.borrow().clone();
+        let pos = before.doc().resolve(1).unwrap();
+        let mut tr = before.tr();
+        tr.set_selection(Selection::custom(Arc::new(GeoMutatingSelection {
+            ranges: vec![SelectionRange::new(pos.clone(), pos)],
+            touched: touched.clone(),
+        })));
+        *local.state.borrow_mut() = before.apply(tr).unwrap();
+
+        let (proxy, _lease) = register_geometry(local.clone());
+        GEO_BORROW_PROBE.with(|slot| {
+            *slot.borrow_mut() = Some(local.geo.clone());
+        });
+        let rect = proxy.selection_rect();
+        GEO_BORROW_PROBE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+
+        assert!(touched.load(Ordering::SeqCst));
+        assert_eq!(rect, Some(caret(10.0, 0.0)));
     }
 }

@@ -103,7 +103,13 @@ function Fixture() {
     needsYouCount: () => 0,
     hasMore: () => false,
     loading: () => false,
+    waitingForRevision: () => false,
     error: () => '',
+    groupedSessions: () => [],
+    sessionGroups: () => [],
+    sessionGroupsLoaded: () => true,
+    sessionGroupsError: () => '',
+    setGroupedSessionsActive: () => {},
     projectError: () => '',
     setScope: (next) => scope.set(next),
     setFilter: (next) => filter.set(next),
@@ -248,7 +254,6 @@ function Fixture() {
                 instance={current.instance}
                 current={() => overlay()?.instance === current.instance}
                 close={closeOverlay}
-                changed={() => void browsing.refresh()}
                 create={(ws) =>
                   ws.kind === 'directory' ? void registration.registerPath(ws.path) : undefined
                 }

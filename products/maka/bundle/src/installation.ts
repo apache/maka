@@ -31,9 +31,6 @@ export interface InstallationOptions {
 export function installation(
   options: InstallationOptions,
 ): Omit<CompositionConfiguration, 'packages' | 'keys' | 'hostDeployment'> {
-  const workspaceRoots: CompositionConfiguration['agent']['workspaceRoots'] = [
-    { label: 'Workspace', path: options.workspace },
-  ];
   const tools: CompositionConfiguration['agent']['tools'] = [];
   const add = (
     service: string,
@@ -49,13 +46,13 @@ export function installation(
       description,
       result,
       confirmation: 'preapproved',
-      nestable: ['files', 'processes', 'web', 'skills', 'ui'].includes(service),
+      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes'].includes(service),
     });
   add(
     'files',
     'read',
     'Read',
-    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions, or Maka resources (maka://session/<id>, maka://session/<id>/tool-results/<event-id>, attachment:<id>, archive:<event-id>). Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
+    'Read UTF-8 files or PNG/JPEG/GIF/WebP images under the selected workspace permissions. Line offset is 0-based; relative paths resolve against the selected workspace. In Code Mode, pass an image result to image() to show it to the model.',
     'image',
   );
   add(
@@ -107,7 +104,7 @@ export function installation(
     'computer',
     'evaluate',
     'cua_repl',
-    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or const app = await cua.getApp(...); discovery and selection methods emit state and API docs automatically; observation methods emit state automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process; no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
+    'Execute JavaScript in a persistent, session-owned Computer Use REPL, independent of Code Mode. Start with await cua.getState() or let app = await cua.getApp("Notes") (or { windowId: row.id } from cua.listWindows()); discovery and selection methods emit state and API docs automatically (call await cua.rewriteDocumentation() to reprint docs if needed), and observation methods emit state automatically. Emit custom values with nodeRepl.write(value) or nodeRepl.emitImage(image) (exec helpers like text() are not defined here). Variables and targets persist within this Host process (prefer let over const so bindings can be reassigned); no Node, filesystem, or arbitrary network APIs. Cancellation, timeout, or heap exhaustion requires cua_reset and target rebinding.',
     'computer',
   );
   add(
@@ -145,6 +142,25 @@ export function installation(
       'Read a source file from an immutable installed plugin package.',
     ],
     [
+      'readSettings',
+      'PluginReadSettings',
+      'Read configuration fields and values for an existing instance.',
+    ],
+    [
+      'bindingCandidates',
+      'PluginBindingCandidates',
+      'Inspect compatible bindings in the current deployment.',
+    ],
+    [
+      'packageSettings',
+      'PluginPackageSettings',
+      'Read the configuration fields for a selected Host, UI or composition entry.',
+    ],
+  ] as const)
+    add('ui', method, name, description);
+
+  for (const [method, name, description] of [
+    [
       'installSource',
       'PluginInstallSource',
       'Install plugin files into this deployment. Installation makes a package available; enable a UI instance with PluginEditComposition to show it.',
@@ -161,24 +177,9 @@ export function installation(
       'Enable or disable an existing Host, UI or composition instance using the observed source revision.',
     ],
     [
-      'readSettings',
-      'PluginReadSettings',
-      'Read configuration fields and values for an existing instance.',
-    ],
-    [
       'configure',
       'PluginConfigure',
       'Update an instance configuration using its observed source revision.',
-    ],
-    [
-      'bindingCandidates',
-      'PluginBindingCandidates',
-      'Inspect compatible bindings in the current deployment.',
-    ],
-    [
-      'packageSettings',
-      'PluginPackageSettings',
-      'Read the configuration fields for a selected Host, UI or composition entry.',
     ],
     [
       'replaceSource',
@@ -196,6 +197,24 @@ export function installation(
 
   add('skills', 'search', 'SkillSearch', 'Find applicable skills in the selected collections.');
   add('skills', 'load', 'Skill', 'Read a selected skill and its resources.');
+  add(
+    'notes',
+    'search',
+    'NoteSearch',
+    'List or full-text search Host-managed personal Notes. Omit query to list notes and folders; pass query to search titles, tags, and bodies with matching line snippets. Supports optional folder, tag, status, limit, and offset pagination.',
+  );
+  add(
+    'notes',
+    'read',
+    'NoteRead',
+    'Read a Host-managed personal Note by id or note:// URI. Use mode="outline" to inspect heading outline and totalLines cheaply, or pass heading or startLine/endLine to read a specific section or line range with outline and line bounds.',
+  );
+  add(
+    'notes',
+    'applyPatch',
+    'NotePatch',
+    'Validate expectedRevisions upfront and apply create, multi-hunk update, delete, and/or move operations across Host-managed personal Notes in one call (rolls back executed steps on I/O error). Pass patch using the standard *** Begin Patch / *** Add File: <id> / *** Update File: <id> (with @@ context hunks) / *** Delete File: <id> / *** End Patch envelope, optional moves ([{ from, to }]), and optional expectedRevisions ({ "<id>": "<revision>" }) from NoteRead/NoteSearch.',
+  );
   for (const [method, name, description] of [
     [
       'models',
@@ -203,29 +222,14 @@ export function installation(
       'List selectable native models and enabled executor runtimes. Search model IDs, labels and source names with query. Pass a choice selection as SessionCreate/SessionSend backend; its kind preserves the execution source. Thinking levels are source-specific. Continue with the returned revision and next cursor; restart on changed. This is a catalog observation, not an execution or permissions grant.',
     ],
     [
-      'presets',
-      'SubagentPresetList',
-      'List shared subagent preset summaries: stable ID, name, description, native model, revision and availability, without full instructions. For task selection use availability.kind=available; disabled or invalid entries remain visible for management. Query when a role is relevant, not before every conversation. No match or an empty list still permits ordinary delegation.',
+      'agentRole',
+      'AgentRole',
+      'Read, save, or delete file-driven reusable Agent Roles stored in project (.maka/agents/<slug>.md) or personal (~/.maka/agents/<slug>.md) locations. Available roles for the current workspace are already listed in your system prompt; call AgentRole only to inspect full instructions or when the user explicitly asks to create, edit, or delete a role (especially personal roles outside the workspace sandbox). Role files support optional backend (native model or external executor), declarative permissions (inherit | read_only | workspace_write), workspace mode (same | worktree), associated skills, and markdown instructions.',
     ],
     [
-      'preset',
-      'SubagentPresetRead',
-      'Read a shared subagent preset by stable ID, including its full instruction, revision and availability. Use before editing or resolving an ambiguous role; null means not found. Description explains when to select a role; instruction guides its execution; the current task belongs in SessionSend.',
-    ],
-    [
-      'createPreset',
-      'SubagentPresetCreate',
-      'Persist a shared subagent preset only when the user explicitly asks to create a reusable role; never save one-off task requirements or store roles in workspace files. Clarify an ambiguous name or missing description/model choice before saving. Pass a native ModelList kind=model choice as model: {connectionId, modelId} with optional thinkingLevel (executor runtimes are unsupported). Report success only for kind=saved; if an outcome is uncertain, check SubagentPresetList before retrying.',
-    ],
-    [
-      'updatePreset',
-      'SubagentPresetUpdate',
-      'Modify a shared preset only at the user\'s explicit request, supplying expectedRevision from SubagentPresetRead. Send only fields to change: omitted fields stay untouched, instruction="" clears the instruction, thinkingLevel={kind:"default"} restores default, and enabled toggles availability. Changes apply to future sessions only; on revision conflict, re-read and reconcile instead of overwriting.',
-    ],
-    [
-      'deletePreset',
-      'SubagentPresetDelete',
-      'Delete an explicitly requested shared preset by stable ID and expectedRevision. Existing sessions keep their applied role; on revision conflict, re-read before retrying.',
+      'requestMemoryExtraction',
+      'RequestMemoryExtraction',
+      'When this ordinary conversation contains durable project information worth remembering, request a background review after the run completes. Call with {}. True means the request was recorded. False means this run is ineligible. The user controls automatic extraction for this conversation.',
     ],
     [
       'rememberConversation',
@@ -245,7 +249,7 @@ export function installation(
     [
       'sessionCreate',
       'SessionCreate',
-      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, presetId, backend, tools, and automaticTitle, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (reuses your workspace); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. For a reusable role, pass presetId from SubagentPresetList and omit backend (report an unavailable requested preset without substituting); otherwise omit backend to inherit defaults or pass a ModelList selection. Follow up with SessionSend to dispatch the task.',
+      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, automaticTitle, and systemPrompt, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. To apply an Agent Role from your available roles list, pass role: "<slug>" (omit backend to use the role\'s backend or inherit defaults, or pass backend to override explicitly; report an unavailable requested role without silently substituting). Pass optional systemPrompt to attach conversation-specific instructions appended after workspace and role rules. Follow up with SessionSend to dispatch the task.',
     ],
     [
       'sessionSend',
@@ -255,17 +259,17 @@ export function installation(
     [
       'respond',
       'SessionRespond',
-      'Answer a pending question or permission approval for a direct worker Session you created, using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
+      'Answer a pending question or permission approval for a direct worker Session you created (or another Session when called from the Bot), using requestId from SessionRead. You may approve within your own effective permissions (prefer scope="once" when supported); broader grants pause and escalate to the human user. Do not retry a call that is waiting on human escalation.',
     ],
     [
       'sessionStop',
       'SessionStop',
-      'Stop the active Run in a worker Session you created. Omit runId to stop whichever Run is currently active, or pass a specific runId to avoid stopping a newer Run.',
+      'Stop the active Run in a target Session. Omit runId to stop whichever Run is currently active, or pass a specific runId to avoid stopping a newer Run.',
     ],
     [
       'sessionManage',
       'SessionManage',
-      'Manage Session metadata, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, and room_delete. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
+      'Manage Session metadata, custom system prompt, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), set_system_prompt (set or clear conversation-specific system prompt with prompt: string | null), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, and room_delete. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
     ],
   ] as const satisfies readonly (readonly [keyof ServiceMethods['agent'], string, string])[])
     tools.push({
@@ -280,9 +284,8 @@ export function installation(
   const agent: CompositionConfiguration['agent'] = {
     toolDiscovery: true,
     isolatedWorkspaces: true,
-    workspaceRoots,
     assistant: options.home ? { home: options.home } : {},
-    importRoots: [{ label: 'Conversation sources', path: options.home ?? options.workspace }],
+    importRoots: options.home ? [{ label: 'Conversation sources', path: options.home }] : [],
     permissions: { access: 'workspace_write', requestPermissions: true },
     recall: true,
     scheduledTasks: true,
@@ -318,7 +321,6 @@ export function installation(
       bundled: true,
       manage: true,
       preferences: true,
-      projectRoots: workspaceRoots,
       ...(options.home ? { home: options.home } : {}),
     },
   };

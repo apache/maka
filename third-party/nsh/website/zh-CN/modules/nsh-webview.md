@@ -166,8 +166,8 @@ const { value } = await web.evaluate("(async () => await Promise.resolve(42))()"
 同一文档内的历史更新、子框架加载和被拒绝的导航不影响它。结果来自页面，应视为不可信
 输入。页面的内容安全策略（CSP）同样作用于脚本。`injectJavaScript(script)` 执行脚本而不等待。
 
-`WebView.evaluateAvailable()` 返回此平台能否在 WebView 中执行脚本：iOS、Android 和
-macOS 可以。失败时以带下列 `code` 的 `Error` 拒绝；参数错误以 `TypeError` 或
+`WebView.evaluateAvailable()` 返回此平台能否在 WebView 中执行脚本：iOS、Android、
+macOS、Windows（WebView2）和 Linux（WebKitGTK）可以。失败时以带下列 `code` 的 `Error` 拒绝；参数错误以 `TypeError` 或
 `RangeError` 拒绝。
 
 | Code | 含义 |

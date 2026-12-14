@@ -73,6 +73,7 @@ pub(super) fn agent(app: Arc<App>) -> impl ConnectTo<Client> {
                                 .prompt_capabilities(
                                     acp::PromptCapabilities::new()
                                         .image(true)
+                                        .audio(true)
                                         .embedded_context(true),
                                 )
                                 .session_capabilities(

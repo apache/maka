@@ -19,7 +19,7 @@
 
 import type { Spec } from '@json-render/core';
 import { cleanup, effect, signal, Text, untracked, View } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { mermaidExtensions } from './MermaidView';
@@ -27,7 +27,15 @@ import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
 import { SpecSession, type SpecFrame } from './spec/session.ts';
-import { C, captionTextStyle, controlFocusStyle, controlHoverStyle } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  controlHoverStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+} from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
@@ -101,9 +109,8 @@ export function SpecView(props: {
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' }}>
         <Button
           accessibilityLabel={sourceLabel()}
-          style={{ padding: 4 }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          style={{ padding: 4, borderRadius: radius(PILL) }}
+          focusStyle={quietFocusStyle()}
           onPress={() => sourceShown.set(!sourceShown())}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>{sourceLabel()}</Text>

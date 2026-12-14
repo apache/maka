@@ -3,7 +3,7 @@ import { Button as BaseButton, Checkbox, Collapsible, Combobox, type DateMatcher
 import { reduceMotion } from "nsh";
 import { keymap, platform, windowSize } from "nsh";
 import { Icon, type IconName } from "../icons";
-import { alpha, backdrop, Badge, plural, Button, CalendarItem, Kbd, calendarLook, Chevron, Caption, Card, chart, checkboxLook, DateTrigger, CheckboxMark, density, type CheckboxMarkKind, ChoiceLight, choiceTileLook, choiceWell, clearButtonLook, colors, comboboxLook, ComboToggle, controlSize, DemoPage, finish, focusRing, follow, hovered, IconTile, insetSurface, labelColumn, ListboxEmpty, ListboxHeader, listboxPopup, listboxPopupStarting, listboxSearch, listRow, MARK_WEIGHT, mono, motion, numberInputClasses, numberInputSteps, numberInputText, optionClass, OptionRow, otpCellLook, otpCells, Picker, plainRow, RadioRing, radius, RowDivider, RowLabel, Segmented, sliderBubbleClass, sliderBubbleText, sliderFill, solidTint, sliderLook, switchLook, TAB_ICON_ROOM, tabsLook, TabTitle, terminal, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, timeFieldClass, TimeSegment, tints, type Tone, toneColor, toneTint, underlineTabsLook, DisclosureChevron, disclosureTriggerLook, progressLook, progressSweep, LastEvent } from "../ui";
+import { alpha, backdrop, Badge, plural, Button, CalendarItem, Kbd, calendarLook, Chevron, Caption, Card, chart, checkboxLook, DateTrigger, CheckboxMark, density, type CheckboxMarkKind, ChoiceLight, choiceTileLook, choiceWell, clearButtonLook, colors, comboboxLook, ComboToggle, controlSize, DemoPage, finish, focusRing, follow, hovered, IconTile, insetSurface, labelColumn, ListboxEmpty, listboxFooter, ListboxHeader, listboxPopup, listboxPopupStarting, listboxSearch, listRow, MARK_WEIGHT, mono, motion, numberInputClasses, numberInputSteps, numberInputText, optionClass, OptionRow, otpCellLook, otpCells, Picker, plainRow, RadioRing, radius, RowDivider, RowLabel, Segmented, sliderBubbleClass, sliderBubbleText, sliderFill, solidTint, sliderLook, switchLook, TAB_ICON_ROOM, tabsLook, TabTitle, terminal, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, timeFieldClass, TimeSegment, tints, type Tone, toneColor, toneTint, underlineTabsLook, DisclosureChevron, disclosureTriggerLook, progressLook, progressSweep, LastEvent } from "../ui";
 import { play as sound } from "../../nsh-gallery-ui/sound";
 
 // `nsh/base`'s controls own presses, keys, the disabled state and what
@@ -464,19 +464,19 @@ const DOWNLOAD_SORTS: { value: DownloadSort; title: string; down: boolean }[] = 
 const fileSize = (mb: number) => (mb >= 1000 ? `${(mb / 1000).toFixed(1)} GB` : mb >= 1 ? `${Math.round(mb)} MB` : `${Math.round(mb * 1000)} KB`);
 const ago = (days: number) => (days === 0 ? "Today" : days === 1 ? "Yesterday" : `${days} days ago`);
 
-const COUNTRIES: { value: string; title: string; flag: string; dial: string; group: string; days: string; currency: string; disabled?: boolean }[] = [
-  { value: "hk", title: "Hong Kong", flag: "🇭🇰", dial: "+852", group: "Asia", days: "1–2 days", currency: "HKD" },
-  { value: "jp", title: "Japan", flag: "🇯🇵", dial: "+81", group: "Asia", days: "2–3 days", currency: "JPY" },
-  { value: "sg", title: "Singapore", flag: "🇸🇬", dial: "+65", group: "Asia", days: "2–4 days", currency: "SGD" },
-  { value: "kr", title: "South Korea", flag: "🇰🇷", dial: "+82", group: "Asia", days: "3–4 days", currency: "KRW" },
-  { value: "fr", title: "France", flag: "🇫🇷", dial: "+33", group: "Europe", days: "4–6 days", currency: "EUR" },
-  { value: "de", title: "Germany", flag: "🇩🇪", dial: "+49", group: "Europe", days: "4–6 days", currency: "EUR" },
-  { value: "pt", title: "Portugal", flag: "🇵🇹", dial: "+351", group: "Europe", days: "5–7 days", currency: "EUR" },
-  { value: "gb", title: "United Kingdom", flag: "🇬🇧", dial: "+44", group: "Europe", days: "4–5 days", currency: "GBP" },
-  { value: "br", title: "Brazil", flag: "🇧🇷", dial: "+55", group: "Americas", days: "—", currency: "BRL", disabled: true },
-  { value: "ca", title: "Canada", flag: "🇨🇦", dial: "+1", group: "Americas", days: "3–5 days", currency: "CAD" },
-  { value: "mx", title: "Mexico", flag: "🇲🇽", dial: "+52", group: "Americas", days: "6–8 days", currency: "MXN" },
-  { value: "us", title: "United States", flag: "🇺🇸", dial: "+1", group: "Americas", days: "3–5 days", currency: "USD" },
+const COUNTRIES: { value: string; title: string; dial: string; group: string; days: string; currency: string; disabled?: boolean }[] = [
+  { value: "hk", title: "Hong Kong", dial: "+852", group: "Asia", days: "1–2 days", currency: "HKD" },
+  { value: "jp", title: "Japan", dial: "+81", group: "Asia", days: "2–3 days", currency: "JPY" },
+  { value: "sg", title: "Singapore", dial: "+65", group: "Asia", days: "2–4 days", currency: "SGD" },
+  { value: "kr", title: "South Korea", dial: "+82", group: "Asia", days: "3–4 days", currency: "KRW" },
+  { value: "fr", title: "France", dial: "+33", group: "Europe", days: "4–6 days", currency: "EUR" },
+  { value: "de", title: "Germany", dial: "+49", group: "Europe", days: "4–6 days", currency: "EUR" },
+  { value: "pt", title: "Portugal", dial: "+351", group: "Europe", days: "5–7 days", currency: "EUR" },
+  { value: "gb", title: "United Kingdom", dial: "+44", group: "Europe", days: "4–5 days", currency: "GBP" },
+  { value: "br", title: "Brazil", dial: "+55", group: "Americas", days: "—", currency: "BRL", disabled: true },
+  { value: "ca", title: "Canada", dial: "+1", group: "Americas", days: "3–5 days", currency: "CAD" },
+  { value: "mx", title: "Mexico", dial: "+52", group: "Americas", days: "6–8 days", currency: "MXN" },
+  { value: "us", title: "United States", dial: "+1", group: "Americas", days: "3–5 days", currency: "USD" },
 ];
 const COUNTRY_ITEMS = COUNTRIES.map(({ value, title, group, disabled }) => ({ value, title, group, disabled }));
 
@@ -1429,8 +1429,14 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     const of = (value: string) => COUNTRIES.find((c) => c.value === value)!;
     // The facts settle in again for each country.
     const t = settleOn(country);
+    // The country code in a fixed, muted column: flag emoji fall back to bare letters without a colour emoji font
+    // (Windows, most Linux desktops), in the default text colour and each its own width, so the names would not line up.
     function Flag(props: { value: string }) {
-      return <Text style={{ fontSize: pointer ? 15 : 18 }}>{of(props.value).flag}</Text>;
+      return (
+        <Text style={{ width: pointer ? 20 : 24, fontSize: 11, fontWeight: "500", letterSpacing: 0.4, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+          {props.value.toUpperCase()}
+        </Text>
+      );
     }
     /** One fact of the delivery: a label over its value, after a hairline but the first. */
     function Fact(props: { label: string; value: string; first?: boolean }) {
@@ -1442,7 +1448,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       );
     }
     return (
-      <Card title="Shipping" subtitle="Countries by region with flags; search narrows">
+      <Card title="Shipping" subtitle="Countries by region with codes; search narrows">
         <View style={row(true)}>
           <RowLabel label="Country" detail="Where your order goes" />
           <Select
@@ -1594,7 +1600,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               cleanable
               clearButtonAccessibilityLabel="Clear the topics"
               {...clearButtonLook()}
-              footerStyle={{ marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : 9, borderTopWidth: 1, borderColor: colors.border }}
+              footerStyle={listboxFooter.style}
               footer={<Text style={{ fontSize: 12, color: colors.muted }}>{`${topics().length} selected`}</Text>}
               renderItem={(item) => <OptionRow item={item} note={item.disabled ? "Archived" : undefined} />}
               renderGroup={(group) => <ListboxHeader group={group} />}
@@ -1671,7 +1677,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             }
             empty={<ListboxEmpty label="Nobody by that name" />}
             {...listProps()}
-            footerStyle={{ marginTop: 6, paddingTop: 6, paddingHorizontal: terminal ? 0 : 9, borderTopWidth: 1, borderColor: colors.border }}
+            footerStyle={listboxFooter.style}
             footer={<Text style={{ fontSize: 12, color: colors.muted }}>{full() ? "Four assigned: take one off to add another" : `${MAX_PEOPLE - people().length} more can be added`}</Text>}
             renderItem={(item) => (
               <OptionRow
@@ -1838,6 +1844,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 </View>
               }
               note={item.disabled ? "At 100%" : pointer ? command(item.value).keys : undefined}
+              check={false}
             />
           )}
           renderGroup={(group) => <ListboxHeader group={group} />}

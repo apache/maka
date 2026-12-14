@@ -68,12 +68,7 @@ pub(crate) fn next(access: &Access, followed: &mut Followed, mut response: HttpH
         response.redirected |= followed.hops > 0;
         return Next::Done(response);
     }
-    let location = response
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v.clone());
-    let Some(location) = location else {
+    let Some(location) = header(&response.headers, "location") else {
         return Next::Done(response);
     };
     if followed.hops >= MAX_REDIRECTS {
@@ -85,9 +80,11 @@ pub(crate) fn next(access: &Access, followed: &mut Followed, mut response: HttpH
     } else {
         response.url.clone()
     };
-    let url = nsh_core::access::resolve_reference(&base, &location);
-    // Fetch: 303 (and 301 / 302 after a POST) become GET without a body.
-    if response.status == 303 || (matches!(response.status, 301 | 302) && request.method == "POST")
+    let url = nsh_core::access::resolve_reference(&base, location);
+    // Fetch: 303 (except after GET or HEAD) and 301 / 302 after a POST become
+    // GET without a body.
+    if (response.status == 303 && !matches!(request.method.as_str(), "GET" | "HEAD"))
+        || (matches!(response.status, 301 | 302) && request.method == "POST")
     {
         request.method = "GET".to_owned();
         request.body = HttpBody::Empty;
@@ -119,8 +116,17 @@ pub(crate) fn hop(request: &HttpRequest) -> HttpRequest {
     hop
 }
 
-fn is_redirect(status: u16) -> bool {
+/// Whether `status` is a redirect a client follows to its `Location`.
+pub(crate) fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The first value of header `name` (ASCII case-insensitive).
+pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 /// Whether header `name` carries credentials: `Authorization`, which Fetch
@@ -154,6 +160,23 @@ mod tests {
             nsh_core::access::resolve_reference("https://a.com/x/y?q", "z"),
             "https://a.com/x/z"
         );
+    }
+
+    #[test]
+    fn a_303_keeps_get_and_head() {
+        let (access, mut followed) = credentialed("https://a.com/x");
+        for method in ["HEAD", "GET"] {
+            followed.request.method = method.into();
+            followed.request.body = HttpBody::Empty;
+            hop_headers(&access, &mut followed, 303, "/y");
+            assert_eq!(followed.request.method, method);
+        }
+        // Any other method becomes a GET without a body.
+        followed.request.method = "PUT".into();
+        followed.request.body = HttpBody::Bytes(b"x".to_vec());
+        hop_headers(&access, &mut followed, 303, "/z");
+        assert_eq!(followed.request.method, "GET");
+        assert!(followed.request.body.is_empty());
     }
 
     #[test]

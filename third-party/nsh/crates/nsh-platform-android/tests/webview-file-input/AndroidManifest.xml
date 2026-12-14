@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.webfilechecks">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+  <application android:debuggable="true" android:extractNativeLibs="true">
+    <provider android:name="com.longbridge.nsh.FilesProvider" android:authorities="com.longbridge.nsh.webfilechecks.files"
+        android:exported="false" android:grantUriPermissions="true" />
+  </application>
+  <instrumentation android:name="com.longbridge.nsh.WebFileInputRegression" android:targetPackage="com.longbridge.nsh.webfilechecks" />
+</manifest>

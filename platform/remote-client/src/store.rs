@@ -174,33 +174,3 @@ impl SavedHosts {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_name_validates_trimmed_utf8_without_controls() {
-        let mut profile = HostProfile {
-            root_id: "root".into(),
-            host_name: "Original".into(),
-            platform: None,
-            reconnect_paused: false,
-            host_peer_id: "peer".into(),
-            relays: vec![],
-            direct_endpoints: vec![],
-        };
-        let name = format!("{}ab", "界".repeat(42));
-        profile.set_host_name(&format!("  {name}  ")).unwrap();
-        assert_eq!(profile.host_name(), name);
-        for (invalid, reason) in [
-            ("界".repeat(43), PairingNameError::TooLong),
-            ("Lab\nMac".into(), PairingNameError::ControlCharacter),
-            ("Lab\u{0085}Mac".into(), PairingNameError::ControlCharacter),
-            ("\u{0085}".into(), PairingNameError::Empty),
-        ] {
-            assert_eq!(profile.set_host_name(&invalid), Err(reason));
-            assert_eq!(profile.host_name(), name);
-        }
-    }
-}

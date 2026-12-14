@@ -51,6 +51,12 @@ impl<'a> HistorySource<'a> {
             artifacts: state.artifacts(),
         }
     }
+    pub(super) fn as_live(&self) -> Option<(&SessionHistory, &HistoryCut)> {
+        match self {
+            Self::Live { history, cut, .. } => Some((history, cut)),
+            Self::Snapshot(..) => None,
+        }
+    }
     pub(super) async fn previous_page(
         &self,
         before: Option<u64>,
@@ -150,8 +156,16 @@ impl<'a> HistorySource<'a> {
         run: RunId,
         reference: &ContentRef,
     ) -> Result<T, RunError> {
-        let consume = |reader: &mut dyn std::io::Read| {
-            Ok(serde_json::from_reader::<_, T>(BufReader::new(reader)))
+        const SLICE_DECODE_LIMIT: u64 = 4 * 1024 * 1024;
+        let expected_bytes = reference.bytes;
+        let consume = move |reader: &mut dyn std::io::Read| {
+            if expected_bytes <= SLICE_DECODE_LIMIT {
+                let mut buf = Vec::with_capacity(expected_bytes as usize);
+                reader.read_to_end(&mut buf)?;
+                Ok(serde_json::from_slice::<T>(&buf))
+            } else {
+                Ok(serde_json::from_reader::<_, T>(BufReader::new(reader)))
+            }
         };
         let decoded = match self {
             Self::Live { history, cut, .. } => {

@@ -1,8 +1,7 @@
 //! The CSS that text is measured and drawn with. It depends on nothing of
 //! the browser, so its tests run off WebAssembly too (`tests/text`).
 
-use nsh_core::{FontVariant, ResolvedTextStyle, text_edit::next_cluster};
-use unicode_properties::UnicodeEmoji;
+use nsh_core::{FontVariant, ResolvedTextStyle};
 
 /// The system font stack (what `fontFamily` unset means).
 const SYSTEM_FONT: &str = "-apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \
@@ -16,8 +15,17 @@ pub(crate) fn css_font(style: &ResolvedTextStyle) -> String {
         _ => SYSTEM_FONT.to_owned(),
     };
     format!(
-        "{}{} {}px {family}",
+        "{}{}{} {}px {family}",
         if style.italic { "italic " } else { "" },
+        // CSS can synthesize small caps even if `smcp` is explicitly off.
+        // With an explicit tag, request only the OpenType feature instead.
+        if style.font_variant.has(FontVariant::SMALL_CAPS)
+            && style.font_feature_settings.get(*b"smcp").is_none()
+        {
+            "small-caps "
+        } else {
+            ""
+        },
         style.font_weight,
         style.font_size.0
     )
@@ -45,44 +53,13 @@ pub(crate) fn font_variant_numeric(variant: FontVariant) -> Option<String> {
     (!css.is_empty()).then_some(css)
 }
 
-/// Whether `c` may have its cluster drawn by the color emoji font: a
-/// character with Unicode's `Emoji` property outside ASCII (digits, `#`
-/// and `*` are text), the emoji variation selector and the keycap. Its
-/// default presentation does not tell: ☝ ✌ ✍ ⛹ are text by default, yet
-/// macOS's text fonts have no glyph for them. A symbol a text font draws
-/// costs one measurement in the DOM, no error.
-pub(crate) fn is_emoji(c: char) -> bool {
-    !c.is_ascii() && (c.is_emoji_char() || matches!(c, '\u{FE0F}' | '\u{20E3}'))
-}
-
-/// How much wider the DOM draws `text`'s emoji than canvas measures them:
-/// `excess` of each of its clusters with an emoji ([`is_emoji`]), summed.
-/// The DOM draws them at the screen's pixel ratio, canvas measures them at
-/// 1x (14 against 18 px at 14px on a 2x screen).
-pub(crate) fn emoji_excess(text: &str, mut excess: impl FnMut(&str) -> f32) -> f32 {
-    if !text.chars().any(is_emoji) {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    let mut at = 0;
-    while at < text.len() {
-        let end = next_cluster(text, at);
-        if text[at..end].chars().any(is_emoji) {
-            sum += excess(&text[at..end]);
-        }
-        at = end;
-    }
-    sum
-}
-
-/// Whether text with a numeric variant is measured character by
-/// character (each character and each adjacent pair measured once, the
-/// characters summed with the pairs' kerning) rather than whole: text of
-/// digits and the signs numbers are written with (prices, times,
-/// percentages, counters), which no font shapes beyond pairs. It is what
-/// changes on every update of a live figure; measuring it whole would lay
-/// the page out for every new value (`ffi::measure_numeric_text`). Other
-/// text (with letters) is measured whole.
+/// Whether text is measured character by character (each character and
+/// each adjacent pair measured once, the characters summed with the pairs'
+/// kerning) rather than whole: text of digits and the signs numbers are
+/// written with (prices, times, percentages, counters), which no font
+/// shapes beyond pairs. It is what changes on every update of a live
+/// figure; measuring it whole would lay the page out for every new value
+/// (`ffi::measure_text`). Other text (with letters) is measured whole.
 pub(crate) fn measured_by_char(text: &str) -> bool {
     !text.is_empty()
         && text.chars().all(|c| {

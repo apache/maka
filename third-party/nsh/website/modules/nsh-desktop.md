@@ -34,7 +34,7 @@ use nsh_core::{
 };
 ```
 
-In the AppKit and Win32 backends, the menus NSH builds and role items without an explicit label follow the language selected by `nsh/i18n`, including changes while the app runs. Built-in menu translations cover English, Japanese, Simplified Chinese and Traditional Chinese; other languages fall back to English. An item's own `label` always takes precedence.
+In the AppKit and Win32 backends, the menus NSH builds and role items without an explicit label follow the language selected by `nsh/i18n`, including changes while the app runs. Built-in menu translations cover English, Japanese, Simplified Chinese, Traditional Chinese, Korean, Spanish, French, German, Portuguese, Russian and Italian; other languages fall back to English. An item's own `label` always takes precedence.
 
 ## isAvailable
 
@@ -197,24 +197,29 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Group | Attribute | Description |
 |---|---|---|
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar. |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y? }`) places macOS's traffic lights in a hidden title bar (omitting `y` keeps them vertically centered in `height`); on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
 | Size | `minSize`, `maxSize` | The least and largest content size the user may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
 | | `focusable` | It takes the keyboard focus. |
-| | `activate` | It activates the app and takes the focus when it opens or shows. |
+| | `activate` | It activates the app and takes the focus when it opens or shows. On macOS a popup takes the focus without activating the app, as Spotlight does. |
 | Closing | `closeOnPress` | A press of its close button or the close key closes it at once (`true`, the default); `false`: the app hears `closePress` and closes it when it decides ([Closing](#closing)). |
 | | `closeOnEscape`, `closeOnBlur` | Escape, or losing the focus, closes it. |
-| Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar) or `"desktopIcon"` (macOS's desktop icon level, on every space; on Windows, the bottom of the z-order). |
+| Layering | `level` | `"normal"`, `"floating"` (above normal windows), `"aboveDock"` (above the Dock and the taskbar), `"desktopIcon"` (macOS desktop icon level on every space or the bottom of the z-order on Windows), or `"screenSaver"` (above popup menus on macOS). |
 | | `taskbar` | It has a taskbar button (Windows). |
-| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. |
+| | `workspaces` | `"current"` or `"all"`: the workspaces (macOS's spaces) it shows on. On macOS, only a window that does not activate the app (every `"popup"`, and `"panel"` or `"overlay"` with `activate: false`, their default) shows over another app's full screen space; a `"normal"` window or a `"dialog"` stays on the desktop's spaces. |
 | | `pointerEvents` | `"auto"`; `"none"`: clicks pass through it to what is below; or `"box-none"`: its root is like a view's `box-none`, so it takes clicks on its views and passes the rest through, as for a small panel in a larger transparent window ([below](#clicks-through-the-empty-areas)). `"none"` and `"box-none"` need the `windows` capability's `overlay`. |
 | Look | `transparent` | Its background is transparent: the app's views are all it shows. |
-| | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11's Mica and Acrylic). |
+| | `backdrop` | The system's material behind its content: `"none"`, `"window"`, `"sidebar"`, `"popover"` or `"hud"`. Each platform maps them to its own (macOS's visual effect materials, Windows 11 22H2's Mica and Acrylic); on earlier Windows and on Linux, the window keeps its own background. |
 | | `shadow` | The system's shadow around it. |
 | Taskbar | `progress` | `{ value?, state? }` or `null`: progress on its taskbar button or the Dock's icon; `value` from 0 to 1, `state` `"normal"`, `"indeterminate"`, `"paused"` or `"error"`. |
+
+For screenshot selection, set `level: "screenSaver"` and list `"screenSaver"` in
+[`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows). macOS uses `NSScreenSaverWindowLevel`
+(1000). On Windows it uses the same topmost level as `"aboveDock"`. An `"overlay"` defaults to `"aboveDock"` and
+passes clicks through. Set `pointerEvents: "auto"` to receive clicks in the overlay.
 
 An attribute a platform's windows do not have is kept and has no effect there: the window manager on Linux places and stacks windows itself, so positions, levels and `taskbar` are its.
 
@@ -318,7 +323,7 @@ The Rust column names the methods of `WindowRef`.
 | `close()` | `close()` | Closes it, whatever `closeOnPress` says, destroying its tree and disposing its owner (`<Window>`: `onOpenChange` with `reason: "close"`). Other windows are untouched; the app quits only when the last window closes under its [quit mode](#quitting). |
 | `minimize()`, `restore()` | `minimize()`, `restore()` | Minimizes it, or brings it back in the mode it had: a maximized window minimized comes back maximized. |
 | `setMode(mode)` | `set_mode(mode)` | Puts it in `"normal"`, `"maximized"` or `"fullScreen"`; asking for the mode it is in changes nothing. A hidden window stays hidden: its `state()` reads the mode, which it takes when it shows. |
-| `setBounds({ origin?, size?, animated? })` | `set_bounds(WindowFrame { .. })` | Moves and sizes it, in points; omitted fields keep their values. `origin` (`x`, `y`) is its top left corner from the primary display's top left, `y` growing down; a `height` without a `y` keeps the top edge where it is. On macOS and Windows `size` includes the window's decorations; on Linux it sets GTK's default window size. `animated: true` enables macOS's resize animation. Widths and heights take positive finite numbers, `x` and `y` finite ones; other values keep the field's. |
+| `setBounds({ origin?, size?, animated? })` | `set_bounds(WindowFrame { .. })` | Moves and sizes it, in points; omitted fields keep their values. `origin` (`x`, `y`) is its top left corner from the primary display's top left, `y` growing down; a `height` without a `y` keeps the top edge where it is. On macOS and Windows `size` includes the window's decorations; on Linux it sets GTK's default window size. `animated: true` enables macOS's resize animation, and the content follows the frame while it animates. Widths and heights take positive finite numbers, `x` and `y` finite ones; other values keep the field's. |
 | `setPlacement(placement)` | `set_placement(placement)` | Restores a placement saved from `state().placement`: restored to its bounds, then maximized or in full screen when its mode says so (a hidden window stays hidden and takes the mode when it shows). The bounds are first fitted on the displays there are now: they stay when the window's title bar can still be grabbed on a display, otherwise they are centered on the primary display, no larger than it. |
 | `center({ display? })` | `center(display)` | Centers it on `display`, its own without one. |
 | `requestAttention({ critical? })` | `request_attention(critical)` | Asks for the user's attention: the Dock's icon bounces, the taskbar button flashes; `critical` until the user activates the app. |
@@ -489,7 +494,7 @@ the system ending the app (the user logging out, the machine shutting down) runs
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
 
-Standalone macOS apps can include the system's requests in the same confirmation:
+Standalone macOS, Windows and Linux apps can include the system's requests in the same confirmation:
 
 ```tsx
 Application.setQuitRequestOptions({ system: true });
@@ -511,6 +516,18 @@ app's cleanup runs, then AppKit terminates the process. Rust hosts put that clea
 after `run_app`. `cancelQuitRequest()` cancels the system request and keeps the app running. An unanswered system
 request is cancelled after 110 seconds, before AppKit's logout timeout. Removing the last listener or changing the
 options also cancels a pending request.
+
+On Windows, the app answers the system at once and holds the session open while it decides. Windows lists it among
+the apps that keep the session from ending, and the session ends once `quit()` has quit the app. `cancelQuitRequest()`
+keeps the app running, and the user can still end the session from that screen, which quits the app as before. An
+installer that closes the app (the Restart Manager) and a forced shutdown always quit without asking.
+
+On Linux, the request comes only where a session manager asks apps before the session ends: the GNOME session manager,
+or the XDG desktop portal's Inhibit in a Flatpak or Snap sandbox. There the app holds a logout inhibitor while it
+decides, and the session manager lists it among the apps keeping the session open. `quit()` releases it and quits the
+app; `cancelQuitRequest()` keeps the app running and keeps the inhibitor until one of the app's windows has the focus
+again, so the logout stays refused. Without a session manager (most tiling compositors), nothing asks before the
+session ends: the app runs its cleanup and quits as before, also when systemd stops it with SIGTERM.
 
 While a confirmation is pending, repeated Quit requests share it. If a system request arrives during that
 confirmation, the same answer also approves or cancels the system request.
@@ -606,7 +623,7 @@ NSH takes opened files only for an app that declares file types.
 | --- | --- |
 | macOS | `CFBundleDocumentTypes` in `Info.plist`; Launch Services opens the app, or hands the files to the one that runs |
 | iOS, Mac Catalyst | `CFBundleDocumentTypes` in `Info.plist` (by `contentTypes`); the system hands the app a copy of the file |
-| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`. A second launch with files hands them to the running app |
+| Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts: a ProgID per type, listed in each extension's `OpenWithProgids`; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.fileTypeAssociation`). A second launch with files hands them to the running app |
 | Linux | `MimeType` of the desktop entry, with `Exec … %U`; the app runs once and a second launch hands its files to the running app |
 | Android | The share sheet: `SEND` and `SEND_MULTIPLE` intent filters for the `mimeTypes`; a type with only `extensions` is not listed. `AppActivity` copies each shared stream into the app's cache and hands the app the copy's path |
 | Web | Not declared; `fileTypes` is left out of its packages |
@@ -617,6 +634,46 @@ keeps its activity (`singleTask`). The paths point to temporary cache copies, wh
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
+
+### Local files
+
+`openPath(path)` opens a local file or folder in its default app, `revealPath(path)` shows it selected in the file
+manager (Finder, File Explorer, the desktop's file manager), `moveToTrash(path)` moves it to the trash (the Recycle Bin
+on Windows), and `pickSavePath(options)` shows the system's save dialog and resolves with the absolute path the user
+chose, or `null` when they cancelled. They are imported from `nsh/desktop`; Rust code awaits `open_path`,
+`reveal_path`, `move_to_trash` and `pick_save_path` of `nsh_core::prelude`, which they call.
+
+```tsx
+import { openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { writeFile } from "fs/promises";
+
+const path = await pickSavePath({
+  fileName: "Report.md",
+  filters: [{ name: "Markdown", extensions: ["md"] }],
+});
+if (path) {
+  await writeFile(path, markdown);
+  await revealPath(path);
+}
+```
+
+`openPath` and `revealPath` take an absolute path that `capabilities.fs.read` grants, or a file the user picked, pasted
+or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `pickSavePath` needs `"picker": true`. The save dialog does
+not create the file, and writing it with `fs/promises` still needs `capabilities.fs.write` to cover it. `openUrl` opens
+no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
+the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
+so it needs `capabilities.fs.write` to cover the absolute path (a file the user picked is read-only, and does not
+count). It resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved
+itself, not what it points to. All four reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the
+web.
+
+| Option of `pickSavePath` | Description |
+| --- | --- |
+| `fileName` | The file name suggested (`"Untitled.md"`). |
+| `filters` | `{ name, extensions }` groups the file may have, the first chosen. |
+| `title` | The dialog's title. |
+| `buttonLabel` | The label of the button that confirms (`"Export"`). |
+| `directory` | The absolute folder the dialog starts in. |
 
 ### Single instance
 
@@ -712,7 +769,7 @@ packaged app. [`examples/tray`](https://github.com/longbridge/nsh/tree/main/exam
 
 ## A title bar of your own
 
-With the title bar hidden (`titleBar: { style: "hidden" }`), the app draws its own bar and says which parts of it move the window, with `.window_drag(true)` in Rust and `desktop={{ windowDrag: true }}` in TSX. The first window takes `titleBar` from nsh.json's [`window`](#the-app-host-and-the-first-window), so its first frame already has it; every `<Window>` also takes it as a prop.
+With the title bar hidden (`titleBar: { style: "hidden" }`), the app draws its own bar and says which parts of it move the window, with `.window_drag(true)` in Rust and `desktop={{ windowDrag: true }}` in TSX. Only those views move the window: every `<Window>` you declare needs them, and so does the main window on Windows and Linux. The first window takes `titleBar` from nsh.json's [`window`](#the-app-host-and-the-first-window), so its first frame already has it; every `<Window>` also takes it as a prop.
 
 ```tsx tabs
 import { Text, View } from "nsh";
@@ -908,6 +965,7 @@ The desktops report the windows' state and the displays. On iOS, Android and the
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
+  perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
 };
 ```
@@ -916,11 +974,33 @@ const Menu: {
 |---|---|
 | `setApplicationMenu(items)` | Sets the application menu: one submenu per top-level item (`File`, `Edit`, ...). On macOS it is the menu bar, whose first menu is the app menu (AppKit titles it with the app's name). On Windows it is the menu bar of each normal window (not of dialogs, panels, popups or overlays), except while the window's title bar is hidden or it is in full screen, and window roles such as `close` act on the window whose menu, or whose shortcut, was used. Window model v2 does not yet show it on Linux: there the menu goes to the app host, so draw the app's own controls (a `⋯` button opening `Menu.popup`) and bind their shortcuts with `keymap`. `null` restores the platform's default menu. |
 | `setMenuBar(mode)` | On Windows and Linux in GPUI apps, where the window draws the application menu as a bar above the app: `"shown"` (the default) shows it always; `"autoHide"` shows it after Alt is pressed and released alone, until Alt alone hides it again, as in Windows and GNOME apps. F10 and Alt with a menu's initial open a menu either way, and the bar shows while it is open. macOS's menu bar is the system's. Rust: `set_menu_bar(mode)`. |
+| `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window, and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
 | `popup(items, at?)` | Shows a context menu with its top left corner at `at` (the window's coordinates, in points: an `onContextMenu`'s `e.pagePosition`), or at the pointer. The promise resolves once the menu closes, whether an item was chosen or not: a button that opened it can stay pressed until then. |
 
 In Rust, `set_application_menu(items)` takes a `Vec<MenuItem>` (`None` restores the platform's default menu), and `popup_menu(items)` (at the pointer) and `popup_menu_at(items, at)` return an `Answer<()>` that comes once the menu closes (awaiting it is optional). An item's handler runs under the owner that set the menu, while that owner lives.
 
 Call `setApplicationMenu` again to change the menu. Inside an `effect` it follows the signals it reads: a check mark or a disabled state that depends on app state stays current.
+
+### Standard menus
+
+Every application menu gets the platform's standard menus, so an app lists only its own: on macOS, the app menu (About, Hide, Hide Others, Show All, Quit) first, an Edit menu after the app's first menu, and a Window menu (Minimize, Zoom, Full Screen, Close) last; on Windows and Linux, the Edit menu after the first menu and Exit at the end of the first menu. The edit roles pass Undo, Redo, Cut, Copy, Paste and Select All to the focused text field, and the platform labels the added items in the app's language. A menu that already has the part keeps its own: an edit role anywhere keeps NSH's Edit menu out, About or Hide in the first menu makes it the app menu, a window role makes a Window menu. On macOS, a `quit` role in another menu (a cross-platform File menu's Exit) moves to the app menu. Without `setApplicationMenu`, macOS shows the standard bar and Windows and Linux show none.
+
+### A menu bar in the title bar
+
+An app that draws its own title bar on Windows and Linux shows the same menu with `MenuBar` from `nsh/base`: it draws what `setApplicationMenu` set, with the standard menus above, and runs each choice as the platform's menu does. On macOS it draws nothing, because the menus are in the system menu bar. It has no look of its own; style its parts with classes.
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] hover:bg-accent aria-expanded:bg-accent"
+  popupClass="min-w-[220px] rounded-lg border border-border bg-popover p-1 shadow-lg"
+  itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] hover:bg-accent focus:bg-accent disabled:opacity-50"
+  checkClass="w-3.5"
+  shortcutClass="text-xs text-muted-foreground"
+  separatorClass="mx-1 my-1 h-px bg-border"
+/>
+```
 
 ### Menu items
 
@@ -952,7 +1032,7 @@ type MenuItem =
 | `disabled` | `true` grays the item out (default `false`). |
 | `checked` | Set (to `true` or `false`) for an item with a check mark. |
 | `icon` | The image beside its label, as `<Image>`'s `src` takes it (an imported file or a URL). Fitted to the menu's icon size; see the TypeScript declaration for platform notes. For an SF Symbol name in iOS header menus, use `symbol` instead. |
-| `symbol` | An SF Symbol name beside its label in iOS header menus; ignored elsewhere (including macOS). Takes the place of `icon` when both are set. |
+| `symbol` | An SF Symbol name beside its label in iOS header menus and in macOS menus (an unknown name shows `icon`, if any); ignored elsewhere. Takes the place of `icon` when both are set. |
 | `destructive` | `true` marks a destructive action: iOS draws it red (`UIMenuElementAttributesDestructive`). The desktops ignore it. |
 | `submenu` | Makes the item a submenu (it needs a `label`). With `inline: true`, an inline section: on iOS, `UIMenuOptions.displayInline` with `label` as the section title; on the desktops, its items between separators, its label not shown. |
 | `inline` | An inline section when `submenu` is set (see `submenu`). |
@@ -993,30 +1073,20 @@ On the GPUI backend, a native component with the keyboard focus sees each key fi
 
 ```tsx tabs
 import { effect, signal } from "nsh";
-import { platform } from "nsh";
 import { Menu } from "nsh/desktop";
 
-const mac = platform.os === "macos";
 const wrap = signal(true);
 
+// The app's own menus only: NSH adds the app menu, Edit and Window on
+// macOS, and Edit and Exit on Windows and Linux.
 effect(() => {
   Menu.setApplicationMenu([
-    mac && {
-      label: "My App",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }],
-    },
     {
       label: "File",
       submenu: [
         { label: "New", shortcut: "mod+n", onSelect: () => createDocument() },
         { label: "Open…", shortcut: "mod+o", onSelect: () => openDocument() },
-        !mac && { type: "separator" },
-        !mac && { role: "quit", label: "Exit" },
       ],
-    },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }],
     },
     {
       label: "View",
@@ -1033,50 +1103,25 @@ effect(() => {
 use nsh_core::{
     desktop::MenuRole,
     element::desktop::{MenuItem, set_application_menu},
-    platform::Os,
     prelude::*,
 };
 
 #[component]
 fn AppMenu() -> impl IntoElement {
-    let mac = os() == Os::MacOs;
     let wrap = signal(true);
     effect(move || {
-        let mut menus = Vec::new();
-        if mac {
-            menus.push(MenuItem::submenu("My App", [
-                MenuItem::role(MenuRole::About),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Hide),
-                MenuItem::role(MenuRole::HideOthers),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit),
-            ]));
-        }
-        let mut file = vec![
-            MenuItem::new("New").shortcut("mod+n").on_select(create_document),
-            MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
-        ];
-        if !mac {
-            file.push(MenuItem::separator());
-            file.push(MenuItem::role(MenuRole::Quit).label("Exit"));
-        }
-        menus.push(MenuItem::submenu("File", file));
-        menus.push(MenuItem::submenu("Edit", [
-            MenuItem::role(MenuRole::Undo),
-            MenuItem::role(MenuRole::Redo),
-            MenuItem::separator(),
-            MenuItem::role(MenuRole::Cut),
-            MenuItem::role(MenuRole::Copy),
-            MenuItem::role(MenuRole::Paste),
-        ]));
-        menus.push(MenuItem::submenu("View", [
-            MenuItem::new("Word Wrap")
-                .checked(wrap.get())
-                .on_select(move || wrap.update(|w| *w = !*w)),
-            MenuItem::role(MenuRole::ToggleFullScreen),
-        ]));
-        set_application_menu(menus);
+        set_application_menu(vec![
+            MenuItem::submenu("File", [
+                MenuItem::new("New").shortcut("mod+n").on_select(create_document),
+                MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
+            ]),
+            MenuItem::submenu("View", [
+                MenuItem::new("Word Wrap")
+                    .checked(wrap.get())
+                    .on_select(move || wrap.update(|w| *w = !*w)),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ]),
+        ]);
     });
     view()
 }

@@ -28,9 +28,10 @@ import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { C, inputBorderRadius, inputTextStyle, lineWidth } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { AppliedPresetDialog } from './AppliedPresetDetails';
+import { AppliedRoleDialog } from './AppliedRoleDetails';
 import { SessionTree } from './SessionTree';
 import { SessionCompactionPrompt } from './SessionCompactionPrompt';
+import { SessionSystemPrompt } from './SessionSystemPrompt';
 
 export function SessionActions(props: {
   session: SessionActionTarget;
@@ -57,8 +58,7 @@ export function SessionActions(props: {
     alive = false;
   });
   const active = () => alive && props.current();
-  const sameSession = (original: SessionActionTarget) =>
-    original.id === session().id && original.revision === session().revision;
+  const sameSession = (original: SessionActionTarget) => original.id === session().id;
   const back = (from: SessionMenuAction) => {
     if (active() && !pending() && page() === from) props.close();
   };
@@ -72,10 +72,11 @@ export function SessionActions(props: {
       (action.title !== title() || !action.title.trim())
     )
       return;
+    const currentAction: SessionAction = { ...action, session: session() };
     pending.set(true);
     error.set('');
     try {
-      await props.change(action);
+      await props.change(currentAction);
       if (active()) props.close();
     } catch (reason) {
       if (!active()) return;
@@ -151,11 +152,19 @@ export function SessionActions(props: {
           }}
         />
       </If>
-      <If when={page() === 'preset' && !!session().appliedPreset}>
-        <AppliedPresetDialog
-          preset={session().appliedPreset!}
+      <If when={page() === 'role' && !!session().appliedRole}>
+        <AppliedRoleDialog
+          role={session().appliedRole!}
           backend={session().backend}
-          close={() => back('preset')}
+          close={() => back('role')}
+        />
+      </If>
+      <If when={page() === 'system_prompt'}>
+        <SessionSystemPrompt
+          session={session()}
+          current={() => active() && page() === 'system_prompt'}
+          close={props.close}
+          change={props.change}
         />
       </If>
       <If when={page() === 'compaction_prompt'}>

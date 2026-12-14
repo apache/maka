@@ -109,6 +109,7 @@ typed style methods and `.child(..)` for their content.
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
+| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | none | The direction its toggles run, which picks the arrow keys that move between them: `"horizontal"` Left and Right, `"vertical"` Up and Down; the other pair is left to the page. Without one both pairs move, as a group laid out either way, and screen readers hear no orientation. It does not lay the group out: the app's `class` does (`flex-row` for a row). Inside a `Toolbar` the toolbar's axis wins. Read when the group is made. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Every toggle in the group is disabled, whatever its own `disabled`. |
 | `children` | `.child(..)` | `JSX.Element` | none | The toggles of the group, and whatever the app lays out between them (a separator). |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The group's layout and look: a column by default, `flex-row` for a row. |
@@ -197,7 +198,8 @@ without changing its layout or its look: one number for every side, or the sides
 - A toggle is one element for screen readers, with the role `"button"` and its pressed state: a toggle button. Its
   label is the text of its children, or `accessibilityLabel`.
 - `ToggleGroup` has the role `"toolbar"`: screen readers hear the toggles inside it as one toolbar, each still an
-  element of its own.
+  element of its own. It reports `axis` as its orientation, so a column reads as a vertical toolbar; without one it
+  reports no orientation. Inside a `Toolbar` the group is a group of the toolbar, which reports the toolbar's axis.
 - `disabled` is announced as the platform announces it (VoiceOver, TalkBack, UI Automation, the browser's accessibility
   tree).
 - On macOS and the web the group is one stop of the keyboard focus, and the arrow keys move between its toggles
@@ -218,11 +220,11 @@ On macOS and the web, where Tab reaches the views that take presses, a `ToggleGr
 | Home, End | Moves the focus to the first or the last toggle. |
 | Space, Return | Presses the focused toggle. |
 
-The arrow keys skip disabled toggles and press nothing: a toggle changes only when it is pressed. Both pairs of arrows
-move, whatever the group's layout, which is the app's class. In a right-to-left layout Left and Right trade places:
-Left moves to the next toggle and Right to the previous; Up, Down, Home and End keep theirs. `focus-visible:` styles show where
-the focus is. A `Toggle`
-outside a `ToggleGroup` is a stop of its own.
+With `axis`, only its pair of arrows moves: Left and Right in a horizontal group, Up and Down in a vertical one, and
+the other pair is left to the page. Without one both pairs move, whatever the group's layout, which is the app's class.
+The arrow keys skip disabled toggles and press nothing: a toggle changes only when it is pressed. In a right-to-left
+layout Left and Right trade places: Left moves to the next toggle and Right to the previous; Up, Down, Home and End
+keep theirs. `focus-visible:` styles show where the focus is. A `Toggle` outside a `ToggleGroup` is a stop of its own.
 
 ## Platform notes
 

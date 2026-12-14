@@ -165,12 +165,12 @@ pub(crate) fn find_index(
         let mut statement = c.prepare_cached(
             "SELECT rowid FROM agent_recall_terms WHERE agent_recall_terms MATCH ? LIMIT ?",
         )?;
-        let mut ids = statement
+        let raw_rowids = statement
             .query_map(params![expression, FIND_BATCH + 1], |row| {
                 row.get::<_, i64>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        if ids.is_empty() {
+        if raw_rowids.is_empty() {
             if unsealed.is_empty() {
                 check(stop)?;
                 return Ok((
@@ -182,12 +182,48 @@ pub(crate) fn find_index(
                 ));
             }
             (true, None)
-        } else if ids.len() <= FIND_BATCH as usize {
-            let extra = index::superseded_rows_for_targets(c, ns_id, &ids, cut.through_sequence)?;
-            ids.extend(extra);
-            ids.sort_unstable();
-            ids.dedup();
-            (false, Some(ids))
+        } else if raw_rowids.len() <= FIND_BATCH as usize {
+            let mut ids = Vec::new();
+            let mut block_ids = Vec::new();
+            for rowid in raw_rowids {
+                if rowid < 0 {
+                    ids.push(-rowid);
+                } else {
+                    block_ids.push(rowid);
+                }
+            }
+            if !block_ids.is_empty() {
+                let mut expand = c.prepare_cached(
+                    "SELECT id FROM agent_recall_messages INDEXED BY agent_recall_messages_block
+                     WHERE block_id IN (SELECT value FROM json_each(?1)) AND namespace_id = ?2",
+                )?;
+                let expanded = expand
+                    .query_map(params![serde_json::to_string(&block_ids)?, ns_id], |r| {
+                        r.get::<_, i64>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                ids.extend(expanded);
+            }
+            if ids.is_empty() {
+                if unsealed.is_empty() {
+                    check(stop)?;
+                    return Ok((
+                        FindPage {
+                            matches: Vec::new(),
+                            next_after: None,
+                        },
+                        None,
+                    ));
+                }
+                (true, None)
+            } else {
+                let extra =
+                    index::superseded_rows_for_targets(c, ns_id, &ids, cut.through_sequence)?;
+                ids.extend(extra);
+                ids.sort_unstable();
+                ids.dedup();
+                (false, Some(ids))
+            }
         } else {
             (false, None)
         }
@@ -210,7 +246,7 @@ pub(crate) fn find_index(
             "agent_recall_messages d"
         };
         let mut statement = c.prepare_cached(&format!(
-            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),octet_length(d.body)) FROM {source}
+            r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM {source}
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
              WHERE d.namespace_id=?1 AND d.sequence<=?2 AND (d.sequence,d.ordinal)>(?3,?4)
                AND h.admission_sequence>?5 AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
@@ -289,7 +325,7 @@ pub(crate) fn find_index(
     let mut next_after = None;
     let mut position = input.after;
     let mut statement = c.prepare_cached(
-        "SELECT body,fields_json,body_ref_sequence,body_ref_start,body_ref_end FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
+        "SELECT maka_content_text(body,body_encoding),maka_content_text(fields_json,fields_encoding),body_ref_sequence,body_ref_start,body_ref_end,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND sequence=? AND ordinal=?"
     )?;
     for entry in entries {
         check(stop)?;
@@ -312,8 +348,15 @@ pub(crate) fn find_index(
                 };
                 let mut rows = statement.query(params![ns_id, sequence, ordinal])?;
                 let row = rows.next()?.ok_or(StoreError::EventConflict)?;
-                let mut body: String = row.get(0)?;
-                let fields: Vec<FieldSpan> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let (mut body, fields_json) = if let (Some(block_id), Some(block_slot)) =
+                    (row.get::<_, Option<i64>>(5)?, row.get::<_, Option<i64>>(6)?)
+                {
+                    let slot = blocks::load_slot(c, block_id, block_slot)?;
+                    (slot.body, slot.fields_json)
+                } else {
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?)
+                };
+                let fields: Vec<FieldSpan> = serde_json::from_str(&fields_json)?;
                 let ref_seq: Option<i64> = row.get(2)?;
                 let ref_start: Option<i64> = row.get(3)?;
                 let ref_end: Option<i64> = row.get(4)?;
@@ -488,7 +531,20 @@ pub(crate) fn landmarks_selected_index(
         let turn: String = row.get(0)?;
         let first: i64 = row.get(1)?;
         let last: i64 = row.get(2)?;
-        let (ordinal,body,origin):(i64,String,Option<String>)=c.query_row(r#"SELECT ordinal,substr(body,1,96),origin_json FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0 AND role='"user"' AND origin_json IS NULL ORDER BY ordinal LIMIT 1"#,params![ns_id,turn,first],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (ordinal, inline_body, origin, block_id, block_slot): (i64, String, Option<String>, Option<i64>, Option<i64>) = c.query_row(
+            r#"SELECT ordinal,substr(maka_content_text(body,body_encoding),1,96),origin_json,block_id,block_slot FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0 AND role='"user"' AND origin_json IS NULL ORDER BY ordinal LIMIT 1"#,
+            params![ns_id, turn, first],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        let body = if let (Some(bid), Some(bslot)) = (block_id, block_slot) {
+            blocks::load_slot(c, bid, bslot)?
+                .body
+                .chars()
+                .take(96)
+                .collect::<String>()
+        } else {
+            inline_body
+        };
         let last_ordinal:i64=c.query_row("SELECT MAX(ordinal) FROM agent_recall_messages WHERE namespace_id=? AND turn=? AND sequence=? AND internal=0",params![ns_id,turn,last],|r|r.get(0))?;
         let mut last_position = RowPosition {
             source_sequence: unsigned(last)?,

@@ -37,9 +37,12 @@ pub(crate) struct StoreConfig {
     /// The listing per locale.
     #[serde(default)]
     pub locales: BTreeMap<String, Listing>,
-    /// App Store Connect settings.
+    /// App Store Connect settings of the iOS app.
     #[serde(default)]
     pub ios: IosStore,
+    /// App Store Connect settings of the Mac app (the same keys as `ios`).
+    #[serde(default)]
+    pub macos: IosStore,
     /// Flathub and the AppStream metainfo of Linux packages.
     #[serde(default)]
     pub linux: LinuxStore,
@@ -131,7 +134,7 @@ pub(crate) struct Locale {
 /// The platforms whose own image types `store/<locale>/<platform>/` holds.
 const IMAGE_PLATFORMS: [&str; 1] = ["android"];
 
-/// `store.ios`.
+/// `store.ios`, and `store.macos` for the Mac App Store.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct IosStore {
@@ -148,6 +151,16 @@ pub(crate) struct IosStore {
     pub beta_groups: Vec<String>,
     /// How an approved version is released (default: `manual`).
     pub release: Option<ReleaseMode>,
+}
+
+impl StoreConfig {
+    /// The App Store Connect settings of `platform`'s app.
+    pub(crate) fn apple(&self, platform: crate::apple::ApplePlatform) -> &IosStore {
+        match platform {
+            crate::apple::ApplePlatform::Ios => &self.ios,
+            crate::apple::ApplePlatform::Macos => &self.macos,
+        }
+    }
 }
 
 /// Keywords written as `"a, b"` or `["a", "b"]`.

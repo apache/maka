@@ -69,6 +69,7 @@ export type RuntimeProtocol =
   | DecisionsApiCredential
   | DecisionsApiUpdate
   | DecisionsEvaluation
+  | DecisionsApiStatus
   | DecisionsApiResult
   | WorkspaceWebConfiguration
   | WebCapture
@@ -437,7 +438,11 @@ export type HostLogPage =
       hasMore: boolean;
     };
 export type HostLogReset = 'replaced' | 'truncated';
-export type PackageUse = 'host' | 'ui' | 'composition';
+export type PackageUse =
+  | ('host' | 'ui' | 'composition')
+  | {
+      hostEntry: string;
+    };
 export type Target =
   | {
       kind: 'instance';
@@ -493,8 +498,15 @@ export type UiContribution =
       contract: string;
     }
   | {
-      kind: 'panel';
+      kind: 'stage';
       title: UiText;
+      icon?: string | null;
+      shortcut?: string | null;
+      order?: number | null;
+      singleton?: boolean;
+      launchpad?: boolean;
+      schemes?: string[];
+      extensions?: string[];
     }
   | {
       kind: 'command';
@@ -509,11 +521,16 @@ export type UiContribution =
   | {
       kind: 'tool_renderer';
       presentation: string;
+      title?: UiText | null;
+      icon?: string | null;
     }
   | {
       kind: 'settings';
       title: UiText;
+      section?: SettingsSection | null;
     };
+export type SettingsSection = 'channels';
+export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
@@ -548,6 +565,10 @@ export type SettingValue =
       value: boolean;
     }
   | {
+      kind: 'json';
+      value: unknown;
+    }
+  | {
       kind: 'null';
     };
 export type BindingConsumer =
@@ -558,6 +579,7 @@ export type BindingConsumer =
   | {
       kind: 'package';
       package: PackageRef;
+      usePackage?: PackageUse | null;
     };
 export type BindingCandidate =
   | {
@@ -573,6 +595,7 @@ export type BindingCandidate =
       label: string;
       presentation?: PackagePresentation;
       package: PackageRef;
+      hostEntry?: string | null;
       export: string;
     };
 export type Cardinality =
@@ -604,10 +627,11 @@ export type CompositionChange =
   | {
       kind: 'update';
       name: string;
-      configuration: {
+      package?: PackageRef | null;
+      configuration?: {
         [k: string]: unknown | undefined;
       };
-      bindings: {
+      bindings?: {
         [k: string]: Target[] | undefined;
       };
     }
@@ -670,6 +694,22 @@ export type Implementation =
       implementation: string;
     };
 export type Realm = 'shared' | 'dedicated';
+export type Cardinality2 =
+  | {
+      kind: 'one';
+    }
+  | {
+      kind: 'optional';
+    }
+  | {
+      kind: 'many';
+      min: number;
+      max: number;
+    }
+  | {
+      kind: 'dynamic';
+      max: number;
+    };
 export type McpTransport =
   | {
       type: 'stdio';
@@ -727,7 +767,7 @@ export type Network =
         destinations: Destination[];
       };
     };
-export type DecisionsProtocol = 'jev' | 'openai_decisions';
+export type DecisionsProtocol = 'jev' | 'openai_decisions' | 'gemini_decisions';
 export type DecisionsApiCredentialTarget =
   | {
       kind: 'api_key';
@@ -953,7 +993,7 @@ export type AgentGlobalInstructionsUpdated =
   | {
       kind: 'unavailable';
     };
-export type AgentNativeRuntime = 'antigravity' | 'codex' | 'claude';
+export type AgentExternalRuntimeKind = 'native' | 'acp';
 export type AgentExternalAgentsState =
   | {
       kind: 'disabled';
@@ -1444,6 +1484,14 @@ export type UsageAuxiliarySource =
       [k: string]: unknown | undefined;
     }
   | {
+      kind: 'memory_extraction';
+      execution: ExecutionIdentity;
+      operation: string;
+      claim_attempt: number;
+      attempt: number;
+      [k: string]: unknown | undefined;
+    }
+  | {
       kind: 'agent';
       execution: ExecutionIdentity;
       operation_id: string;
@@ -1630,6 +1678,19 @@ export type ProfileAvatar = 'blue' | 'green' | 'rose' | 'amber';
  */
 export type Mode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ShellPreference = 'auto' | 'git_bash';
+export type PromptTemplatePinAction = 'send' | 'insert';
+export type ImageGenerationPolicy =
+  | {
+      mode: 'auto';
+    }
+  | {
+      mode: 'disabled';
+    }
+  | {
+      mode: 'target';
+      connectionId: string;
+      modelId: string;
+    };
 export type ProxyProtocol = 'http' | 'https' | 'socks5';
 export type CredentialLocator =
   | {
@@ -1706,6 +1767,22 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'shell';
       value: ShellPolicy;
+    }
+  | {
+      kind: 'decisions';
+      value: DecisionPolicy;
+    }
+  | {
+      kind: 'prompt_templates';
+      templates: PromptTemplate[];
+    }
+  | {
+      kind: 'image_generation';
+      value: ImageGenerationPolicy;
+    }
+  | {
+      kind: 'storage_lifecycle';
+      value: StorageLifecyclePolicy;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -2398,6 +2475,7 @@ export type SkillPreparation =
       text?: string | null;
       record: SkillPreparationRecord;
       requiredTools: string[];
+      availableSkills?: SkillAvailableSummary[];
     }
   | {
       kind: 'blocked';
@@ -2443,7 +2521,18 @@ export type AgentSessionListScope =
   | {
       kind: 'side_questions';
       sessionId: string;
+    }
+  | {
+      kind: 'grouped';
     };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type RoleLocation = 'project:maka' | 'project:agents' | 'user:maka' | 'user:agents';
 export type AgentWorkspaceSelection =
   | {
       kind: 'isolated_git';
@@ -2528,6 +2617,16 @@ export type AgentScheduleRead =
       taskId?: string | null;
     }
   | {
+      kind: 'preview_schedule';
+      schedule: Schedule;
+      timezone: string;
+      count?: number | null;
+    }
+  | {
+      kind: 'session_count';
+      sessionId: string;
+    }
+  | {
       kind: 'discovery';
       sessionId: string;
       cursor?: string | null;
@@ -2537,6 +2636,7 @@ export type AgentScheduleRead =
       kind: 'list';
       cursor?: string | null;
       expectedRevision?: number | null;
+      sessionId?: string | null;
     }
   | {
       kind: 'get';
@@ -2545,7 +2645,7 @@ export type AgentScheduleRead =
 export type AgentScheduledEffect =
   | {
       kind: 'session';
-      delivery?: AutomationDelivery & string;
+      delivery?: AutomationDelivery;
       target: AgentScheduledTarget;
       model: ModelSelection;
       thinkingLevel?: ThinkingLevel | null;
@@ -2593,44 +2693,6 @@ export type DiscoveryToolGroup =
   | 'desktop'
   | 'plugin_management'
   | 'other';
-export type AgentSchedules =
-  | {
-      kind: 'discovery_tools';
-      /**
-       * All names available in this profile, including the required return tool.
-       */
-      names: string[];
-      /**
-       * Selectable names classified by their current binding.
-       */
-      groups: {
-        [k: string]: DiscoveryToolGroup | undefined;
-      };
-      /**
-       * Previously approved names for this plan and profile, if any.
-       */
-      approvedNames?: string[] | null;
-    }
-  | {
-      kind: 'page';
-      revision: number;
-      tasks: AgentScheduledSummary[];
-      nextCursor?: string | null;
-    }
-  | {
-      kind: 'task';
-      detail?: AgentScheduledDetail | null;
-    }
-  | {
-      kind: 'changed';
-      revision: number;
-    };
-export type Status = 'active' | 'paused' | 'completed' | 'expired';
-export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
-export type Intent = {
-  kind: 'text';
-  body: string;
-};
 export type Schedule =
   | {
       kind: 'script';
@@ -2660,6 +2722,83 @@ export type Schedule =
     };
 export type IntervalCadence = 'fixed' | 'after_completion';
 export type Recurrence = 'daily' | 'weekly' | 'monthly';
+export type AgentSchedules =
+  | {
+      kind: 'discovery_tools';
+      /**
+       * All names available in this profile, including the required return tool.
+       */
+      names: string[];
+      /**
+       * Selectable names classified by their current binding.
+       */
+      groups: {
+        [k: string]: DiscoveryToolGroup | undefined;
+      };
+      /**
+       * Previously approved names for this plan and profile, if any.
+       */
+      approvedNames?: string[] | null;
+    }
+  | {
+      kind: 'schedule_preview';
+      nextFires: number[];
+    }
+  | {
+      kind: 'session_count';
+      revision: number;
+      active: number;
+      paused: number;
+      hasError: boolean;
+    }
+  | {
+      kind: 'page';
+      revision: number;
+      tasks: AgentScheduledSummary[];
+      nextCursor?: string | null;
+      counts?: AgentScheduleCounts | null;
+    }
+  | {
+      kind: 'task';
+      detail?: AgentScheduledDetail | null;
+    }
+  | {
+      kind: 'changed';
+      revision: number;
+    };
+/**
+ * Compact schedule projection for list summaries (omits script source bodies).
+ */
+export type AgentScheduleSummary =
+  | {
+      kind: 'once';
+      runAt: number;
+    }
+  | {
+      kind: 'interval';
+      everySeconds: number;
+      cadence: IntervalCadence;
+    }
+  | {
+      kind: 'calendar';
+      recurrence: Recurrence;
+      anchorAt: number;
+    }
+  | {
+      kind: 'cron';
+      expression: string;
+    }
+  | {
+      kind: 'script';
+      everySeconds: number;
+    };
+export type Status = 'active' | 'paused' | 'completed' | 'expired';
+export type Outcome = 'ok' | 'failed' | 'blocked';
+export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
+export type Intent = {
+  kind: 'text';
+  body: string;
+};
 export type Creator =
   | {
       kind: 'user';
@@ -2671,7 +2810,6 @@ export type Creator =
   | {
       kind: 'system';
     };
-export type Outcome = 'ok' | 'failed' | 'blocked';
 export type Misfire = 'skip' | 'latest';
 export type AgentScheduleChange =
   | {
@@ -2717,11 +2855,20 @@ export type AgentScheduleChange =
       kind: 'delete';
       taskId: string;
       revision: number;
+    }
+  | {
+      kind: 'clear_finished';
+      sessionId?: string | null;
     };
 export type AgentScheduleResult =
   | {
       kind: 'committed';
       taskId: string;
+      revision: number;
+    }
+  | {
+      kind: 'cleared';
+      count: number;
       revision: number;
     }
   | {
@@ -2753,6 +2900,11 @@ export type MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type RecallFactSource =
   | {
@@ -2795,7 +2947,15 @@ export type HistoryRowAddress =
       partOrdinal: number;
     };
 export type FactId = string;
-export type PresetRevision = number;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type RoleWorkspace = 'same' | 'worktree';
 /**
  * A complete logical Turn boundary within the source session.
  */
@@ -2823,6 +2983,7 @@ export type AgentForkPosition =
       position: HistoryRowAddress;
     };
 export type AgentSessionActivity = 'idle' | 'working' | 'waiting';
+export type Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentImportsRead =
   | {
       kind: 'sources';
@@ -3458,12 +3619,11 @@ export type AgentCreated =
       reason: AgentRejection;
     };
 export type AgentRejection =
-  | 'preset_not_found'
-  | 'preset_disabled'
-  | 'preset_conflict'
-  | 'preset_model_unavailable'
-  | 'preset_thinking_level_unavailable'
-  | 'preset_backend_conflict'
+  | 'role_not_found'
+  | 'role_disabled'
+  | 'role_invalid'
+  | 'role_backend_unavailable'
+  | 'role_thinking_level_unavailable'
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
@@ -4254,10 +4414,6 @@ export type AgentSendResult =
       messageId: string;
       revision: number;
       completion?: AgentCompletionRegistration | null;
-    }
-  | {
-      kind: 'not_your_worker';
-      sessionId: string;
     };
 export type RoomDelivery =
   | {
@@ -4782,7 +4938,7 @@ export type HistoryModel =
       kind: 'imported';
       modelId: string;
     };
-export type AttachmentKind = 'image' | 'pdf' | 'doc' | 'code' | 'other';
+export type AttachmentKind = 'image' | 'audio' | 'video' | 'pdf' | 'doc' | 'code' | 'other';
 export type HistoryTurnOutcome = 'completed' | 'failed' | 'aborted';
 export type HistoryWorkKind =
   | {
@@ -5194,7 +5350,8 @@ export type AgentAttachmentImagePage = {
   data: string;
 };
 /**
- * Resource names select slots in the current request, not durable grants.
+ * Operations invokable through a plugin's `context.invoke` (per-request) or
+ * `host.invoke` (instance-lifetime, passed to `activate(configuration, host)`).
  */
 export type HostRequest =
   | {
@@ -5204,6 +5361,10 @@ export type HostRequest =
   | {
       operation: 'stateScan';
       query: Scan;
+    }
+  | {
+      operation: 'stateWrite';
+      mutations: Mutation[];
     }
   | {
       operation: 'completeState';
@@ -5217,24 +5378,66 @@ export type HostRequest =
   | {
       operation: 'call';
       import: string;
-      provider: number;
+      provider?: number;
       method: string;
       input: unknown;
-      attachments: {
-        [k: string]: string | undefined;
+      attachments?: {
+        [k: string]: HostAttachment | undefined;
       };
     }
   | {
       operation: 'mutate';
       import: string;
-      provider: number;
+      provider?: number;
       method: string;
       input: unknown;
       operationId: string;
-      recovery: unknown;
-      attachments: {
-        [k: string]: string | undefined;
+      recovery?: {
+        [k: string]: unknown | undefined;
       };
+      attachments?: {
+        [k: string]: HostAttachment | undefined;
+      };
+    }
+  | {
+      operation: 'subscribe';
+      import: string;
+      provider?: number;
+      method: string;
+      input: unknown;
+      attachments?: {
+        [k: string]: HostAttachment | undefined;
+      };
+    }
+  | {
+      operation: 'subscriptionNext';
+      subscriptionId: number;
+    }
+  | {
+      operation: 'subscriptionClose';
+      subscriptionId: number;
+    }
+  | {
+      operation: 'beginMutation';
+      import: string;
+      provider?: number;
+      method: string;
+      input: unknown;
+      operationId: string;
+      recovery?: {
+        [k: string]: unknown | undefined;
+      };
+      attachments?: {
+        [k: string]: HostAttachment | undefined;
+      };
+    }
+  | {
+      operation: 'mutationNext';
+      mutationId: number;
+    }
+  | {
+      operation: 'mutationCancel';
+      mutationId: number;
     }
   | {
       operation: 'lookupIntent';
@@ -5253,6 +5456,68 @@ export type HostRequest =
       slot: string;
       start: number;
       end: number;
+    }
+  | {
+      operation: 'fetch';
+      url: string;
+      method?: string | null;
+      headers?: {
+        [k: string]: string | undefined;
+      };
+      body?: string | null;
+      bodyBinary?: boolean;
+      responseBinary?: boolean;
+      maxResponseBytes?: number | null;
+      timeoutMs?: number | null;
+    }
+  | {
+      operation: 'webSocketConnect';
+      url: string;
+      headers?: {
+        [k: string]: string | undefined;
+      };
+      protocols?: string[];
+    }
+  | {
+      operation: 'webSocketSend';
+      socketId: number;
+      data: string;
+      binary?: boolean;
+    }
+  | {
+      operation: 'webSocketRecv';
+      socketId: number;
+    }
+  | {
+      operation: 'webSocketClose';
+      socketId: number;
+      code?: number | null;
+      reason?: string | null;
+    }
+  | {
+      operation: 'processSpawn';
+      command: string;
+      args?: string[];
+      cwd?: string | null;
+      env?: {
+        [k: string]: string | undefined;
+      };
+      clearEnv?: boolean;
+    }
+  | {
+      operation: 'processWrite';
+      processId: number;
+      data?: string | null;
+      binary?: boolean;
+      close?: boolean;
+    }
+  | {
+      operation: 'processRead';
+      processId: number;
+    }
+  | {
+      operation: 'processKill';
+      processId: number;
     };
 export type Data =
   | {
@@ -5262,6 +5527,7 @@ export type Data =
   | {
       kind: 'deleted';
     };
+export type HostAttachment = string | InlineTextAttachment;
 export type Identity2 =
   | {
       kind: 'native';
@@ -5592,10 +5858,12 @@ export interface UiInstance {
   contributions: {
     [k: string]: UiContribution | undefined;
   };
+  desktopCapabilities?: DesktopCapability[];
 }
 export interface PackagePresentation {
   displayName: string;
   description: string;
+  icon?: string | null;
   localizations?: {
     [k: string]: PackageDescription | undefined;
   };
@@ -5628,6 +5896,13 @@ export interface PackageInstall {
 export interface PackageInstalled {
   source: DeploymentRef;
   package: PackageRef;
+  entries?: PackageEntries;
+}
+export interface PackageEntries {
+  host?: boolean;
+  hosts?: string[];
+  ui?: boolean;
+  composition?: boolean;
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -5684,15 +5959,23 @@ export interface ManagedInstance {
   instance: InstanceId;
   path: string[];
   package: PackageRef;
+  version?: string | null;
   presentation?: PackagePresentation;
+  usePackage?: PackageUse;
   structural: boolean;
   disabled: boolean;
   parentDisabled: boolean;
+  removable?: boolean;
+  desktopCapabilities?: DesktopCapability[];
+  contributions?: {
+    [k: string]: UiContribution | undefined;
+  };
 }
 export interface InstanceSetEnabled {
   expectedRevision: number;
   instance: InstanceId;
   enabled: boolean;
+  related?: InstanceId[];
 }
 /**
  * Source document edited by one native buffer, never a second desired plan.
@@ -5823,11 +6106,18 @@ export interface PackageSettingsPage {
   fields: SettingField[];
   next?: string | null;
   imports: ManagedImport[];
+  exports?: ManagedExport[];
 }
 export interface ManagedImport {
   name: string;
   contract: string;
+  version: number;
   cardinality: Cardinality;
+}
+export interface ManagedExport {
+  name: string;
+  contract: string;
+  version: number;
 }
 export interface CompositionEdit {
   expectedRevision: number;
@@ -5842,6 +6132,9 @@ export interface DeploymentDocumentChunk {
 }
 export interface PackageDeclaration {
   host?: EntryDeclaration | null;
+  hosts?: {
+    [k: string]: EntryDeclaration | undefined;
+  };
   ui?: UiEntry | null;
   composition?: Template | null;
 }
@@ -5857,7 +6150,7 @@ export interface EntryDeclaration {
 }
 export interface Import {
   contract: Contract;
-  cardinality: Cardinality;
+  cardinality: Cardinality2;
 }
 export interface UiEntry {
   module: string;
@@ -5868,6 +6161,7 @@ export interface UiEntry {
   contributions: {
     [k: string]: UiContribution | undefined;
   };
+  desktopCapabilities?: DesktopCapability[];
 }
 export interface Template {
   /**
@@ -5960,10 +6254,6 @@ export interface AgentConfiguration {
    */
   permissions: AgentWorkspacePermissions;
   /**
-   * Installation-published directories, captured without creating workspace markers.
-   */
-  workspaceRoots: DirectoryRootSpec[];
-  /**
    * Explicit read-only roots for user-selected conversation sources.
    */
   importRoots?: DirectoryRootSpec[];
@@ -6018,11 +6308,14 @@ export interface ExecutorSetupBinding {
   member?: number;
 }
 /**
- * Explicit opt-in to the three CLIs' native full-access tools and permissions.
+ * Explicit opt-in to native CLI and custom external ACP agents' full-access permissions.
  */
 export interface AgentExternalConfiguration {
   runtimes?: AgentNativeRuntimeSwitches;
   commands?: AgentNativeCommands;
+  acpAgents?: {
+    [k: string]: AgentCustomAcpAgent | undefined;
+  };
 }
 export interface AgentNativeRuntimeSwitches {
   antigravity?: boolean;
@@ -6038,6 +6331,15 @@ export interface AgentNativeCommands {
  * Ordinary launch overrides. Authentication remains in the native CLI login store.
  */
 export interface AgentNativeCommand {
+  executable: string;
+  args?: string[];
+  env?: {
+    [k: string]: string | undefined;
+  };
+}
+export interface AgentCustomAcpAgent {
+  name: string;
+  enabled?: boolean;
   executable: string;
   args?: string[];
   env?: {
@@ -6062,7 +6364,7 @@ export interface AgentServiceTool {
    * Explicit input projection. Skill tools receive the actual Agent tool names,
    * outside model-controlled arguments; this is compatibility data, not authority.
    */
-  input?: AgentToolInput & string;
+  input?: AgentToolInput;
   /**
    * Explicit versioned renderer key, frozen with the call; never inferred from its name.
    */
@@ -6143,6 +6445,10 @@ export interface DecisionsChoice {
 export interface DecisionsLevel {
   label: string;
   description?: unknown;
+}
+export interface DecisionsApiStatus {
+  available: boolean;
+  protocol?: DecisionsProtocol | null;
 }
 export interface DecisionsEvaluationResult {
   model: string;
@@ -6337,14 +6643,17 @@ export interface AgentDataSource {
   namespace: InstanceId;
 }
 export interface AgentExternalRuntimeOption {
-  id: AgentNativeRuntime;
+  id: string;
   name: string;
+  kind: AgentExternalRuntimeKind;
   enabled: boolean;
   usageLimits: boolean;
 }
 export interface AgentExternalRuntime {
   id: string;
   name: string;
+  protocolVersion?: string | null;
+  usageLimits?: boolean;
   installation: AgentExternalInstallation;
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
@@ -6384,7 +6693,7 @@ export interface ExecutorAuthenticationMethod {
   supported: boolean;
 }
 export interface ComputerConfiguration {
-  desktop?: Desktop & string;
+  desktop?: Desktop;
   browsers?: BrowserConnection[];
   /**
    * Explicit opt-in to recording computer output audio.
@@ -6905,6 +7214,12 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  decisions: DecisionPolicy;
+  promptTemplates: PromptTemplate[];
+  imageGeneration: ImageGenerationPolicy;
+  imageGenerationChoices: SettingsImageGenerationChoice[];
+  imageGenerationResolved?: SettingsImageGenerationChoice | null;
+  storageLifecycle: StorageLifecyclePolicy;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -6915,6 +7230,10 @@ export interface MessagePredictionSettings {
    * None or blank selects the localized built-in instructions.
    */
   prompt?: string | null;
+  /**
+   * Optional native model used for predictions in external executor sessions.
+   */
+  fallbackModel?: ModelSelection | null;
 }
 export interface MemoryPolicy {
   enabled: boolean;
@@ -6924,6 +7243,29 @@ export interface ShellPolicy {
   preference: ShellPreference;
   executable: string;
   titles: boolean;
+}
+export interface DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
+}
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+  pinAction?: PromptTemplatePinAction | null;
+}
+export interface SettingsImageGenerationChoice {
+  connectionId: string;
+  connectionName: string;
+  modelId: string;
+  label: string;
+}
+export interface StorageLifecyclePolicy {
+  coldArchiveAfterDays?: number | null;
+  archiveExplicitlyArchived?: boolean;
+  pruneStaleTracesAfterDays?: number | null;
 }
 export interface SettingsNetworkSnapshot {
   revision: number;
@@ -7398,10 +7740,6 @@ export interface SkillLibraryConfiguration {
    */
   home?: string | null;
   /**
-   * Explicit ceilings for a request's selected project. An observation grants no access.
-   */
-  projectRoots?: DirectoryRootSpec[];
-  /**
    * Include the immutable skill instructions and resources shipped with this build.
    */
   bundled?: boolean;
@@ -7567,6 +7905,7 @@ export interface SkillPrepare {
    */
   loadTool?: string | null;
   searchTool?: string | null;
+  includeAvailableSkills?: boolean;
 }
 export interface SkillPreparationRecord {
   revision: string;
@@ -7585,6 +7924,13 @@ export interface LoadedSkill {
 export interface SkillRequestFailure {
   request: string;
   reason: SkillFailureReason;
+}
+export interface SkillAvailableSummary {
+  reference: string;
+  name: string;
+  description: string;
+  scope: SkillScope;
+  source: SkillSource;
 }
 export interface AgentList {
   /**
@@ -7615,11 +7961,15 @@ export interface AgentCreate {
   /**
    * Rooms receive messages without running a model. Their mentions address Agent sessions.
    */
-  kind?: AgentSessionKind & string;
+  kind?: AgentSessionKind;
   /**
-   * Apply a preset at creation; mutually exclusive with backend.
+   * Apply a file-driven Agent Role by slug at creation.
    */
-  presetId?: string | null;
+  role?: RoleSlug | null;
+  /**
+   * Optional explicit location disambiguating project vs user role with the same slug.
+   */
+  roleLocation?: RoleLocation | null;
   /**
    * Initial next-turn preference; admission resolves it again.
    */
@@ -7633,6 +7983,10 @@ export interface AgentCreate {
    * an empty list permits no model tools. External executors cannot enforce this.
    */
   tools?: string[] | null;
+  /**
+   * Optional conversation-specific instructions appended after workspace and role rules.
+   */
+  systemPrompt?: string | null;
   /**
    * A concise, specific task name people can recognize in navigation; avoid generic worker numbers.
    */
@@ -7741,6 +8095,11 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  sessionTitle?: string | null;
+  workspacePath: string;
+  schedule: AgentScheduleSummary;
+  timezone: string;
+  startsNewSession: boolean;
   script: boolean;
   approved: boolean;
   status: Status;
@@ -7749,8 +8108,20 @@ export interface AgentScheduledSummary {
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
+  lastFireAt?: number | null;
+  lastOutcome?: Outcome | null;
+  fireCount: number;
+  createdAt: number;
+  updatedAt: number;
   pendingFire?: string | null;
   lastError?: string | null;
+}
+export interface AgentScheduleCounts {
+  active: number;
+  paused: number;
+  finished: number;
+  clearableFinished: number;
+  total: number;
 }
 export interface AgentScheduledDetail {
   investigation?: AgentScheduledInvestigation | null;
@@ -7856,7 +8227,7 @@ export interface MemoryMetadata {
 export interface AgentSession {
   incognito?: boolean;
   kind: AgentSessionKind;
-  appliedPreset?: AppliedPreset | null;
+  appliedRole?: AppliedRole | null;
   /**
    * Session that initiated creation, independent of fork ancestry and task ownership.
    */
@@ -7872,6 +8243,7 @@ export interface AgentSession {
   branch: AgentSessionBranch | null;
   backend?: AgentBackendPreference | null;
   tools?: string[] | null;
+  hasSystemPrompt?: boolean;
   dataSource: AgentDataSource;
   permissions: AgentWorkspacePermissions;
   boundaryRevision: number;
@@ -7885,27 +8257,41 @@ export interface AgentSession {
   updatedAt: number;
   archived: boolean;
   pinned: boolean;
+  groupId?: string | null;
   hasUnread: boolean;
   /**
-   * Whether at least one direct unarchived child conversation is currently working.
+   * Whether an unarchived descendant conversation is currently working.
    */
   hasActiveChildren?: boolean;
   /**
    * Exact durable visible tail accepted by markRead; independent of preview clocks.
    */
   tailMessageId: string | null;
+  /**
+   * Message id last accepted by markRead.
+   */
+  lastReadMessageId?: string | null;
   activity: AgentSessionActivity;
+  /**
+   * Terminal outcome of the latest settled Run when the session is idle.
+   */
+  lastRunTerminal?: Terminal | null;
 }
 /**
- * Immutable execution configuration captured when a session is created.
+ * Immutable role snapshot frozen when a session is created from a Role.
  */
-export interface AppliedPreset {
-  id: string;
-  revision: PresetRevision;
+export interface AppliedRole {
+  slug: RoleSlug;
   name: string;
-  instruction: string;
-  model: ModelSelection;
-  thinkingLevel?: ThinkingLevel | null;
+  location?: RoleLocation | null;
+  description?: string;
+  instruction?: string;
+  backend?: AgentBackendPreference | null;
+  backendLabel?: string | null;
+  backendSourceName?: string | null;
+  permissions?: RolePermissions;
+  workspace?: RoleWorkspace;
+  skills?: string[];
 }
 /**
  * Frozen conversation ancestry for presentation, not authority over the source.
@@ -8272,6 +8658,10 @@ export interface AgentSend {
         QuoteRef,
       ];
   /**
+   * Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).
+   */
+  stageContext?: StageContextRef | null;
+  /**
    * Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
    * Pass queue to wait until the current turn finishes before delivering.
    */
@@ -8290,6 +8680,19 @@ export interface AgentSend {
   backend?: AgentBackendPreference | null;
   sessionId: string;
   message: string;
+}
+/**
+ * Lightweight pointer to the user's active Stage document for a single turn.
+ * Recorded on that turn's MessageInput so model prompt prefix caching across prior turns
+ * stays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.
+ */
+export interface StageContextRef {
+  kind: string;
+  uri?: string | null;
+  title: string;
+  scope?: string | null;
+  revision?: string | null;
+  selection?: string | null;
 }
 export interface AgentStop {
   sessionId: string;
@@ -8376,7 +8779,7 @@ export interface PermissionRequest {
    * before sources were recorded decode as Web, the only source that could
    * be granted network access then.
    */
-  source?: PermissionSource & string;
+  source?: PermissionSource;
 }
 export interface PermissionCommand {
   command: string;
@@ -8836,14 +9239,14 @@ export interface AgentHistoryRead {
   through?: number | null;
   position: HistoryPosition;
   includeThinking?: boolean;
-  view?: HistoryView & string;
+  view?: HistoryView;
   thought?: Cursor | null;
 }
 /**
  * Byte offset in one message field's UTF-8 text, not a bearer capability.
  */
 export interface Cursor {
-  field?: HistoryField & string;
+  field?: HistoryField;
   position: HistoryRowAddress;
   offset: number;
 }
@@ -8967,6 +9370,10 @@ export interface AgentHistoryChunk {
    */
   quotes?: HistoryQuote[];
   /**
+   * Turn-level Decision Model tool/skill recommendations, present only on the first user fragment.
+   */
+  recommendations?: HistoryTurnRecommendations | null;
+  /**
    * Part of the successfully completed native Turn's final output at `through`.
    * Includes body text and source citations; never a Thinking field.
    */
@@ -9021,6 +9428,14 @@ export interface HistoryQuote {
 export interface HistoryNote {
   text: string;
   truncated?: boolean;
+}
+export interface HistoryTurnRecommendations {
+  tools?: string[];
+  skills?: HistoryRecommendedSkill[];
+}
+export interface HistoryRecommendedSkill {
+  reference: string;
+  name: string;
 }
 /**
  * Duration of a successfully adopted context checkpoint, in recorded milliseconds.
@@ -9086,6 +9501,10 @@ export interface HistoryWorkGroup {
    * The first step's tool, when it is one.
    */
   firstToolUseId?: string | null;
+  /**
+   * Presentation key of the group's latest shown tool call, when that tool has one.
+   */
+  lastToolPresentation?: string | null;
   thoughts: number;
   tools: number;
   messages: number;
@@ -9186,9 +9605,11 @@ export interface AgentRoomReaction {
 }
 export interface AgentRoomMember {
   rootId?: string | null;
+  rootName?: string | null;
   sessionId: string;
   title: string;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   workspacePath: string;
   activity: AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -9316,9 +9737,9 @@ export interface Mutation {
   expectedRevision?: number | null;
   data: Data;
 }
-/**
- * Actual callback observation. Neither the source nor receipt is a grant.
- */
+export interface InlineTextAttachment {
+  text: string;
+}
 export interface HostObservation {
   source: Identity2;
   operation?: RecoveryRef | null;

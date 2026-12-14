@@ -41,6 +41,12 @@ pub(crate) fn finish(
 ) -> Result<output::Finish> {
     let usage: Usage = serde_json::from_value(raw.clone())
         .map_err(|e| Error::invalid(e.to_string(), raw.clone()))?;
+    if usage.input_tokens.is_none() || usage.output_tokens.is_none() {
+        return Err(Error::invalid(
+            "Anthropic usage requires input_tokens and output_tokens.",
+            raw,
+        ));
+    }
     from_usage(
         &usage,
         raw,
@@ -51,29 +57,19 @@ pub(crate) fn finish(
         namespace,
     )
 }
-pub(crate) fn normalized_usage(
-    usage: &Usage,
-    raw: &Value,
-    reported_only: bool,
-) -> Result<output::Usage> {
+pub(crate) fn normalized_usage(usage: &Usage) -> Result<output::Usage> {
     let counts = usage.totals()?;
-    let input_reported = !reported_only || raw["input_tokens"].is_u64();
-    let output = (!reported_only || raw["output_tokens"].is_u64()).then_some(counts.output);
     Ok(output::Usage {
-        input: input_reported.then_some(counts.input),
-        uncached_input: input_reported.then_some(i128::from(counts.uncached_input)),
-        cache_read: usage.cache_read_input_tokens,
-        cache_write: if reported_only {
-            usage.cache_creation_input_tokens
-        } else {
-            Some(counts.cache_write)
-        },
-        output,
+        input: counts.input,
+        uncached_input: counts.uncached_input.map(i128::from),
+        cache_read: counts.cache_read,
+        cache_write: counts.cache_write,
+        output: counts.output,
         reasoning: counts.reasoning,
-        text: output
+        text: counts
+            .output
             .zip(counts.reasoning)
             .map(|(total, reasoning)| i128::from(total) - i128::from(reasoning)),
-        raw: None,
     })
 }
 pub(crate) fn from_usage(
@@ -86,11 +82,7 @@ pub(crate) fn from_usage(
     namespace: Option<&str>,
 ) -> Result<output::Finish> {
     let reason = reason(end.stop_reason.as_deref(), json_answer);
-    let mut normalized = normalized_usage(
-        usage,
-        &raw,
-        matches!(reason, output::Stop::ContentFilter | output::Stop::Other),
-    )?;
+    let normalized = normalized_usage(usage)?;
     let iterations = raw["iterations"].as_array().map(|items|items.iter().map(|item| {
         let mut value = json!({"type":item["type"],"inputTokens":item["input_tokens"],"outputTokens":item["output_tokens"]});
         if let Some(model) = item["model"].as_str() { value["model"] = json!(model); }
@@ -133,7 +125,6 @@ pub(crate) fn from_usage(
             .unwrap()
             .insert(namespace.into(), details);
     }
-    normalized.raw = Some(raw);
     Ok(output::Finish {
         reason,
         raw_reason: end.stop_reason,

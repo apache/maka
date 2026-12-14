@@ -288,9 +288,16 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
                 let cell_path =
                     cell_dir(&out_dir, &task.name, &subject.id, repeat).join("cell.json");
                 let existing = match std::fs::read_to_string(&cell_path) {
-                    Ok(raw) => Some(serde_json::from_str::<CellRecord>(&raw).map_err(|e| {
-                        format!("corrupt cell record {}: {e}", cell_path.display())
-                    })?),
+                    Ok(raw) => {
+                        // With serde_json's workspace-wide arbitrary_precision feature, the
+                        // streaming deserializer exposes decimals as maps to tagged enums.
+                        let record = serde_json::from_str::<serde_json::Value>(&raw)
+                            .and_then(serde_json::from_value::<CellRecord>)
+                            .map_err(|e| {
+                                format!("corrupt cell record {}: {e}", cell_path.display())
+                            })?;
+                        Some(record)
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(format!("failed to read {}: {e}", cell_path.display())),
                 };

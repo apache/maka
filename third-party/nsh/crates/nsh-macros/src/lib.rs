@@ -149,6 +149,78 @@ fn exported(vis: &syn::Visibility) -> bool {
     }
 }
 
+/// The words a JS parameter cannot be named in a module's strict code: the
+/// reserved words, the strict-mode ones, `await` and `arguments`/`eval`
+/// (nsh-js's `no_parameter_is_a_reserved_word` test keeps the same list).
+const RESERVED_PARAMS: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+/// The JS name of parameter `ident` of a function JS calls: its camel case,
+/// an error when that is a reserved word (`new`, `default`, ...), which
+/// would make the generated declaration (`stats(old: string, new: string)`)
+/// fail every app's type check.
+fn param_name(ident: &Ident) -> syn::Result<String> {
+    let name = camel(&ident.to_string());
+    if RESERVED_PARAMS.contains(&name.as_str()) {
+        return Err(syn::Error::new(
+            ident.span(),
+            format!(
+                "`{name}` is a reserved word in JS and cannot name a parameter in the \
+                 TypeScript declaration: rename it (`{name}_value`, `old_text`/`new_text`, ...)"
+            ),
+        ));
+    }
+    Ok(name)
+}
+
 /// `accessibility_label` / `AccessibilityLabel` -> `accessibilityLabel`.
 fn camel(name: &str) -> String {
     // A raw identifier is its name: `r#type` is `type`.
@@ -254,7 +326,7 @@ fn args_attr(attrs: &[Attribute]) -> syn::Result<Option<(Vec<String>, Span)>> {
             ));
         }
         out = Some((
-            names.iter().map(|n| camel(&n.to_string())).collect(),
+            names.iter().map(param_name).collect::<syn::Result<_>>()?,
             attr.span(),
         ));
     }
@@ -628,7 +700,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }),
                 (Kind::Items, _) => Some(quote! {
-                    $($vis)* fn #ident(self, list: #ui::VirtualList) -> Self {
+                    $($vis)* fn #ident(self, list: #ui::List) -> Self {
                         Self(self.0.items(list))
                     }
                 }),
@@ -700,7 +772,11 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: ::std::format!("({}) => JSX.Element", #ui::render_params_of::<#t>()(types)),
+                        ts: if #ui::DECLARATIONS {
+                            ::std::format!("({}) => JSX.Element", #ui::render_params_of::<#t>()(types))
+                        } else {
+                            ::std::string::String::new()
+                        },
                         optional: true,
                         doc: #field_doc,
                         kind: #ui::PropKind::Renderer,
@@ -721,7 +797,11 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: ::std::string::String::from("JSX.Element"),
+                        ts: if #ui::DECLARATIONS {
+                            ::std::string::String::from("JSX.Element")
+                        } else {
+                            ::std::string::String::new()
+                        },
                         optional: true,
                         doc: #field_doc,
                         kind: #ui::PropKind::Slot,
@@ -763,7 +843,11 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: "children",
-                        ts: ::std::string::String::from("JSX.Element"),
+                        ts: if #ui::DECLARATIONS {
+                            ::std::string::String::from("JSX.Element")
+                        } else {
+                            ::std::string::String::new()
+                        },
                         optional: true,
                         doc: #field_doc,
                         kind: #ui::PropKind::Children,
@@ -983,7 +1067,11 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         impl #ui::JsValue for #name {
             fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
-                types.declare(#type_name, |_| ::std::string::String::from(#declaration))
+                if #ui::DECLARATIONS {
+                    types.declare(#type_name, |_| ::std::string::String::from(#declaration))
+                } else {
+                    ::std::string::String::new()
+                }
             }
 
             fn from_js(value: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
@@ -1152,8 +1240,18 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
         });
         match &v.fields {
             Fields::Unit => {
+                let arg = decl(&arg);
                 specs.push(quote! {
-                    #ui::EventSpec { name: #js, arg: #arg, data: ::std::string::String::from("void"), doc: #doc }
+                    #ui::EventSpec {
+                        name: #js,
+                        arg: #arg,
+                        data: if #ui::DECLARATIONS {
+                            ::std::string::String::from("void")
+                        } else {
+                            ::std::string::String::new()
+                        },
+                        doc: #doc,
+                    }
                 });
                 name_arms.push(quote!(Self::#ident => #js));
                 data_arms.push(quote!(Self::#ident => ::core::result::Result::Ok(#ui::JsOwned::new(host, host.undefined()))));
@@ -1217,7 +1315,13 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     .map(|f| f.ident.clone().expect("named"))
                     .collect();
                 let keys: Vec<_> = idents.iter().map(|i| camel(&i.to_string())).collect();
+                // Bound under names of their own: a field may be called
+                // `host`, `owned` or `object`, as the arm's locals are.
+                let vars: Vec<_> = (0..idents.len())
+                    .map(|i| syn::Ident::new(&format!("a{i}"), Span::call_site()))
+                    .collect();
                 let tys: Vec<_> = f.named.iter().map(|f| &f.ty).collect();
+                let arg = decl(&arg);
                 specs.push(quote! {
                     #ui::EventSpec {
                         name: #js,
@@ -1235,10 +1339,10 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 name_arms.push(quote!(Self::#ident { .. } => #js));
                 data_arms.push(quote! {
-                    Self::#ident { #(#idents),* } => {
+                    Self::#ident { #(#idents: #vars),* } => {
                         let owned = #ui::JsOwned::new(host, host.new_object()?);
                         let object = owned.get().raw();
-                        #(host.set_field(object, #keys, #ui::JsValue::to_js(#idents, host)?.into_raw())?;)*
+                        #(host.set_field(object, #keys, #ui::JsValue::to_js(#vars, host)?.into_raw())?;)*
                         ::core::result::Result::Ok(owned)
                     }
                 });
@@ -1418,7 +1522,11 @@ pub fn asset(input: TokenStream) -> TokenStream {
 /// Every file of the crate's `assets/` directory, as `&'static
 /// [AssetFile]`: what `Registry::assets` ships with the app (`nsh run`
 /// serves them, `nsh package` copies them; the engine registers the
-/// fonts).
+/// fonts). A crate without the directory fails the build (as `asset!` of
+/// a missing file does: one listing nothing silently would ship no
+/// files), and a changed one builds the crate again (a newly added file
+/// joins on the crate's next build: cargo tracks the files a macro read,
+/// and a new one has not been read yet).
 #[proc_macro]
 pub fn assets(input: TokenStream) -> TokenStream {
     if !input.is_empty() {
@@ -1648,6 +1756,25 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// `nsh_base::registry()`), so the crate's root has no other item
 /// named `registry`.
 ///
+/// A TSX app's web runtime links only the components the app imports: each
+/// statement of the function that registers through the registry's own
+/// methods (`registry.register::<Button>();`,
+/// `registry.register::<A>().module::<M>();`) gives each component it
+/// registers code of its own, and the rest of the function (tokens,
+/// setups, files, modules, other code) is kept whenever the app imports the
+/// set. A component registered another way (in a loop, a helper function,
+/// a block, under a `cfg`) is kept with the rest. A function the split
+/// could change the meaning of (it returns early, declares an item other
+/// than a `use`, defines a macro, rebinds its parameter, calls a macro
+/// other than the standard library's or `log`'s by its crate (`log::info!`)
+/// in a statement before a component's, or names the registry in code
+/// under a `cfg` other than such statements) is not split, and the set is
+/// linked whole. On the machine that builds the app, `nsh` checks that the
+/// parts register what the function does (setups, fakes, tokens and
+/// renderers too), and links the set whole when they do not. `registry()`
+/// and native runners run the function as written. Nothing to write for
+/// it.
+///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,
 /// `nsh/...`). A crate has one, at its root: it generates a hidden entry
@@ -1793,7 +1920,7 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
                     "a JS method's parameters are named",
                 ));
             };
-            let name = camel(&name.ident.to_string());
+            let name = param_name(&name.ident)?;
             let local = format_ident!("__arg{}", i);
             let ts = param_ts(ty, &arg.attrs)?;
             let is_optional = optional[i];
@@ -2070,10 +2197,14 @@ fn js_object(input: DeriveInput) -> syn::Result<TokenStream2> {
     Ok(quote! {
         impl #impl_generics #ui::JsValue for #name #ty_generics #where_clause {
             fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
-                types.declare(#type_name, |types| {
-                    let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
-                    ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
-                })
+                if #ui::DECLARATIONS {
+                    types.declare(#type_name, |types| {
+                        let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
+                        ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
+                    })
+                } else {
+                    ::std::string::String::new()
+                }
             }
 
             fn from_js(value: #ui::JsIn<'_>) -> ::core::result::Result<Self, #ui::PropError> {
@@ -2157,7 +2288,7 @@ fn module_cx(ty: &Type) -> bool {
 /// `undefined` (`void`) when it returns nothing (JS calls it and moves on,
 /// and a wrong argument throws);
 /// an `async fn` runs as a task of the core with the free functions views
-/// use (`dialog(..)`, `clipboard_string()`, ...), a `Promise` (of `void`
+/// use (`dialog(..)`, `clipboard_text()`, ...), a `Promise` (of `void`
 /// too). Parameters
 /// are [`JsValue`] types (a trailing `Option` is optional), instances
 /// (`Instance<T>`) and JS functions (`Callback<A, R>`; `#[args(name,
@@ -2510,7 +2641,7 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                     "a module function's parameters are named",
                 ));
             };
-            names.push(camel(&name.ident.to_string()));
+            names.push(param_name(&name.ident)?);
             sources.push(Source::Js(params.len()));
             params_ts.push(param_ts(ty, &arg.attrs)?);
             params.push(ty);
@@ -2672,7 +2803,11 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                 },
                 call: #call,
                 getter: #getter,
-                overloads: &[#(#overloads),*],
+                overloads: if #ui::DECLARATIONS {
+                    &[#(#overloads),*]
+                } else {
+                    &[]
+                },
             }
         });
     }
@@ -2716,11 +2851,7 @@ fn overloads(f: &ImplItemFn) -> syn::Result<(Vec<TokenStream2>, Vec<TokenStream2
                     "an overload's parameters are named: `fn(path: String)`",
                 ));
             };
-            params.push((
-                camel(&name.to_string()),
-                &arg.ty,
-                param_ts(&arg.ty, &arg.attrs)?,
-            ));
+            params.push((param_name(name)?, &arg.ty, param_ts(&arg.ty, &arg.attrs)?));
         }
         let mut optional = vec![false; params.len()];
         for i in (0..params.len()).rev() {
@@ -2868,6 +2999,18 @@ mod module_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reserved_word_does_not_name_a_parameter() {
+        let ident = |s: &str| syn::Ident::new(s, proc_macro2::Span::call_site());
+        let raw = |s: &str| syn::Ident::new_raw(s, proc_macro2::Span::call_site());
+        assert_eq!(super::param_name(&ident("old_text")).unwrap(), "oldText");
+        assert_eq!(super::param_name(&raw("type")).unwrap(), "type");
+        assert!(super::param_name(&ident("new")).is_err());
+        assert!(super::param_name(&raw("default")).is_err());
+        // `this_` is `this` in JS.
+        assert!(super::param_name(&ident("this_")).is_err());
+    }
+
     /// The TS doc of a doc comment of `lines`.
     fn ts(lines: &[&str]) -> String {
         let attrs: Vec<syn::Attribute> = lines

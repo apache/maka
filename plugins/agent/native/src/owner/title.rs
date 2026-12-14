@@ -105,7 +105,7 @@ impl Drop for Worker {
 
 enum GenerationError {
     Metadata(Arc<auxiliary::MetadataFailure>),
-    Cleanup(auxiliary::Cleanup),
+    Cleanup(Box<auxiliary::Cleanup>),
     Failure(TitleFailureCause),
     Operation(ToolError),
     Skipped,
@@ -141,7 +141,7 @@ enum TitleWorkError {
     Tool(ToolError),
     Observation(Arc<TitleObservationFailure>),
     Metadata(Arc<auxiliary::MetadataFailure>),
-    Cleanup(auxiliary::Cleanup),
+    Cleanup(Box<auxiliary::Cleanup>),
 }
 impl From<ToolError> for TitleWorkError {
     fn from(error: ToolError) -> Self {
@@ -510,6 +510,8 @@ impl Owner {
                                 source: AuxiliarySource::SessionTitle {
                                     execution: execution.clone(),
                                 },
+                                authorize_send: None,
+                                final_answer_only: false,
                                 binding: source.accepted.binding.clone(),
                                 purpose: maka_agent_facts::context::ModelPurpose::Main,
                                 execution: auxiliary::Execution::Work {

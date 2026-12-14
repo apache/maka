@@ -115,7 +115,7 @@ impl HostPlatform {
     }
 }
 
-/// Default public name for invitations issued by the local Host.
+/// Default public name for the local Host and its invitations.
 pub fn default_host_name() -> String {
     #[cfg(unix)]
     let hostname = gethostname::gethostname().into_string().ok();
@@ -124,7 +124,12 @@ pub fn default_host_name() -> String {
     #[cfg(not(any(unix, windows)))]
     let hostname: Option<String> = None;
 
-    format_host_name(hostname.as_deref()).to_owned()
+    #[cfg(target_os = "linux")]
+    let wsl_distro = std::env::var("WSL_DISTRO_NAME").ok();
+    #[cfg(not(target_os = "linux"))]
+    let wsl_distro: Option<String> = None;
+
+    format_host_name_with_wsl(hostname.as_deref(), wsl_distro.as_deref())
 }
 
 fn format_host_name(hostname: Option<&str>) -> &str {
@@ -135,23 +140,20 @@ fn format_host_name(hostname: Option<&str>) -> &str {
         .unwrap_or("Maka")
 }
 
-#[cfg(test)]
-mod host_name_tests {
-    use super::format_host_name;
-
-    #[test]
-    fn default_name_uses_only_the_valid_hostname() {
-        assert_eq!(format_host_name(Some(" Studio Mac.local ")), "Studio Mac");
-        let limit = format!("{}ab", "界".repeat(42));
-        assert_eq!(format_host_name(Some(&limit)), limit);
-        for invalid in [
-            None,
-            Some(" .local "),
-            Some("Lab\nMac"),
-            Some(&"界".repeat(43)),
-        ] {
-            assert_eq!(format_host_name(invalid), "Maka");
-        }
+fn format_host_name_with_wsl(hostname: Option<&str>, wsl_distro: Option<&str>) -> String {
+    let base = format_host_name(hostname);
+    let Some(distro) = wsl_distro
+        .filter(|name| !has_control_characters(name))
+        .map(str::trim)
+        .and_then(|name| validate_pairing_name(name).ok())
+    else {
+        return base.to_owned();
+    };
+    let combined = format!("{base} ({distro})");
+    if validate_pairing_name(&combined).is_ok() {
+        combined
+    } else {
+        base.to_owned()
     }
 }
 
@@ -185,6 +187,12 @@ impl RelayEndpoint {
         let (url, _) = endpoint_url(&self.url).ok_or(Field("relay.url"))?;
         match (url.scheme(), url.host()) {
             ("https", Some(url::Host::Ipv6(_))) => return Err(PairingError::HttpsRelayIpv6),
+            ("https" | "http", Some(url::Host::Ipv4(ip))) if ip.is_unspecified() => {
+                return Err(Field("relay.url"));
+            }
+            ("http", Some(url::Host::Ipv6(ip))) if ip.is_unspecified() => {
+                return Err(Field("relay.url"));
+            }
             ("https" | "http", Some(url::Host::Domain(host))) => {
                 rustls_pki_types::DnsName::try_from(host).map_err(|_| Field("relay.url"))?;
             }
@@ -402,4 +410,44 @@ pub fn derive_handshake_sas(
     let digest = mac.finalize().into_bytes();
     let code = u64::from_be_bytes(digest[..8].try_into().unwrap()) % 1_000_000;
     format!("{code:06}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_host_name_handles_local_suffix_and_wsl_distro() {
+        assert_eq!(
+            format_host_name_with_wsl(Some("MacBook-Pro.local"), None),
+            "MacBook-Pro"
+        );
+        assert_eq!(
+            format_host_name_with_wsl(Some("WORKSTATION"), Some("Ubuntu")),
+            "WORKSTATION (Ubuntu)"
+        );
+        assert_eq!(
+            format_host_name_with_wsl(Some("UBUNTU"), Some("Ubuntu")),
+            "UBUNTU (Ubuntu)"
+        );
+        assert_ne!(
+            format_host_name_with_wsl(Some("UBUNTU"), Some("Ubuntu")),
+            format_host_name_with_wsl(Some("UBUNTU"), None)
+        );
+        let long_host = "a".repeat(MAX_NAME_BYTES);
+        assert_eq!(
+            format_host_name_with_wsl(Some(&long_host), Some("Ubuntu")),
+            long_host
+        );
+        assert_eq!(
+            format_host_name_with_wsl(
+                Some("WORKSTATION"),
+                Some(
+                    "bad
+name"
+                )
+            ),
+            "WORKSTATION"
+        );
+    }
 }

@@ -27,10 +27,19 @@ pub struct MemoryRead {
     pub scope: MemoryScope,
     pub id: MemoryId,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoriesRead {
     pub scope: MemoryScope,
+    pub after: Option<MemoryId>,
+    pub limit: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemorySectionRead {
+    pub scope: MemoryScope,
+    pub section: MemorySection,
     pub after: Option<MemoryId>,
     pub limit: u32,
 }
@@ -82,7 +91,7 @@ pub struct MemoryEvidencePage {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryResolution {
-    pub session_id: String,
+    pub session_id: Option<String>,
     pub model: crate::contract::ModelSelection,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -151,3 +160,21 @@ pub enum ConversationMemoryMode {
     Remember,
     Organize,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetAutomaticMemory {
+    pub session_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryRead {
+    pub session_id: String,
+    pub before_sequence: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestMemoryExtraction {}

@@ -53,6 +53,8 @@ use crate::{AppOptions, AppView};
 /// A hidden native surface owned, pumped and dropped on the process main thread.
 #[non_exhaustive]
 pub struct TerminalSurface {
+    // Capture drops before window/view so the detached root layer unbinds cleanly.
+    capture: RefCell<crate::capture::TerminalCapture>,
     view: Rc<AppView>,
     window: Retained<NSWindow>,
     frames: RefCell<FrameClock>,
@@ -134,6 +136,7 @@ impl TerminalSurface {
                 *errors.borrow_mut() = Some(message.to_owned())
             }));
             let host = Self {
+                capture: RefCell::new(crate::capture::TerminalCapture::new()),
                 view,
                 window,
                 frames: RefCell::new(frames),
@@ -341,6 +344,7 @@ impl NativeSurface for TerminalSurface {
     }
     fn set_viewport(&self, size: Size<DevicePixels>, scale: f32) -> Result<(), String> {
         self.frames.borrow_mut().set_viewport(size, scale)?;
+        self.capture.borrow_mut().invalidate();
         self.cancel_pointer();
         self.view.surface().terminal_scale.set(scale);
         let mut environment = self.view.surface().environment.get();
@@ -363,12 +367,13 @@ impl NativeSurface for TerminalSurface {
             }
             let app = NSApplication::sharedApplication(MainThreadMarker::from(&*self.window));
             // Drain events without blocking terminal I/O. This also services main-queue engine deliveries.
+            let past = NSDate::distantPast();
             for _ in 0..64 {
                 // SAFETY: Foundation's immutable default run-loop mode.
                 let event = unsafe {
                     app.nextEventMatchingMask_untilDate_inMode_dequeue(
                         objc2_app_kit::NSEventMask::Any,
-                        Some(&NSDate::dateWithTimeIntervalSinceNow(0.0001)),
+                        Some(&past),
                         NSDefaultRunLoopMode,
                         true,
                     )
@@ -421,14 +426,37 @@ impl NativeSurface for TerminalSurface {
             if !draw || !self.dirty.get() {
                 return changed;
             }
-            let size = self.frames.borrow().size();
-            match crate::capture::rgba(&self.window, size.width.0 as u32, size.height.0 as u32)
-                .and_then(|pixels| self.frames.borrow_mut().prepare(pixels))
-            {
-                Ok(frame) => {
+            let (size, scale) = {
+                let frames = self.frames.borrow();
+                (frames.size(), frames.scale())
+            };
+            let captured = self.capture.borrow_mut().capture(
+                &self.window,
+                size.width.0 as u32,
+                size.height.0 as u32,
+                scale,
+            );
+            match captured {
+                Ok(Some((pixels, damage, opaque))) => {
+                    match self
+                        .frames
+                        .borrow_mut()
+                        .prepare_damaged(pixels, damage, opaque)
+                    {
+                        Ok(frame) => {
+                            self.dirty.set(false);
+                            (self.on_frame.borrow_mut())(frame);
+                            true
+                        }
+                        Err(error) => {
+                            *self.error.borrow_mut() = Some(error);
+                            false
+                        }
+                    }
+                }
+                Ok(None) => {
                     self.dirty.set(false);
-                    (self.on_frame.borrow_mut())(frame);
-                    true
+                    changed
                 }
                 Err(error) => {
                     *self.error.borrow_mut() = Some(error);
@@ -554,6 +582,7 @@ impl NativeSurface for TerminalSurface {
         self.cancel_pointer();
         self.admissions.borrow_mut().focus(None);
         self.frames.borrow_mut().revoke();
+        self.capture.borrow_mut().invalidate();
         *self.view.surface().terminal_clipboard.borrow_mut() = Default::default();
         self.view.surface().terminal_quit.set(false);
         self.error.borrow_mut().take();
@@ -717,16 +746,16 @@ fn pressable_bounds_in(surface: &crate::surface::Surface, label: &str) -> Vec<Bo
         let Some(state) = view.try_state() else {
             return;
         };
-        if state.style.hidden
-            || state.props.accessibility.hidden
-            || state.props.pointer_events == nsh_core::PointerEvents::None
+        if state.style().hidden
+            || state.props().accessibility.hidden
+            || state.props().pointer_events == nsh_core::PointerEvents::None
             || state.live.as_ref().is_some_and(|l| l.dying())
         {
             return;
         }
-        let pointer_events = state.props.pointer_events;
+        let pointer_events = state.props().pointer_events;
         let pressable = pointer_events != nsh_core::PointerEvents::BoxNone
-            && !state.props.accessibility.state.disabled
+            && !state.props().accessibility.state.disabled
             && (state.events.contains(nsh_core::EventKind::Press)
                 || state.events.contains(nsh_core::EventKind::LongPress));
         drop(state);
@@ -890,7 +919,10 @@ pub(crate) fn dispatch_terminal_key(
             ("v", shift) => {
                 if editable {
                     if let Some(text) = surface.terminal_clipboard.borrow().text.clone() {
-                        let _ = crate::text_input::paste(window, &nsh_core::PasteEvent::new(text));
+                        let _ = crate::text_input::paste_content(
+                            window,
+                            &nsh_core::PasteEvent::new(text),
+                        );
                     } else {
                         // SAFETY: standard NSText paste actions accept a nil sender.
                         unsafe {

@@ -22,6 +22,8 @@ import { tr } from '../locale';
 import { spacing, type } from '../theme/tokens';
 import { Icon } from './Icon';
 
+import { Button } from './Button';
+
 export type NoticeTone = 'info' | 'warning' | 'destructive' | 'success';
 
 export function BannerNotice(props: {
@@ -56,6 +58,19 @@ export function BannerNotice(props: {
         return token('destructive');
       case 'success':
         return token('success');
+      default:
+        return token('primary');
+    }
+  };
+
+  const actionColor = () => {
+    switch (tone()) {
+      case 'warning':
+        return token('warning-ink');
+      case 'destructive':
+        return token('destructive');
+      case 'success':
+        return token('approval-accepted');
       default:
         return token('primary');
     }
@@ -101,11 +116,10 @@ export function BannerNotice(props: {
         </If>
       </View>
       <If when={props.actionLabel && props.onAction}>
-        <View
-          role="button"
+        <Button
           accessibilityLabel={props.actionLabel}
+          hitSlop={{ top: 5, bottom: 5, left: 4, right: 4 }}
           onPress={props.onAction}
-          class="active:opacity-70"
           style={{
             minHeight: 34,
             paddingHorizontal: 12,
@@ -120,27 +134,27 @@ export function BannerNotice(props: {
             style={{
               ...type.footnote,
               fontWeight: '600',
-              color: accent(),
+              color: actionColor(),
             }}
           >
             {props.actionLabel}
           </Text>
-        </View>
+        </Button>
       </If>
       <If when={props.onDismiss}>
-        <View
-          role="button"
+        <Button
           accessibilityLabel={tr('Dismiss')}
           onPress={props.onDismiss}
           style={{
             width: 44,
             height: 44,
+            borderRadius: 22,
             alignItems: 'center',
             justifyContent: 'center',
           }}
         >
           <Icon name="close" color={token('muted-foreground')} size={16} />
-        </View>
+        </Button>
       </If>
     </View>
   );

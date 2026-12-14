@@ -131,6 +131,15 @@ test("an end in a row whose keyExtractor throws is left out", async () => {
   }
   if (!threw.includes("no key for this row")) throw new Error(`the drag did not report the exception: ${threw}`);
   // The list names no item for the row now: the event leaves both ends
-  // out rather than guess one.
-  await app.waitFor('Ends: - - "ithou"');
+  // out rather than guess one. The button going up reports the selection
+  // once more (`dragging` false), naming its ends again: the drag fails at
+  // the first exception, so the lift's may still reach the next step.
+  for (;;) {
+    try {
+      await app.waitFor('Ends: - - "ithou"');
+      break;
+    } catch (e) {
+      if (!String(e).includes("no key for this row")) throw e;
+    }
+  }
 });

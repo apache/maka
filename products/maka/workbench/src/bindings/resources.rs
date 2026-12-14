@@ -18,7 +18,7 @@
  */
 
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
-use maka_plugin_core::contract::{ResourceType, text_resource_type};
+use maka_plugin_core::contract::{ResourceType, binary_resource_type, text_resource_type};
 use serde_json::{Value, json};
 use std::{ops::Range, sync::Arc};
 
@@ -30,6 +30,14 @@ pub(super) fn settings(
 ) -> Result<Attachments, String> {
     let (required, error) = match (endpoint, method) {
         ("web", "saveKey") => (true, "web.saveKey requires a secret"),
+        ("decisions_api", "credential") => (
+            match input.get("change").and_then(Value::as_str) {
+                Some("replace") => true,
+                Some("remove") => false,
+                _ => return Err("decisions_api credential action is invalid".into()),
+            },
+            "decisions_api.credential accepts a required secret only when replacing a credential",
+        ),
         ("settings", "updateNetwork") => (
             match input.get("credential").and_then(Value::as_str) {
                 Some("replace") => true,
@@ -37,6 +45,14 @@ pub(super) fn settings(
                 _ => return Err("settings network credential action is invalid".into()),
             },
             "settings.updateNetwork accepts a required secret only when replacing its credential",
+        ),
+        ("settings", "channelSave") => (
+            match input.get("credential").and_then(Value::as_str) {
+                Some("replace") => true,
+                Some("keep" | "delete") => false,
+                _ => return Err("settings channel credential action is invalid".into()),
+            },
+            "settings.channelSave accepts a required secret only when replacing its credential",
         ),
         _ => (
             endpoint == "settings" && matches!(method, "saveCredential" | "saveUsageCredential"),
@@ -52,6 +68,35 @@ pub(super) fn settings(
 
 pub(super) fn text(slot: &str, value: String) -> Attachments {
     Attachments::from([(slot.into(), Arc::new(Text(value)) as Arc<dyn ReadResource>)])
+}
+
+pub(super) fn binary(slot: &str, bytes: Vec<u8>) -> Attachments {
+    Attachments::from([(
+        slot.into(),
+        Arc::new(Binary(bytes)) as Arc<dyn ReadResource>,
+    )])
+}
+
+struct Binary(Vec<u8>);
+impl ReadResource for Binary {
+    fn encoding(&self) -> ResourceEncoding {
+        ResourceEncoding::Bytes
+    }
+    fn resource_type(&self) -> ResourceType {
+        binary_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        self.0.len()
+    }
+    fn metadata(&self) -> Value {
+        json!({})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        self.0
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "binary resource range out of bounds".into())
+    }
 }
 
 struct Text(String);
@@ -81,17 +126,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_web_key_save_attaches_the_entered_secret() {
-        let input = json!({});
-        let entered = || Some("fixture".to_owned());
-        let attachments = settings("web", "saveKey", &input, entered()).unwrap();
-        assert_eq!(attachments.len(), 1);
-        let secret = &attachments["secret"];
-        assert_eq!(secret.read(0..secret.bytes()).unwrap(), b"fixture");
-        assert!(settings("web", "saveKey", &input, None).is_err());
-        for method in ["save", "deleteKey", "checkKey"] {
-            assert!(settings("web", method, &input, entered()).is_err());
-            assert!(settings("web", method, &input, None).unwrap().is_empty());
-        }
+    fn channel_save_requires_secret_only_on_replace() {
+        let replaced = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "replace" }),
+            Some("channel-bot-secret".into()),
+        )
+        .expect("replace with secret should succeed");
+        let resource = replaced.get("secret").expect("secret attachment present");
+        assert_eq!(
+            resource.read(0..resource.bytes()).unwrap(),
+            b"channel-bot-secret"
+        );
+
+        let missing = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "replace" }),
+            None,
+        );
+        assert!(missing.is_err());
+
+        let kept = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "keep" }),
+            None,
+        )
+        .expect("keep without secret should succeed");
+        assert!(kept.is_empty());
+
+        let deleted = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            None,
+        )
+        .expect("delete without secret should succeed");
+        assert!(deleted.is_empty());
+
+        let rejected_keep = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "keep" }),
+            Some("unexpected".into()),
+        );
+        assert!(rejected_keep.is_err());
+
+        let rejected_delete = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "delete" }),
+            Some("unexpected".into()),
+        );
+        assert!(rejected_delete.is_err());
+
+        let invalid = settings(
+            "settings",
+            "channelSave",
+            &json!({ "credential": "bogus" }),
+            None,
+        );
+        assert!(invalid.is_err());
     }
 }

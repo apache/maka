@@ -12,8 +12,8 @@
 use std::sync::{Arc, Mutex};
 
 use nsh_base::{
-    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffLayout,
-    DiffLineRange, DiffSide, DiffView, DiffViewApi, DiffViewEvent, diff_view,
+    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
+    DiffLayout, DiffLineRange, DiffSide, DiffView, DiffViewApi, DiffViewEvent, diff_view,
 };
 use nsh_core::{
     MountItem, Size,
@@ -23,8 +23,28 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
+/// How the harness sizes the view in its container.
+#[derive(Clone, Copy, Default, PartialEq, PropEnum)]
+enum Frame {
+    /// A container of the `height` signal (400), the view filling it.
+    #[default]
+    Fill,
+    /// A container with no height, the view given none.
+    Content,
+    /// As `Content`, with `max-h-96` (384) on the view.
+    Capped,
+    /// A column of 300, the view `flex-1`.
+    FlexOne,
+    /// A column of 300, the view `h-64` (256).
+    Height,
+    /// A row of 300, the view stretched across it.
+    Row,
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
+    /// How the view is sized.
+    frame: Frame,
     /// The first old text.
     old: String,
     /// The first new text.
@@ -37,6 +57,8 @@ struct HarnessProps {
     annotations: Vec<DiffAnnotation>,
     /// The view's `softWrap`.
     soft_wrap: bool,
+    /// The view's `ignoreWhitespace`.
+    ignore_whitespace: bool,
     /// Use the app-provided file header.
     custom_header: bool,
     /// Draw each change's actions as `Act <index>`.
@@ -45,12 +67,14 @@ struct HarnessProps {
 
 fn texts(old: &str, new: &str) -> HarnessProps {
     HarnessProps {
+        frame: Frame::Fill,
         old: old.into(),
         new: new.into(),
         patch: None,
         layout: DiffLayout::Split,
         annotations: Vec::new(),
         soft_wrap: false,
+        ignore_whitespace: false,
         custom_header: false,
         hunk_actions: false,
     }
@@ -132,8 +156,12 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let mut el = diff_view()
         .layout(props.layout)
         .soft_wrap(props.soft_wrap)
-        .scroll_padding_top(move || padding.get())
-        .scroll_padding_bottom(move || padding.get() / 2.0)
+        .content_inset(move || EdgeInsets {
+            top: padding.get(),
+            bottom: padding.get() / 2.0,
+            ..EdgeInsets::default()
+        })
+        .ignore_whitespace(props.ignore_whitespace)
         .on_change(move |c: &DiffChange| {
             old.set(c.old_value.clone());
             new.set(c.new_value.clone());
@@ -159,8 +187,15 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             moved.set(marks_text(list));
             moves.update(|n| *n += 1);
         })
-        .component_ref(&dv)
-        .size_full();
+        .component_ref(&dv);
+    el = match props.frame {
+        Frame::Fill => el.size_full(),
+        Frame::Content => el,
+        Frame::Capped => el.max_h(px(384.0)),
+        Frame::FlexOne => el.flex_1(),
+        Frame::Height => el.h(px(256.0)),
+        Frame::Row => el.w(px(800.0)),
+    };
     if props.custom_header {
         el = el.render_file_header(|file: &DiffFile| text(file.path.clone()));
     }
@@ -181,14 +216,16 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             "…".into()
         }
     };
+    let container = view().test_id("diff").w(px(800.0));
+    let container = match props.frame {
+        Frame::Fill => container.h(move || Length::from(height.get())),
+        Frame::Content | Frame::Capped => container,
+        Frame::FlexOne => container.flex_col().h(px(300.0)),
+        Frame::Height => container.flex_col().h(px(300.0)),
+        Frame::Row => container.flex_row().h(px(300.0)),
+    };
     view()
-        .child(
-            view()
-                .test_id("diff")
-                .w(px(800.0))
-                .h(move || Length::from(height.get()))
-                .child(el),
-        )
+        .child(container.child(el))
         .child(text(move || format!("Old {}", shown(old.get()))))
         .child(text(move || format!("New {}", shown(new.get()))))
         .child(text(move || format!("Changes {}", changes.get())))
@@ -218,6 +255,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     }),
                 ))
                 .child(button("pad", Box::new(move |_| padding.set(px(90.0)))))
+                .child(button("pad-neg", Box::new(move |_| padding.set(px(-40.0)))))
                 .child(button("revert-0", Box::new(|a| a.revert_hunk(0))))
                 .child(button("revert-1", Box::new(|a| a.revert_hunk(1))))
                 .child(button("accept-0", Box::new(|a| a.accept_hunk(0))))
@@ -455,6 +493,49 @@ fn the_ref_gives_the_hunks_and_stats() {
     app.press("id:read").unwrap();
     see(&mut app, "Stats 1 2 2");
     see(&mut app, "Hunks 2,1>2,1 14,1>14,0");
+}
+
+#[test]
+fn whitespace_only_changes_are_changes_by_default() {
+    let old = "fn main() {\n  let a = 1;\n}\n";
+    let new = "fn main()   {\n\tlet a = 1;\n}\n";
+    let mut app = start(texts(old, new));
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 2 1");
+}
+
+#[test]
+fn ignoring_whitespace_leaves_whitespace_only_changes_unchanged() {
+    let old = "fn main() {\n  let a = 1;\n}\n";
+    let new = "fn main()   {\n\tlet a = 1;\n}\n";
+    let mut app = start(HarnessProps {
+        ignore_whitespace: true,
+        ..texts(old, new)
+    });
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
+}
+
+#[test]
+fn ignoring_whitespace_leaves_a_patch_s_whitespace_only_change_unchanged() {
+    let patch = "\
+--- a/main.rs
++++ b/main.rs
+@@ -1,2 +1,2 @@ fn main
+-fn main() {
++fn main()     {
+ }
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    // The hunk keeps its header and its lines, as context.
+    see(&mut app, "fn main");
+    see(&mut app, "fn main()     {");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
 }
 
 #[test]
@@ -1008,21 +1089,6 @@ fn the_view_reports_a_change_moved_within_rows_of_the_same_height() {
     assert_eq!(moves(&app), before);
 }
 
-#[test]
-fn hunk_bounds_and_scroll_report_the_same_padded_content_space() {
-    let mut app = start(texts("a\nb\nC", "a\nb\nc"));
-    see(&mut app, "Moved 0@0,40+800x20");
-    app.press("id:marks").unwrap();
-    see(&mut app, "Marks 0@0,40+800x20");
-    app.press("id:pad").unwrap();
-    see(&mut app, "Moved 0@0,130+800x20");
-    see(&mut app, "Scrolled 0 0 800 195 400");
-    app.press("id:read-offset").unwrap();
-    see(&mut app, "Offset 0 0");
-    app.press("id:marks").unwrap();
-    see(&mut app, "Marks 0@0,130+800x20");
-}
-
 /// Both header renderers must occupy the row immediately after the first
 /// file's change, including the extra visual rows introduced by wrapping.
 #[test]
@@ -1224,4 +1290,742 @@ fn typed_part_styles_reach_line_numbers_the_later_winning() {
     // Line 2 is deleted on the old side (first) and added on the new one.
     assert_eq!(color("id:diff >> text:2 >> nth=0"), Color(0x00ff_00ff));
     assert_eq!(color("id:diff >> text:2 >> nth=1"), Color(0x0000_ffff));
+}
+
+#[test]
+fn a_floating_bar_can_name_the_diff_scroll_edge() {
+    use nsh_core::ScrollEdge;
+
+    #[component]
+    fn WithBar() -> impl IntoElement {
+        let diff = element_ref();
+        view()
+            .size_full()
+            .child(diff_view().test_id("diff").element_ref(&diff).size_full())
+            .child(
+                view()
+                    .test_id("bar")
+                    .absolute()
+                    .bottom_0()
+                    .scroll_edge_element(Some(diff), ScrollEdge::Bottom)
+                    .child(text("Quote")),
+            )
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<WithBar>());
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).unwrap();
+    let edge = Arc::new(Mutex::new(None));
+    let observed = edge.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { props, .. } = item
+                && props.test_id.as_deref() == Some("bar")
+            {
+                *observed.lock().unwrap() = props.scroll_edge_element;
+            }
+        }
+    });
+    see(&mut app, "Quote");
+    let edge = edge.lock().unwrap().expect("bar names a scroll view");
+    assert_eq!(edge.scroll_view, app.screen().id("id:diff").unwrap());
+    assert_eq!(edge.edge, ScrollEdge::Bottom);
+}
+
+#[test]
+fn hunk_bounds_and_scroll_report_the_same_padded_content_space() {
+    let mut app = start(texts("a\nb\nC", "a\nb\nc"));
+    see(&mut app, "Moved 0@0,40+800x20");
+    app.press("id:marks").unwrap();
+    see(&mut app, "Marks 0@0,40+800x20");
+    app.press("id:pad").unwrap();
+    see(&mut app, "Moved 0@0,130+800x20");
+    see(&mut app, "Scrolled 0 0 800 195 400");
+    app.press("id:read-offset").unwrap();
+    see(&mut app, "Offset 0 0");
+    app.press("id:marks").unwrap();
+    see(&mut app, "Marks 0@0,130+800x20");
+    // Negative padding clamps to zero consistently across layout and reported coordinates.
+    app.press("id:pad-neg").unwrap();
+    see(&mut app, "Moved 0@0,40+800x20");
+    see(&mut app, "Scrolled 0 0 800 60 400");
+}
+
+#[test]
+fn scroll_navigation_and_file_jump_respect_wrapped_geometry_and_padding() {
+    // Multi-file unified patch: file a has a long wrapped line; file b sits
+    // below it and has enough trailing lines so jumping to file b does NOT
+    // clamp against the bottom of the scroll range.
+    #[component]
+    fn FileJumpApp() -> impl IntoElement {
+        let long = "x".repeat(180);
+        let mut patch = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n keep\n-old\n+{long}\n\
+diff --git a/b.rs b/b.rs\n--- /dev/null\n+++ b/b.rs\n@@ -0,0 +1,32 @@\n"
+        );
+        for i in 0..32 {
+            patch.push_str(&format!("+b-line-{i}\n"));
+        }
+        let padding = signal(px(0.0));
+        let offset = signal(String::from("-"));
+        let scrolled = signal(String::from("-"));
+        let hunk = signal(String::from("-"));
+        let dv = component_ref::<DiffView>();
+        let api = move |f: &dyn Fn(&DiffViewApi)| {
+            if let Some(api) = dv.api::<DiffViewApi>() {
+                f(&api);
+            }
+        };
+        view()
+            .w(px(390.0))
+            .h(px(500.0))
+            .child(
+                view().w(px(390.0)).h(px(200.0)).child(
+                    diff_view()
+                        .component_ref(&dv)
+                        .patch(patch)
+                        .layout(DiffLayout::Unified)
+                        .soft_wrap(true)
+                        .content_inset(move || EdgeInsets {
+                            top: padding.get(),
+                            bottom: px(40.0),
+                            ..EdgeInsets::default()
+                        })
+                        .on_scroll(move |e: &DiffViewEvent| {
+                            if let DiffViewEvent::Scroll(off, content, _) = e {
+                                scrolled.set(format!("{} {}", off.y.0, content.height.0));
+                            }
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Offset {}", offset.get())))
+            .child(text(move || format!("Scrolled {}", scrolled.get())))
+            .child(text(move || format!("Hunk {}", hunk.get())))
+            .child(
+                view()
+                    .test_id("pad")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || padding.set(px(90.0))),
+            )
+            .child(
+                view()
+                    .test_id("jump-b")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || api(&|a| a.scroll_to_file("b.rs".to_string()))),
+            )
+            .child(
+                view()
+                    .test_id("next")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || api(&|a| hunk.set(format!("{:?}", a.next_hunk())))),
+            )
+            .child(
+                view()
+                    .test_id("read-offset")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || api(&|a| offset.set(format!("{}", a.scroll_offset().y.0)))),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(500.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<FileJumpApp>())
+    })
+    .expect("starts");
+    see(&mut app, "b.rs");
+
+    // Jump to b.rs without padding first to read its exact wrapped row top.
+    app.press("id:jump-b").unwrap();
+    app.wait(std::time::Duration::from_millis(500)).unwrap();
+    app.press("id:read-offset").unwrap();
+    let unpadded: f32 = app
+        .screen()
+        .texts()
+        .iter()
+        .find_map(|t| t.trim().strip_prefix("Offset "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // File a has 5 rows before b.rs (file header, hunk separator, keep, -old,
+    // +long). Without wrapping, fixed line_height * 5 would be 100pt; because
+    // +long wraps across multiple lines in the 390pt viewport, geometry.top(5)
+    // must be strictly greater than 100pt and align b.rs's header to y = 0.
+    assert!(
+        unpadded > 100.0,
+        "wrapped file a (5 rows) must push b.rs past fixed line_height * 5 (100pt), got {unpadded}"
+    );
+    let b_top_after_jump = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.contains("b.rs"))
+        })
+        .expect("b.rs header")
+        .bounds
+        .origin
+        .y
+        .0;
+    assert!(
+        b_top_after_jump.abs() < 1.0,
+        "scrollToFile(b.rs) should align b.rs header with the viewport top (0), got {b_top_after_jump}"
+    );
+
+    // Now add 90pt top padding and jump to b.rs again: target must shift by +90pt.
+    app.press("id:pad").unwrap();
+    app.press("id:jump-b").unwrap();
+    app.wait(std::time::Duration::from_millis(500)).unwrap();
+    app.press("id:read-offset").unwrap();
+    let padded: f32 = app
+        .screen()
+        .texts()
+        .iter()
+        .find_map(|t| t.trim().strip_prefix("Offset "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (padded - (unpadded + 90.0)).abs() < 1.0,
+        "scrollToFile with 90pt top padding should land at {}, got {}",
+        unpadded + 90.0,
+        padded
+    );
+}
+
+#[test]
+fn changing_scroll_padding_invalidates_cached_hunk_navigation() {
+    // Two hunks separated by enough context lines so hunk 0 is at row 2 (y=40)
+    // and hunk 1 is at row 12 (y=240).
+    let mut old = String::new();
+    let mut new = String::new();
+    for i in 0..30 {
+        if i == 2 {
+            old.push_str("old-a\n");
+            new.push_str("new-a\n");
+        } else if i == 12 {
+            old.push_str("old-b\n");
+            new.push_str("new-b\n");
+        } else {
+            let line = format!("line-{i}\n");
+            old.push_str(&line);
+            new.push_str(&line);
+        }
+    }
+    let mut app = start(texts(&old, &new));
+    app.press("id:expand-all").unwrap();
+    // Navigate to hunk 0 (row 2 -> y = 40, content_scroll_y = 40).
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(0)");
+    app.wait(std::time::Duration::from_millis(500)).unwrap();
+    // Now add 90pt top padding without scrolling: hunk 0 moves down from 40 to 130,
+    // which is now below the current scroll offset (40). Next hunk should find
+    // hunk 0 again from the viewport instead of skipping to hunk 1 from stale nav.
+    app.press("id:pad").unwrap();
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(0)");
+}
+
+#[test]
+fn select_line_on_press_selects_code_lines_and_reports_one_based_patch_numbers() {
+    #[component]
+    fn CodePressApp() -> impl IntoElement {
+        let enabled = signal(false);
+        let layout = signal(DiffLayout::Unified);
+        let pressed = signal(String::from("-"));
+        let selected = signal(String::from("-"));
+        let patch = concat!(
+            "--- a/demo.rs\n",
+            "+++ b/demo.rs\n",
+            "@@ -10,3 +42,3 @@\n",
+            " ctx-line\n",
+            "-old-line\n",
+            "+new-line\n",
+            " tail-line\n",
+        );
+        view()
+            .w(px(800.0))
+            .h(px(600.0))
+            .child(
+                view().w(px(800.0)).h(px(240.0)).child(
+                    diff_view()
+                        .patch(patch)
+                        .layout(move || layout.get())
+                        .select_line_on_press(move || enabled.get())
+                        .on_line_number_press(move |l: &nsh_base::DiffLine| {
+                            pressed.set(format!("{:?} {} #{}", l.side, l.line, l.number));
+                        })
+                        .on_line_selection_change(move |r: &Option<DiffLineRange>| {
+                            selected.set(range_text(*r));
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Pressed {}", pressed.get())))
+            .child(text(move || format!("Selected {}", selected.get())))
+            .child(
+                view()
+                    .test_id("enable")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || enabled.set(true)),
+            )
+            .child(
+                view()
+                    .test_id("split")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || layout.set(DiffLayout::Split)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CodePressApp>())
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "old-line");
+
+    // Disabled by default: code rows are not pressable and do not select or emit.
+    assert!(
+        app.press("text:new-line").is_err(),
+        "code rows should not be pressable when select_line_on_press is false"
+    );
+    see(&mut app, "Pressed -");
+    see(&mut app, "Selected -");
+
+    // Gutter press still reports 1-based line number with patch offset.
+    app.press("text:43").unwrap();
+    see(&mut app, "Pressed New 1 #43");
+    see(&mut app, "Selected New 1-1");
+
+    // Enable selectLineOnPress in unified layout:
+    // deleted line -> Old, added & context lines -> New.
+    app.press("id:enable").unwrap();
+    app.press("text:old-line").unwrap();
+    see(&mut app, "Pressed Old 1 #11");
+    see(&mut app, "Selected Old 1-1");
+
+    app.press("text:new-line").unwrap();
+    see(&mut app, "Pressed New 1 #43");
+    see(&mut app, "Selected New 1-1");
+
+    app.press("text:ctx-line").unwrap();
+    see(&mut app, "Pressed New 0 #42");
+    see(&mut app, "Selected New 0-0");
+
+    // In split layout each column selects its own side.
+    app.press("id:split").unwrap();
+    see(&mut app, "old-line");
+    app.press("text:old-line").unwrap();
+    see(&mut app, "Pressed Old 1 #11");
+    see(&mut app, "Selected Old 1-1");
+
+    app.press("text:new-line").unwrap();
+    see(&mut app, "Pressed New 1 #43");
+    see(&mut app, "Selected New 1-1");
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn line_number_press_does_not_truncate_large_patch_line_numbers() {
+    #[component]
+    fn LargePatchApp() -> impl IntoElement {
+        let pressed = signal(String::from("-"));
+        let patch = concat!(
+            "--- a/big.rs\n",
+            "+++ b/big.rs\n",
+            "@@ -4294967296,1 +42,1 @@\n",
+            "-huge-old\n",
+            "+small-new\n",
+        );
+        view()
+            .w(px(800.0))
+            .h(px(300.0))
+            .child(
+                view().w(px(800.0)).h(px(200.0)).child(
+                    diff_view()
+                        .patch(patch)
+                        .layout(DiffLayout::Unified)
+                        .select_line_on_press(true)
+                        .on_line_number_press(move |l: &nsh_base::DiffLine| {
+                            pressed.set(format!("{:?} {} #{}", l.side, l.line, l.number));
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Pressed {}", pressed.get())))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<LargePatchApp>())
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "huge-old");
+    app.press("text:huge-old").unwrap();
+    see(&mut app, "Pressed Old 0 #4294967296");
+}
+
+/// Highlighted inline segments (runs carrying a `TextBackground`) of the line
+/// whose full text equals `line`, or `None` when no such line is mounted.
+fn highlighted_segments(screen: &Screen, line: &str) -> Option<Vec<String>> {
+    let text = screen.layout_nodes().into_iter().find_map(|node| {
+        if node.hidden {
+            return None;
+        }
+        let text = node.text?.text;
+        (text.text == line).then_some(text)
+    })?;
+    Some(
+        text.spans
+            .iter()
+            .filter(|span| span.style.background.is_some())
+            .map(|span| text.text[span.start as usize..span.end as usize].to_string())
+            .collect(),
+    )
+}
+
+#[test]
+fn changing_inline_mode_invalidates_cached_inline_highlights() {
+    // Keep changed tokens below `MOSTLY_CHANGED` (70% of the line) so word and
+    // word-alt highlights are not suppressed by the whole-line fallback.
+    const OLD_WORD: &str = "let value = foobar;";
+    const NEW_WORD: &str = "let value = foobaz;";
+    const OLD_PHRASE: &str = "the quick brown fox jumps";
+    const NEW_PHRASE: &str = "the slow red fox jumps";
+
+    #[component]
+    fn InlineModeApp() -> impl IntoElement {
+        let mode = signal(DiffInline::Word);
+        let layout = signal(DiffLayout::Split);
+        let old = format!("{OLD_WORD}\ncontext\n{OLD_PHRASE}\n");
+        let new = format!("{NEW_WORD}\ncontext\n{NEW_PHRASE}\n");
+        let mode_button = move |id: &str, next: DiffInline| {
+            view()
+                .test_id(id)
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || mode.set(next))
+        };
+        view()
+            .w(px(800.0))
+            .h(px(400.0))
+            .child(
+                view().w(px(800.0)).h(px(200.0)).child(
+                    diff_view()
+                        .old_value(old)
+                        .new_value(new)
+                        .layout(move || layout.get())
+                        .inline(move || mode.get())
+                        .size_full(),
+                ),
+            )
+            .child(text(move || {
+                format!("State {:?} {:?}", layout.get(), mode.get())
+            }))
+            .child(
+                view()
+                    .flex_row()
+                    .child(mode_button("mode-word", DiffInline::Word))
+                    .child(mode_button("mode-word-alt", DiffInline::WordAlt))
+                    .child(mode_button("mode-char", DiffInline::Char))
+                    .child(mode_button("mode-none", DiffInline::None))
+                    .child(
+                        view()
+                            .test_id("layout-unified")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .on_press(move || layout.set(DiffLayout::Unified)),
+                    ),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<InlineModeApp>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "State Split Word");
+    see(&mut app, NEW_WORD);
+    see(&mut app, NEW_PHRASE);
+
+    let highlights = |app: &Headless, line: &str| {
+        highlighted_segments(app.screen(), line)
+            .unwrap_or_else(|| panic!("line `{line}` not found"))
+    };
+
+    // Initial Word mode highlights whole changed words.
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick", "brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow", "red"]);
+
+    // Switching Word -> Char refreshes cached ranges to the changed characters.
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Split Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    // Switching Char -> None clears inline highlights.
+    app.press("id:mode-none").unwrap();
+    see(&mut app, "State Split None");
+    assert!(highlights(&app, OLD_WORD).is_empty());
+    assert!(highlights(&app, NEW_WORD).is_empty());
+    assert!(highlights(&app, OLD_PHRASE).is_empty());
+    assert!(highlights(&app, NEW_PHRASE).is_empty());
+
+    // Switching None -> Word restores whole-word highlights.
+    app.press("id:mode-word").unwrap();
+    see(&mut app, "State Split Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick", "brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow", "red"]);
+
+    // Switching Word -> None -> Char must not reuse stale Word ranges.
+    app.press("id:mode-none").unwrap();
+    see(&mut app, "State Split None");
+    assert!(highlights(&app, OLD_WORD).is_empty());
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Split Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    // Switching Char -> WordAlt joins adjacent changed words, then WordAlt ->
+    // Char -> Word refreshes cleanly through both modes.
+    app.press("id:mode-word-alt").unwrap();
+    see(&mut app, "State Split WordAlt");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow red"]);
+
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Split Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    app.press("id:mode-word").unwrap();
+    see(&mut app, "State Split Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+    assert_eq!(highlights(&app, OLD_PHRASE), ["quick", "brown"]);
+    assert_eq!(highlights(&app, NEW_PHRASE), ["slow", "red"]);
+
+    // Unified rows pair deleted/added lines and share the same cache invalidation.
+    app.press("id:layout-unified").unwrap();
+    see(&mut app, "State Unified Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+
+    app.press("id:mode-char").unwrap();
+    see(&mut app, "State Unified Char");
+    assert_eq!(highlights(&app, OLD_WORD), ["r"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["z"]);
+
+    app.press("id:mode-none").unwrap();
+    see(&mut app, "State Unified None");
+    assert!(highlights(&app, OLD_WORD).is_empty());
+    assert!(highlights(&app, NEW_WORD).is_empty());
+
+    app.press("id:mode-word").unwrap();
+    see(&mut app, "State Unified Word");
+    assert_eq!(highlights(&app, OLD_WORD), ["foobar"]);
+    assert_eq!(highlights(&app, NEW_WORD), ["foobaz"]);
+}
+
+/// A scroll the ref asks for once the view mounts, before its first layout
+/// (an app's effect on the ref), applies once the view has a size, as the
+/// same call made later does: `scrollToFile` and `goToHunk` alike, with
+/// soft wrap changing the rows' heights at that layout.
+#[test]
+fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
+    #[derive(Clone, PartialEq, Props)]
+    struct EarlyProps {
+        /// 0: `scrollToFile("d.txt")`, 1: `goToHunk(3)`.
+        call: u32,
+        /// The call is made as the view mounts, else only on a press.
+        early: bool,
+    }
+
+    #[component]
+    fn Early(props: EarlyProps) -> impl IntoElement {
+        let long = "x".repeat(180);
+        let mut patch = String::new();
+        for name in ["a", "b", "c", "d"] {
+            patch.push_str(&format!(
+                "diff --git a/{name}.txt b/{name}.txt\n--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1,1 +1,30 @@\n-{long}\n"
+            ));
+            for i in 0..30 {
+                patch.push_str(&format!("+{name}-line-{i}\n"));
+            }
+        }
+        let offset = signal(String::from("-"));
+        let dv = component_ref::<DiffView>();
+        let call = props.call;
+        let jump = move || {
+            let Some(api) = dv.api::<DiffViewApi>() else {
+                return;
+            };
+            match call {
+                0 => api.scroll_to_file("d.txt".to_string()),
+                _ => api.go_to_hunk(3),
+            }
+        };
+        if props.early {
+            nsh_core::element::after_render(jump);
+        }
+        view()
+            .w(px(390.0))
+            .h(px(260.0))
+            .child(text(move || format!("Offset {}", offset.get())))
+            .child(
+                view()
+                    .test_id("read")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || {
+                        if let Some(api) = dv.api::<DiffViewApi>() {
+                            offset.set(format!("{}", api.scroll_offset().y.0));
+                        }
+                    }),
+            )
+            .child(
+                view()
+                    .test_id("jump")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(jump),
+            )
+            .child(
+                view().w(px(390.0)).h(px(200.0)).child(
+                    diff_view()
+                        .component_ref(&dv)
+                        .patch(patch)
+                        .layout(DiffLayout::Unified)
+                        .soft_wrap(true)
+                        .size_full(),
+                ),
+            )
+    }
+
+    let start = |call: u32, early: bool| {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(390.0), px(260.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Early>(move || {
+                EarlyProps { call, early }
+            }))
+        })
+        .expect("starts");
+        see(&mut app, "Offset -");
+        app.wait(std::time::Duration::from_millis(600)).unwrap();
+        app
+    };
+    let read = |app: &mut Headless| -> f32 {
+        app.press("id:read").unwrap();
+        app.screen()
+            .texts()
+            .iter()
+            .find_map(|t| t.trim().strip_prefix("Offset ")?.parse().ok())
+            .expect("the offset reads")
+    };
+
+    for call in 0..2u32 {
+        // Where the same jump made after layout goes.
+        let mut late = start(call, false);
+        assert_eq!(read(&mut late), 0.0);
+        late.press("id:jump").unwrap();
+        late.wait(std::time::Duration::from_millis(600)).unwrap();
+        let expected = read(&mut late);
+        assert!(expected > 0.0, "call {call}: the late jump scrolled");
+
+        let mut app = start(call, true);
+        let y = read(&mut app);
+        assert!(
+            (y - expected).abs() < 1.0,
+            "call {call}: the early jump went where the late one does ({expected}), got {y}"
+        );
+    }
+}
+
+/// Without a height from the app, the view is as tall as its rows plus the
+/// content inset, up to its `max-h-*`, then scrolls: the scroll's viewport
+/// is the view's height.
+#[test]
+fn a_content_sized_view_is_as_tall_as_its_rows_up_to_its_max_height() {
+    // Three rows of 20, the view as tall.
+    let short = HarnessProps {
+        frame: Frame::Capped,
+        ..texts("a\nb\nC", "a\nb\nc")
+    };
+    let mut app = start(short);
+    see(&mut app, "Scrolled 0 0 800 60 60");
+    // Without a `max-h-*` too.
+    let mut app = start(HarnessProps {
+        frame: Frame::Content,
+        ..texts("a\nb\nC", "a\nb\nc")
+    });
+    see(&mut app, "Scrolled 0 0 800 60 60");
+    // 17 rows of 20 fit under 384; every line shown (1200) does not: the
+    // view stops at 384 and its rows scroll.
+    let mut app = start(HarnessProps {
+        frame: Frame::Capped,
+        ..two_far_changes()
+    });
+    see(&mut app, "Scrolled 0 0 800 340 340");
+    app.press("id:expand-all").unwrap();
+    see(&mut app, "Scrolled 0 0 800 1200 384");
+    app.scroll("id:diff", px(100.0)).unwrap();
+    see(&mut app, "Scrolled 0 100 800 1200 384");
+}
+
+/// A height the app gives (`h-64`, `flex-1`, stretching in a row) sizes the
+/// view as it did before: the rows do not.
+#[test]
+fn a_given_height_sizes_the_view_as_before() {
+    for (frame, viewport) in [
+        (Frame::Height, 256),
+        (Frame::FlexOne, 300),
+        (Frame::Row, 300),
+    ] {
+        let mut app = start(HarnessProps {
+            frame,
+            ..two_far_changes()
+        });
+        see(&mut app, &format!("Scrolled 0 0 800 340 {viewport}"));
+        // Taller rows leave it be.
+        app.press("id:expand-all").unwrap();
+        see(&mut app, &format!("Scrolled 0 0 800 1200 {viewport}"));
+    }
+}
+
+/// The content inset is part of the content-sized height: the scroll's
+/// content is its viewport, so there is nothing to scroll.
+#[test]
+fn a_content_sized_view_with_a_content_inset_has_no_stray_scroll_range() {
+    let mut app = start(HarnessProps {
+        frame: Frame::Content,
+        ..texts("a\nb\nC", "a\nb\nc")
+    });
+    see(&mut app, "Scrolled 0 0 800 60 60");
+    // 90 above and 45 below the 60 of rows.
+    app.press("id:pad").unwrap();
+    see(&mut app, "Scrolled 0 0 800 195 195");
+    // A negative inset counts as none.
+    app.press("id:pad-neg").unwrap();
+    see(&mut app, "Scrolled 0 0 800 60 60");
 }

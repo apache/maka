@@ -19,31 +19,39 @@
 
 /// <reference lib="es2024.arraybuffer" />
 
-import { cleanup, effect, signal, untracked, type Accessor } from 'nsh';
+import { cleanup, effect, Image, signal, untracked, type Accessor } from 'nsh';
 import type {
   AgentAttachmentImagePage,
   AgentAttachmentImageRead,
   AgentAttachmentImageSource,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { hostQuery } from '../bridge';
+import { attachmentRange, hostQuery } from '../bridge';
 import { isPreviewableImage, type AttachmentInfo } from './attachments';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 
-type ImageLocation =
-  | { kind: 'local'; url: string }
-  | { kind: 'remote'; source: AgentAttachmentImageSource };
-type Preview = { info: AttachmentInfo; location: ImageLocation; draftKey?: number };
-type PreviewState = { request: Preview } & (
-  | { kind: 'loading' }
-  | { kind: 'ready'; url: string }
-  | { kind: 'failed' }
-);
+type Local = { location: { kind: 'local'; url: string } };
+type Remote = { location: { kind: 'remote'; source: AgentAttachmentImageSource } };
+type Attachment = (Local | Remote) & { info: AttachmentInfo };
+type Gallery = { items: readonly Attachment[]; index: number };
+type ReplyImage = {
+  location: { kind: 'remote'; source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> };
+  info?: never;
+};
+type Preview = (Attachment | ReplyImage) & { draftKey?: number; gallery?: Gallery };
+type PreviewState =
+  | { kind: 'loading' | 'failed'; request: Preview }
+  | { kind: 'ready'; request: Preview & Attachment; url: string };
 
-const maxImageBytes = 32 * 1024 * 1024;
-const pageBytes = 32 * 1024;
-const maxBase64Length = Math.ceil(pageBytes / 3) * 4;
+function isRemote(preview: Preview): preview is Preview & Remote {
+  return preview.location.kind === 'remote';
+}
+
+const maxPreviewBytes = 32 * 1024 * 1024;
+function pageLimit(info: AttachmentInfo) {
+  return isPreviewableImage(info.mimeType) ? 32 * 1024 : 256 * 1024;
+}
 const digestFormat = /^sha256:[a-f0-9]{64}$/;
 const maxCacheBytes = 48 * 1024 * 1024;
 const maxCacheEntries = 24;
@@ -65,6 +73,28 @@ function sourceKey(source: AgentAttachmentImageSource, fenced = true) {
   }
 }
 
+export function conversationImage(
+  source: AgentAttachmentImageSource,
+  rows: Iterable<{
+    items: readonly AttachmentInfo[];
+    source(index: number): AgentAttachmentImageSource;
+  }>,
+): Preview | undefined {
+  const target = JSON.stringify(sourceKey(source));
+  const items: Attachment[] = [];
+  let index = -1;
+  for (const row of rows) {
+    row.items.forEach((info, attachmentIndex) => {
+      if (!isPreviewableImage(info.mimeType)) return;
+      const address = row.source(attachmentIndex);
+      if (JSON.stringify(sourceKey(address)) === target) index = items.length;
+      items.push({ info, location: { kind: 'remote', source: address } });
+    });
+  }
+  if (index < 0) return;
+  return { ...items[index], gallery: { items, index } };
+}
+
 const pageWindow = 4;
 
 type Download = {
@@ -83,24 +113,30 @@ function releaseDownload(download: Download) {
   download.data = undefined;
 }
 
-function decodePage(page: AgentAttachmentImagePage, source: string, offset: number) {
+function decodePage(
+  page: AgentAttachmentImagePage,
+  source: string,
+  offset: number,
+  info: AttachmentInfo,
+) {
   if (
     page.kind !== 'ready' ||
     JSON.stringify(sourceKey(page.source)) !== source ||
     page.offset !== offset ||
     !Number.isSafeInteger(page.totalBytes) ||
     page.totalBytes <= 0 ||
-    page.totalBytes > maxImageBytes ||
-    !isPreviewableImage(page.mimeType) ||
+    page.totalBytes > maxPreviewBytes ||
+    page.mimeType !== info.mimeType ||
+    page.totalBytes !== info.bytes ||
     !digestFormat.test(page.digest) ||
     !page.data.length ||
-    page.data.length > maxBase64Length
+    page.data.length > Math.ceil(pageLimit(info) / 3) * 4
   ) {
-    throw new Error('Invalid attachment image page');
+    throw new Error('Invalid attachment page');
   }
   const chunk = atob(page.data);
-  if (!chunk.length || chunk.length > pageBytes || chunk.length > page.totalBytes - offset) {
-    throw new Error('Invalid attachment image chunk length');
+  if (!chunk.length || chunk.length > pageLimit(info) || chunk.length > page.totalBytes - offset) {
+    throw new Error('Invalid attachment chunk length');
   }
   return { page, chunk };
 }
@@ -110,8 +146,9 @@ function acceptPage(
   input: AgentAttachmentImagePage,
   source: string,
   offset: number,
+  info: AttachmentInfo,
 ) {
-  const { page, chunk } = decodePage(input, source, offset);
+  const { page, chunk } = decodePage(input, source, offset, info);
   const data = (download.data ??= {
     digest: page.digest,
     mimeType: page.mimeType,
@@ -123,7 +160,7 @@ function acceptPage(
     page.mimeType !== data.mimeType ||
     page.totalBytes !== data.bytes.length
   ) {
-    throw new Error('Attachment image changed during download');
+    throw new Error('Attachment changed during download');
   }
   for (let i = 0; i < chunk.length; i++) data.bytes[offset + i] = chunk.charCodeAt(i);
   const end = offset + chunk.length;
@@ -131,21 +168,54 @@ function acceptPage(
   return end;
 }
 
-function queryImagePage(
+async function queryPage(
   rootId: string,
   sessionId: string,
   source: AgentAttachmentImageSource,
   epoch: number,
   offset: number,
-) {
+  info: AttachmentInfo | undefined,
+  expectedVersion?: string,
+): Promise<AgentAttachmentImagePage> {
+  if (info && !isPreviewableImage(info.mimeType)) {
+    const page = await attachmentRange(rootId, epoch, {
+      sessionId,
+      path: { attachment: source },
+      offset,
+      limit: pageLimit(info),
+      expectedVersion,
+    });
+    return {
+      kind: 'ready',
+      source,
+      offset,
+      data: page.dataBase64,
+      digest: page.version,
+      totalBytes: page.totalBytes,
+      mimeType: page.mimeType,
+    };
+  }
   const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
   return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, rootId, epoch);
 }
 
-async function readImage(
+function replyImageInfo(
+  page: Pick<AgentAttachmentImagePage, 'mimeType' | 'totalBytes'>,
+): AttachmentInfo {
+  if (!isPreviewableImage(page.mimeType)) throw new Error('Unsupported reply image');
+  // Tool projections have extensionless names. UIKit infers the share item's type from the URL.
+  return {
+    name: 'image.' + page.mimeType.slice('image/'.length),
+    mimeType: page.mimeType,
+    bytes: page.totalBytes,
+  };
+}
+
+async function readAttachment(
   rootId: string,
   sessionId: string,
   source: AgentAttachmentImageSource,
+  info: AttachmentInfo,
   first: AgentAttachmentImagePage,
   download: Download,
   epoch: number,
@@ -153,21 +223,22 @@ async function readImage(
 ) {
   const expectedSource = JSON.stringify(sourceKey(source));
   let offset = 0;
+  const pageBytes = pageLimit(info);
   let pages = 0;
   let shortened = false;
   let batch = [first];
   while (current()) {
     for (const page of batch) {
       const before = offset;
-      offset = acceptPage(download, page, expectedSource, offset);
+      offset = acceptPage(download, page, expectedSource, offset, info);
       const { bytes, digest, mimeType, hash } = download.data!;
       if (offset === bytes.length) {
         if ('sha256:' + hash.digest('hex') !== digest)
-          throw new Error('Attachment image digest mismatch');
+          throw new Error('Attachment digest mismatch');
         return new Blob([bytes], { type: mimeType });
       }
       if (++pages >= Math.ceil(bytes.length / pageBytes) + 64)
-        throw new Error('Attachment image exceeded its page budget');
+        throw new Error('Attachment exceeded its page budget');
       // The Host may shorten a page to fit the envelope. Restart at the
       // actual end, not the next speculative offset; never hash across a gap.
       if (offset - before !== pageBytes) {
@@ -182,9 +253,60 @@ async function readImage(
     );
     batch = await Promise.all(
       Array.from({ length: count }, (_, i) =>
-        queryImagePage(rootId, sessionId, source, epoch, start + i * pageBytes),
+        queryPage(rootId, sessionId, source, epoch, start + i * pageBytes, info, first.digest),
       ),
     );
+  }
+}
+
+// History has no duration. Read just the movie header, skipping mdat by its
+// declared size rather than downloading the payload as rows scroll into view.
+async function movieDuration(
+  rootId: string,
+  sessionId: string,
+  epoch: number,
+  source: AgentAttachmentImageSource,
+) {
+  let offset = 0;
+  let version: string | undefined;
+  for (let reads = 0; reads < 3; reads++) {
+    const page = await attachmentRange(rootId, epoch, {
+      sessionId,
+      path: { attachment: source },
+      offset,
+      limit: 4096,
+      expectedVersion: version,
+    });
+    version = page.version;
+    const data = atob(page.dataBase64);
+    const u32 = (at: number) =>
+      data.charCodeAt(at) * 0x1000000 +
+      data.charCodeAt(at + 1) * 65536 +
+      data.charCodeAt(at + 2) * 256 +
+      data.charCodeAt(at + 3);
+    let pos = 0;
+    while (pos + 8 <= data.length) {
+      const size = u32(pos);
+      if (size < 8 || size > page.totalBytes - offset - pos) return;
+      const box = data.slice(pos + 4, pos + 8);
+      if (box === 'mvhd') {
+        if (pos + 9 > data.length) break;
+        const version = data.charCodeAt(pos + 8);
+        if (version > 1) return;
+        const wide = version === 1;
+        const scale = pos + (wide ? 28 : 20);
+        const end = scale + (wide ? 12 : 8);
+        if (end > pos + size) return;
+        if (end > data.length) break;
+        const ticks = wide ? u32(scale + 4) * 0x100000000 + u32(scale + 8) : u32(scale + 4);
+        if (u32(scale) && Number.isSafeInteger(ticks) && ticks > 0 && ticks !== 0xffffffff)
+          return ticks / u32(scale);
+        return;
+      }
+      pos += box === 'moov' ? 8 : size;
+    }
+    if (pos === 0 || offset + pos >= page.totalBytes) return;
+    offset += pos;
   }
 }
 
@@ -195,160 +317,367 @@ export function createAttachmentPreview(
   generation: Accessor<number | undefined>,
 ) {
   // Only the active chat keeps a cache. Draft URLs belong to the composer.
-  const cache = new Map<
-    string,
-    {
-      url: string;
-      bytes: number;
-      digest: string;
-      mimeType: string;
-      validatedSource: string;
-    }
-  >();
+  type Entry = {
+    url: string;
+    blob: Blob;
+    epoch: number;
+    digest: string;
+    validatedSource: string;
+    size?: ReturnType<typeof Image.getSize>;
+  };
+  type Row = {
+    epoch: number;
+    source: ReplyImage['location']['source'];
+    listeners: Set<(entry?: Entry) => void>;
+    bytes: number;
+    failed: boolean;
+  };
+  const rows = new Map<string, Row>();
+  const cache = new Map<string, Entry>();
+  const durations = new Map<string, Promise<number | undefined>>();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
-  let downloading: Download | undefined;
-  const cancelDownload = () => {
-    if (downloading) releaseDownload(downloading);
-    downloading = undefined;
-  };
-  const close = () => {
-    cancelDownload();
-    state.set(null);
-  };
   const keyFor = (source: AgentAttachmentImageSource) =>
     JSON.stringify([rootId, sessionId, ...sourceKey(source, false)]);
 
   const evict = (key: string) => {
     const entry = cache.get(key)!;
     cache.delete(key);
-    cachedBytes -= entry.bytes;
+    cachedBytes -= entry.blob.size;
+    for (const notify of rows.get(key)?.listeners ?? []) notify();
     URL.revokeObjectURL(entry.url);
   };
   const clearCache = () => {
+    cancelDownload();
+    durations.clear();
     for (const key of cache.keys()) evict(key);
   };
 
-  async function open(preview: Preview) {
-    if (!active()) return;
-    cancelDownload();
-    const { location } = preview;
-    if (location.kind === 'local') {
-      state.set({ request: preview, kind: 'ready', url: location.url });
-      return;
+  let cacheEpoch: number | undefined | null = null;
+  function syncEpoch() {
+    const epoch = active() ? generation() : null;
+    if (epoch !== cacheEpoch) {
+      cacheEpoch = epoch;
+      untracked(() => {
+        const preview = state();
+        if (epoch === null) state.set(null);
+        else if (preview && preview.request.location.kind === 'remote' && preview.kind !== 'failed')
+          state.set({ request: preview.request, kind: 'failed' });
+        clearCache();
+      });
     }
-    const epoch = generation();
-    if (epoch === undefined) {
-      state.set({ request: preview, kind: 'failed' });
-      return;
+    return epoch;
+  }
+
+  function verifiedEntry(key: string, expectedSource: string, info: AttachmentInfo) {
+    const entry = cache.get(key);
+    if (
+      entry?.validatedSource === expectedSource &&
+      entry.blob.type === info.mimeType &&
+      entry.blob.size === info.bytes
+    )
+      return entry;
+  }
+
+  // readAttachment already pipelines a window of Host calls. Run one window
+  // per chat so a scroll cannot multiply it, and reserve space before assembly.
+  type Read = Download & {
+    key: string;
+    preview?: Preview;
+    done?: Promise<void>;
+    abandoned?: boolean;
+  };
+  let reading: Read | undefined;
+  function cancelDownload() {
+    if (reading) releaseDownload(reading);
+    reading = undefined;
+  }
+
+  function pinned(key: string, entry: Entry, preview: PreviewState | null) {
+    return rows.has(key) || (preview?.kind === 'ready' && preview.url === entry.url);
+  }
+
+  function pump() {
+    const epoch = syncEpoch();
+    if (epoch == null || reading || !rows.size) return;
+    const preview = state();
+    let bytes = maxCacheBytes;
+    let slots = maxCacheEntries;
+    for (const [key, entry] of cache) {
+      if (pinned(key, entry, preview)) {
+        bytes -= entry.blob.size;
+        slots--;
+      }
     }
-    const key = keyFor(location.source);
-    const expectedSource = JSON.stringify(sourceKey(location.source));
-    const cached = cache.get(key);
-    if (cached?.validatedSource === expectedSource) {
-      cache.delete(key);
-      cache.set(key, cached);
-      state.set({ request: preview, kind: 'ready', url: cached.url });
-      return;
-    }
-    const download: Download = {};
-    downloading = download;
-    state.set({ request: preview, kind: 'loading' });
-    // A Host query doesn't expose an abort handle. Stop after the in-flight
-    // window and discard its replies (including when reopening the same image).
-    const current = () => downloading === download && active() && generation() === epoch;
-    try {
-      const input = await queryImagePage(rootId, sessionId, location.source, epoch, 0);
-      if (!current()) return;
-      const { page } = decodePage(input, expectedSource, 0);
-      // A newer history fence must authorize this address again. Matching content
-      // can then reuse the already verified bytes without downloading them again.
-      if (
-        cached &&
-        cached.digest === page.digest &&
-        cached.bytes === page.totalBytes &&
-        cached.mimeType === page.mimeType
-      ) {
-        cached.validatedSource = expectedSource;
-        cache.delete(key);
-        cache.set(key, cached);
-        state.set({ request: preview, kind: 'ready', url: cached.url });
+    if (!slots || !bytes) return;
+    for (const [key, row] of rows) {
+      if (row.epoch === epoch && !row.failed && !cache.has(key) && row.bytes <= bytes) {
+        start(key, row.source, epoch);
         return;
       }
-      if (cached) evict(key);
-      while (
-        cache.size &&
-        (cache.size >= maxCacheEntries || cachedBytes + page.totalBytes > maxCacheBytes)
-      ) {
-        evict(cache.keys().next().value!);
-      }
-      const blob = await readImage(
-        rootId,
-        sessionId,
-        location.source,
-        page,
-        download,
-        epoch,
-        current,
-      );
-      if (!blob || !current()) return;
-      const url = URL.createObjectURL(blob);
-      cache.set(key, {
-        url,
-        bytes: blob.size,
-        digest: page.digest,
-        mimeType: page.mimeType,
-        validatedSource: expectedSource,
-      });
-      cachedBytes += blob.size;
-      while (cache.size > maxCacheEntries || cachedBytes > maxCacheBytes) {
-        evict(cache.keys().next().value!);
-      }
-      state.set({ request: preview, kind: 'ready', url });
-    } catch (cause) {
-      if (!current()) return;
-      console.warn('Could not load attachment image', cause);
-      state.set({ request: preview, kind: 'failed' });
-    } finally {
-      if (downloading === download) cancelDownload();
     }
   }
 
-  effect(() => {
-    const shown = active();
-    generation();
-    untracked(() => {
-      if (!shown) close();
-      else {
-        cancelDownload();
-        const preview = state();
-        if (preview && preview.request.location.kind === 'remote' && preview.kind !== 'failed') {
-          state.set({ request: preview.request, kind: 'failed' });
-        }
+  function inlineImage(id: Accessor<string>) {
+    const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
+      undefined,
+    );
+    effect(() => {
+      const epoch = syncEpoch();
+      if (epoch == null) return;
+      const source = { kind: 'artifact', id: id() } as const;
+      const key = keyFor(source);
+      let row = rows.get(key);
+      if (row?.epoch !== epoch) {
+        row = { epoch, source, listeners: new Set(), bytes: 0, failed: false };
+        rows.set(key, row);
       }
-      clearCache();
+      const notify = (entry?: Entry) => {
+        if (!entry) return image.set(undefined);
+        const current = () => row.listeners.has(notify) && cache.get(key) === entry;
+        const { url } = entry;
+        void (entry.size ??= Image.getSize(url)).then(
+          (size) => {
+            if (current()) image.set({ url, size });
+          },
+          (cause) => {
+            if (current()) console.warn('Could not load reply image', cause);
+          },
+        );
+      };
+      row.listeners.add(notify);
+      const cached = cache.get(key);
+      if (cached) notify(cached);
+      else untracked(pump);
+      cleanup(() => {
+        row.listeners.delete(notify);
+        image.set(undefined);
+        if (row.listeners.size || rows.get(key) !== row) return;
+        rows.delete(key);
+        if (reading?.key === key && !reading.preview) {
+          // Host calls cannot be aborted. Keep their slot until the window settles.
+          reading.abandoned = true;
+          releaseDownload(reading);
+        }
+        untracked(pump);
+      });
     });
+    return image;
+  }
+
+  function start(
+    key: string,
+    source: AgentAttachmentImageSource,
+    epoch: number,
+    preview?: Preview,
+  ) {
+    const job: Read = { key, preview };
+    reading = job;
+    job.done = load(job, source, epoch);
+    return job.done;
+  }
+
+  async function load(job: Read, source: AgentAttachmentImageSource, epoch: number) {
+    const { key } = job;
+    const current = () => reading === job && !job.abandoned && active() && generation() === epoch;
+    const expectedSource = JSON.stringify(sourceKey(source));
+    try {
+      const input = await queryPage(rootId, sessionId, source, epoch, 0, job.preview?.info);
+      if (!current()) return;
+      const info = job.preview?.info ?? replyImageInfo(input);
+      const { page } = decodePage(input, expectedSource, 0, info);
+      const row = rows.get(key);
+      if (row) row.bytes = info.bytes;
+      let entry = cache.get(key);
+      // A newer history fence must authorize this address again.
+      if (
+        entry &&
+        entry.digest === page.digest &&
+        entry.blob.size === page.totalBytes &&
+        entry.blob.type === page.mimeType
+      ) {
+        entry.validatedSource = expectedSource;
+        cache.delete(key);
+      } else {
+        if (entry) evict(key);
+        const full = () =>
+          cache.size >= maxCacheEntries || cachedBytes + info.bytes > maxCacheBytes;
+        const preview = state();
+        for (const [other, cached] of cache) {
+          if (!full()) break;
+          if (!pinned(other, cached, preview)) evict(other);
+        }
+        // A tap outranks thumbnails. Displaced rows resume when space returns.
+        if (!job.preview && full()) return;
+        while (full()) evict(cache.keys().next().value!);
+        const blob = await readAttachment(
+          rootId,
+          sessionId,
+          source,
+          info,
+          page,
+          job,
+          epoch,
+          current,
+        );
+        if (!blob || !current()) return;
+        entry = {
+          url: URL.createObjectURL(blob),
+          blob,
+          epoch,
+          digest: page.digest,
+          validatedSource: expectedSource,
+        };
+        cachedBytes += blob.size;
+      }
+      cache.set(key, entry);
+      if (row) row.failed = false;
+      if (job.preview)
+        state.set({
+          request: { ...job.preview, info: job.preview.info ?? info },
+          kind: 'ready',
+          url: entry.url,
+        });
+      for (const notify of rows.get(key)?.listeners ?? []) notify(entry);
+    } catch (cause) {
+      if (!current()) return;
+      console.warn('Could not load attachment', cause);
+      const row = rows.get(key);
+      if (row) row.failed = true;
+      if (job.preview) state.set({ request: job.preview, kind: 'failed' });
+    } finally {
+      if (reading === job) {
+        cancelDownload();
+        pump();
+      }
+    }
+  }
+
+  function close() {
+    if (reading?.preview) {
+      if (rows.has(reading.key)) reading.preview = undefined;
+      else cancelDownload();
+    }
+    state.set(null);
+    pump();
+  }
+
+  async function open(preview: Preview) {
+    const epoch = syncEpoch();
+    if (epoch === null) return;
+    if (isRemote(preview) && epoch !== undefined) {
+      const source = preview.location.source;
+      const key = keyFor(source);
+      const entry = cache.get(key);
+      const cached = preview.info
+        ? verifiedEntry(key, JSON.stringify(sourceKey(source)), preview.info)
+        : entry;
+      if (cached) {
+        if (reading?.preview) cancelDownload();
+        cache.delete(key);
+        cache.set(key, cached);
+        const info =
+          preview.info ??
+          replyImageInfo({
+            mimeType: cached.blob.type,
+            totalBytes: cached.blob.size,
+          });
+        state.set({
+          request: { ...preview, info },
+          kind: 'ready',
+          url: cached.url,
+        });
+        pump();
+        return;
+      }
+      state.set({ request: preview, kind: 'loading' });
+      if (source.kind === 'artifact' && reading?.key === key && !reading.abandoned) {
+        reading.preview = preview;
+        return reading.done;
+      }
+      cancelDownload();
+      return start(key, source, epoch, preview);
+    }
+    if (reading?.preview) cancelDownload();
+    if (!isRemote(preview))
+      state.set({ request: preview, kind: 'ready', url: preview.location.url });
+    else state.set({ request: preview, kind: 'failed' });
+    pump();
+  }
+
+  effect(() => {
+    syncEpoch();
   });
-  cleanup(() => {
-    close();
-    clearCache();
-  });
+  cleanup(clearCache);
 
   return {
     state,
+    inlineImage,
+    replyImage() {
+      const preview = state();
+      if (preview?.kind !== 'ready' || !active()) return;
+      const { location, info } = preview.request;
+      if (location.kind !== 'remote' || location.source.kind !== 'artifact') return;
+      const entry = cache.get(keyFor(location.source));
+      if (!entry || entry.url !== preview.url || entry.epoch !== generation()) return;
+      return {
+        rootId,
+        sessionId,
+        generation: entry.epoch,
+        artifactId: location.source.id,
+        name: info.name,
+        blob: entry.blob,
+      };
+    },
+    duration(source: AgentAttachmentImageSource) {
+      const epoch = syncEpoch();
+      if (epoch == null) return;
+      const key = keyFor(source);
+      const cached = durations.get(key);
+      if (cached) return cached;
+      if (durations.size === maxCacheEntries) durations.delete(durations.keys().next().value!);
+      const read = movieDuration(rootId, sessionId, epoch, source).catch((cause) => {
+        if (durations.get(key) === read) durations.delete(key);
+        throw cause;
+      });
+      durations.set(key, read);
+      return read;
+    },
     open,
+    cachedImage(index: number) {
+      const gallery = state()?.request.gallery;
+      if (!gallery || Math.abs(gallery.index - index) !== 1) return;
+      const { location, info } = gallery.items[index];
+      if (location.kind === 'local') return location.url;
+      syncEpoch();
+      return verifiedEntry(
+        keyFor(location.source),
+        JSON.stringify(sourceKey(location.source)),
+        info,
+      )?.url;
+    },
+    goTo(index: number) {
+      const gallery = state()?.request.gallery;
+      if (!gallery || index === gallery.index || !gallery.items[index]) return;
+      void open({ ...gallery.items[index], gallery: { items: gallery.items, index } });
+    },
     close,
     retry() {
       const preview = state();
       if (preview?.kind === 'failed') void open(preview.request);
     },
-    imageFailed(url: string, message: string) {
+    displayFailed(url: string, message: string) {
       const preview = state();
       if (preview?.kind !== 'ready' || preview.url !== url) return;
-      console.warn('Could not display attachment image', message);
-      if (preview.request.location.kind === 'remote')
-        evict(keyFor(preview.request.location.source));
+      console.warn('Could not display attachment', message);
+      if (preview.request.location.kind === 'remote') {
+        const key = keyFor(preview.request.location.source);
+        const row = rows.get(key);
+        if (row) row.failed = true;
+        evict(key);
+      }
       state.set({ request: preview.request, kind: 'failed' });
+      pump();
     },
   };
 }

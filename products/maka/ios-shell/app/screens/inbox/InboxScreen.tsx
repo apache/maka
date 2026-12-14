@@ -29,11 +29,12 @@ import {
 } from '../../approval';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { tr } from '../../locale';
-import { hostConnectionProgress, isHostConnected, savedHosts } from '../../state/hostPool';
+import { hostListStatus, savedHosts } from '../../state/hostPool';
 import {
   allInboxItems,
   hostInboxSync,
   isInboxItemBusy,
+  refreshAllInboxes,
   refreshHostInbox,
   respondInboxItem,
   type InboxItem,
@@ -57,16 +58,31 @@ type CategoryFilter = 'all' | 'approvals' | 'questions';
 export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
   const insets = safeAreaInsets();
   const category = signal<CategoryFilter>('all');
-  const syncing = computed(() =>
-    savedHosts().some(
-      ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
-    ),
-  );
+  const listStatus = computed(() => hostListStatus(savedHosts()));
   const allCaughtUp = () =>
-    savedHosts().every(
-      ({ rootId }) => isHostConnected(rootId) && hostInboxSync(rootId).kind === 'idle',
-    );
-  const initialLoading = () => allInboxItems().length === 0 && syncing();
+    (listStatus() === 'empty' || listStatus() === 'connected') &&
+    savedHosts().every(({ rootId }) => hostInboxSync(rootId).kind === 'idle');
+  const anyHostUnhealthy = () =>
+    (savedHosts().length > 0 && listStatus() !== 'connected') ||
+    savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'failed');
+  const pullRefreshing = signal(false);
+  const pullKeepCaughtUp = signal(false);
+  const handleRefresh = () => {
+    if (pullRefreshing()) return;
+    pullKeepCaughtUp.set(allCaughtUp());
+    pullRefreshing.set(true);
+    void refreshAllInboxes().finally(() => {
+      pullRefreshing.set(false);
+      pullKeepCaughtUp.set(false);
+    });
+  };
+  const initialLoading = () =>
+    allInboxItems().length === 0 &&
+    !pullRefreshing() &&
+    (listStatus() === 'connecting' ||
+      savedHosts().some(({ rootId }) => hostInboxSync(rootId).kind === 'syncing'));
+  const showCaughtUp = () =>
+    allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
   const respond = async (
@@ -117,6 +133,8 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
     >
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          refreshing={pullRefreshing()}
+          onRefresh={handleRefresh}
           style={{ flex: 1 }}
           contentStyle={{
             flexGrow: 1,
@@ -152,8 +170,10 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
             hosts={savedHosts()}
             sync={hostInboxSync}
             syncErrorTitle={tr('Could not sync Pending')}
-            onRetry={refreshHostInbox}
-            showSyncProgress={allInboxItems().length > 0 || savedHosts().length > 1}
+            onRetry={(rootId) => refreshHostInbox(rootId, true)}
+            showSyncProgress={
+              !pullRefreshing() && (allInboxItems().length > 0 || savedHosts().length > 1)
+            }
           />
           <If
             when={visibleItems().length > 0}
@@ -161,7 +181,24 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <If
                 when={initialLoading()}
                 else={
-                  <If when={allCaughtUp()}>
+                  <If
+                    when={showCaughtUp()}
+                    else={
+                      <If when={listStatus() === 'offline'}>
+                        <View style={{ flex: 1, justifyContent: 'center' }}>
+                          <EmptyState
+                            icon="laptop"
+                            tint="muted"
+                            title={
+                              savedHosts().length === 1
+                                ? tr('{name} is offline', { name: savedHosts()[0].hostName })
+                                : tr('Computer is offline')
+                            }
+                          />
+                        </View>
+                      </If>
+                    }
+                  >
                     <View style={{ flex: 1, justifyContent: 'center' }}>
                       <EmptyState
                         icon="checkCircle"

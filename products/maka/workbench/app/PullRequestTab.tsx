@@ -19,11 +19,12 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Button, Input, Popover, TextView } from 'nsh/base';
+import { Input, Popover, TextView } from 'nsh/base';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
+import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
 import { settingsValue } from './settingsOperations';
 import {
@@ -39,7 +40,9 @@ import {
   type ReviewStore,
 } from './reviewState';
 import { errorText, renderText } from './text';
+import { toast } from './toastStore';
 import {
+  Button,
   actionFocusStyle,
   bodyTextStyle,
   C,
@@ -48,13 +51,17 @@ import {
   controlDisabledStyle,
   controlStyle,
   floatingStyle,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -358,10 +365,22 @@ export function PullRequestTab(props: {
     const url = detail()?.htmlUrl;
     if (!url) return;
     try {
-      await Clipboard.writeText(url);
-      copiedLink.set(true);
-    } catch {
-      // Ignore clipboard failure
+      const outcome = await Clipboard.writeText(url);
+      if (outcome === 'failed') {
+        toast.show({
+          id: 'pr-link.copy',
+          tone: 'danger',
+          message: tr('Could not copy to the clipboard.'),
+        });
+        return;
+      }
+      if (outcome === 'written') copiedLink.set(true);
+    } catch (reason) {
+      toast.show({
+        id: 'pr-link.copy',
+        tone: 'danger',
+        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
+      });
     }
   };
 
@@ -395,7 +414,7 @@ export function PullRequestTab(props: {
           paddingHorizontal: 12,
           paddingVertical: 4,
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -414,7 +433,7 @@ export function PullRequestTab(props: {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: subTab() === 'summary' ? C.card : 'transparent',
+              backgroundColor: subTab() === 'summary' ? stateLayer('selected') : 'transparent',
               justifyContent: 'center',
             }}
             hoverStyle={quietHoverStyle()}
@@ -441,7 +460,7 @@ export function PullRequestTab(props: {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: subTab() === 'changes' ? C.card : 'transparent',
+              backgroundColor: subTab() === 'changes' ? stateLayer('selected') : 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
@@ -505,15 +524,14 @@ export function PullRequestTab(props: {
                   style={{
                     height: 28,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
+                    borderRadius: radius(PILL),
                     backgroundColor: pendingDrafts().length > 0 ? C.action : C.card,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  hoverStyle={{
-                    backgroundColor: pendingDrafts().length > 0 ? C.actionHover : C.raised,
-                  }}
+                  surface={pendingDrafts().length > 0 ? 'action' : 'filled'}
+                  fill={C.card}
                   focusStyle={pendingDrafts().length > 0 ? actionFocusStyle() : quietFocusStyle()}
                 >
                   <Text
@@ -575,13 +593,12 @@ export function PullRequestTab(props: {
                         accessibilityLabel={ev().label}
                         onPress={() => reviewEvent.set(ev().id)}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon
                           name={reviewEvent() === ev().id ? 'statusRecorded' : 'statusPending'}
                           size={14}
-                          color={reviewEvent() === ev().id ? C.accentText : C.muted}
+                          color={reviewEvent() === ev().id ? C.accentText : C.secondary}
                         />
                         <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                           {ev().label}
@@ -606,12 +623,12 @@ export function PullRequestTab(props: {
                   onPress={() => void submitReview()}
                   style={{
                     height: 32,
-                    borderRadius: radius(8),
+                    borderRadius: radius(PILL),
                     backgroundColor: C.action,
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.actionHover }}
+                  surface="action"
                   focusStyle={actionFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -634,7 +651,7 @@ export function PullRequestTab(props: {
             style={{
               height: 28,
               paddingHorizontal: 2,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.card,
               flexDirection: 'row',
               alignItems: 'center',
@@ -656,11 +673,10 @@ export function PullRequestTab(props: {
                   style={{
                     width: 24,
                     height: 24,
-                    borderRadius: radius(4),
+                    borderRadius: radius(PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon
@@ -704,11 +720,12 @@ export function PullRequestTab(props: {
                       style={{
                         height: 28,
                         paddingHorizontal: 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(PILL),
                         backgroundColor: C.raised,
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
+                      surface="filled"
+                      fill={C.raised}
                       focusStyle={quietFocusStyle()}
                     >
                       <Text style={{ ...captionTextStyle, color: C.danger }}>
@@ -723,11 +740,11 @@ export function PullRequestTab(props: {
                     style={{
                       height: 28,
                       paddingHorizontal: 12,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.action,
                       justifyContent: 'center',
                     }}
-                    hoverStyle={{ backgroundColor: C.actionHover }}
+                    surface="action"
                     focusStyle={actionFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -753,11 +770,10 @@ export function PullRequestTab(props: {
                 style={{
                   width: 24,
                   height: 24,
-                  borderRadius: radius(4),
+                  borderRadius: radius(PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon
@@ -772,16 +788,24 @@ export function PullRequestTab(props: {
                 tooltip={textTooltip(() => tr('Open on GitHub'))}
                 onPress={() => {
                   const url = detail()?.htmlUrl;
-                  if (url) void host.openBrowser(url);
+                  if (!url) return;
+                  void host.openBrowser(url).catch((reason) => {
+                    toast.show({
+                      id: 'pr-link.open',
+                      tone: 'danger',
+                      message: tr('Could not open link: {reason}', {
+                        reason: reason instanceof Error ? reason.message : String(reason),
+                      }),
+                    });
+                  });
                 }}
                 style={{
                   width: 24,
                   height: 24,
-                  borderRadius: radius(4),
+                  borderRadius: radius(PILL),
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="arrow" size={13} color={C.secondary} />
@@ -795,11 +819,10 @@ export function PullRequestTab(props: {
               style={{
                 width: 24,
                 height: 24,
-                borderRadius: radius(4),
+                borderRadius: radius(PILL),
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="refresh" size={13} color={C.secondary} />
@@ -871,7 +894,7 @@ export function PullRequestTab(props: {
                         style={{
                           height: 24,
                           paddingHorizontal: 8,
-                          borderRadius: 12,
+                          borderRadius: radius(PILL),
                           backgroundColor: `${statusBadge(detail()!).color}22`,
                           flexDirection: 'row',
                           alignItems: 'center',
@@ -916,7 +939,7 @@ export function PullRequestTab(props: {
                         gap: 8,
                       }}
                     >
-                      <Icon name="user" size={13} color={C.muted} />
+                      <Icon name="user" size={13} color={C.secondary} />
                       <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
                         {detail()!.author}
                       </Text>
@@ -930,11 +953,23 @@ export function PullRequestTab(props: {
                   {/* PR Markdown Description */}
                   <If when={Boolean(detail()!.body.trim())}>
                     <View style={{ gap: 8 }}>
-                      <TextView selectable markdown={detail()!.body} />
+                      <TextView
+                        selectable
+                        markdown={detail()!.body}
+                        contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                        onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
+                        styles={{
+                          root: { ...bodyTextStyle, color: C.text },
+                          paragraph: bodyTextStyle,
+                          blockquote: { borderLeftColor: C.line, color: C.secondary },
+                          link: { color: C.accentText },
+                          code: { color: C.text, backgroundColor: C.card, borderRadius: radius(4) },
+                        }}
+                      />
                     </View>
                   </If>
 
-                  <View style={{ height: 1, backgroundColor: C.line }} />
+                  <View style={{ height: 1, backgroundColor: C.lineSoft }} />
 
                   {/* Activity Timeline */}
                   <View style={{ gap: 12 }}>
@@ -964,13 +999,12 @@ export function PullRequestTab(props: {
                             <View
                               style={{
                                 padding: 12,
-                                borderRadius: radius(12),
-                                backgroundColor: C.card,
+                                ...sheetStyle(12),
                                 gap: 8,
                               }}
                             >
                               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                                <Icon name="user" size={13} color={C.muted} />
+                                <Icon name="user" size={13} color={C.secondary} />
                                 <Text
                                   style={{
                                     ...menuDetailTextStyle,
@@ -985,7 +1019,25 @@ export function PullRequestTab(props: {
                                   {formatShortDate(entry.createdAt)}
                                 </Text>
                               </View>
-                              <TextView selectable markdown={entry.body} />
+                              <TextView
+                                selectable
+                                markdown={entry.body}
+                                contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                                onContextMenuSelect={(event) =>
+                                  handleTextViewLinkContextMenuSelect(event)
+                                }
+                                styles={{
+                                  root: { ...bodyTextStyle, color: C.text },
+                                  paragraph: bodyTextStyle,
+                                  blockquote: { borderLeftColor: C.line, color: C.secondary },
+                                  link: { color: C.accentText },
+                                  code: {
+                                    color: C.text,
+                                    backgroundColor: C.card,
+                                    borderRadius: radius(4),
+                                  },
+                                }}
+                              />
                             </View>
                           );
                         }
@@ -998,12 +1050,12 @@ export function PullRequestTab(props: {
                             }}
                             style={{
                               padding: 12,
-                              borderRadius: radius(12),
-                              backgroundColor: C.card,
+                              ...sheetStyle(12),
                               alignItems: 'stretch',
                               gap: 8,
                             }}
-                            hoverStyle={{ backgroundColor: C.cardRaised }}
+                            surface="filled"
+                            fill={C.sheet}
                             focusStyle={quietFocusStyle()}
                           >
                             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -1050,8 +1102,7 @@ export function PullRequestTab(props: {
                     <View
                       style={{
                         padding: 12,
-                        borderRadius: radius(12),
-                        backgroundColor: C.card,
+                        ...sheetStyle(12),
                         gap: 8,
                       }}
                     >
@@ -1086,10 +1137,10 @@ export function PullRequestTab(props: {
                             minHeight: 28,
                             height: 28,
                             paddingHorizontal: 12,
-                            borderRadius: 16,
+                            borderRadius: radius(PILL),
                             backgroundColor: C.action,
                           }}
-                          hoverStyle={{ backgroundColor: C.actionHover }}
+                          surface="action"
                           focusStyle={actionFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
@@ -1124,7 +1175,7 @@ export function PullRequestTab(props: {
                         )}
                       </Each>
                     </View>
-                    <View style={{ height: 1, backgroundColor: C.line }} />
+                    <View style={{ height: 1, backgroundColor: C.lineSoft }} />
                     <View style={{ gap: 4 }}>
                       <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                         {tr('No checks reported')}

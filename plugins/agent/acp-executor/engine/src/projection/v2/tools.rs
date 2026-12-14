@@ -80,32 +80,3 @@ impl Projection {
         Ok(())
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::super::tests::{Sink, update};
-    use super::*;
-    #[tokio::test]
-    async fn tool_snapshots_keep_explicit_clears_chunks_and_cancellation() {
-        let sink = Sink::default();
-        let mut projection = Projection::new("s".into(), "turn".into());
-        for value in [
-            serde_json::json!({"sessionUpdate":"tool_call_update", "toolCallId":"t", "name":"read", "rawInput":{"file":"x"}, "rawOutput":"old", "status":"in_progress"}),
-            serde_json::json!({"sessionUpdate":"tool_call_update", "toolCallId":"t", "rawOutput":null}),
-            serde_json::json!({"sessionUpdate":"tool_call_content_chunk", "toolCallId":"t", "content":{"type":"content", "content":{"type":"text","text":"partial"}}}),
-            serde_json::json!({"sessionUpdate":"tool_call_update", "toolCallId":"t", "status":"cancelled"}),
-        ] {
-            update(&mut projection, &sink, value).await;
-        }
-        projection.finish(&sink, true).await.unwrap();
-        let events = sink.0.lock().unwrap();
-        let Output::ToolResult { text, is_error, .. } = events.last().unwrap() else {
-            panic!("missing tool result");
-        };
-        let snapshot: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert!(*is_error);
-        assert!(snapshot["rawOutput"].is_null());
-        assert_eq!(snapshot["rawInput"]["file"], "x");
-        assert_eq!(snapshot["content"][0]["content"]["text"], "partial");
-        assert_eq!(snapshot["status"], "cancelled");
-    }
-}

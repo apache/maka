@@ -90,12 +90,15 @@ test("focus() gives a view that takes presses the keyboard focus where Tab stops
   await app.waitFor("Key focus: focused blurred");
 });
 
-test("focus() leaves views that take presses alone where Tab skips them", async () => {
-  const app = await open("./App.tsx");
-  await app.press("Focus it");
-  await app.wait(100);
-  expect(app.texts()).toContain("Key focus: none");
-});
+// iOS makes the view first responder and Android focuses it (for a
+// hardware keyboard), though Tab stops only at inputs in the driver there.
+for (const platform of ["ios", "android"] as const) {
+  test(`focus() gives a view that takes presses the keyboard focus on ${platform}`, async () => {
+    const app = await open("./App.tsx", { platform });
+    await app.press("Focus it");
+    await app.waitFor("Key focus: focused");
+  });
+}
 
 test("back acts on the stack that shows, not on a tab not selected", async () => {
   const app = await open("./Tabs.tsx");

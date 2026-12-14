@@ -1,4 +1,4 @@
-import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, computed, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Animated, type AnimatedNode, type CompositeAnimation, createAnimatedValue, createMotion, Easing, LayoutAnimation, type LayoutAnimationConfig, type MotionName, type MotionPreset, type MotionSpec, motions } from "nsh";
 import { Button as BaseButton, Tab, Tabs } from "nsh/base";
 import { Icon } from "../icons";
@@ -1355,6 +1355,97 @@ function ScopedLayout() {
   );
 }
 
+/** A tile of a grid opening as a large view and going back
+ * (`sharedElement`): the view that comes starts where its pair showed. */
+function SharedElements() {
+  const open = signal<number | null>(null);
+  const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
+  const tile = (id: number, large: boolean) => (
+    <View
+      testID={large ? "shared-large" : `shared-tile-${id}`}
+      sharedElement={`tile-${id}`}
+      sharedTransition={spring}
+      onPress={() => open.set(large ? null : id)}
+      style={{
+        height: large ? 160 : 64,
+        flexGrow: 1,
+        flexBasis: large ? undefined : 0,
+        borderRadius: large ? 16 : 12,
+        borderCurve: "continuous",
+        padding: 10,
+        ...toneFill(tones()[id % tones().length]),
+      }}
+    >
+      <Text style={{ fontSize: large ? 22 : 13, fontWeight: "700", color: onTone() }}>{`Photo ${id}`}</Text>
+    </View>
+  );
+  // Each tile keeps its own slot: opening one leaves the others where
+  // they are, instead of re-rendering the row and nudging them.
+  const slot = (id: number) => {
+    const shown = computed(() => open() !== id);
+    return <View style={{ height: 64, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? tile(id, false) : null}</View>;
+  };
+  return (
+    <Card icon="mobile" title="Shared element" subtitle="A tile opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
+      <View style={{ height: 160 }}>
+        {open() === null ? (
+          <View style={{ flex: 1, borderRadius: 16, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border, alignItems: "center", justifyContent: "center" }}>
+            <Text style={{ fontSize: 13, color: colors.muted }}>Tap a photo</Text>
+          </View>
+        ) : (
+          <View style={{ flex: 1, flexDirection: "row" }}>{tile(open()!, true)}</View>
+        )}
+      </View>
+      <View style={{ flexDirection: "row", gap: 8 }}>{[1, 2, 3, 4].map(slot)}</View>
+    </Card>
+  );
+}
+
+/** A card opening as its detail and going back (`sharedBounds`): the
+ * bounds move, the content crossfades and the corners morph. */
+function SharedBounds() {
+  const open = signal<number | null>(null);
+  const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
+  const card = (id: number) => (
+    <View
+      testID={`bounds-card-${id}`}
+      sharedBounds={`card-${id}`}
+      sharedTransition={spring}
+      onPress={() => open.set(id)}
+      style={{ height: 72, flexGrow: 1, flexBasis: 0, borderRadius: 18, borderCurve: "continuous", padding: 10, justifyContent: "flex-end", ...toneFill(tones()[id % tones().length]) }}
+    >
+      <Text style={{ fontSize: 13, fontWeight: "700", color: onTone() }}>{`Album ${id}`}</Text>
+    </View>
+  );
+  const detail = (id: number) => (
+    <View
+      testID="bounds-detail"
+      sharedBounds={`card-${id}`}
+      sharedTransition={spring}
+      onPress={() => open.set(null)}
+      style={{ flex: 1, borderRadius: 6, padding: 16, gap: 6, ...toneFill(tones()[id % tones().length]) }}
+    >
+      <Text style={{ fontSize: 22, fontWeight: "700", color: onTone() }}>{`Album ${id}`}</Text>
+      <Text style={{ fontSize: 13, color: onTone() }}>12 tracks · 48 min</Text>
+      <Text style={{ fontSize: 13, color: onTone() }}>Tap to close</Text>
+    </View>
+  );
+  return (
+    <Card icon="mobile" title="Shared bounds" subtitle="A card opens into its detail and goes back" right={<Badge label="sharedBounds" tone="accent" />}>
+      <View style={{ height: 232, gap: 8 }}>
+        {open() === null ? (
+          <>
+            <View style={{ flexDirection: "row", gap: 8 }}>{[1, 2].map(card)}</View>
+            <View style={{ flexDirection: "row", gap: 8 }}>{[3, 4].map(card)}</View>
+          </>
+        ) : (
+          detail(open()!)
+        )}
+      </View>
+    </Card>
+  );
+}
+
 export function Animations() {
-  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout]} />;
+  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements, SharedBounds]} />;
 }

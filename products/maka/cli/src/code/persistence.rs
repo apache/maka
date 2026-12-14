@@ -31,7 +31,9 @@ use maka_agent_state::{
 };
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::work::WorkCustody;
-use maka_tools::{CellChange, CellContent, CellFuture, CellPersistence, ToolCatalog};
+use maka_tools::{
+    CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, ToolCatalog,
+};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -66,7 +68,7 @@ impl CellPersistence for Standalone {
     }
     fn append(&self, changes: Vec<CellChange>, contents: Vec<CellContent>) -> CellFuture<'_, ()> {
         Box::pin(async move {
-            let events = changes
+            let events: Vec<_> = changes
                 .into_iter()
                 .map(|change| StandaloneEvent {
                     id: change.id,
@@ -120,7 +122,7 @@ impl CellPersistence for Standalone {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput> {
+    ) -> ToolFuture<ChildToolOutput> {
         let port = self.clone();
         Box::pin(async move {
             let work = port
@@ -232,7 +234,7 @@ impl CellPersistence for Standalone {
                     .await?;
                     match error {
                         Some(error) => Err(error),
-                        None => Ok(manifest.body.output),
+                        None => Ok(ChildToolOutput::from(manifest.body.output)),
                     }
                 }
                 .await;

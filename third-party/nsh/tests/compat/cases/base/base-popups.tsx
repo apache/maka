@@ -193,6 +193,7 @@ function App() {
         grabber
         grabberClass="bg-[#123456]"
         grabberStyle={{ width: 40, height: 6, alignSelf: "center" }}
+        grabberContent={<View testID="grabber-pill" style={{ width: 24, height: 4 }} />}
         grabberAccessibilityLabel="Resize"
         footer={<Text>DetentFooter</Text>}
         footerClass="bg-[#234567]"

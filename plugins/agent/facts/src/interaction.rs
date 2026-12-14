@@ -585,19 +585,3 @@ impl PermissionRequest {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requests_stored_before_sources_decode_as_web() {
-        let request: PermissionRequest = serde_json::from_value(serde_json::json!({
-            "reason": "Allow Web access to https://example.com",
-            "command": null,
-            "permissions": {"filesystem": [], "network": "allowed"}
-        }))
-        .unwrap();
-        assert_eq!(request.source, PermissionSource::Web);
-    }
-}

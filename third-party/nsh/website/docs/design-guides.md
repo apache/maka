@@ -840,7 +840,8 @@ tuning:
 - **One popup surface.** Popover, menu, select, combobox and date picker share one style: the popover background, a
   ring-and-shadow edge, the theme radius. A new anchored surface reuses it.
 - **Focus ring outside the border.** The ring is drawn outside the control (its radius the control's plus the ring
-  width), so translucent backgrounds stay intact; leave it room where an ancestor clips.
+  width), so translucent backgrounds stay intact; leave it room where an ancestor clips (NSH draws a ring that
+  would be cut inside the control, a fallback that reads weaker).
 - **Inputs and lists share padding.** Text inputs, selects and the lists they open use the same horizontal padding
   per size, so text in a field and in its dropdown starts on one line.
 
@@ -1048,6 +1049,32 @@ Do not put every action into a menu to make a screen look minimal. Discovery and
 visible, dangerous items remain clearly labeled and separated, and a menu item should use the same verb, icon,
 shortcut, enabled state, and result everywhere it appears.
 
+### Give desktop apps a complete application menu
+
+On macOS the menu bar is where people look for an app's commands, read its shortcuts, and search with Help. An app
+that ships only the default menu (About, Hide, Quit, Edit, Minimize, Zoom, Close) leaves its own commands
+undiscoverable. A desktop app must set its own menu with `Menu.setApplicationMenu`
+([`nsh/desktop`](../modules/nsh-desktop.md)) and lay it out as a native app does:
+
+- **The app menu**: About, Settings… (Cmd+,) when the app has settings, Check for Updates… when it updates itself,
+  then Hide, Hide Others, Show All and Quit (the `about`, `hide`, `hideOthers`, `showAll` and `quit` roles).
+- **File** when the app creates, opens or saves things; **Edit** with Undo, Redo, Cut, Copy, Paste and Select All
+  (the edit roles act on the focused field, so text fields work without code of the app's own).
+- **View** for what changes how the window looks: sidebars and panels, appearance, zoom, Enter Full Screen.
+- The app's own menus for its navigation and commands (Go, a document's or a conversation's menu), named for what
+  people do, not for the app's internals.
+- **Window** with Minimize, Zoom and Close; **Help** with keyboard shortcuts, the website and a way to report an issue.
+
+Every command bound with `keymap` appears in a menu item with the same shortcut, label and enabled state, and both
+call one function: the menu is how people find a shortcut. Items that cannot act are disabled, not hidden; toggles
+show a check or switch their label (Hide Sidebar / Show Sidebar). Build the menu from the app's state in an `effect`
+so labels, checks and enabled states follow the language, appearance and selection. When the app picks its own
+language rather than `nsh/i18n`, give role items explicit labels in that language.
+
+Windows shows the same menu as each window's menu bar while its title bar is visible, so the same definition serves
+both. Where no menu bar is shown (a hidden title bar, Linux), the commands stay reachable through the app's own
+controls and their `keymap` shortcuts.
+
 ### Button means application action; Link means external resource
 
 Use a `Button` when activation changes application state, confirms a decision, opens a tool, submits data, or runs a
@@ -1100,6 +1127,7 @@ Each takes the form its device expects, from one structure the app styles (`popu
 | `ContextMenu` | the secondary button, at the pointer | a held finger opens the sheet |
 | `Sheet` | an edge panel over a backdrop | the same |
 | `AlertDialog` | an alert in the platform's dialog style | the system's alert or action sheet |
+| `Toast` | a card in a bottom corner, swiped sideways | a capsule across the width above the bottom toolbar, rising in, the next peeking behind, swiped down |
 
 A tooltip supplies missing meaning; it does not restate an obvious action. Reserve it for an unfamiliar symbol,
 ambiguous scope, or a useful shortcut that is otherwise hidden. Repeated, recognizable commands such as Copy and
@@ -1704,6 +1732,8 @@ report each group as passed or as what was fixed. A group not checked is not pas
   sheets, back); TUI works by keyboard on whole cells in 16 colors.
 - [ ] Desktop windows draw their own title bar in the app's theme (hidden system bar, controls' room from
   `titleBar()`, drag region kept); no OS-colored strip above the app.
+- [ ] On macOS the app sets its own application menu: app menu with Settings… and Quit, Edit, View, the app's own
+  menus, Window and Help; every `keymap` command appears there with its shortcut and enabled state.
 
 **Platforms and states of content**
 - [ ] Empty, loading, error and long-content states designed, not left blank.

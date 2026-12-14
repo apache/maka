@@ -52,7 +52,7 @@ fn List() -> impl IntoElement {
         }
     });
     view().flex_1().child(
-        virtual_list(300, move |at| {
+        nsh_core::element::list(300, move |at| {
             text(move || format!("Row {}", at.index()))
                 .h(move || px(if tall.get() { 62.0 } else { 48.0 }))
         })

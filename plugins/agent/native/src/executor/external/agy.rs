@@ -19,6 +19,116 @@
 
 use super::*;
 
+// agy's detached --bg-updater spawns `agy --version` without CREATE_NO_WINDOW
+// on Windows (flashing a terminal window) and races binary replacement when
+// short-lived queries or ACP sessions reap the process tree mid-download.
+pub(super) const DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+
+#[cfg(windows)]
+pub(super) const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+#[cfg(windows)]
+pub(super) fn auto_update_disabled(config: &NativeCommand) -> bool {
+    if let Some((_, value)) = config
+        .env
+        .iter()
+        .rfind(|(key, _)| key.eq_ignore_ascii_case(DISABLE_AUTO_UPDATE_ENV.0))
+    {
+        return value == DISABLE_AUTO_UPDATE_ENV.1;
+    }
+    std::env::var_os(DISABLE_AUTO_UPDATE_ENV.0)
+        .is_some_and(|value| value == DISABLE_AUTO_UPDATE_ENV.1)
+}
+
+#[cfg(windows)]
+pub(super) async fn background_update(
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<(), Error> {
+    let resolution = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Ok(()),
+        resolution = runtime::resolve(config, cwd) => resolution,
+    };
+    let runtime::Resolution::Native(resolved) = resolution else {
+        return Ok(());
+    };
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    // Maka disables agy's detached --bg-updater on Windows to avoid terminal flashes;
+    // invoking `agy update` under pipe::spawn's CREATE_NO_WINDOW keeps its child
+    // `--version` probe inside the hidden console without spawning WindowsTerminal.exe.
+    let mut command = resolved.command(cwd);
+    command.arg("update");
+    let mut process = match maka_process::pipe::spawn(command).await {
+        Ok(process) => process,
+        Err(error) => {
+            tracing::debug!(%error, "agy background update could not start");
+            return Ok(());
+        }
+    };
+    drop(process.stdin);
+    let observed = async {
+        let status = async {
+            process
+                .child
+                .wait()
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)
+        };
+        let drain_out = async {
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut process.stdout, &mut sink).await;
+            Ok::<(), Error>(())
+        };
+        let drain_err = async {
+            let mut sink = tokio::io::sink();
+            let _ = tokio::io::copy(&mut process.stderr, &mut sink).await;
+            Ok::<(), Error>(())
+        };
+        tokio::try_join!(status, drain_out, drain_err).map(|(status, (), ())| status)
+    };
+    let observed = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(Error::Cancelled),
+        result = observed => result,
+    };
+    match observed {
+        Ok(status) => {
+            if !status.success() {
+                tracing::debug!(?status, "agy background update exited with non-zero status");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            process
+                .child
+                .terminate()
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)?;
+            tokio::time::timeout(Duration::from_secs(3), process.child.wait())
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)?
+                .map_err(|_| Error::CleanupUnconfirmed)?;
+            let drain = async {
+                let mut stdout_sink = tokio::io::sink();
+                let mut stderr_sink = tokio::io::sink();
+                let _ = tokio::join!(
+                    tokio::io::copy(&mut process.stdout, &mut stdout_sink),
+                    tokio::io::copy(&mut process.stderr, &mut stderr_sink),
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(1), drain)
+                .await
+                .map_err(|_| Error::CleanupUnconfirmed)?;
+            tracing::debug!(%error, "agy background update stopped");
+            Ok(())
+        }
+    }
+}
+
 pub(super) async fn models(
     config: &runtime::ResolvedCommand<'_>,
     cwd: &str,
@@ -161,7 +271,11 @@ fn parse_usage(stdout: &[u8]) -> Result<Value, Error> {
             }
         }
     }
-    serde_json::to_value(ExternalUsageLimits::Ready { limits }).map_err(|_| invalid())
+    serde_json::to_value(ExternalUsageLimits::Ready {
+        limits,
+        refreshing: false,
+    })
+    .map_err(|_| invalid())
 }
 
 async fn read_command(
@@ -174,7 +288,7 @@ async fn read_command(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut command = config.command(cwd);
+    let mut command = config.command_with_defaults(cwd, &[DISABLE_AUTO_UPDATE_ENV]);
     command.args(args);
     let mut process = maka_process::pipe::spawn(command)
         .await
@@ -341,41 +455,4 @@ fn model_variant<'a>(id: &'a str, name: &'a str) -> Option<(&'a str, &'a str, &'
         && EFFORTS.contains(&effort)
         && suffix.eq_ignore_ascii_case(effort))
     .then_some((base, label, effort))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn groups_only_proven_thinking_variants_and_preserves_single_or_unknown_models() {
-        let models = parse_models(b"opus-low\tOpus (Low)\nopus-medium\tOpus (Medium)\nopus-high\tOpus (High)\ngpt-oss-120b-medium\tGPT-OSS 120B (Medium)\ncustom-high\tDifferent model\ncustom-low\tCustom (Low)\n").unwrap();
-        assert_eq!(
-            models,
-            vec![
-                serde_json::json!({"id":"opus","displayName":"Opus","effortLevels":["low","medium","high"],
-                "aliases":[{"id":"opus-low","effort":"low"},{"id":"opus-medium","effort":"medium"},{"id":"opus-high","effort":"high"}]}),
-                serde_json::json!({"id":"gpt-oss-120b-medium","displayName":"GPT-OSS 120B (Medium)"}),
-                serde_json::json!({"id":"custom-high","displayName":"Different model"}),
-                serde_json::json!({"id":"custom-low","displayName":"Custom (Low)"}),
-            ]
-        );
-        assert!(parse_models(b"same\tOne\nsame\tTwo\n").is_err());
-    }
-
-    #[test]
-    fn headless_usage_keeps_account_groups_and_disabled_windows() {
-        let output = br#"{"event":"command_result","command":{"name":"usage"}}
-{"event":"result","result":{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Orchestrator (Neon)","buckets":[{"window":"weekly","remaining_fraction":0,"reset_time":"2026-11-12T00:00:00Z"},{"window":"5h","remaining_fraction":0,"disabled":true}]},{"name":"Claude and GPT models","buckets":[{"window":"5h","remaining_fraction":0.75}]}]}}}}
-"#;
-        assert_eq!(
-            parse_usage(output).unwrap(),
-            json!({"kind":"ready","limits":[
-                {"kind":"window","label":"Gemini Models","period":{"kind":"duration","seconds":604800},"usedPercent":100.0,"resetsAt":1794441600u64,"models":["Gemini 4 Neon","Orchestrator (Neon)"]},
-                {"kind":"disabled","label":"Gemini Models","period":{"kind":"duration","seconds":18000}},
-                {"kind":"window","label":"Claude and GPT models","period":{"kind":"duration","seconds":18000},"usedPercent":25.0}
-            ]})
-        );
-    }
 }

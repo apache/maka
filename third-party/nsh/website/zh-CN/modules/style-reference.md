@@ -104,10 +104,10 @@ card().style_when(selected, |s| s.border_color(rgb(0x2563eb)).border(px(2.0)))
 |---|---|---|---|
 | `display` | `"flex" \| "grid" \| "block" \| "flow-root" \| "none"` | `.flex()`、`.grid()`、`.hidden()` | 子元素的布局方式。`"flex"` 把子元素横向排列，除非 `flexDirection` 设置了方向，与 CSS 相同；未设置 display 的视图把子元素纵向排列。`"none"` 将元素移出布局并隐藏。`"block"` 按 CSS 块级布局堆叠子元素。 |
 | `boxSizing` | `"border-box" \| "content-box"` | | 尺寸包含边框和内边距，或仅包含内容。默认 `"border-box"`。 |
-| `position` | `"relative" \| "absolute" \| "static" \| "fixed" \| "sticky"` | `.relative()`、`.absolute()` | `"absolute"` 使元素脱离文档流，按 `top` / `right` / `bottom` / `left` 相对最近的定位祖先定位（父元素为 `"static"` 时再向上找）。`"static"` 留在文档流中并忽略偏移。`"fixed"` 保留元素类型，在窗口或模态框根视图中布局和挂载，周围内容滚动时保持不动。`"sticky"` 留在文档流中，在其父元素可见时，吸附在外层滚动视图视口起始处 `top`（横向滚动视图中为 `left`）的位置，直到它的末端碰到父元素内容框的末端；它绘制在 `zIndex` 相同的兄弟元素之上。默认 `"relative"`。 |
+| `position` | `"relative" \| "absolute" \| "static" \| "fixed" \| "sticky"` | `.relative()`、`.absolute()` | `"absolute"` 使元素脱离文档流，按 `top` / `right` / `bottom` / `left` 相对最近的定位祖先定位（父元素为 `"static"` 时再向上找）。`"static"` 留在文档流中并忽略偏移。`"fixed"` 保留元素类型，在窗口或模态框根视图中布局和挂载，周围内容滚动时保持不动。`"sticky"` 留在文档流中，在其父元素可见时，吸附在外层滚动视图视口起始处 `top`（横向滚动视图中为 `left`）的位置，直到它的末端碰到父元素内容框的末端；使用 `bottom`（`right`）时，正常位置在视口减去该偏移的范围内就保持原位，越过时停在视口末端减去该偏移和自身尺寸的位置，且不会越过父元素内容框的起始端。两者都设置时 `top`（`left`）优先。它绘制在 `zIndex` 相同的兄弟元素之上。默认 `"relative"`。 |
 | `top` | `DimensionValue \| AnimatedNode` | `.top(…)`、`.inset(…)`、`.bind_sticky_top(&node)` | 距父元素上边（绝对定位），或相对自身位置的偏移（相对定位）。在吸附视图上表示吸附的位置，动画值让它逐帧移动。 |
-| `right` | `DimensionValue` | `.right(…)` | 距右边的偏移，两个方向都是如此。 |
-| `bottom` | `DimensionValue` | `.bottom(…)` | 距下边的偏移。 |
+| `right` | `DimensionValue` | `.right(…)` | 距右边的偏移，两个方向都是如此。在横向滚动视图的吸附视图上，正常位置越过视口末端时，它离视口末端保持的距离。 |
+| `bottom` | `DimensionValue` | `.bottom(…)` | 距下边的偏移。在吸附视图上，正常位置越过视口末端时，它离视口末端保持的距离。 |
 | `left` | `DimensionValue \| AnimatedNode` | `.left(…)`、`.bind_sticky_left(&node)` | 距左边的偏移，两个方向都是如此。在横向滚动视图中的吸附视图上表示吸附的位置，动画值让它逐帧移动。 |
 | `start` | `DimensionValue` | | 距行内起始边的偏移：从左到右布局中为左，从右到左布局中为右。 |
 | `end` | `DimensionValue` | | 距行内结束边的偏移：从左到右布局中为右，从右到左布局中为左。 |
@@ -311,7 +311,7 @@ view().p_4().rounded(px(12.0)).bg(white()).shadow([
 | `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()` | `"hidden"` 将子元素裁剪到视图边界（含圆角）。 |
 | `clipPath` | `string` | `.clip_path(ClipInset::new()…)`、`.clip_path_none()` | 即 CSS 的 `clip-path: inset(<top> <right> <bottom> <left> round <radius>)`：视图和它的子元素只在这个圆角矩形内绘制，矩形外的按压会落到后面的视图上。边距写一到四个长度或百分比（左右相对视图宽度，上下相对高度），`round` 后写一到四个圆角长度。`"none"`（默认）绘制整个视图。过渡可以为它播放动画（`transitionProperty: "clip-path"`、`.transition_clip_path()`），在两个 inset 之间变化；变成 `"none"` 或从 `"none"` 变过来时立即生效，与 CSS 一致。终端按矩形裁剪，圆角是直角。 |
 | `backfaceVisibility` | `"visible" \| "hidden"` | `.backface_hidden()`、`.backface_visible()` | `"hidden"`：3D 旋转转到背面时不可见。 |
-| `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle"` | `.align_baseline()`、`.align_text_top()`、`.align_text_bottom()`、`.align_middle()` | `<Text>` 中的视图或图片在所在行中的位置，与 CSS 的 `vertical-align` 一致：底边落在基线上（默认）、顶边或底边对齐文本字体的顶部或底部，或中心位于基线上方半个 x 高度处。所在行会撑高以容纳它。 |
+| `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle" \| "sub" \| "super" \| number \| string` | `.align_baseline()`、`.align_text_top()`、`.align_text_bottom()`、`.align_middle()`、`.align_sub()`、`.align_super()` | `<Text>` 中的视图或图片在所在行中的位置，与 CSS 的 `vertical-align` 一致：底边落在基线上（默认）、顶边或底边对齐文本字体的顶部或底部，或中心位于基线上方半个 x 高度处。`"sub"`、`"super"` 和长度（点数、`"0.25rem"`；百分比相对于行高）把基线向下或向上移动：用在嵌套的 `<Text>` 上时移动其中的字符（`<sub>`、`<sup>`）。所在行会撑高以容纳它。 |
 
 ### 变换
 
@@ -360,10 +360,10 @@ const angle = createAnimatedValue(0);
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。 |
+| `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。启用 `transitionProperty: "filter"`（`.transition_filter()`、`.transition()` 或 `"all"`）时，原生过渡引擎会在绘制阶段支持前景模糊的后端（Linux 和 Windows）上为单独的 `blur()` 半径播放动画（含往返 `"none"`），其余滤镜列表立即生效；Web 端透传 CSS `transition-property: filter` 交由浏览器插值。 |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`、`.backdrop_brightness(…)` 等 | 作用于视图背后内容的 CSS 滤镜，例如毛玻璃效果 `"blur(10px)"`。 |
-| `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。Windows 和 GPUI 上不绘制。 |
-| `glassEffect` | `"none" \| "regular" \| "clear"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。 |
+| `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。GPUI 上不绘制。 |
+| `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27 及更高版本上响应按压，并按玻璃形状裁剪内容。配合 `backdropFilter`，可在更早的 iOS 版本及其他平台上显示模糊效果。 |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | 视图与背后内容的混合方式。 |
 
 > [!WARNING]
@@ -378,7 +378,7 @@ const angle = createAnimatedValue(0);
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `transitionProperty` | `string` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_shadow()`、`.transition_transform()`、`.transition_clip_path()`、`.transition_mask()`、`.transition_none()` | 参与动画的属性，用逗号分隔：`"all"`、`"colors"`（`color`、`backgroundColor`、`borderColor` 等）、`"opacity"`、`"transform"`（所有变换属性）、`"boxShadow"`、`"borderRadius"`、`"borderWidth"`、`"clip-path"`、`"mask-image"`，或 `"none"`。 |
+| `transitionProperty` | `string` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_shadow()`、`.transition_transform()`、`.transition_filter()`、`.transition_clip_path()`、`.transition_mask()`、`.transition_none()` | 参与动画的属性，用逗号分隔：`"all"`、`"colors"`（`color`、`backgroundColor`、`borderColor` 等）、`"opacity"`、`"transform"`（所有变换属性）、`"boxShadow"`、`"borderRadius"`、`"borderWidth"`、`"filter"`、`"clip-path"`、`"mask-image"`，或 `"none"`。 |
 | `transitionDuration` | `number \| "${number}ms" \| "${number}s"` | `.duration(ms)` | 数字表示毫秒，也可写 `"150ms"` / `"0.2s"`。 |
 | `transitionDelay` | `number \| "${number}ms" \| "${number}s"` | `.delay(ms)` | 过渡开始前的延迟。 |
 | `transitionTimingFunction` | `"linear" \| "ease" \| "ease-in" \| "ease-out" \| "ease-in-out" \| "cubic-bezier(...)" \| "spring(...)"` | `.ease_linear()`、`.ease_in()`、`.ease_out()`、`.ease_in_out()`、`.ease_bezier(…)`、`.ease_spring(…)` | 缓动曲线（`cubic-bezier()` 的 `y` 超出 0..1 时会越过目标），或 NSH 的 `spring(stiffness, damping[, mass])`：弹簧自己决定时长，持续到稳定为止，不使用 `transitionDuration`。 |
@@ -419,7 +419,7 @@ view()
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。斜向 resize 关键字保留对应轴：`nwse-resize` / `nw-resize` / `se-resize`（`Cursor::NwseResize`）及 `nesw-resize` / `ne-resize` / `sw-resize`（`Cursor::NeswResize`）。Windows、Linux、Android、web 和 GPUI 显示斜向光标；AppKit 在 macOS 15+ 使用斜向光标，在 macOS 14 使用张开的手形。iPad 和 Mac Catalyst 使用 UIKit 指针效果。 |
+| `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。每个 resize 关键字都保留 CSS 中的形状（`col-resize` 对应 `Cursor::ColResize`，`ew-resize` 对应 `Cursor::EwResize`，`n-resize` 对应 `Cursor::NResize`，以此类推）：`col-resize` / `row-resize` 是分隔条两侧带竖线的箭头，`ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` 是双向箭头，`n-resize` … `sw-resize` 是单向箭头。web、Linux 和 macOS 15+ 的 AppKit 显示各自形状（macOS 14 退回带竖线、单向或张开手形的光标）；GPUI 的斜向显示为双向箭头；Windows 和 Android 显示对应轴的双向箭头。iPad 和 Mac Catalyst 使用 UIKit 指针效果。 |
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`、`.select_none()` | `<Text>` 能否被选择和复制：`"text"`（`select-text`）可以，`"none"`（`select-none`）不可以；设在视图上时，作用于其中未自行设置的文本。`"auto"`（`select-auto`）为默认值，交给外层视图决定，没有则由平台决定。见 [text](../elements/text.md)。 |
 
@@ -448,6 +448,8 @@ CSS 中 SVG 图形的绘制属性：任何元素都可以设置，并像在浏�
 | `fontFamily` | `string` | `.font_family(name)` | 系统字体族，或导入字体得到的名字（`import Inter from "./Inter.ttf"`），或按偏好从高到低排列的它们的列表（`"Brand, 'Noto Sans SC', sans-serif"`）。见 [字体](../docs/fonts.md#回退列表)。 |
 | `fontStyle` | `"normal" \| "italic"` | `.italic()` | 斜体。 |
 | `fontVariant` | `FontVariantName[] \| string` | `.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.tabular_nums()`、`.proportional_nums()` | OpenType 数字与字母形式，可以是列表（`["tabular-nums"]`），也可以是用空格分隔的 CSS 名称（`"tabular-nums small-caps"`）。`tabular-nums` 让数字等宽，适合计数器和计时器。 |
+| `fontFeatureSettings` | `string` | `.font_feature_settings(settings)` | 可继承的 OpenType 特性设置，例如 `'liga' off, 'ss01' 2`。标签须为四个 ASCII 字母、数字或下划线，数值范围为 0 到 2,147,483,647。显式标签覆盖 `fontVariant`，`normal` 清除继承的显式设置。限制及平台差异见[字体](../docs/fonts.md#字体特性)。 |
+| `fontSmoothing` | `"auto" \| "antialiased"` | `.font_smoothing(FontSmoothing::Antialiased)` | 会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。这个设置在 macOS 的浏览器上生效。 |
 
 ### 间距与对齐
 
@@ -520,6 +522,7 @@ text("Title").text_shadow([TextShadow {
 |---|---|---|---|
 | `tintColor` | `ColorValue` | 图片的 `.tint_color(c)` | 为模板图片重新着色（所有不透明像素都变成这个颜色），用于单色图标。 |
 | `objectFit` | `"fill" \| "contain" \| "cover" \| "none" \| "scale-down"` | `.object_fit(ResizeMode::Contain)` | CSS 的 `object-fit`：图片或视频如何适配其盒子。`"cover"` 填满并裁剪，`"contain"` 完整放入其中，`"fill"` 拉伸，`"none"` 保持原始尺寸，`"scale-down"` 取 `"none"` 和 `"contain"` 中较小的一个。图片默认覆盖盒子，视频默认完整放入其中。 |
+| `imageRendering` | `"auto" \| "pixelated"` | 图片的 `.image_rendering(ImageRendering::Pixelated)` | CSS 的 `image-rendering`：`"pixelated"` 把图片像素缩放为清晰的方块（最近邻），用于像素画和精灵图；`"auto"`（默认）进行平滑。其他值会被拒绝。 |
 | `objectPosition` | `string` | 图片的 `.object_position(p)`、`.object_top()` 等 | `objectFit` 确定尺寸后图片在盒子中的位置，同 CSS 的 `object-position`：关键字、百分比与长度（`"top"`、`"left bottom"`、`"25% 75%"`、`"right 10px bottom 20%"`）。覆盖盒子的图片围绕它裁剪。默认居中。 |
 
 `objectFit` 同样适用于 `<Video>`；见 [image](../elements/image.md) 和 [video](../elements/video.md)。

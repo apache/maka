@@ -23,6 +23,8 @@ use crate::model::ToolInput;
 use crate::model::prompt::{AssistantPart, ContentPart, Message, ToolOutput};
 use std::sync::Arc;
 
+pub const ESTIMATED_TEXT_BYTES_PER_TOKEN: u64 = 3;
+
 /// A preflight estimate, never measured provider usage. Attachment encodings
 /// are not text tokens; provider overflow is handled by fitting a smaller request.
 pub fn estimate(prompt: &[Message]) -> u64 {
@@ -99,7 +101,7 @@ fn add_text(bucket: &mut ContextBucket, text: &str) {
 fn add_bytes(bucket: &mut ContextBucket, bytes: u64) {
     bucket.content_bytes += bytes;
     // Preserve each original estimator term's rounding, not ceil(sum(bytes)/3).
-    bucket.estimated_tokens += bytes.div_ceil(3);
+    bucket.estimated_tokens += bytes.div_ceil(ESTIMATED_TEXT_BYTES_PER_TOKEN);
 }
 fn add_json(bucket: &mut ContextBucket, value: &(impl serde::Serialize + ?Sized)) {
     add_bytes(bucket, json_bytes(value));
@@ -133,9 +135,9 @@ fn add_result(
     }
 }
 pub fn json_tokens(value: &(impl serde::Serialize + ?Sized)) -> u64 {
-    json_bytes(value).div_ceil(3)
+    json_bytes(value).div_ceil(ESTIMATED_TEXT_BYTES_PER_TOKEN)
 }
-fn json_bytes(value: &(impl serde::Serialize + ?Sized)) -> u64 {
+pub fn json_bytes(value: &(impl serde::Serialize + ?Sized)) -> u64 {
     struct Count(u64);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

@@ -115,9 +115,9 @@ pub struct CellProps {
 #[derive(Clone, Copy)]
 pub(super) struct CellEntry {
     key: u64,
-    x: Signal<Option<Arc<[SharedString]>>>,
-    y: Signal<Option<Arc<[SharedString]>>>,
-    pub(super) values: Signal<Option<Arc<[f64]>>>,
+    x: Memo<Option<Arc<[SharedString]>>>,
+    y: Memo<Option<Arc<[SharedString]>>>,
+    pub(super) values: Memo<Option<Arc<[f64]>>>,
 }
 
 impl PartialEq for CellEntry {
@@ -129,7 +129,7 @@ impl PartialEq for CellEntry {
 impl CellEntry {
     /// The categories its rows name along `axis` (`None` along the second
     /// y scale, which has no bands).
-    pub(super) fn categories(&self, axis: Axis) -> Option<Signal<Option<Arc<[SharedString]>>>> {
+    pub(super) fn categories(&self, axis: Axis) -> Option<Memo<Option<Arc<[SharedString]>>>> {
         match axis {
             Axis::X => Some(self.x),
             Axis::Y => Some(self.y),
@@ -538,9 +538,7 @@ pub fn Cell(props: CellProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                         };
                         let q = Var::Node(*q);
                         let (ra, rb) = (bounds(&a), bounds(&b));
-                        let rect = std::array::from_fn(|i| {
-                            Var::Const(rb[i] - ra[i]).mul(&q).add(&Var::Const(ra[i]))
-                        });
+                        let rect = std::array::from_fn(|i| Var::between(ra[i], rb[i], &q));
                         let under = (source.is_some() && target.is_some() && a.color != b.color)
                             .then_some((a.color, q));
                         (rect, under)

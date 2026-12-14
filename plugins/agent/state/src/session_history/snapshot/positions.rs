@@ -134,7 +134,7 @@ pub(super) fn index(
             *internal,
         ),
     };
-    c.execute("INSERT INTO agent_history_snapshot_positions(snapshot,kind,major,minor,run,admission_sequence,fact,internal,compact) VALUES(?,?,?,?,?,?,?,?,?)",params![snapshot.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,run,admission,fact,internal,compact])?;
+    c.prepare_cached("INSERT INTO agent_history_snapshot_positions(snapshot,kind,major,minor,run,admission_sequence,fact,internal,compact) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![snapshot.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,run,admission,fact,internal,compact])?;
     Ok(())
 }
 
@@ -347,44 +347,5 @@ impl Query for Positions {
             });
         }
         Ok(positions)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::CAPTURE_POSITIONS_SQL;
-    use rusqlite::{Connection, params};
-
-    #[test]
-    fn capture_positions_scans_recall_ordered_without_temp_sort() {
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        let db = Connection::open_in_memory().unwrap();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-        let mut stmt = db
-            .prepare(&format!("EXPLAIN QUERY PLAN {CAPTURE_POSITIONS_SQL}"))
-            .unwrap();
-        let details: Vec<String> = stmt
-            .query_map(params![1_i64, 100_i64], |r| r.get::<_, String>(3))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert!(
-            details.iter().any(|line| {
-                (line.contains("SEARCH d USING INDEX sqlite_autoindex_agent_recall_messages_1")
-                    || line.contains(
-                        "SEARCH d USING COVERING INDEX sqlite_autoindex_agent_recall_messages_1",
-                    ))
-                    && line.contains("(namespace_id=? AND sequence<?)")
-            }),
-            "expected capture query to seek agent_recall_messages via UNIQUE(namespace_id,sequence,ordinal), got: {details:?}"
-        );
-        assert!(
-            !details.iter().any(|line| line.contains("TEMP B-TREE")),
-            "expected capture query to avoid temp sort, got: {details:?}"
-        );
     }
 }

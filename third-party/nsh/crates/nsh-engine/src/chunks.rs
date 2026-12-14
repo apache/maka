@@ -110,7 +110,7 @@ impl Loads {
                     chunk
                 })
                 .map_err(|message| (id, message));
-            if tx.send(Message::Chunk(result)).is_ok() {
+            if tx.send(Message::Chunk(Box::new(result))).is_ok() {
                 let notify = notify.lock().expect("chunk notify lock").clone();
                 if let Some(notify) = notify {
                     notify();

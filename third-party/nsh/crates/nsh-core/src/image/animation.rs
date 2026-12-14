@@ -1,6 +1,7 @@
 //! Animated GIF and WebP for the backends that decode with the `image`
 //! crate (Windows, Linux, GPUI; ImageIO and the system decoders play the
-//! others).
+//! others). WebP needs the feature `animation`: with `animation-gif` alone
+//! [`format`] tells no WebP, and image-webp is not linked.
 //!
 //! [`decode`] reads every frame at the size the view shows it. An
 //! animation whose frames fit [`MAX_CACHED_BYTES`] keeps them all decoded.
@@ -51,11 +52,16 @@ const AHEAD: usize = 2;
 /// A stream asked for no frame this long ends.
 const IDLE: Duration = Duration::from_secs(2);
 
-/// The container `bytes` start with, if it may hold an animation.
+/// The container `bytes` start with, if it may hold an animation this
+/// runtime decodes (a WebP only with the feature `animation`).
 pub fn format(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"GIF8") {
         Some(ImageFormat::Gif)
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+    } else if cfg!(feature = "animation")
+        && bytes.len() >= 12
+        && bytes.starts_with(b"RIFF")
+        && &bytes[8..12] == b"WEBP"
+    {
         Some(ImageFormat::WebP)
     } else {
         None
@@ -287,6 +293,7 @@ fn open(bytes: &[u8], format: ImageFormat) -> Result<Option<(image::Frames<'_>, 
             let loops = decoder.loop_count();
             (decoder.into_frames(), loops)
         }
+        #[cfg(feature = "animation")]
         ImageFormat::WebP => {
             let decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(error)?;
             if !decoder.has_animation() {
@@ -504,9 +511,11 @@ fn read<F>(
             ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
                 .map_err(|e| e.to_string())?
                 .into_frames(),
-            _ => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+            #[cfg(feature = "animation")]
+            ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
                 .map_err(|e| e.to_string())?
                 .into_frames(),
+            _ => return Err("not an animation format".into()),
         };
         *decoder = Some((frames, 0));
     }
@@ -609,7 +618,11 @@ mod tests {
     #[test]
     fn sniffs_animated_formats() {
         assert_eq!(format(b"GIF89a..."), Some(ImageFormat::Gif));
-        assert_eq!(format(b"RIFF\0\0\0\0WEBPVP8X"), Some(ImageFormat::WebP));
+        // A WebP is one only where its decoder is linked.
+        assert_eq!(
+            format(b"RIFF\0\0\0\0WEBPVP8X"),
+            cfg!(feature = "animation").then_some(ImageFormat::WebP)
+        );
         assert_eq!(format(b"\x89PNG\r\n"), None);
         assert_eq!(format(b"RIFF"), None);
     }

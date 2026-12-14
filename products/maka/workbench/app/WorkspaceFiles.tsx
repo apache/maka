@@ -18,11 +18,11 @@
  */
 
 import { Text, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { NativeFileTree } from './NativeFileTree';
 import { Icon } from './Icon';
-import { C, captionTextStyle, quietFocusStyle, quietHoverStyle } from './ui';
+import { Button, C, captionTextStyle, quietFocusStyle, quietHoverStyle } from './ui';
 import { tr } from './locale';
 import type { WorkspaceFilesModel } from './workspaceFileState';
 
@@ -63,7 +63,6 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
             accessibilityLabel={tr('Clear')}
             onPress={() => model.query.set('')}
             style={{ padding: 4 }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" size={13} color={C.muted} />
@@ -73,7 +72,6 @@ export function WorkspaceFiles(props: { model: WorkspaceFilesModel }) {
           accessibilityLabel={tr('Refresh workspace files')}
           onPress={model.refresh}
           style={{ padding: 4 }}
-          hoverStyle={quietHoverStyle()}
           focusStyle={quietFocusStyle()}
         >
           <Icon name="refresh" size={13} color={C.muted} />

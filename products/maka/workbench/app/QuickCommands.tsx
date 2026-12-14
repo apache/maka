@@ -29,12 +29,12 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { tr } from './locale';
 import {
   choose,
+  migrateChoices,
   normalAlias,
   parseChoices,
   recordable,
@@ -43,9 +43,23 @@ import {
 } from './quick-commands';
 import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } from './SettingsPage';
 import { SettingsAnchor } from './SettingsAnchor';
+import {
+  notifyQuickToolsLocalChange,
+  subscribeQuickToolsExternalApply,
+} from './quickToolsSettingsBus';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
-import { C, lineWidth, radius, fontSizes } from './ui';
+import {
+  Button,
+  C,
+  lineWidth,
+  PILL,
+  radius,
+  selectedRowStyle,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+} from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -56,9 +70,8 @@ const apple = platform.os === 'macos' || platform.os === 'ios';
 /** An entry a quick tool offers, with the key its choices are kept under across runs. */
 export type ToolEntry = { key: string; tool: UiContributionRef; entry: QuickEntry };
 
-// Keep the original storage namespace for library aliases, shortcuts and result history.
 export const toolStoragePath = (tool: UiContributionRef) =>
-  `${tool.instance.path.join('/')}/${tool.instance.package.id === 'maka.quick-library' ? 'tool' : tool.id}`;
+  `${tool.instance.path.join('/')}/${tool.id}`;
 
 export const entryKey = (tool: UiContributionRef, entry: QuickEntry) =>
   `${toolStoragePath(tool)}/${entry.id}`;
@@ -69,6 +82,8 @@ export type Commands = {
   /** Why the choices could not be read or saved. */
   failure(): unknown;
   reserved(field: keyof CommandChoice, value: string): boolean;
+  disabled(key: string): boolean;
+  boundShortcuts(): readonly { key: string; shortcut: string }[];
   choice(key: string): CommandChoice | undefined;
   choose(key: string, patch: Partial<Record<keyof CommandChoice, string | null>>): void;
   /** The shortcut that opens the launcher, which no command may take. */
@@ -87,9 +102,16 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
   // A choice made before the stored ones arrive wins over them.
   let chosen = false;
   let launcherChosen = false;
+  let saving: Promise<void> = Promise.resolve();
   Storage.getItem(KEY)
     .then((stored) => {
-      if (!chosen) choices.set(parseChoices(stored));
+      if (chosen) return;
+      const { value, migrated } = migrateChoices(parseChoices(stored));
+      choices.set(value);
+      if (migrated) {
+        const serialized = JSON.stringify(value);
+        saving = saving.then(() => Storage.setItem(KEY, serialized)).catch(report);
+      }
     })
     .catch(report);
   Storage.getItem(LAUNCHER_KEY)
@@ -100,26 +122,59 @@ export function createCommands(disabledCommand: (key: string) => boolean): Comma
       launcher.set(stored);
     })
     .catch(report);
-  let saving: Promise<void> = Promise.resolve();
+  const stopExternal = subscribeQuickToolsExternalApply((next) => {
+    chosen = true;
+    launcherChosen = true;
+    const normalized: Record<string, CommandChoice> = {};
+    for (const [key, value] of Object.entries(next.commands ?? {})) {
+      if (!value) continue;
+      const entry: { shortcut?: string; alias?: string } = {};
+      if (typeof value.shortcut === 'string' && value.shortcut) entry.shortcut = value.shortcut;
+      if (typeof value.alias === 'string' && value.alias) entry.alias = value.alias;
+      if (entry.shortcut || entry.alias) normalized[key] = entry;
+    }
+    choices.set(normalized);
+    launcher.set(next.launcherShortcut);
+  });
+  cleanup(stopExternal);
   return {
     failure,
     reserved: (field, value) =>
       Object.entries(choices()).some(
         ([key, choice]) => choice[field] === value && disabledCommand(key),
       ),
+    disabled: disabledCommand,
+    boundShortcuts: () =>
+      Object.entries(choices())
+        .flatMap(([key, choice]) =>
+          typeof choice.shortcut === 'string' && !disabledCommand(key)
+            ? [{ key, shortcut: choice.shortcut }]
+            : [],
+        )
+        .sort((a, b) => a.key.localeCompare(b.key)),
     choice: (key) => choices()[key],
     choose(key, patch) {
       chosen = true;
       const next = choose(choices(), key, patch);
       choices.set(next);
       const value = JSON.stringify(next);
-      saving = saving.then(() => Storage.setItem(KEY, value)).catch(report);
+      saving = saving
+        .then(async () => {
+          await Storage.setItem(KEY, value);
+          notifyQuickToolsLocalChange('commands');
+        })
+        .catch(report);
     },
     launcher,
     setLauncher(shortcut) {
       launcherChosen = true;
       launcher.set(shortcut);
-      saving = saving.then(() => Storage.setItem(LAUNCHER_KEY, shortcut)).catch(report);
+      saving = saving
+        .then(async () => {
+          await Storage.setItem(LAUNCHER_KEY, shortcut);
+          notifyQuickToolsLocalChange('launcherShortcut');
+        })
+        .catch(report);
     },
     shortcutProblem(shortcut) {
       const problem = shortcut === undefined ? undefined : shortcutProblems().get(shortcut);
@@ -165,19 +220,23 @@ function ShortcutRecorder(props: {
         style={{
           minWidth: 120,
           height: 28,
-          paddingHorizontal: 10,
-          borderRadius: radius(6),
+          paddingHorizontal: 12,
+          borderRadius: radius(PILL),
           borderWidth: lineWidth(),
           borderColor: props.recording ? C.accent : C.line,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: C.cardRaised }}
+        selectedStyle={selectedRowStyle()}
       >
         <Text
           style={{
             fontSize: fontSizes.secondary,
             lineHeight: 18,
+            fontWeight:
+              props.recording || props.shortcut === undefined
+                ? fontWeights.regular
+                : fontWeights.medium,
             color: props.recording || props.shortcut === undefined ? C.muted : C.text,
           }}
         >
@@ -210,7 +269,18 @@ function CommandRow(props: {
 }) {
   const { item, commands } = props;
   let aliasInput: InputRef | undefined;
+  const aliasFocused = signal(false);
+  effect(() => {
+    if (aliasFocused())
+      return keymap.bind('escape', () => props.list.focus(item.key), { when: 'always' });
+  });
   const alias = signal(commands.choice(item.key)?.alias ?? '');
+  effect(() => {
+    const current = commands.choice(item.key)?.alias ?? '';
+    if (!aliasFocused() && alias() !== current) {
+      alias.set(current);
+    }
+  });
   const problem = signal<string | null>(null);
   const holder = (taken: (choice: CommandChoice | undefined) => boolean) =>
     props.all.find((other) => other.key !== item.key && taken(commands.choice(other.key)));
@@ -246,8 +316,10 @@ function CommandRow(props: {
       <View
         focusable
         ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
-        onFocus={() => props.list.select(item.key)}
-        style={{ backgroundColor: props.list.active() === item.key ? C.raised : undefined }}
+        onFocus={() => props.list.onRowFocus(item.key)}
+        style={{
+          backgroundColor: props.list.active() === item.key ? stateLayer('selected') : undefined,
+        }}
       >
         <SettingsRow
           label={item.entry.title}
@@ -257,13 +329,12 @@ function CommandRow(props: {
               <SettingsInlineInput
                 ref={(node) => {
                   aliasInput = node;
-                  cleanup(
-                    keymap.bind('escape', () => props.list.focus(item.key), {
-                      within: node,
-                      when: 'always',
-                    }),
-                  );
                 }}
+                onFocus={() => {
+                  aliasFocused.set(true);
+                  props.list.select(item.key);
+                }}
+                onBlur={() => aliasFocused.set(false)}
                 label={tr('Alias')}
                 // The first keyword is the built-in alias, until the user gives their own.
                 placeholder={item.entry.keywords[0]}
@@ -274,11 +345,15 @@ function CommandRow(props: {
                 shortcut={shortcut()}
                 recording={props.recording() === item.key}
                 start={() => {
+                  props.list.focus(item.key);
                   problem.set(null);
                   props.recording.set(item.key);
                 }}
                 record={record}
-                clear={() => commands.choose(item.key, { shortcut: null })}
+                clear={() => {
+                  props.list.focus(item.key);
+                  commands.choose(item.key, { shortcut: null });
+                }}
               />
             </View>
           }
@@ -300,7 +375,7 @@ export function CommandSettings(props: {
     () => !props.recording(),
   );
   return (
-    <View ref={list.root} focusable>
+    <View ref={list.root} {...list.focusProps} focusable>
       <SettingsSection
         title={tr('Commands')}
         note={tr(

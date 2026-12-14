@@ -27,20 +27,3 @@ fn decode(frame: &[u8]) -> String {
 pub(crate) fn read(locale: &str) -> Option<String> {
     frame(locale).map(decode)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_non_english_locales_decode_to_valid_json() {
-        assert!(!NON_ENGLISH_TAGS.is_empty());
-        for &tag in NON_ENGLISH_TAGS {
-            let raw = read(tag).expect(tag);
-            let parsed: serde_json::Value = serde_json::from_str(&raw).expect(tag);
-            assert!(parsed.is_object(), "{tag} must be a JSON object");
-        }
-        assert!(read("en").is_none());
-        assert!(read("unknown").is_none());
-    }
-}

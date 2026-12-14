@@ -18,13 +18,15 @@
  */
 
 import type {
-  AgentNativeRuntime,
   ConnectionVersionBasis,
   ServiceMethods,
   SettingsConnectionDetail,
 } from '../../../../packages/plugin-sdk/src/index.js';
 
-export type UsageResult = ServiceMethods['settings']['connectionUsageLimits']['output'];
+export type ExternalUsageResult = ServiceMethods['agent']['externalUsageLimits']['output'];
+export type UsageResult =
+  | ServiceMethods['settings']['connectionUsageLimits']['output']
+  | ExternalUsageResult;
 type UsageReading = { result: UsageResult; refreshFailed: boolean };
 
 export type UsageTarget =
@@ -34,7 +36,7 @@ export type UsageTarget =
       basis?: ConnectionVersionBasis;
       sourceName?: string;
     }
-  | { kind: 'external'; runtime: AgentNativeRuntime };
+  | { kind: 'external'; runtime: string; sourceName?: string };
 
 export type UsageObservation = { reading: UsageReading; sourceName: string };
 
@@ -52,20 +54,18 @@ export interface UsageLimitsHost {
   query(
     endpoint: 'agent',
     method: 'externalUsageLimits',
-    input: { runtime: AgentNativeRuntime; refresh?: boolean },
-  ): Promise<UsageResult>;
+    input: { runtime: string; refresh?: boolean },
+  ): Promise<ExternalUsageResult>;
 }
 
-const EXTERNAL_USAGE_RUNTIME_NAMES: Record<AgentNativeRuntime, string> = {
+const EXTERNAL_USAGE_RUNTIME_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
   codex: 'Codex',
   claude: 'Claude Code',
 };
 
-export function isExternalUsageRuntime(
-  runtime: string | null | undefined,
-): runtime is AgentNativeRuntime {
-  return typeof runtime === 'string' && Object.hasOwn(EXTERNAL_USAGE_RUNTIME_NAMES, runtime);
+export function isExternalUsageRuntime(runtime: string | null | undefined): runtime is string {
+  return typeof runtime === 'string' && runtime.trim().length > 0;
 }
 
 export function usageTargetKey(target: UsageTarget): string {
@@ -82,7 +82,7 @@ type SharedEntry = {
   host: UsageLimitsHost;
   target:
     | { kind: 'connection'; connectionId: string }
-    | { kind: 'external'; runtime: AgentNativeRuntime };
+    | { kind: 'external'; runtime: string; sourceName?: string };
   subscribers: Set<(observation: UsageObservation | null) => void>;
   observation: UsageObservation | null;
   observationRevision: number | null;
@@ -146,7 +146,10 @@ async function queryEntry(
           ? { runtime: entry.target.runtime, refresh: true }
           : { runtime: entry.target.runtime },
       ),
-      sourceName: EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime],
+      sourceName:
+        entry.target.sourceName ??
+        EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime] ??
+        entry.target.runtime,
     };
   }
 
@@ -187,7 +190,7 @@ async function queryEntry(
   return { result: retried, sourceName: resolved.name, revision: resolved.basis.revision };
 }
 
-async function fetchEntry(entry: SharedEntry) {
+async function fetchEntry(entry: SharedEntry, isFollowup = false) {
   const generation = entry.generation;
   entry.inFlight = true;
   clearTimer(entry);
@@ -215,12 +218,27 @@ async function fetchEntry(entry: SharedEntry) {
         sourceName:
           sourceName ??
           (entry.target.kind === 'external'
-            ? EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime]
+            ? (entry.target.sourceName ??
+              EXTERNAL_USAGE_RUNTIME_NAMES[entry.target.runtime] ??
+              entry.target.runtime)
             : (previous?.sourceName ?? '')),
       };
   entry.observation = observation;
   if (!keptPrevious) entry.observationRevision = revision ?? null;
-  entry.freshUntil = Date.now() + REFRESH_INTERVAL;
+  const refreshing =
+    entry.target.kind === 'external' &&
+    result.kind === 'ready' &&
+    'refreshing' in result &&
+    result.refreshing === true;
+  if (refreshing && !isFollowup && entry.subscribers.size > 0) {
+    entry.freshUntil = 0;
+    for (const subscriber of [...entry.subscribers]) subscriber(observation);
+    if (entry.generation === generation && entry.subscribers.size > 0 && !entry.inFlight) {
+      void fetchEntry(entry, true);
+    }
+    return;
+  }
+  entry.freshUntil = refreshing ? 0 : Date.now() + REFRESH_INTERVAL;
   for (const subscriber of [...entry.subscribers]) subscriber(observation);
 
   if (entry.subscribers.size > 0 && result.kind !== 'unsupported') {
@@ -228,9 +246,14 @@ async function fetchEntry(entry: SharedEntry) {
   }
 }
 
-function hostEntries(host: object, create: boolean): Map<string, SharedEntry> | undefined {
+type HostStore = {
+  entries: Map<string, SharedEntry>;
+  invalidationEpochs: Map<string, number>;
+};
+
+function hostStore(host: object, create: boolean): HostStore | undefined {
   const scope = globalThis as Record<PropertyKey, unknown>;
-  let store = scope[STORE_KEY] as WeakMap<object, Map<string, SharedEntry>> | undefined;
+  let store = scope[STORE_KEY] as WeakMap<object, HostStore> | undefined;
   if (!store) {
     if (!create) return undefined;
     store = new WeakMap();
@@ -238,17 +261,20 @@ function hostEntries(host: object, create: boolean): Map<string, SharedEntry> | 
   }
   const identity = (host as Record<PropertyKey, unknown>)[HOST_IDENTITY];
   const hostKey = identity !== null && typeof identity === 'object' ? identity : host;
-  let entries = store.get(hostKey);
-  if (!entries && create) {
-    entries = new Map();
-    store.set(hostKey, entries);
+  let state = store.get(hostKey);
+  if (!state && create) {
+    state = { entries: new Map(), invalidationEpochs: new Map() };
+    store.set(hostKey, state);
   }
-  return entries;
+  return state;
+}
+
+function invalidationEpoch(host: object, key: string): number {
+  return hostStore(host, false)?.invalidationEpochs.get(key) ?? 0;
 }
 
 export function peekUsageLimits(host: object, target: UsageTarget): UsageObservation | null {
-  const entries = hostEntries(host, false);
-  const entry = entries?.get(usageTargetKey(target));
+  const entry = hostStore(host, false)?.entries.get(usageTargetKey(target));
   if (!entry) return null;
   if (
     target.kind === 'connection' &&
@@ -261,9 +287,10 @@ export function peekUsageLimits(host: object, target: UsageTarget): UsageObserva
 }
 
 export function invalidateUsageLimits(host: object, target: UsageTarget) {
-  const entries = hostEntries(host, false);
   const key = usageTargetKey(target);
-  const entry = entries?.get(key);
+  const state = hostStore(host, true)!;
+  state.invalidationEpochs.set(key, (state.invalidationEpochs.get(key) ?? 0) + 1);
+  const entry = state.entries.get(key);
   if (!entry) return;
   entry.generation++;
   entry.inFlight = false;
@@ -273,7 +300,7 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
   entry.observationRevision = null;
   entry.freshUntil = 0;
   if (entry.subscribers.size === 0) {
-    entries!.delete(key);
+    state.entries.delete(key);
     return;
   }
   for (const subscriber of [...entry.subscribers]) subscriber(null);
@@ -281,10 +308,15 @@ export function invalidateUsageLimits(host: object, target: UsageTarget) {
 }
 
 export function invalidateExternalUsageLimits(host: object) {
-  const entries = hostEntries(host, false);
-  if (!entries) return;
-  for (const entry of [...entries.values()]) {
-    if (entry.target.kind === 'external') invalidateUsageLimits(host, entry.target);
+  const runtimes = new Set(Object.keys(EXTERNAL_USAGE_RUNTIME_NAMES));
+  const store = hostStore(host, false);
+  if (store) {
+    for (const entry of store.entries.values()) {
+      if (entry.target.kind === 'external') runtimes.add(entry.target.runtime);
+    }
+  }
+  for (const runtime of runtimes) {
+    invalidateUsageLimits(host, { kind: 'external', runtime });
   }
 }
 
@@ -293,7 +325,7 @@ export function watchUsageLimits(
   target: UsageTarget,
   publish: (observation: UsageObservation | null) => void,
 ): () => void {
-  const entries = hostEntries(host, true)!;
+  const entries = hostStore(host, true)!.entries;
   const now = Date.now();
   const key = usageTargetKey(target);
   for (const [existingKey, existing] of entries) {
@@ -312,7 +344,7 @@ export function watchUsageLimits(
       host,
       target:
         target.kind === 'external'
-          ? { kind: 'external', runtime: target.runtime }
+          ? { kind: 'external', runtime: target.runtime, sourceName: target.sourceName }
           : { kind: 'connection', connectionId: target.connectionId },
       subscribers: new Set(),
       observation: null,
@@ -328,6 +360,9 @@ export function watchUsageLimits(
     entries.set(key, entry);
   } else {
     entry.host = host;
+    if (target.kind === 'external' && entry.target.kind === 'external' && target.sourceName) {
+      entry.target.sourceName = target.sourceName;
+    }
   }
 
   if (target.kind === 'connection' && target.basis) {
@@ -376,5 +411,66 @@ export function watchUsageLimits(
     active = false;
     currentEntry.subscribers.delete(listener);
     if (currentEntry.subscribers.size === 0) clearTimer(currentEntry);
+  };
+}
+
+interface UsageLimitsSubscription {
+  sync(target: UsageTarget | null, active: boolean): void;
+  dispose(): void;
+}
+
+export function createUsageLimitsSubscription(
+  host: UsageLimitsHost,
+  publish: (observation: UsageObservation | null) => void,
+): UsageLimitsSubscription {
+  let activeKey: string | null = null;
+  let activeRevision: number | undefined;
+  let activeEpoch = 0;
+  let stop: (() => void) | undefined;
+  const detach = () => {
+    stop?.();
+    stop = undefined;
+  };
+  return {
+    sync(current, active) {
+      if (!current) {
+        detach();
+        activeKey = null;
+        activeRevision = undefined;
+        activeEpoch = 0;
+        publish(null);
+        return;
+      }
+      const key = usageTargetKey(current);
+      const revision = current.kind === 'connection' ? current.basis?.revision : undefined;
+      const epoch = invalidationEpoch(host, key);
+      const sameTarget = key === activeKey && revision === activeRevision && epoch === activeEpoch;
+      if (!active) {
+        detach();
+        if (!sameTarget) {
+          activeKey = key;
+          activeRevision = revision;
+          activeEpoch = epoch;
+          publish(peekUsageLimits(host, current));
+        }
+        return;
+      }
+      if (sameTarget && stop !== undefined) return;
+      detach();
+      activeKey = key;
+      activeRevision = revision;
+      activeEpoch = epoch;
+      if (!sameTarget) publish(null);
+      stop = watchUsageLimits(host, current, (next) => {
+        activeEpoch = invalidationEpoch(host, key);
+        publish(next);
+      });
+    },
+    dispose() {
+      detach();
+      activeKey = null;
+      activeRevision = undefined;
+      activeEpoch = 0;
+    },
   };
 }

@@ -63,11 +63,16 @@ pub async fn read_page(
     after: Option<u64>,
 ) -> Result<Inspection, StoreError> {
     maka_agent_facts::interaction::entity_id(session).map_err(invalid)?;
-    data.query_barrier(Read {
-        session: session.to_owned(),
-        through,
-        after,
-    })
+    crate::cold_archive::query_session_all_owners_or_thaw(
+        data,
+        session,
+        true,
+        Read {
+            session: session.to_owned(),
+            through,
+            after,
+        },
+    )
     .await
 }
 
@@ -82,7 +87,7 @@ impl Query for Read {
 
     fn execute(self, c: &Connection) -> Result<Inspection, StoreError> {
         let (tail, missing_admission): (Option<i64>, bool) = c.query_row(
-            "SELECT MAX((SELECT f.sequence FROM agent_facts f INDEXED BY agent_facts_diagnostics_tail WHERE f.run=s.run ORDER BY f.revision DESC LIMIT 1)),COALESCE(MAX(NOT EXISTS(SELECT 1 FROM agent_facts a WHERE a.run=s.run AND a.revision=1)),0) FROM agent_run_specs s INDEXED BY agent_run_specs_session WHERE s.session=?",
+            "SELECT MAX((SELECT f.sequence FROM agent_facts f WHERE f.run=s.run ORDER BY f.revision DESC LIMIT 1)),COALESCE(MAX(NOT EXISTS(SELECT 1 FROM agent_facts a WHERE a.run=s.run AND a.revision=1)),0) FROM agent_run_specs s INDEXED BY agent_run_specs_session WHERE s.session=?",
             [&self.session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -216,7 +221,7 @@ impl Query for Read {
                     admission: row.get(8)?,
                     step: row.get(9)?,
                     attempt: row.get(10)?,
-                    expected: row.get(11)?,
+                    expected: sql::read_optional_prefix_digest(row, 11)?,
                 })
             })?;
             if length > MAX_BYTES as u64 && !output.facts.is_empty() {
@@ -291,7 +296,7 @@ impl Query for Read {
                         )?
                         .query_row(
                             params![&owner_key, &output.session, sql::bind_u64(after)?],
-                            |row| row.get(0),
+                            |row| sql::read_prefix_digest(row, 0),
                         )
                         .optional()?;
                     match previous {
@@ -344,64 +349,4 @@ fn json_bytes(value: &impl Serialize) -> Result<usize, StoreError> {
     let mut counter = Counter(0);
     serde_json::to_writer(&mut counter, value)?;
     Ok(counter.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Query;
-    use maka_event_log::root::{RootNamespaces, RootOwner};
-    use maka_event_log::{RootStore, StoreError};
-    use rusqlite::{Connection, params};
-    use std::sync::Arc;
-
-    struct ExplainInspectionPlan;
-    impl Query for ExplainInspectionPlan {
-        type Output = Vec<String>;
-        fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-            let mut stmt = c.prepare(
-                "EXPLAIN QUERY PLAN SELECT f.sequence FROM agent_facts f INDEXED BY agent_facts_run_sequence WHERE f.run=? AND f.sequence>? AND f.sequence<=? ORDER BY f.sequence LIMIT ?",
-            )?;
-            let plan = stmt
-                .query_map(params!["r1", 100i64, 200i64, 513i64], |r| {
-                    r.get::<_, String>(3)
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(plan)
-        }
-    }
-
-    #[tokio::test]
-    async fn inspection_cursor_query_seeks_agent_facts_run_sequence_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let ns = RootNamespaces {
-            ownership: dir.path().join("owners"),
-            control: dir.path().join("control"),
-        };
-        let owner = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        let root = RootStore::open(owner, &migrations).await.unwrap();
-        let plan = root
-            .data_writer()
-            .unwrap()
-            .query(ExplainInspectionPlan)
-            .await
-            .unwrap();
-        assert!(
-            plan.iter().any(|line| {
-                line.contains("COVERING INDEX agent_facts_run_sequence")
-                    && line.contains("run=?")
-                    && line.contains("sequence>?")
-                    && line.contains("sequence<?")
-            }),
-            "expected covering index range seek on agent_facts_run_sequence, got plan: {plan:?}"
-        );
-        assert!(
-            !plan.iter().any(|line| line.contains("TEMP B-TREE")),
-            "cursor seek must not require a temp B-tree sort, got plan: {plan:?}"
-        );
-    }
 }

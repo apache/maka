@@ -18,45 +18,35 @@
  */
 
 import { cleanup, effect, platform, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from './Workbench';
 import { appUpdater } from './appUpdater';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
+  Button,
   actionFocusStyle,
   C,
   captionTextStyle,
   controlHoverStyle,
   floatingStyle,
+  PILL,
   quietFocusStyle,
   radius,
   textTooltip,
   fontSizes,
   fontWeights,
 } from './ui';
-
-export function SidebarUpdateButton(props: {
-  holdSidebarHover?: ((active: boolean) => void) | undefined;
-}) {
+export function SidebarUpdateButton() {
   appUpdater.init();
   const open = signal(false);
   let alive = true;
-  let holdingHover = false;
   const setOpen = (next: boolean) => {
     if (!alive) return;
     open.set(next);
-    if (holdingHover !== next) {
-      holdingHover = next;
-      props.holdSidebarHover?.(next);
-    }
   };
   cleanup(() => {
     alive = false;
-    if (holdingHover) {
-      holdingHover = false;
-      props.holdSidebarHover?.(false);
-    }
   });
   effect(() => {
     if (!appUpdater.sidebarVisible() || appUpdater.snapshot()?.status === 'installing') {
@@ -116,7 +106,7 @@ export function SidebarUpdateButton(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',
@@ -186,11 +176,10 @@ export function SidebarUpdateButton(props: {
             style={{
               height: 28,
               paddingHorizontal: 10,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Later')}</Text>
@@ -201,7 +190,7 @@ export function SidebarUpdateButton(props: {
             style={{
               height: 28,
               paddingHorizontal: 10,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor: C.action,

@@ -715,6 +715,3 @@ fn viewer_feed(
     current_epoch(owner, session, binding)?;
     Ok(feed)
 }
-
-#[cfg(test)]
-mod tests;

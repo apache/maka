@@ -34,13 +34,8 @@ impl Manager {
             return Err("foreign managed deployment source".into());
         }
         check_path(&request.path, true)?;
-        let loaded = self
-            .store
-            .load_application_at(&request.source)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("managed source not found")?;
-        let plan = loaded.plan();
+        let snapshot = self.read_snapshot(&request.source).await?;
+        let plan = &snapshot.plan;
         let instance = plan
             .instances()
             .get(&request.instance)
@@ -233,6 +228,7 @@ fn json(value: &SettingValue) -> Result<Value> {
             value
         }
         SettingValue::Boolean { value } => Value::Bool(*value),
+        SettingValue::Json { value } => value.clone(),
         SettingValue::Null => Value::Null,
     })
 }
@@ -389,6 +385,7 @@ pub(super) fn at<'a>(
             schema = schema
                 .get("properties")
                 .and_then(|p| p.get(part))
+                .or_else(|| schema.get("additionalProperties").filter(|s| s.is_object()))
                 .unwrap_or(&Value::Null);
         }
         if value.is_none() && schema.is_null() {

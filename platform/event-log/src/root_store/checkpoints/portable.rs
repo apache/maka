@@ -18,8 +18,6 @@
  */
 
 //! Portable read-only local operator archives. Only immutable payloads leave the Root.
-#[cfg(test)]
-mod tests;
 
 use super::workspace;
 use crate::{

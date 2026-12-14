@@ -235,6 +235,9 @@ pub trait DriverPorts: Send + Sync {
         &self,
         reference: RecoveryRef,
     ) -> BoxFuture<'_, Result<OperationReply, RunError>>;
+    fn classify_recovered_operation(&self, _reply: &OperationReply) -> Option<bool> {
+        None
+    }
     /// Requests cancellation; actual original receipts/cleanup remain independently observable.
     fn cancel_live(&self, run: RunId);
     /// Cancel only this original model source and await its real worker/cleanup acknowledgement.

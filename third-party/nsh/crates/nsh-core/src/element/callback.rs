@@ -40,7 +40,7 @@ pub trait CallbackHandle: std::any::Any {
 }
 
 type ArgsFn = Box<dyn for<'a> FnOnce(&'a dyn JsHost) -> Result<Vec<JsOwned<'a>>, PropError>>;
-type ReplyFn = Box<dyn for<'a> FnOnce(Result<JsIn<'a>, Exception>)>;
+pub(crate) type ReplyFn = Box<dyn for<'a> FnOnce(Result<JsIn<'a>, Exception>)>;
 
 /// What a JS function threw ([`Callback::call_async_traced`]): its message
 /// and, for an `Error`, the stack where it was made (`    at f
@@ -90,7 +90,7 @@ pub struct JsCall {
 }
 
 impl JsCall {
-    fn new<A: CallbackArgs + 'static>(
+    pub(crate) fn new<A: CallbackArgs + 'static>(
         callback: Rc<dyn CallbackHandle>,
         args: A,
         reply: Option<ReplyFn>,
@@ -520,6 +520,10 @@ impl<'a> Tracer<'a> {
     #[doc(hidden)]
     pub fn new(mark: &'a mut dyn FnMut(&dyn CallbackHandle)) -> Self {
         Self { mark }
+    }
+
+    pub(crate) fn mark(&mut self, handle: &dyn CallbackHandle) {
+        (self.mark)(handle);
     }
 }
 

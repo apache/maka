@@ -18,7 +18,7 @@
  */
 
 import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
-import { durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import { Button, durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   Canvas,
   cleanup,
@@ -33,11 +33,19 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ViewRef } from 'nsh';
-import { Button, Popover, Tooltip } from 'nsh/base';
+import { Popover, Tooltip } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
-import { C, controlStyle, captionTextStyle, richTooltipStyle, tooltipTextStyle } from './ui';
+import {
+  C,
+  controlStyle,
+  captionTextStyle,
+  layered,
+  quietFocusStyle,
+  richTooltipStyle,
+  tooltipTextStyle,
+} from './ui';
 import { Icon } from './Icon';
 import { SectionList, type TurnSections } from './MarkdownToc';
 import { tr } from './locale';
@@ -237,16 +245,16 @@ function NavigationMark(props: {
     keyboard = false;
   };
   const popup = signal<ViewRef | null>(null);
+  const popupFocused = signal(false);
   effect(() => {
-    const node = popup();
-    if (node && opened())
+    if (popupFocused() && opened())
       return keymap.bind(
         'escape',
         () => {
           close();
           trigger?.focus();
         },
-        { within: node, when: 'always' },
+        { when: 'always' },
       );
   });
   const showPreview = () => {
@@ -317,7 +325,7 @@ function NavigationMark(props: {
         alignItems: 'center',
         justifyContent: 'center',
       }}
-      focusVisibleStyle={{ backgroundColor: C.cardRaised }}
+      focusVisibleStyle={quietFocusStyle()}
     >
       <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
     </Button>
@@ -365,9 +373,15 @@ function NavigationMark(props: {
             onMouseEnter={keep}
             onMouseLeave={leave}
             focusable={!!props.sections && !props.sections.items(props.item().turnKey).length}
+            onFocusIn={() => popupFocused.set(true)}
+            onFocusOut={() => popupFocused.set(false)}
             ref={(node) => {
               popup.set(node);
-              if (keyboard && !props.sections?.items(props.item().turnKey).length) node.focus();
+              if (keyboard && !props.sections?.items(props.item().turnKey).length) {
+                popupFocused.set(true);
+                node.focus();
+              }
+              cleanup(() => popupFocused.set(false));
             }}
             style={{ gap: 6 }}
           >
@@ -381,7 +395,10 @@ function NavigationMark(props: {
                 }}
                 firstRef={(node) => {
                   firstHeading = node;
-                  if (keyboard) node.focus();
+                  if (keyboard) {
+                    popupFocused.set(true);
+                    node.focus();
+                  }
                 }}
               />
             </If>
@@ -551,8 +568,9 @@ export function TurnNavigation(props: {
               justifyContent: 'center',
               backgroundColor: C.card,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={{ backgroundColor: C.cardRaised }}
+            surface="filled"
+            fill={C.card}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.secondary} />
           </Button>
@@ -591,8 +609,8 @@ export function ReturnToLatest(props: { visible: boolean; paused?: boolean; acti
             gap: 8,
             backgroundColor: C.cardRaised,
           }}
-          hoverStyle={{ backgroundColor: C.card }}
-          focusStyle={{ backgroundColor: C.accent }}
+          surface="filled"
+          focusStyle={quietFocusStyle()}
         >
           <If when={!props.paused}>
             <Icon name="latest" color={C.secondary} />

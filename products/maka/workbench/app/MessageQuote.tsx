@@ -171,6 +171,7 @@ export function MessageQuote(props: {
       tooltip={busy() ? tr('Reading original message…') : undefined}
       icon="snippet"
       disabled={busy() || target() === null}
+      focusable={props.selection?.current()?.trim() ? false : undefined}
       {...press}
     />
   );

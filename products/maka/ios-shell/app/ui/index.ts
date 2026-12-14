@@ -18,6 +18,7 @@
  */
 
 export { ActionButton, type ButtonVariant } from './ActionButton';
+export { Button, type ButtonProps } from './Button';
 export { ApprovalCard } from './ApprovalCard';
 export { BannerNotice, type NoticeTone } from './BannerNotice';
 export { EmptyState } from './EmptyState';

@@ -91,7 +91,7 @@ impl SelectionTexts for Texts {
     }
 
     fn continues(&self, i: usize) -> bool {
-        self.views[i].state().props.continues_text
+        self.views[i].state().props().continues_text
     }
 
     fn marker(&self, i: usize) -> Option<&str> {
@@ -179,7 +179,7 @@ pub(crate) fn area_of(view: &NshView) -> Option<NshView> {
     let mut found = None;
     let mut current = Some(view.clone());
     while let Some(v) = current {
-        if v.state().props.selectable_view {
+        if v.state().props().selectable_view {
             found = Some(v.clone());
         }
         current = v.parent_view();
@@ -211,7 +211,7 @@ pub(crate) fn is_area_text(view: &NshView, state: &crate::view::ViewState) -> bo
 
 /// Whether `view` is a selectable view (the pointer selects in it).
 pub(crate) fn is_area(view: &NshView) -> bool {
-    view.state().props.selectable_view
+    view.state().props().selectable_view
 }
 
 /// The selection of the area last pressed.
@@ -335,12 +335,14 @@ fn report(surface: &Surface) {
             Selected::default()
         } else {
             let texts = collect(&area);
+            let text = active.model.text(&texts);
+            let dragging = !text.is_empty() && active.dragging.get();
             Selected {
-                text: active.model.text(&texts),
+                text,
                 start: active.model.start_offset(&texts),
                 bounds: active.model.selected_bounds(&texts),
                 ends: active.model.ends(&texts),
-                dragging: active.dragging.get(),
+                dragging,
             }
         };
         if selected == active.reported {
@@ -752,6 +754,11 @@ pub(crate) fn end_batch(surface: &Surface) {
         *slot = None;
         return;
     };
+    if !area.state().props().selectable_view {
+        drop(slot);
+        surface.selection.area.clear(surface);
+        return;
+    }
     if active.model.is_empty() && !active.dragging.get() {
         return;
     }
@@ -777,11 +784,11 @@ fn in_control(view: &NshView) -> bool {
     let mut current = Some(view.clone());
     while let Some(v) = current {
         let s = v.state();
-        if s.props.selectable_view {
+        if s.props().selectable_view {
             return false;
         }
         // A role, or a press handler on a row the app built itself.
-        if s.props.accessibility.role.is_control()
+        if s.props().accessibility.role.is_control()
             || [EventKind::Press, EventKind::LongPress, EventKind::PressDown]
                 .iter()
                 .any(|&k| s.events.contains(k))
@@ -801,10 +808,10 @@ pub(crate) fn cursor_above(view: &NshView) -> bool {
     let mut current = view.parent_view();
     while let Some(v) = current {
         let s = v.state();
-        if s.style.cursor != nsh_core::Cursor::Auto {
+        if s.style().cursor != nsh_core::Cursor::Auto {
             return true;
         }
-        if s.props.selectable_view {
+        if s.props().selectable_view {
             return false;
         }
         drop(s);

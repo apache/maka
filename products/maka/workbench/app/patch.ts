@@ -55,8 +55,7 @@ const DROPPED = /^(?:diff --git |index |--- |\+\+\+ )/;
  * header. `diff --git`, `index`, `---` and `+++` lines are left out. Inside a
  * hunk the header's counts decide what a line is, not its first characters:
  * a removed line `-- a` arrives as `--- a`. Tabs are expanded to 4 columns.
- * Pure, with no imports, so tests run it under Node
- * (scripts/rust/workbench-patch.test.mjs).
+ * Pure, with no imports, so callers can invoke it without DOM or bundler state.
  */
 export function parsePatch(patch: string): PatchRow[] {
   const rows: PatchRow[] = [];

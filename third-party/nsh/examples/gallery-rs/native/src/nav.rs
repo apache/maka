@@ -5,13 +5,13 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{Screen, SharedString, Signal},
+    element::{NavPage, SharedString, Signal},
     prelude::global,
 };
 
 /// What makes a pushed screen: a `nav_page()` with its header options and
 /// content, made once when it is pushed (its bindings keep it current).
-pub(crate) type ScreenFn = Rc<dyn Fn() -> Screen>;
+pub(crate) type ScreenFn = Rc<dyn Fn() -> NavPage>;
 
 /// A screen over the index: its key (unique in the stack) and what makes
 /// it.
@@ -38,7 +38,7 @@ pub(crate) fn routes() -> Signal<Routes> {
 }
 
 /// Pushes the screen `screen` makes (`key`: unique in the stack).
-pub(crate) fn push(key: impl Into<SharedString>, screen: impl Fn() -> Screen + 'static) {
+pub(crate) fn push(key: impl Into<SharedString>, screen: impl Fn() -> NavPage + 'static) {
     push_route(Route {
         key: key.into(),
         screen: Rc::new(screen),

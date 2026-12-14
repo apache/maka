@@ -3,6 +3,11 @@ name: Packages
 # Publishing a stable release updates longbridge/homebrew-tap. Pull requests
 # install and test the generated formula without access to the tap token.
 # See docs/dev/tooling.md for HOMEBREW_TAP_TOKEN setup and safe reruns.
+#
+# The tap update is one Linux job that does not wait for the macOS check: each
+# job queues behind pull request CI for GitHub's runners, and waiting for both
+# in turn kept the tap 30 minutes to 2 hours behind a release. It installs and
+# tests the Linux formula before it pushes; the macOS check runs alongside.
 
 on:
   release:
@@ -53,33 +58,11 @@ jobs:
       - name: Test formula generation
         run: python3 -m unittest discover -s .github/packages -v
 
-      - name: Generate the release formula
+      - name: Generate the formula and verify both release archives
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
-        run: |
-          mkdir -p formula/sums
-          args=()
-          if [[ -n "$TAG" ]]; then args+=("$TAG"); fi
-          gh release view "${args[@]}" -R "$GITHUB_REPOSITORY" \
-            --json tagName,isDraft,isPrerelease > formula/release.json
-          TAG=$(jq -r .tagName formula/release.json)
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D formula/sums \
-            -p nsh-macos-arm64.tar.gz.sha256 -p nsh-linux-x86_64.tar.gz.sha256
-          python3 .github/packages/homebrew.py --release formula/release.json \
-            --sums formula/sums --repository "$GITHUB_REPOSITORY" --output formula/nsh.rb
-
-      - name: Verify both release archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG=$(jq -r .tagName formula/release.json)
-          mkdir -p "$RUNNER_TEMP/nsh-assets"
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/nsh-assets" \
-            -p nsh-macos-arm64.tar.gz -p nsh-linux-x86_64.tar.gz
-          cd "$RUNNER_TEMP/nsh-assets"
-          shasum -a 256 -c "$GITHUB_WORKSPACE/formula/sums/nsh-macos-arm64.tar.gz.sha256"
-          shasum -a 256 -c "$GITHUB_WORKSPACE/formula/sums/nsh-linux-x86_64.tar.gz.sha256"
+        run: .github/packages/formula.sh "$TAG"
 
       - name: Install and test the generated formula
         run: |
@@ -92,27 +75,26 @@ jobs:
           brew install --formula longbridge/tap/nsh
           brew test longbridge/tap/nsh
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: nsh-homebrew-formula
-          path: formula/
-          if-no-files-found: error
-          # Only the homebrew job of this run reads it.
-          retention-days: 3
-
   homebrew:
     name: Update Homebrew tap
-    needs: check
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    # No `needs: check`: see the top of this file. Pull requests run it without
+    # the tap steps, to test the Linux install.
+    if: (github.event_name != 'release' || !github.event.release.prerelease) && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft))
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Serialize writers, including manual reruns, then check the tap's current
     # version so an older run cannot overwrite a newer published formula.
     concurrency:
-      group: homebrew-tap
+      group: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && 'homebrew-tap' || format('homebrew-tap-check-{0}', github.ref) }}
       cancel-in-progress: false
       queue: max
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      PUBLISH: ${{ github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Check tap credentials
+        if: env.PUBLISH == 'true'
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
@@ -125,18 +107,35 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: nsh-homebrew-formula
-          path: formula
+      - name: Test formula generation
+        run: python3 -m unittest discover -s .github/packages -v
+
+      - name: Generate the formula and verify both release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: .github/packages/formula.sh "$TAG"
+
+      # Before the tap token is checked out: the release's own binaries run here.
+      - name: Install and test the generated formula on Linux
+        run: |
+          test "$(uname -m)" = x86_64
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap-new --no-git longbridge/tap
+          if brew commands --quiet | grep -qx trust; then brew trust longbridge/tap; fi
+          cp formula/nsh.rb "$(brew --repository)/Library/Taps/longbridge/homebrew-tap/Formula/nsh.rb"
+          brew install --formula longbridge/tap/nsh
+          brew test longbridge/tap/nsh
 
       - uses: actions/checkout@v6
+        if: env.PUBLISH == 'true'
         with:
           repository: longbridge/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
 
       - name: Update the formula without downgrading
+        if: env.PUBLISH == 'true'
         run: |
           python3 .github/packages/homebrew.py --release formula/release.json \
             --sums formula/sums --repository "$GITHUB_REPOSITORY" \

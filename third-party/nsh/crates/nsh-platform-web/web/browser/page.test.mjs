@@ -53,6 +53,45 @@ const settle = () => new Promise(resolve => queueMicrotask(resolve));
 const metas = document => Object.fromEntries(document.head.children.filter(el => el.tag === "meta")
   .map(el => [el.attributes.get("name") ?? el.attributes.get("property"), el.attributes.get("content")]));
 
+test("one head with three article:tag metas writes all three, in their order", async () => {
+  globalThis.document = fakeDocument();
+  const reactive = fakeReactive();
+  const { exports } = createWebPage(reactive, {});
+  reactive.own(() => exports.Head({
+    meta: [
+      { property: "article:tag", content: "earnings" },
+      { property: "article:tag", content: "markets" },
+      { property: "article:tag", content: "outlook" },
+    ],
+  }));
+  await settle();
+  const tags = document.head.children
+    .filter(el => el.tag === "meta" && el.attributes.get("property") === "article:tag")
+    .map(el => el.attributes.get("content"));
+  assert.deepEqual(tags, ["earnings", "markets", "outlook"]);
+});
+
+test("a later head's og:image replaces both before it, and both return when it goes away", async () => {
+  globalThis.document = fakeDocument();
+  const reactive = fakeReactive();
+  const { exports } = createWebPage(reactive, {});
+  reactive.own(() => exports.Head({
+    meta: [
+      { property: "og:image", content: "https://example.com/a.png" },
+      { property: "og:image", content: "https://example.com/b.png" },
+    ],
+  }));
+  const page = reactive.own(() => exports.Head({ meta: [{ property: "og:image", content: "https://example.com/c.png" }] }));
+  const images = () => document.head.children
+    .filter(el => el.tag === "meta" && el.attributes.get("property") === "og:image")
+    .map(el => el.attributes.get("content"));
+  await settle();
+  assert.deepEqual(images(), ["https://example.com/c.png"]);
+  page();
+  await settle();
+  assert.deepEqual(images(), ["https://example.com/a.png", "https://example.com/b.png"]);
+});
+
 test("a later head wins for what it sets, the ones before it for the rest", async () => {
   globalThis.document = fakeDocument();
   const reactive = fakeReactive();

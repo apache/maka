@@ -153,6 +153,7 @@ impl Host for Runtime {
                 prop,
                 key,
                 value,
+                inline,
                 func,
             } => self.event(
                 "render",
@@ -165,6 +166,8 @@ impl Host for Runtime {
                         // Whether the value (an array) is the function's
                         // arguments: an `InContext`'s.
                         Value(if value.spread() { 3 } else { 2 }),
+                        // Whether the holder is an inline `text` span (`renderInline`).
+                        Value(if inline { 3 } else { 2 }),
                     ];
                     // The function the component holds itself, else none
                     // (JS calls the prop's).
@@ -231,6 +234,7 @@ impl Host for Runtime {
             "titleBar":{"height":e.title_bar.top.0,"left":e.title_bar.left.0,"right":e.title_bar.right.0},
             "keyboard":{"height":e.keyboard_height.0,"duration":e.keyboard_duration},
             "colorScheme":if e.color_scheme==nsh_engine::ColorScheme::Dark {"dark"}else{"light"},
+            "accentColor":e.accent_color.map(|c| serde_json::json!({"light":c.light.to_hex(),"dark":c.dark.to_hex()})),
             "fontScale":e.font_scale,"rtl":e.rtl,"reduceMotion":e.reduce_motion,"pixelRatio":e.pixel_ratio,
             "screenReader":e.screen_reader,"locale":e.locale.as_str(),"host":e.host,"lifecycle":e.lifecycle.name(),
             "shaders":e.shaders,"wakeCount":e.wake_count,
@@ -254,6 +258,13 @@ impl Host for Runtime {
                 .json(&data)
                 .map(|v| vec![Value(v.0[0] as u32)]),
         );
+    }
+    fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        let name = match modality {
+            nsh_core::platform::InputModality::Keyboard => "keyboard",
+            nsh_core::platform::InputModality::Pointer => "pointer",
+        };
+        self.event("inputModality", Value::string(name).map(|v| vec![v]));
     }
     fn set_tokens(&self, tokens: Arc<Tokens>) {
         *self.tokens.borrow_mut() = Some(tokens);

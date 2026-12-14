@@ -39,8 +39,21 @@ pub(crate) fn compat(record: Option<&str>) -> anyhow::Result<()> {
     // packages, which cargo adds to the copy.
     let mut cargo = crate::cargo::unlocked(if record.is_some() { "run" } else { "test" });
     cargo.current_dir(&repo);
+    // This checkout's target directory, wherever Cargo resolves it: the
+    // cache its builds share, and the `nsh` just built there (nsh-compat
+    // looks only in `CARGO_TARGET_DIR` or the checkout's `target/` unless
+    // `NSH_BIN` names it).
+    let target = crate::cargo::target_dir()?;
+    if std::env::var_os("NSH_BIN").is_none() {
+        cargo.env(
+            "NSH_BIN",
+            target
+                .join("debug")
+                .join(format!("nsh{}", std::env::consts::EXE_SUFFIX)),
+        );
+    }
     // Cargo's own option, so before `run`'s `--`.
-    cargo.arg("--target-dir").arg(root.join("target"));
+    cargo.arg("--target-dir").arg(target);
     // The cases use shaders, EmojiPicker and WebSockets, all opt-in runtime features.
     cargo.args([
         "--features",
@@ -65,6 +78,8 @@ pub(crate) fn compat(record: Option<&str>) -> anyhow::Result<()> {
 /// it is when it has changes of its own, being worked on), with
 /// `target/nsh-compat/nsh` linked to `root`.
 fn checkout(root: &Path) -> anyhow::Result<PathBuf> {
+    // In the checkout wherever Cargo builds: `nsh-compat` depends on the
+    // `../nsh` next to it.
     let dir = root.join("target/nsh-compat");
     std::fs::create_dir_all(&dir)?;
     let repo = dir.join("nsh-compat");

@@ -15,7 +15,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 
 use super::{
     EditorContextMenuEvent, EditorEvent, EditorPart,
@@ -38,6 +38,9 @@ const HANDLE_WIDTH: f32 = 32.0;
 const KNOB_ROOM: f32 = 16.0;
 /// The knob's default diameter.
 const KNOB: f32 = 10.0;
+/// The width of a handle's stem, the bar along the end's line (iOS's text
+/// views draw one, as a selectable view's handles do).
+const STEM: f32 = 2.0;
 
 /// A rectangle in an editor's root view (the surface, or the dialog around
 /// the editor): where a touch selection is, for the edit menu the app
@@ -443,8 +446,42 @@ pub(crate) fn handles(ed: Ed) -> impl IntoElement {
     })
 }
 
+/// Whether a handle has a stem along the end's line under its knob: iOS's
+/// text views draw one; Android's handles are a knob alone.
+fn has_stem() -> bool {
+    os() != Os::Android
+}
+
+/// The paint a handle's knob and stem share: the tint, or the color the
+/// handle's parts give the knob.
+fn handle_paint() -> View {
+    view()
+        .bg(move || theme().primary)
+        .pointer_events(PointerEvents::None)
+}
+
+/// A handle's stem, the line's height, painted as `paint` (the knob's
+/// paint, so styling the knob's color styles the stem's too). Only the
+/// paint's color shows: its box is clipped to the stem's box.
+fn stem(paint: View, height: impl Fn() -> Length + Clone + 'static) -> View {
+    view()
+        .w(px(STEM))
+        .h(height.clone())
+        .items_center()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        // At least the line's height, whatever height the knob's parts give.
+        .child(
+            paint
+                .w(px(STEM))
+                .h(height.clone())
+                .min_h(height)
+                .flex_shrink_0(),
+        )
+}
+
 /// `edge`'s handle: a hit area around the end, holding the knob (the
-/// `selectionHandle` part).
+/// `selectionHandle` part) and, on iOS, the stem along the end's line.
 fn handle(ed: Ed, edge: Edge) -> impl IntoElement {
     let props = ed.props;
     let at = {
@@ -483,15 +520,27 @@ fn handle(ed: Ed, edge: Edge) -> impl IntoElement {
         props,
         list,
     );
+    let stem = has_stem().then(|| {
+        stem(parts(handle_paint(), props, list), move || {
+            Length::from(lh())
+        })
+    });
+    // With a stem, the knob ends it: above the start's, below the end's.
     let slot = view()
         .h(px(KNOB_ROOM))
         .items_center()
-        .justify_center()
         .pointer_events(PointerEvents::None)
         .child(knob);
+    let slot = match (stem.is_some(), edge) {
+        (false, _) => slot.justify_center(),
+        (true, Edge::Start) => slot.justify_end(),
+        (true, Edge::End) => slot.justify_start(),
+    };
     let line = view()
         .h(move || Length::from(lh()))
-        .pointer_events(PointerEvents::None);
+        .items_center()
+        .pointer_events(PointerEvents::None)
+        .children(stem);
     let (grant, mov, release, terminate) = (ed.clone(), ed.clone(), ed.clone(), ed);
     let el = view()
         .absolute()

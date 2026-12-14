@@ -40,28 +40,8 @@ name = "maka-service"
 path = "src/service_main.rs"
 
 [[test]]
-name = "integration"
-path = "tests/integration/main.rs"
-
-[[test]]
-name = "mainline_reopen"
-path = "tests/mainline_reopen.rs"
-
-[[test]]
-name = "journal_recovery"
-path = "tests/journal_recovery.rs"
-
-[[test]]
-name = "codemode_reopen"
-path = "tests/codemode_reopen.rs"
-
-[[test]]
-name = "external_jobs"
-path = "tests/external_jobs.rs"
-
-[[test]]
-name = "producer_reopen"
-path = "tests/producer_reopen.rs"
+name = "blackbox"
+path = "tests/integration/blackbox.rs"
 
 [[test]]
 name = "upgrade_compat"
@@ -91,6 +71,7 @@ jiff.workspace = true
 maka-tools.workspace = true
 maka-code-runtime.workspace = true
 hex.workspace = true
+maka-agent-authority.workspace = true
 maka-agent-facts.workspace = true
 maka-agent-state.workspace = true
 maka-agent-ports.workspace = true
@@ -120,6 +101,7 @@ tar = { version = "0.4.46", default-features = false }
 maka-host-runtime.workspace = true
 maka-remote-pairing.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
+maka-server-web.workspace = true
 maka-event-log.workspace = true
 maka-js-runtime.workspace = true
 maka-process.workspace = true
@@ -138,11 +120,9 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 
 [build-dependencies]
 zstd.workspace = true
-hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 maka-ui-build.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 maka-external-agent.workspace = true
@@ -170,8 +150,8 @@ tempfile.workspace = true
 rustix = { version = "1.1.6", features = ["fs"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-iroh = { version = "=1.5.0", default-features = false, features = ["tls-aws-lc-rs"] }
-iroh-relay = { version = "=1.5.0", default-features = false, features = ["server", "tls-aws-lc-rs"] }
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-relay = { version = "=1.6.0", default-features = false, features = ["server", "tls-aws-lc-rs"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(unix)'.dependencies]

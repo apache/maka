@@ -3,12 +3,18 @@
 // from, so the checks resolve `null`, a channel's included, the code ran from no package, and
 // downloading or restarting into a package, or installing an update as the
 // app quits, rejects; the built-in prompt has nothing to ask and resolves; the shell has no packaged
-// version but says which NSH runs it. Its script checks them.
+// version but says which NSH runs it; no extension is installed, none is offered
+// and none downloads. Its script checks them.
 import { Text, View, signal } from "nsh";
 import {
+  checkForExtension,
   checkForPackage,
   checkForUpdate,
+  downloadExtension,
   downloadPackage,
+  downloadUpdate,
+  installAndRestart,
+  installedExtensions,
   installOnQuit,
   promptForUpdate,
   restartToPackage,
@@ -18,16 +24,25 @@ import {
 
 function App() {
   const update = signal("pending");
+  const runtimeUpdate = signal("pending");
   const check = signal("pending");
   const download = signal("pending");
   const restart = signal("pending");
   const onQuit = signal("pending");
+  const downloadApp = signal("pending");
+  const installApp = signal("pending");
   const prompt = signal("pending");
+  const extension = signal("pending");
+  const extensionDownload = signal("pending");
   const running = runningPackage();
   const shell = shellInfo();
   checkForUpdate({ channel: "beta" }).then(
     (found) => update.set(found === null ? "null" : found.version),
     () => update.set("rejected"),
+  );
+  checkForUpdate({ url: "https://updates.example/latest.json" }).then(
+    (found) => runtimeUpdate.set(found === null ? "null" : found.version),
+    () => runtimeUpdate.set("rejected"),
   );
   checkForPackage().then(
     (found) => check.set(found === null ? "null" : `build ${found.build}`),
@@ -45,6 +60,23 @@ function App() {
     () => onQuit.set("resolved"),
     () => onQuit.set("rejected"),
   );
+  downloadUpdate(() => {}).then(
+    () => downloadApp.set("resolved"),
+    () => downloadApp.set("rejected"),
+  );
+  installAndRestart().then(
+    () => installApp.set("resolved"),
+    () => installApp.set("rejected"),
+  );
+  checkForExtension("com.example.tools", { url: "https://updates.example/tools/latest.json" }).then(
+    (found) => extension.set(found === null ? "null" : `build ${found.build}`),
+    () => extension.set("rejected"),
+  );
+  const unchecked = { id: "com.example.tools", version: "1.0.0", build: 2 };
+  downloadExtension(unchecked as Parameters<typeof downloadExtension>[0], () => {}).then(
+    () => extensionDownload.set("resolved"),
+    () => extensionDownload.set("rejected"),
+  );
   promptForUpdate({ quiet: true }).then(
     () => prompt.set("resolved"),
     () => prompt.set("rejected"),
@@ -55,11 +87,17 @@ function App() {
       <Text>{`Shell: ${shell.version ?? "none"} build ${shell.build ?? "none"}, packages ${shell.packages}`}</Text>
       <Text>{`NSH version: ${/^\d+\.\d+\.\d+/.test(shell.nshVersion) ? "semver" : shell.nshVersion}`}</Text>
       <Text>{`Update: ${update()}`}</Text>
+      <Text>{`Runtime update: ${runtimeUpdate()}`}</Text>
       <Text>{`Check: ${check()}`}</Text>
       <Text>{`Download: ${download()}`}</Text>
       <Text>{`Restart: ${restart()}`}</Text>
       <Text>{`Install on quit: ${onQuit()}`}</Text>
       <Text>{`Prompt: ${prompt()}`}</Text>
+      <Text>{`Download update: ${downloadApp()}`}</Text>
+      <Text>{`Install and restart: ${installApp()}`}</Text>
+      <Text>{`Extensions: ${installedExtensions().length}`}</Text>
+      <Text>{`Extension: ${extension()}`}</Text>
+      <Text>{`Download extension: ${extensionDownload()}`}</Text>
     </View>
   );
 }

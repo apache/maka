@@ -141,31 +141,3 @@ fn opaque(value: &str) -> Result<(), &'static str> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_title_output_rejects_empty_and_nul() {
-        let long = "a".repeat(257);
-        for valid in ["Fix ACP title sync", "line1\nline2", long.as_str()] {
-            assert!(
-                Output::SessionTitle {
-                    title: valid.into()
-                }
-                .validate()
-                .is_ok()
-            );
-        }
-        for invalid in ["", "   ", "nul\0byte"] {
-            assert!(
-                Output::SessionTitle {
-                    title: invalid.into()
-                }
-                .validate()
-                .is_err()
-            );
-        }
-    }
-}

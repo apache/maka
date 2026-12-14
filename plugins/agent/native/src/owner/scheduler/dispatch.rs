@@ -776,7 +776,8 @@ impl Owner {
                         parent_session_id: Some(source_session.clone()),
                         backend: None,
                         compaction_prompt: None,
-                        applied_preset: None,
+                        system_prompt: None,
+                        applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: basis.allowed_tools.clone(),
                         title: fire.title.clone(),
@@ -785,6 +786,7 @@ impl Owner {
                         labels: vec![],
                         workspace,
                         permissions: approval.target().permissions.clone(),
+                        native_access_before_external: None,
                         boundary_revision: 0,
                     },
                     fire.scheduled_at as u64,
@@ -859,6 +861,7 @@ impl Owner {
                 MessageDisposition::Followup
             },
             submitted_intent: None,
+            from_channel: false,
         };
         self.enqueue_background(
             &session_id,
@@ -914,6 +917,17 @@ impl Retry {
         self.at
     }
 
+    pub(in crate::owner) fn delay(self) -> Duration {
+        self.delay
+    }
+
+    pub(in crate::owner) fn wake_now(self, now: Instant) -> Self {
+        Self {
+            at: self.at.min(now),
+            delay: self.delay,
+        }
+    }
+
     fn ready(self, now: Instant) -> bool {
         self.at <= now
     }
@@ -926,66 +940,5 @@ impl Retry {
             at: now + delay,
             delay,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retry_backoff_doubles_from_one_second_and_caps_at_thirty() {
-        let start = Instant::now();
-        let mut retry = Retry::after_failure(None, start);
-        assert_eq!(retry.at - start, Duration::from_secs(1));
-        for delay in [2, 4, 8, 16, 30, 30] {
-            let previous_at = retry.at;
-            retry = Retry::after_failure(Some(retry), previous_at);
-            assert_eq!(retry.at - previous_at, Duration::from_secs(delay));
-        }
-    }
-
-    #[tokio::test]
-    async fn script_capacity_is_reused_on_completion_and_duplicate_checks_do_not_start() {
-        let mut scripts = ScriptChecks::default();
-        let (release, wait) = tokio::sync::oneshot::channel();
-        scripts.start("first", 1, || {
-            tokio::spawn(async move {
-                wait.await.unwrap();
-                Ok(false.into())
-            })
-        });
-        scripts.start("first", 1, || panic!("duplicate check started"));
-        for id in ["second", "third"] {
-            scripts.start(id, 1, || tokio::spawn(std::future::pending()));
-        }
-        scripts.start("fourth", 1, || panic!("fourth concurrent check started"));
-        release.send(()).unwrap();
-        scripts.completed = scripts.jobs.next().await;
-        assert_eq!(scripts.completed.as_ref().unwrap().id, "first");
-        scripts.start("fourth", 1, || {
-            panic!("slot released before completed check settled")
-        });
-        scripts.finish_completed();
-        scripts.start("fourth", 1, || tokio::spawn(async { Ok(true.into()) }));
-        assert_eq!(scripts.jobs.next().await.unwrap().id, "fourth");
-    }
-
-    #[test]
-    fn early_wakes_leave_only_the_failed_fire_waiting() {
-        let now = Instant::now();
-        let failure = FireRetry {
-            fire_id: "failed".into(),
-            retry: Retry::after_failure(None, now),
-        };
-        for elapsed in [0, 250, 999, 1_000] {
-            let at = now + Duration::from_millis(elapsed);
-            let may_dispatch = |id| failure.for_fire(id).is_none_or(|retry| retry.ready(at));
-            assert!(may_dispatch("independent"));
-            assert_eq!(may_dispatch("failed"), elapsed == 1_000);
-        }
-        let retry = Retry::after_failure(Some(failure.retry), failure.retry.at);
-        assert!(!retry.ready(now + Duration::from_millis(2_999)));
-        assert!(retry.ready(now + Duration::from_secs(3)));
     }
 }

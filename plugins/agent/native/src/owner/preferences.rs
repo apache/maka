@@ -73,6 +73,7 @@ impl Owner {
     pub async fn select_backend(
         self: &Arc<Self>,
         input: SelectBackend,
+        scope: &maka_capabilities::call::Scope,
         _operation: &RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
         if !self.owns(&input.session_id) {
@@ -107,8 +108,74 @@ impl Owner {
         if !self.backend_available(&input.backend).await? {
             return Ok(metadata_rejected(Rejection::ToolsUnavailable));
         }
-        self.prepare_configuration(record, ordered, None, move |configuration| {
+        let is_user = matches!(
+            scope.identity,
+            maka_capabilities::call::Identity::Remote { .. }
+        );
+        let was_external = configuration
+            .backend
+            .as_ref()
+            .is_some_and(is_external_backend);
+        let target_external = is_external_backend(&input.backend);
+        let role_permissions = configuration
+            .applied_role
+            .as_ref()
+            .map(|role| role.permissions)
+            .unwrap_or(maka_agent_api::role::RolePermissions::Inherit);
+        let access_transition = if is_user && !was_external && target_external {
+            let external_access = role_permissions.clip(WorkspaceAccess::DangerFullAccess);
+            (configuration.permissions.access != external_access)
+                .then_some((external_access, Some(configuration.permissions.access)))
+        } else if is_user && was_external && !target_external {
+            configuration
+                .native_access_before_external
+                .filter(|previous| *previous != configuration.permissions.access)
+                .map(|previous| (previous, None))
+        } else {
+            None
+        };
+        let clear_saved_native = is_user
+            && was_external
+            && !target_external
+            && configuration.native_access_before_external.is_some()
+            && access_transition.is_none();
+        let guard = if access_transition.is_some() {
+            let busy = self.runs.state().await.busy(&input.session_id)
+                || self.mcp_projects.has_any_client(&input.session_id);
+            let guard = self
+                .durable
+                .quiescence_guard(self.run_owner(), input.session_id.clone())
+                .map_err(|error| error.to_string())?;
+            if busy
+                || !guard
+                    .observe()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_quiescent()
+            {
+                return Ok(metadata_rejected(Rejection::Busy));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        self.prepare_configuration(record, ordered, guard, move |configuration| {
             configuration.backend = Some(input.backend);
+            if let Some((next_access, saved_native)) = access_transition {
+                configuration.boundary_revision = configuration
+                    .boundary_revision
+                    .checked_add(1)
+                    .filter(|revision| *revision <= maka_agent_facts::interaction::MAX_SAFE_INTEGER)
+                    .ok_or_else(|| {
+                        StoreError::InvalidTransition(
+                            "permission boundary revision exhausted".into(),
+                        )
+                    })?;
+                configuration.permissions.access = next_access;
+                configuration.native_access_before_external = saved_native;
+            } else if clear_saved_native {
+                configuration.native_access_before_external = None;
+            }
             Ok(())
         })
         .await

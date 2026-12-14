@@ -46,12 +46,17 @@
 //!   `[Video: …]` / `[Web page: …]` / `[name: not available in the
 //!   terminal]` line in their box, and a picture on a terminal of 16
 //!   colors or fewer its `[label]` (the mounter logs each content kind
-//!   once). A control whose content is all left out (an icon button)
-//!   draws its accessibility label as its label.
+//!   once). A control the layout lays out as its accessibility label (an
+//!   icon button whose content is all left out, `ViewStyle::shows_label`)
+//!   draws that label, and so does one whose only content is a picture
+//!   the terminal does not show; a control whose content is nothing (an
+//!   empty press target pinned over a card) draws none.
 //! - **Clipping**: a text draws inside its own view's box; a view that
 //!   clips, scrolls or has a border keeps its children inside its content
 //!   box (the border excluded), anchored overlays stand inside the
-//!   surface; a one-line text cut at its right edge ends in `…`.
+//!   surface; a one-line text cut at its right edge ends in `…`; a wide
+//!   character something is drawn over half of (a popup's line) is
+//!   blanked, as a terminal draws one whole or not at all.
 //!
 //! Drawing the same tree twice changes no Cell.
 
@@ -194,6 +199,7 @@ pub(crate) fn draw(
                 track: false,
                 frame: None,
                 parent: None,
+                in_text: false,
             };
             let joined = painter.dividers.len();
             painter.view(modal, Point::default(), clip, 1.0, page, layer, true, None);
@@ -281,6 +287,10 @@ struct Layer {
     /// The parent's visible Cells: where no box around draws lines, a
     /// divider's ends join only lines inside its parent.
     parent: Option<Rect>,
+    /// Inside a text: an inline view (a mention, a source chip) sits in
+    /// its line, between the text's own characters, and floats over
+    /// nothing ([`floats_with_shadow`]).
+    in_text: bool,
 }
 
 struct Painter<'a> {
@@ -885,7 +895,7 @@ impl Painter<'_> {
         // its shadow is a Cell left blank each side, and the row below it
         // when the shadow falls down, so no word behind it runs into its
         // label or shows in the gap under it.
-        if !layer.overlay && !visible.is_empty() && floats_with_shadow(view) {
+        if !layer.overlay && !layer.in_text && !visible.is_empty() && floats_with_shadow(view) {
             clear_shadow(self.buffer, visible, clip, view);
         }
         if layer.overlay && surface && !visible.is_empty() {
@@ -1263,23 +1273,31 @@ impl Painter<'_> {
             if control && let Some(label) = &icon {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = (inner.right - inner.left).max(0);
-                // An icon-only popup trigger (a split button's chevron, a
-                // menu's) shows which way its popup opens, set apart from
-                // a label beside it, and an icon-only disclosure whether
-                // it is open; its name stays its accessible name.
+                // An icon-only popup trigger shows its name and which way
+                // its popup opens (`More ▾`), or the arrow alone where the
+                // layout found words beside it that name it (a split
+                // button's main action, `ViewStyle::label_arrow_only`); an
+                // icon-only disclosure shows whether it is open. Its name
+                // stays its accessible name.
                 let state = view.props.accessibility.state;
-                let arrow = state.expanded.is_some();
-                let label = match (state.expanded, state.has_popup) {
-                    (Some(true), true) => "▴",
-                    (Some(false), true) | (Some(true), false) => "▾",
-                    (Some(false), false) => "▸",
-                    (None, _) => label.as_str(),
+                let arrow = match (state.expanded, state.has_popup) {
+                    (Some(true), true) => Some("▴"),
+                    (Some(false), true) | (Some(true), false) => Some("▾"),
+                    (Some(false), false) => Some("▸"),
+                    (None, _) => None,
                 };
+                let named = arrow.is_some() && state.has_popup && !view.style.label_arrow_only;
+                let label = match arrow {
+                    Some(arrow) if !named => arrow,
+                    _ => label.as_str(),
+                };
+                // The room of the name, before a trigger's ` ▾`.
+                let name_room = if named { (room - 2).max(0) } else { room };
                 // A label of a name and its detail (`Photo 1: Front`) too
                 // wide for its box (a thumbnail) shows its name.
                 let label = match label.split_once(": ") {
                     Some((name, _))
-                        if unicode_width::UnicodeWidthStr::width(label) > room as usize =>
+                        if unicode_width::UnicodeWidthStr::width(label) > name_room as usize =>
                     {
                         name
                     }
@@ -1289,7 +1307,7 @@ impl Painter<'_> {
                     // An arrow stands in the middle of its box: a trigger
                     // padded each side (a split button's) keeps it off
                     // the edge beside the main action.
-                    let x = if arrow {
+                    let x = if arrow.is_some() && !named {
                         let width = unicode_width::UnicodeWidthStr::width(label) as i32;
                         let shift = ((room - width) / 2).max(0);
                         x + shift.min(i32::from(inner_visible.width) - 1).max(0) as u16
@@ -1298,8 +1316,19 @@ impl Painter<'_> {
                     };
                     // A row short of room shrinks an icon button below its
                     // label: the label is cut on a character's edge (never
-                    // half of a wide one), its last Cell `…`.
-                    let cut = cut_label(label, room.max(0) as usize);
+                    // half of a wide one), its last Cell `…`. A trigger's
+                    // name is cut before its arrow, which stays.
+                    let cut = match arrow.filter(|_| named) {
+                        Some(arrow) => {
+                            let name = cut_label(label, name_room as usize);
+                            if name.is_empty() {
+                                arrow.into()
+                            } else {
+                                format!("{name} {arrow}").into()
+                            }
+                        }
+                        None => cut_label(label, room.max(0) as usize),
+                    };
                     let drawn = dialog::put(
                         self.buffer,
                         x,
@@ -1331,6 +1360,7 @@ impl Painter<'_> {
             view.props.accessibility.state.disabled || view.states & state::DISABLED != 0;
         let mut child_layer = layer.clone();
         child_layer.disabled |= own_disabled;
+        child_layer.in_text |= view.kind == ViewKind::Text;
         if view.kind == ViewKind::Scroll {
             child_layer.viewport = Some(children_clip);
         }
@@ -1832,9 +1862,13 @@ fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     cut.into()
 }
 
-/// The label an icon button shows: its accessibility label, trimmed, when
-/// all its content is left out (every child laid out empty or hidden), as
-/// the layout then gives it a row as wide as that label.
+/// The label a control shows in place of its content: its accessibility
+/// label, trimmed, where the layout laid the control out as that label
+/// (`ViewStyle::shows_label`: an icon button, its content all left out, a
+/// row as wide as the label in its place), and where nothing of the
+/// control draws but a picture the layout kept a box for and the terminal
+/// does not show (not loaded yet, or too few colors: a carousel's
+/// thumbnail), which leaves the control's own box blank.
 fn icon_label<'a>(
     tree: &Mounter,
     images: &crate::image::ImageStore,
@@ -1845,11 +1879,30 @@ fn icon_label<'a>(
         return None;
     }
     let label = view.props.accessibility.label.as_deref()?.trim();
-    let empty = !view
-        .children
-        .iter()
-        .any(|&child| draws(tree, images, child));
-    (empty && !label.is_empty()).then_some(label)
+    let shown = view.style.shows_label
+        || (!view
+            .children
+            .iter()
+            .any(|&child| draws(tree, images, child))
+            && view
+                .children
+                .iter()
+                .any(|&child| blank_picture(tree, images, child)));
+    (shown && !label.is_empty()).then_some(label)
+}
+
+/// Whether `id` or a view inside it is a picture with a box the terminal
+/// leaves blank: it has not loaded, or the terminal cannot draw it.
+fn blank_picture(tree: &Mounter, images: &crate::image::ImageStore, id: NodeId) -> bool {
+    tree.get(id).is_some_and(|view| {
+        view.frame.size.width > Points::ZERO
+            && view.frame.size.height > Points::ZERO
+            && ((view.kind == ViewKind::Image && !images.shows(id))
+                || view
+                    .children
+                    .iter()
+                    .any(|&child| blank_picture(tree, images, child)))
+    })
 }
 
 /// The line that stands in for content the terminal cannot show: a video,
@@ -3823,6 +3876,63 @@ fn gradient(
     Some(color_at((size.width.0 / 2.0, size.height.0 / 2.0)))
 }
 
+/// Keeps every wide character of `area` whole: one whose second half
+/// (or third) something was drawn over after it (a popup's line, a mark
+/// pinned on a text) is blanked, keeping its style. A terminal draws a
+/// wide character over both its Cells, and ratatui's diff skips the Cell
+/// after one (it takes a buffer to hold none drawn there), so the Cell
+/// drawn over would never show and the character would cover it.
+pub(crate) fn keep_wide_glyphs_whole(buffer: &mut Buffer, area: Rect) {
+    let area = area.intersection(buffer.area);
+    for y in area.y..area.bottom() {
+        let mut x = area.x;
+        while x < area.right() {
+            let width = glyph_width(buffer, x, y);
+            if width < 2 {
+                x += 1;
+                continue;
+            }
+            let end = x.saturating_add(width).min(area.right());
+            if (x + 1..end).any(|after| buffer[(after, y)].symbol() != " ") {
+                buffer[(x, y)].set_symbol(" ");
+                x += 1;
+            } else {
+                x = end;
+            }
+        }
+    }
+}
+
+/// Blanks the wide character before Cell (`x`, `y`) that reaches into
+/// it, keeping its style: the Cell is about to be emptied (a popup's box
+/// over what is behind it), and the character would go on covering it.
+pub(crate) fn blank_wide_glyph_before(buffer: &mut Buffer, x: u16, y: u16) {
+    let area = buffer.area;
+    if y < area.y || y >= area.bottom() {
+        return;
+    }
+    // A Cell reaches as far as its width: a wide character two Cells.
+    let first = x.saturating_sub(2).max(area.x);
+    for before in first..x.min(area.right()) {
+        if before + glyph_width(buffer, before, y) > x {
+            buffer[(before, y)].set_symbol(" ");
+        }
+    }
+}
+
+/// How many Cells the symbol of Cell (`x`, `y`) covers; a Cell a graphics
+/// protocol draws over (skipped in the diff) counts as one.
+fn glyph_width(buffer: &Buffer, x: u16, y: u16) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+    let cell = &buffer[(x, y)];
+    let symbol = cell.symbol();
+    // ASCII, most Cells, is one Cell wide.
+    if cell.diff_option == ratatui_core::buffer::CellDiffOption::Skip || symbol.len() == 1 {
+        return 1;
+    }
+    u16::try_from(symbol.width()).unwrap_or(u16::MAX)
+}
+
 /// Blanks the symbols in `rect`, keeping each Cell's background.
 fn clear_symbols(buffer: &mut Buffer, rect: Rect) {
     for y in rect.y..rect.bottom() {
@@ -3965,12 +4075,16 @@ fn emphasize_border(buffer: &mut Buffer, bounds: CellBounds, visible: Rect) {
 }
 
 /// Whether `view` casts an outer shadow: on a screen, it floats over what
-/// is around it.
+/// is around it. A ring (a shadow of no offset and no blur, only spread:
+/// `ring`, a focus or selection outline) casts none: it outlines the box
+/// where it stands.
 fn floats_with_shadow(view: &NshView) -> bool {
-    view.style
-        .effects
-        .as_deref()
-        .is_some_and(|effects| effects.box_shadows.iter().any(|shadow| !shadow.inset))
+    view.style.effects.as_deref().is_some_and(|effects| {
+        effects.box_shadows.iter().any(|shadow| {
+            !shadow.inset
+                && (shadow.blur.0 > 0.0 || shadow.offset_x.0 != 0.0 || shadow.offset_y.0 != 0.0)
+        })
+    })
 }
 
 /// Blanks the Cells a floating box's shadow covers around `visible`

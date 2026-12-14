@@ -14,9 +14,9 @@ use nsh_core::geometry::{Bounds, Point as Pt, Points, Size, px};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
-    EditorDecoration, EditorDiagnostic, EditorDiagnosticSeverity, EditorDiagnosticTag,
-    EditorGutterPlacement, EditorPosition, EditorSearch, EditorSearchResult, EditorSelection,
-    app_highlight,
+    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorDiagnosticSeverity, EditorDiagnosticTag, EditorGutterPlacement, EditorPosition,
+    EditorSearch, EditorSearchResult, EditorSelection, app_highlight,
     buffer::{Buffer, Change},
     commands::{EditOptions, Editing},
     diagnostics::{self, Mark},
@@ -237,6 +237,15 @@ pub(crate) struct RulerMark {
 /// A rectangle to draw, in the coordinates of the rows' box.
 pub(crate) type Rect = Bounds<Points>;
 
+/// A block of the app's in view: the block as the app gave it, and its
+/// place in the rows' box.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShownBlock {
+    pub(crate) block: EditorBlock,
+    pub(crate) top: Points,
+    pub(crate) height: Points,
+}
+
 /// What an input method is composing and where it shows: in the primary
 /// caret's display row, at the caret, before the commit puts it in the
 /// text.
@@ -290,22 +299,22 @@ pub(crate) struct State {
     /// A decoration sets a font.
     has_fonts: bool,
     pub(crate) diagnostics: Vec<Mark<EditorDiagnostic>>,
-    /// The longest diagnostic's bytes: a row looks for the diagnostics
-    /// over it among those starting this far before it.
-    tag_reach: usize,
+    /// Which diagnostics are long: a row looks for the short ones over it
+    /// by start, through the long ones one by one.
+    tag_reach: app_highlight::Reach,
     /// The decorations' ranges, each carrying its index in `decoration_items`.
     pub(crate) decorations: Vec<Mark<usize>>,
     /// The decorations as the app gave them (classes and styles by index).
     pub(crate) decoration_items: Vec<EditorDecoration>,
-    /// The longest decoration's bytes: a row looks for the decorations
-    /// over it among those starting this far before it, not among all.
-    decoration_reach: usize,
+    /// Which decorations are long: a row looks for the short ones over it
+    /// by start, through the long ones one by one, not among all.
+    decoration_reach: app_highlight::Reach,
     /// The decorations with a `label` (replacing decorations), carried
     /// through edits as `decorations` are, each with its index in
     /// `decoration_items`.
     labeled: Vec<Mark<usize>>,
-    /// The longest labeled decoration's bytes.
-    label_reach: usize,
+    /// Which labeled decorations are long.
+    label_reach: app_highlight::Reach,
     /// Each decoration's label look (its label, classes and style) as a
     /// key of `label_widths`; 0 without a label.
     pub(crate) label_keys: Vec<u64>,
@@ -328,6 +337,9 @@ pub(crate) struct State {
     /// The editor has the focus: only then does a selection bring a
     /// replaced range's text back.
     focused: bool,
+    /// The app's blocks as it gave them (the first of an id), by the index
+    /// the display map's blocks carry.
+    pub(crate) block_items: Vec<EditorBlock>,
     /// The built-in highlighting on (`highlighting`).
     pub(crate) highlighting: bool,
     pub(crate) search: Option<EditorSearch>,
@@ -351,6 +363,20 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The texts reported before `reported` that the app has not passed
+    /// back as `value` yet, oldest first: `onChange` round trips through
+    /// the app, so a busy app passes back a text the user has typed past.
+    /// Such a `value` is an echo, not an edit (taking it would undo the
+    /// newer keystrokes and type them again where the caret went).
+    /// Kept as `(length, hash)` of each text, so a long burst costs no
+    /// copies of the document.
+    pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
+    /// The app has passed a reported text back as `value` (it is
+    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    pub(crate) echoes: bool,
+    /// `reported` is a text `onChange` reported (not the app's `value`)
+    /// that the app has not passed back yet.
+    pub(crate) reported_pending: bool,
     /// The selections last reported (`onSelectionChange`).
     pub(crate) reported_selections: Vec<EditorSelection>,
     /// What a search in the selection searches, carried through edits
@@ -399,18 +425,19 @@ impl State {
             measure_font,
             has_fonts: false,
             diagnostics: Vec::new(),
-            tag_reach: 0,
+            tag_reach: app_highlight::Reach::default(),
             decorations: Vec::new(),
             decoration_items: Vec::new(),
-            decoration_reach: 0,
+            decoration_reach: app_highlight::Reach::default(),
             labeled: Vec::new(),
-            label_reach: 0,
+            label_reach: app_highlight::Reach::default(),
             label_keys: Vec::new(),
             laid_labels: FxHashMap::default(),
             label_widths: FxHashMap::default(),
             touched: Vec::new(),
             labels_dirty: false,
             focused: false,
+            block_items: Vec::new(),
             highlighting: true,
             search: None,
             matches: Vec::new(),
@@ -423,6 +450,9 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            unechoed: std::collections::VecDeque::new(),
+            echoes: false,
+            reported_pending: false,
             reported_selections: Vec::new(),
             search_scope: None,
         }
@@ -516,12 +546,13 @@ impl State {
     }
 
     /// The decorations' fonts after the decorations or the editor's font
-    /// changed: the lines whose fonts changed are laid out again.
-    fn update_fonts(&mut self) {
+    /// changed: the lines whose fonts changed are laid out again. Returns
+    /// whether the layout changed.
+    fn update_fonts(&mut self) -> bool {
         let (fonts, runs) = self.font_runs();
         let measure = self.measure_font.clone();
         self.display
-            .set_fonts(&self.buffer, fonts, runs, |font| measure(font));
+            .set_fonts(&self.buffer, fonts, runs, |font| measure(font))
     }
 
     /// The decorations' fonts found again before everything is laid out
@@ -558,17 +589,20 @@ impl State {
         if changes.is_empty() {
             return;
         }
-        self.decoration_reach =
-            diagnostics::adjust(&mut self.decorations, self.decoration_reach, changes);
+        self.decoration_reach.adjust(&mut self.decorations, changes);
         // The fonts' runs move with the text as the decorations do; the
         // lines the edit touched are laid out again with them.
         if self.has_fonts {
             self.display.carry_runs(changes);
         }
+        // The blocks keep to their lines before the lines are laid out again.
+        if self.display.has_blocks() {
+            self.display.carry_blocks(&self.buffer, changes);
+        }
         // The labels move with their text before the lines are laid out
         // again; which show is worked out once the selections are known.
         if !self.labeled.is_empty() || !self.display.replaced().is_empty() {
-            self.label_reach = diagnostics::adjust(&mut self.labeled, self.label_reach, changes);
+            self.label_reach.adjust(&mut self.labeled, changes);
             self.display.adjust_replaced(changes);
             self.labels_dirty = true;
         }
@@ -600,7 +634,7 @@ impl State {
             }
             None => self.relayout(),
         }
-        self.tag_reach = diagnostics::adjust(&mut self.diagnostics, self.tag_reach, changes);
+        self.tag_reach.adjust(&mut self.diagnostics, changes);
         if let Some(scope) = &mut self.search_scope {
             diagnostics::adjust(scope, usize::MAX, changes);
         }
@@ -658,7 +692,8 @@ impl State {
 
     // Search.
 
-    /// Finds the search's matches again.
+    /// Finds the search's matches again: after an edit only on the lines it
+    /// changed when no match can hold a line break (`search::find_all`).
     pub(crate) fn find(&mut self) {
         self.matches.clear();
         self.search_error = None;
@@ -667,20 +702,23 @@ impl State {
             return;
         }
         match search::find_all(&self.buffer, search, &mut self.compiled, MATCH_LIMIT) {
-            Ok(matches) => {
-                self.matches = match &self.search_scope {
-                    Some(scope) => search::within(matches, scope.iter().map(|m| &m.range)),
-                    None => matches,
+            Ok(found) => match &self.search_scope {
+                Some(scope) => {
+                    self.matches = search::within(found, scope.iter().map(|m| &m.range));
                 }
-            }
+                None => self.matches.extend_from_slice(found),
+            },
             Err(error) => self.search_error = Some(error),
         }
     }
 
-    /// The match the primary selection is on.
+    /// The match the primary selection is on. The matches are sorted and
+    /// do not overlap, so this is a binary search.
     pub(crate) fn current_match(&self) -> Option<usize> {
         let primary = self.selections.primary().range();
-        self.matches.iter().position(|m| *m == primary)
+        self.matches
+            .binary_search_by(|m| (m.start, m.end).cmp(&(primary.start, primary.end)))
+            .ok()
     }
 
     pub(crate) fn search_result(&self) -> EditorSearchResult {
@@ -699,28 +737,60 @@ impl State {
     // outermost ones.
 
     /// Where folds can start: the app's `foldRanges` when it gives them,
-    /// else the indentation's.
+    /// else the indentation's. Used for whole-file fold operations
+    /// (`foldAll`, `foldLevel`); per-line gutter checks and local fold
+    /// commands use [`Self::can_fold_at`], [`Self::fold_at`], and
+    /// [`Self::fold_for`] without scanning the whole file.
     pub(crate) fn fold_candidates(&mut self) -> &[FoldRange] {
+        if !self.folding {
+            return &[];
+        }
+        if let Some(ranges) = &self.app_folds {
+            return ranges;
+        }
         if self.fold_candidates.is_none() {
-            let ranges = if !self.folding {
-                Vec::new()
-            } else if let Some(ranges) = &self.app_folds {
-                ranges.clone()
-            } else {
-                fold::fold_ranges(&self.buffer, self.options.tab_size)
-            };
+            let ranges = fold::fold_ranges(&self.buffer, self.options.tab_size);
             self.fold_candidates = Some(ranges);
         }
         self.fold_candidates.as_deref().unwrap_or_default()
     }
 
+    /// Whether a fold can start on `line` (O(1) local indentation lookahead
+    /// when using indentation folding; binary search when using `foldRanges`).
+    pub(crate) fn can_fold_at(&self, line: usize) -> bool {
+        if !self.folding {
+            return false;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges.binary_search_by_key(&line, |f| f.start).is_ok(),
+            None => fold::can_fold(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
     /// The fold that can start on `line`.
-    pub(crate) fn fold_at(&mut self, line: usize) -> Option<FoldRange> {
-        let candidates = self.fold_candidates();
-        candidates
-            .binary_search_by_key(&line, |f| f.start)
-            .ok()
-            .map(|i| candidates[i])
+    #[cfg(test)]
+    pub(crate) fn fold_at(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges
+                .binary_search_by_key(&line, |f| f.start)
+                .ok()
+                .map(|i| ranges[i]),
+            None => fold::fold_starting_at(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
+    /// The fold starting on `line`, else the innermost fold containing `line`.
+    fn fold_for(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => fold_set::fold_for(ranges, line),
+            None => fold::fold_for(&self.buffer, line, self.options.tab_size),
+        }
     }
 
     /// The app's fold ranges (`foldRanges`; None: by indentation).
@@ -749,7 +819,7 @@ impl State {
             }
             (None, false) => self.unfold_hiding(line),
             (None, true) => {
-                let Some(range) = fold_set::fold_for(self.fold_candidates(), line) else {
+                let Some(range) = self.fold_for(line) else {
                     return false;
                 };
                 self.add_folds(vec![range])
@@ -761,11 +831,23 @@ impl State {
     /// Folds the fold on `line` (as [`Self::set_fold`] finds it) and every
     /// fold inside it.
     pub(crate) fn fold_recursive(&mut self, line: usize) -> bool {
-        let candidates = self.fold_candidates();
-        let Some(outer) = fold_set::fold_for(candidates, line) else {
+        if !self.folding {
             return false;
+        }
+        let ranges = match &self.app_folds {
+            Some(candidates) => {
+                let Some(outer) = fold_set::fold_for(candidates, line) else {
+                    return false;
+                };
+                fold_set::within(candidates, outer).copied().collect()
+            }
+            None => {
+                let Some(outer) = fold::fold_for(&self.buffer, line, self.options.tab_size) else {
+                    return false;
+                };
+                fold::fold_ranges_in(&self.buffer, outer.start..=outer.end, self.options.tab_size)
+            }
         };
-        let ranges = fold_set::within(candidates, outer).copied().collect();
         self.add_folds(ranges)
     }
 
@@ -775,7 +857,7 @@ impl State {
         let folded = self.folded.iter().find(|f| f.start == line).copied();
         let outer = match folded {
             Some(f) => Some(f),
-            None => fold_set::fold_for(self.fold_candidates(), line),
+            None => self.fold_for(line),
         };
         let Some(outer) = outer else {
             return self.unfold_hiding(line);
@@ -1007,8 +1089,9 @@ impl State {
         )
     }
 
-    /// How many rows a page moves: the viewport's height in rows, less
-    /// one kept for context.
+    /// How tall a page is in rows of a line's height: the viewport's
+    /// height less a line kept for context. A page moves by that height,
+    /// taller rows and blocks counted.
     pub(crate) fn page_rows(&self, viewport: Points) -> usize {
         ((viewport.0 / self.line_height().0.max(1.0)) as usize)
             .saturating_sub(1)
@@ -1058,7 +1141,7 @@ impl State {
         }
         let decorations: Vec<(usize, Range<usize>)> = app_highlight::near(
             &self.decorations,
-            self.decoration_reach,
+            &self.decoration_reach,
             info.range.start,
             info.range.end,
         )
@@ -1075,7 +1158,7 @@ impl State {
         }
         let tagged: Vec<(SpanTags, Range<usize>)> = app_highlight::near(
             &self.diagnostics,
-            self.tag_reach,
+            &self.tag_reach,
             info.range.start,
             info.range.end,
         )
@@ -1112,8 +1195,10 @@ impl State {
             cuts.push(r.start);
             cuts.push(r.end);
         }
+        // A composition the edit that ended it has not cleared yet is not
+        // this text's; one still composing shows at a char's start.
         let mut composed = composing
-            .filter(|c| c.row == row)
+            .filter(|c| c.row == row && self.composition.is_some())
             .map(|c| self.composed_span(c, &info.range, &decorations, tokens, &fonts, line_start));
         if let Some((at, _)) = &composed {
             cuts.push(*at);
@@ -1122,6 +1207,7 @@ impl State {
         cuts.sort_unstable();
         cuts.dedup();
         let mut spans: Vec<Span> = Vec::new();
+        let mut inline_labels = labels.iter().filter(|(r, _)| r.is_empty()).peekable();
         for pair in cuts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
             if start >= end {
@@ -1132,6 +1218,21 @@ impl State {
             // after it.
             if let Some((_, span)) = composed.take_if(|(at, _)| *at <= start) {
                 spans.push(span);
+            }
+            // Empty-range (inline) labels at `start` appear before the text
+            // or replacing label starting there.
+            while let Some((r, item)) = inline_labels.next_if(|(r, _)| r.start <= start) {
+                let font = self.label_font(r.start);
+                let key = self.label_key(*item, font.as_ref());
+                spans.push(Span {
+                    text: String::new(),
+                    token: None,
+                    font,
+                    decorations: Vec::new(),
+                    tags: SpanTags::default(),
+                    label: Some(SpanLabel { item: *item, key }),
+                    composition: false,
+                });
             }
             // A replaced range is one span, its label, whatever styles its
             // text.
@@ -1207,6 +1308,19 @@ impl State {
             }
         }
         spans.extend(composed.map(|(_, span)| span));
+        for (r, item) in inline_labels {
+            let font = self.label_font(r.start);
+            let key = self.label_key(*item, font.as_ref());
+            spans.push(Span {
+                text: String::new(),
+                token: None,
+                font,
+                decorations: Vec::new(),
+                tags: SpanTags::default(),
+                label: Some(SpanLabel { item: *item, key }),
+                composition: false,
+            });
+        }
         let folded = info.first
             && self
                 .display
@@ -1216,14 +1330,16 @@ impl State {
             && self.row_is_last_of_line(row);
         let line_decorations = app_highlight::near(
             &self.decorations,
-            self.decoration_reach,
+            &self.decoration_reach,
             line_start,
             self.buffer.line_end(info.line),
         )
         .map(|(_, m)| m)
         .filter(|m| {
+            // A range ending at the next line's start (after this line's
+            // break) styles this line only, as its gutter and ruler marks.
             let first = self.buffer.line_of(m.range.start);
-            let last = self.buffer.line_of(m.range.end);
+            let last = self.last_line_of(&m.range);
             info.line >= first && info.line <= last
         })
         .map(|m| m.item)
@@ -1256,7 +1372,7 @@ impl State {
         fonts: &[(Range<usize>, SpanFont)],
         line_start: usize,
     ) -> (usize, Span) {
-        let at = composing.at.clamp(range.start, range.end);
+        let at = self.buffer.clip(composing.at.clamp(range.start, range.end));
         let inside = |r: &Range<usize>| r.start < at && at < r.end;
         let over: Vec<(usize, Range<usize>)> = decorations
             .iter()
@@ -1289,19 +1405,19 @@ impl State {
         (at, span)
     }
 
-    /// The diagnostics that can overlap bytes `low..=high`, by start: those
-    /// starting from the longest one's bytes before `low` up to `high`.
+    /// The diagnostics that can overlap bytes `low..=high`, by start
+    /// ([`app_highlight::near`]).
     pub(crate) fn diagnostics_near(
         &self,
         low: usize,
         high: usize,
     ) -> impl Iterator<Item = &Mark<EditorDiagnostic>> {
-        app_highlight::near(&self.diagnostics, self.tag_reach, low, high).map(|(_, mark)| mark)
+        app_highlight::near(&self.diagnostics, &self.tag_reach, low, high).map(|(_, mark)| mark)
     }
 
     /// Sets the diagnostics, resolved.
     pub(crate) fn set_diagnostics(&mut self, marks: Vec<Mark<EditorDiagnostic>>) {
-        self.tag_reach = app_highlight::reach(&marks);
+        self.tag_reach = app_highlight::Reach::of(&marks);
         self.diagnostics = marks;
     }
 
@@ -1310,8 +1426,9 @@ impl State {
         &mut self,
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
-    ) {
-        self.decoration_reach = app_highlight::reach(&marks);
+    ) -> bool {
+        let had_gutter_marks = self.has_gutter_marks();
+        self.decoration_reach = app_highlight::Reach::of(&marks);
         // A labeled decoration the app gives again (its range and look)
         // keeps the width its box was laid out at.
         let laid: FxHashMap<(usize, usize, u64), (LabelKey, f32)> = self
@@ -1328,7 +1445,7 @@ impl State {
             .filter(|m| items[m.item].label.is_some())
             .cloned()
             .collect();
-        self.label_reach = app_highlight::reach(&self.labeled);
+        self.label_reach = app_highlight::Reach::of(&self.labeled);
         self.label_keys = items.iter().map(label_key).collect();
         self.laid_labels = if laid.is_empty() {
             FxHashMap::default()
@@ -1351,12 +1468,51 @@ impl State {
             .iter()
             .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
         self.decoration_items = items;
-        if self.has_fonts || had_fonts {
-            self.update_fonts();
-        }
+        let fonts_changed = if self.has_fonts || had_fonts {
+            self.update_fonts()
+        } else {
+            false
+        };
         // After the fonts: a label is drawn in the font around it.
         self.labels_dirty = true;
-        self.sync_labels();
+        let labels_changed = self.sync_labels();
+        let gutter_changed = had_gutter_marks != self.has_gutter_marks();
+        fonts_changed || labels_changed || gutter_changed
+    }
+
+    /// Sets the app's blocks (`blocks`): the first of each id. Whether
+    /// anything changed: the blocks, or the rows' places.
+    pub(crate) fn set_blocks(&mut self, items: Vec<EditorBlock>) -> bool {
+        let mut ids: FxHashSet<nsh_core::element::SharedString> = FxHashSet::default();
+        let items: Vec<EditorBlock> = items
+            .into_iter()
+            .filter(|b| ids.insert(b.id.clone()))
+            .collect();
+        let blocks = items.iter().enumerate().map(|(item, b)| {
+            let above = b.placement == EditorBlockPlacement::Above;
+            (b.line as usize, above, b.height.0, item)
+        });
+        let placed = self.display.set_blocks(&self.buffer, blocks);
+        let changed = items != self.block_items;
+        self.block_items = items;
+        placed || changed
+    }
+
+    /// The blocks beside display rows `rows` (the rows in view): each one
+    /// as the app gave it, with its place in the rows' box.
+    pub(crate) fn shown_blocks(&self, rows: Range<usize>) -> Vec<ShownBlock> {
+        self.display
+            .blocks_in(rows)
+            .into_iter()
+            .filter_map(|placed| {
+                let block = self.block_items.get(placed.item)?;
+                Some(ShownBlock {
+                    block: block.clone(),
+                    top: placed.top,
+                    height: placed.height,
+                })
+            })
+            .collect()
     }
 
     // Replacing decorations.
@@ -1420,18 +1576,41 @@ impl State {
         }
         self.labels_dirty = false;
         let mut shown = Vec::new();
-        // The end of the last range kept: one overlapping it is not.
+        // The end of the last non-empty range kept: another non-empty range
+        // overlapping it is skipped; `last_shown_end` tracks an actively
+        // replaced range so empty-range labels strictly inside it are skipped.
         let mut last_end = None;
+        let mut last_shown_end = None;
         for (i, m) in self.labeled.iter().enumerate() {
             let range = &m.range;
-            if range.is_empty()
-                || last_end.is_some_and(|end| range.start < end)
+            if range.is_empty() {
+                // Only decorations declared with an empty range act as inline
+                // labels; a non-empty replacing decoration collapsed to empty
+                // by an edit stays hidden until the app updates decorations.
+                let inline = self
+                    .decoration_items
+                    .get(m.item)
+                    .is_some_and(|d| d.range.start == d.range.end);
+                if !inline || last_shown_end.is_some_and(|end| range.start < end) {
+                    continue;
+                }
+                shown.push(Mark {
+                    range: range.clone(),
+                    item: Label {
+                        item: m.item,
+                        width: self.label_width(m.item, range.start),
+                    },
+                });
+                continue;
+            }
+            if last_end.is_some_and(|end| range.start < end)
                 || self.buffer.line_of(range.start) != self.buffer.line_of(range.end)
             {
                 continue;
             }
             last_end = Some(range.end);
             if touched.binary_search(&i).is_err() {
+                last_shown_end = Some(range.end);
                 shown.push(Mark {
                     range: range.clone(),
                     item: Label {
@@ -1447,6 +1626,7 @@ impl State {
 
     /// The labeled decorations (indexes into `labeled`) a selection
     /// touches, inside or at either end, while the editor has the focus.
+    /// Empty-range labels hide no text and stay shown under a selection.
     fn touched_labels(&self) -> Vec<usize> {
         if !self.focused || self.labeled.is_empty() {
             return Vec::new();
@@ -1455,8 +1635,10 @@ impl State {
         for s in self.selections.all() {
             let (start, end) = (s.start(), s.end());
             touched.extend(
-                app_highlight::near(&self.labeled, self.label_reach, start, end)
-                    .filter(|(_, m)| m.range.start <= end && m.range.end >= start)
+                app_highlight::near(&self.labeled, &self.label_reach, start, end)
+                    .filter(|(_, m)| {
+                        !m.range.is_empty() && m.range.start <= end && m.range.end >= start
+                    })
                     .map(|(i, _)| i),
             );
         }
@@ -1512,12 +1694,30 @@ impl State {
         row + 1 >= self.display.row_count() || self.display.row(row + 1).first
     }
 
+    /// Whether display row `row` has a fold marker in the gutter (folded or
+    /// foldable), without running selection or diagnostic lookups.
+    pub(crate) fn row_has_fold(&self, row: usize) -> bool {
+        if !self.folding || row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        self.display
+            .folds()
+            .binary_search_by_key(&line, |f| f.start)
+            .is_ok()
+            || self.can_fold_at(line)
+    }
+
     /// What the gutter shows on row `row`.
-    pub(crate) fn gutter_row(&mut self, row: usize) -> GutterRow {
+    pub(crate) fn gutter_row(&self, row: usize) -> GutterRow {
         if row >= self.display.row_count() {
             return GutterRow::default();
         }
-        let info = self.display.row(row).clone();
+        let info = self.display.row(row);
         if !info.first {
             return GutterRow::default();
         }
@@ -1536,16 +1736,19 @@ impl State {
             .is_ok();
         let fold = if folded {
             Some(true)
-        } else if self.folding && self.fold_at(line).is_some() {
+        } else if self.can_fold_at(line) {
             Some(false)
         } else {
             None
         };
-        let severity =
+        let severity = if self.diagnostics.is_empty() {
+            None
+        } else {
             diagnostics::line_severities(&self.diagnostics, &self.buffer, line..line + 1)
                 .into_iter()
                 .next()
-                .map(|(_, s)| s);
+                .map(|(_, s)| s)
+        };
         GutterRow {
             number: Some(line + 1),
             active,
@@ -1600,7 +1803,7 @@ impl State {
         .max(line + 1);
         let low = self.buffer.line_start(line);
         let high = self.buffer.line_end(end_line - 1);
-        app_highlight::near(&self.decorations, self.decoration_reach, low, high)
+        app_highlight::near(&self.decorations, &self.decoration_reach, low, high)
             .map(|(_, m)| m)
             .filter_map(|m| {
                 let gutter = self.decoration_items[m.item].gutter.as_ref()?;
@@ -1914,6 +2117,25 @@ impl State {
             out.push((space * (level * tab) as f32, first..rows.end));
         }
         out.retain(|(_, r)| !r.is_empty());
+        // A guide stops at a block and goes on past it: the block is not
+        // text.
+        if self.display.has_blocks() {
+            out = out
+                .into_iter()
+                .flat_map(|(x, rows)| {
+                    let mut pieces = Vec::new();
+                    let mut start = rows.start;
+                    for row in rows.start + 1..rows.end {
+                        if self.display.room_before(row) {
+                            pieces.push((x, start..row));
+                            start = row;
+                        }
+                    }
+                    pieces.push((x, start..rows.end));
+                    pieces
+                })
+                .collect();
+        }
         out
     }
 
@@ -2177,7 +2399,7 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::buffer::EditKind;
+    use crate::editor::{buffer::EditKind, commands::Outcome};
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -2522,6 +2744,35 @@ mod tests {
         );
     }
 
+    /// A composition read before an edit moved its byte (#4825): two bytes
+    /// replaced by three put its old place inside a char of the new text.
+    #[test]
+    fn a_composition_from_before_an_edit_slices_no_char_apart() {
+        let mut st = state("ab一二三\n");
+        st.selections = Selections::single(Selection::new(0, 2));
+        st.composition = Some("da".to_owned());
+        let stale = st.composing().unwrap();
+        assert_eq!(stale.at, 2);
+        let text = |st: &State| -> String {
+            st.row_content(0, Some(&stale))
+                .spans
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
+        // The commit: the composition ends and its text replaces the
+        // selection; the row is read before `composing` catches up.
+        st.composition = None;
+        if let Outcome::Edited(changes) = st.editing(1, |e| e.insert("大")) {
+            st.changed(&changes);
+        }
+        assert_eq!(text(&st), "大一二三");
+        // Still composing (the app set the text meanwhile): its place is
+        // clipped to the char it is in.
+        st.composition = Some("da".to_owned());
+        assert_eq!(text(&st), "da大一二三");
+    }
+
     #[test]
     fn a_composition_takes_the_font_its_commit_will() {
         // The heading's 26 points are twice the editor's 13: 16 points a
@@ -2678,6 +2929,28 @@ mod tests {
         // Edits keep the window right: a line inserted above shifts all.
         insert(&mut st, 0, "\n");
         assert_eq!(spans(&st, 1201)[0], ("line".to_owned(), None, 1));
+    }
+
+    #[test]
+    fn a_whole_line_range_ending_at_the_next_lines_start_styles_that_line_only() {
+        let mut st = state("a\nb\nc\n");
+        let line = |from: (u32, u32), to: (u32, u32)| EditorDecoration {
+            line_class: Some("bg-muted".into()),
+            ..marked(from, to)
+        };
+        // Line 1 with its break, as a whole-line selection reports it; an
+        // empty range at line 2's start is on line 2.
+        decorate(&mut st, vec![line((1, 0), (2, 0)), line((2, 0), (2, 0))]);
+        let lines = |l: usize| {
+            st.row_content(st.display.line_row(l), None)
+                .line_decorations
+        };
+        assert!(lines(0).is_empty());
+        assert_eq!(lines(1), vec![0]);
+        assert_eq!(lines(2), vec![1]);
+        // Its gutter marks agree: line 1 alone.
+        assert_eq!(gutter_places(&st, 1), vec![(0, GutterPlace::Row)]);
+        assert_eq!(gutter_places(&st, 2), vec![(1, GutterPlace::Row)]);
     }
 
     fn marked(from: (u32, u32), to: (u32, u32)) -> EditorDecoration {
@@ -3066,21 +3339,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_overlapping_label_does_not_show() {
+    fn overlapping_labels_do_not_show_and_empty_labels_insert_inline() {
         let mut st = state(DUE);
         decorate(
             &mut st,
             vec![
                 labeled(0, 4, 15, "A"),
                 labeled(0, 8, 12, "B"),
+                labeled(0, 10, 10, "InsideA"),
                 labeled(0, 16, 16, "C"),
                 labeled(0, 16, 18, "D"),
                 labeled(0, 17, 24, "E"),
             ],
         );
-        assert_eq!(replaced(&st), vec![4..15, 16..18]);
+        assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
         let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
-        assert_eq!(items, vec![0, 3]);
+        assert_eq!(items, vec![0, 3, 4]);
     }
 
     #[test]
@@ -3328,5 +3602,237 @@ mod tests {
                 size: px(26.0),
             })
         );
+    }
+
+    // Blocks.
+
+    fn block(id: &'static str, line: u32, height: f32) -> EditorBlock {
+        EditorBlock::new(id, line, px(height))
+    }
+
+    /// "ab\ncd\nef" with a block 50 tall below line 0.
+    fn blocked() -> State {
+        let mut st = state("ab\ncd\nef");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        st
+    }
+
+    fn run(st: &mut State, command: crate::editor::commands::Command) {
+        st.editing(10, |e| e.run(command));
+    }
+
+    #[test]
+    fn carets_and_selections_pass_a_block_by() {
+        use crate::editor::commands::Command;
+
+        let mut st = blocked();
+        // Down from line 0 lands on line 1, below the block, as across no
+        // row; its caret is a row tall.
+        st.selections = Selections::single(Selection::caret(1));
+        run(&mut st, Command::Down { select: false });
+        assert_eq!(st.primary_head(), 4);
+        assert_eq!(st.caret_box(4), (Pt::new(px(8.0), px(70.0)), px(20.0)));
+        run(&mut st, Command::Up { select: false });
+        assert_eq!(st.primary_head(), 1);
+        // A selection across it marks the rows' text only, and copies the
+        // text alone.
+        st.selections = Selections::single(Selection::new(0, 5));
+        let rects = st.selection_rects(0..3);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(
+            (rects[0].origin.y, rects[0].size.height),
+            (px(0.0), px(20.0))
+        );
+        assert_eq!(
+            (rects[1].origin.y, rects[1].size.height),
+            (px(70.0), px(20.0))
+        );
+        assert_eq!(st.editing(10, |e| e.copy()), ("ab\ncd".to_owned(), false));
+        // The rows' box holds the block's room.
+        assert_eq!(st.content_size().height, px(110.0));
+        // A press in the room is the block's: the state's rows say no
+        // row's text is there.
+        assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_press_in_a_blocks_room_lands_on_the_row_beside_it() {
+        // Line 0 wraps into two rows, with a block 10 tall above it and one
+        // 30 tall below it.
+        let mut st = state("aaaa bbbb cccc\nxy");
+        st.display.set_wrap_width(Some(px(80.0)));
+        st.relayout();
+        assert!(st.set_blocks(vec![
+            EditorBlock::above("top", 0, px(10.0)),
+            EditorBlock::below("under", 0, px(30.0)),
+        ]));
+        assert_eq!(st.display.row_top(0), px(10.0));
+        assert_eq!(st.display.row_top(1), px(30.0));
+        assert_eq!(st.display.row_top(2), px(80.0));
+        // Above the line: on its first row, at the pointer's x (two
+        // characters in), as a GPUI Kit spacer's row is.
+        assert!(st.display.in_block_room(px(5.0)));
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(5.0))), 2);
+        // Below it: on its last row, at the pointer's x.
+        assert!(st.display.in_block_room(px(60.0)));
+        let last = st.display.row(1).range.start;
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(60.0))), last + 2);
+        // Past the last row's end: that row's end, not the next line's.
+        assert_eq!(
+            st.offset_at(Pt::new(px(300.0), px(60.0))),
+            st.buffer.line_end(0)
+        );
+    }
+
+    #[test]
+    fn a_page_moves_by_the_viewports_height_blocks_counted() {
+        use crate::editor::commands::Command;
+
+        let mut st = state("a\nb\nc\nd\ne\nf");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        // A viewport 80 tall pages by 60: from line 0 (its text at 0)
+        // into the block's room, so to line 1, the row after it.
+        let page = st.page_rows(px(80.0));
+        assert_eq!(page, 3);
+        st.selections = Selections::single(Selection::caret(0));
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 2);
+        // From line 1 (at 70) to 130: line 4.
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 8);
+        // And up by the same height, selecting: from 130 to 70, line 1.
+        st.editing(page, |e| e.run(Command::PageUp { select: true }));
+        assert_eq!(st.selections.primary().range(), 2..8);
+    }
+
+    #[test]
+    fn the_blocks_in_view_are_the_apps_with_their_places() {
+        let mut st = state("ab\ncd\nef");
+        let mut above = block("above", 2, 30.0);
+        above.placement = EditorBlockPlacement::Above;
+        // The second "fig" is left out: one block per id.
+        assert!(st.set_blocks(vec![
+            block("fig", 0, 50.0),
+            above.clone(),
+            block("fig", 1, 10.0),
+        ]));
+        let shown = st.shown_blocks(0..3);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].block, block("fig", 0, 50.0));
+        assert_eq!((shown[0].top, shown[0].height), (px(20.0), px(50.0)));
+        assert_eq!(shown[1].block, above);
+        assert_eq!((shown[1].top, shown[1].height), (px(90.0), px(30.0)));
+        // Rows out of view: none.
+        assert!(st.shown_blocks(1..2).is_empty());
+        // The same blocks again change nothing.
+        assert!(!st.set_blocks(vec![block("fig", 0, 50.0), above]));
+    }
+
+    #[test]
+    fn blocks_follow_their_lines_through_the_states_edits() {
+        let mut st = blocked();
+        // A line typed above line 0 moves the block and the rows below.
+        insert(&mut st, 0, "new\n");
+        assert_eq!(st.display.blocks_in(0..4)[0].top, px(40.0));
+        assert_eq!(st.caret_box(st.buffer.line_start(2)).0.y, px(90.0));
+        // The block shows what the app gave, whatever line it moved to.
+        assert_eq!(st.shown_blocks(0..4)[0].block, block("fig", 0, 50.0));
+        // The app's blocks again: back on the line they name.
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        assert_eq!(st.display.blocks_in(0..4)[0].top, px(20.0));
+    }
+
+    #[test]
+    fn indent_guides_stop_at_a_block() {
+        let mut st = state("a {\n    b\n    c\n}");
+        // Below "    b": the guide of lines 1 and 2 goes around it.
+        st.set_blocks(vec![block("fig", 1, 30.0)]);
+        let guides = st.indent_guides(0..4);
+        assert_eq!(guides, vec![(px(0.0), 1..2), (px(0.0), 2..3)]);
+    }
+
+    #[test]
+    fn a_fold_hides_its_lines_blocks() {
+        let mut st = state("a {\n    b\n    c\n}\nd");
+        st.set_blocks(vec![block("in", 1, 30.0), block("after", 3, 40.0)]);
+        assert_eq!(st.content_size().height, px(170.0));
+        assert!(st.set_fold(0, Some(true)));
+        let shown = st.shown_blocks(0..st.display.row_count());
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].block.id.as_ref(), "after");
+        assert_eq!(st.content_size().height, px(100.0));
+    }
+
+    #[test]
+    fn rows_content_height_never_measures_widths() {
+        use std::cell::Cell;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        let font = Font {
+            family: "monospace".into(),
+            size: px(13.0),
+            line_height: px(20.0),
+        };
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+            counted.set(counted.get() + 1);
+            px(text.chars().count() as f32 * 8.0)
+        });
+        let mut st = State::new(
+            "fn main() {\n    let x = 1;\n}\n",
+            &crate::editor::language::PLAIN_TEXT,
+            EditOptions::default(),
+            font,
+            measure,
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height must not call widest_row"
+        );
+        insert(&mut st, 0, "x");
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height after edit must not measure"
+        );
+    }
+
+    #[test]
+    fn gutter_and_local_fold_commands_do_not_scan_the_whole_file() {
+        let mut st = state(TEXT);
+        assert!(st.fold_candidates.is_none());
+
+        // Gutter rendering and fold_hit checks use O(1) local lookahead.
+        for row in 0..st.display.row_count() {
+            let g = st.gutter_row(row);
+            assert_eq!(st.row_has_fold(row), g.fold.is_some());
+        }
+        assert!(st.fold_candidates.is_none());
+        assert_eq!(st.gutter_row(0).fold, Some(false));
+        assert_eq!(st.gutter_row(1).fold, Some(false));
+        assert_eq!(st.gutter_row(2).fold, None);
+
+        // Toggling, recursive fold/unfold, and fold_at stay local too.
+        assert_eq!(st.fold_at(0), Some(FoldRange { start: 0, end: 4 }));
+        assert!(st.set_fold(1, Some(true)));
+        assert_eq!(st.gutter_row(st.display.line_row(1)).fold, Some(true));
+        assert!(st.fold_candidates.is_none());
+        assert!(st.fold_recursive(0));
+        assert_eq!(pairs(st.folded()), vec![(0, 4), (1, 2)]);
+        assert!(st.fold_candidates.is_none());
+        assert!(st.unfold_recursive(0));
+        assert!(st.folded().is_empty());
+        assert!(st.fold_candidates.is_none());
+
+        // After an edit, gutter rendering still never populates fold_candidates.
+        insert(&mut st, 0, "// ");
+        for row in 0..st.display.row_count() {
+            let _ = st.gutter_row(row);
+        }
+        assert!(st.fold_candidates.is_none());
     }
 }

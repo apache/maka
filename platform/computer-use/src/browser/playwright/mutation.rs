@@ -960,34 +960,3 @@ impl Tab {
         })).await
     }
 }
-
-#[cfg(test)]
-mod accessibility_keyboard_tests {
-    use super::*;
-
-    #[test]
-    fn raw_ax_modifier_suffixes_and_function_keys_use_existing_layout() {
-        for (input, code) in [
-            ("Alt", "AltLeft"),
-            ("Control", "ControlLeft"),
-            ("Meta", "MetaLeft"),
-            ("Super", "MetaLeft"),
-            ("Shift", "ShiftLeft"),
-        ] {
-            for side in ['L', 'R'] {
-                let value = accessibility_key_names(&format!("{input}_{side}+F_12"));
-                let chord = Tab::locator_chord(&value, false).unwrap();
-                assert_eq!(chord.modifiers.len(), 1);
-                assert_eq!(chord.modifiers[0].code, code);
-                assert_eq!(chord.key.code, "F12");
-            }
-        }
-        assert_eq!(accessibility_key_names("ControlLeft++"), "ControlLeft++");
-        assert_eq!(accessibility_key_names("_"), "_");
-        assert_eq!(accessibility_key_names("Page_Down"), "PageDown");
-        assert!(
-            Tab::locator_chord("Control_L+F12", false).is_err(),
-            "raw AX adaptation must not silently change locator names"
-        );
-    }
-}

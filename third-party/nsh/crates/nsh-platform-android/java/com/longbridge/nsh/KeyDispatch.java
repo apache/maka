@@ -188,7 +188,7 @@ final class KeyDispatch {
         endBack(at, false);
     }
 
-    /** Back's press was cancelled ({@code onBackCancelled}): forgotten as a cancelled key-up, once. */
+    /** Back's press was cancelled ({@code onBackCancelled}): reported as a cancelled key-up, once. */
     void cancelBack() {
         endBack(SystemClock.uptimeMillis(), true);
     }
@@ -280,19 +280,25 @@ final class KeyDispatch {
         int text = sourceText(e);
         int scan = e.getScanCode();
         if (e.getAction() == KeyEvent.ACTION_UP) {
-            if (e.isCanceled()) return Native.keyCancel(mounter.handle(), code);
             // The release uses the current focus, listeners and capture
-            // rules, not what its down happened to do.
-            boolean raw = node > 0 && mounter.keyListens(node, fallback);
-            boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
-            return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan, node,
-                    prevented, raw);
+            // rules, not what its down happened to do. A cancelled release
+            // (`FLAG_CANCELED`, `onBackCancelled`) is still reported to
+            // listening views with `cancelled: true` while the window holds
+            // focus, without newly capturing a default Android already
+            // cancelled; a cancelled up arriving after window focus loss
+            // only clears held state (`Native.keyReset` already ran).
+            boolean cancelled = e.isCanceled();
+            boolean raw = node > 0 && (!cancelled || root.hasWindowFocus())
+                    && mounter.keyListens(node, fallback);
+            boolean prevented = !cancelled && raw && mounter.keyCaptured(node, fallback, e);
+            return Native.keyUp(mounter.handle(), code, unicode, text, meta, scan,
+                    e.getEventTime(), node, prevented, cancelled, raw);
         }
         boolean raw = node > 0 && mounter.keyListens(node, fallback);
         boolean prevented = raw && mounter.keyCaptured(node, fallback, e);
         return Native.keyDown(mounter.handle(), code, unicode, text, meta, scan,
-                e.getRepeatCount() > 0, editing, node, fallback, mounter.control(node),
-                prevented, raw);
+                e.getEventTime(), e.getRepeatCount() > 0, editing, node, fallback,
+                mounter.control(node), prevented, raw);
     }
 
     /** Plain Tab or Shift+Tab: the app's focus traversal, not Ctrl/Alt/Meta + Tab. */

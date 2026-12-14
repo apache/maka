@@ -72,6 +72,14 @@ test("menu shortcuts without Command (Control, a function key) choose their item
   expect(app.value("id:note")).toBe("a");
 });
 
+test("a menu item with a Backspace shortcut chooses it", async () => {
+  const app = await openFixture();
+  await app.type("id:note", "a");
+  await app.keyboard.press("mod+alt+backspace");
+  await app.waitFor("Menu: backspace");
+  expect(app.value("id:note")).toBe("a");
+});
+
 test("a web view takes a click, typing and a key as trusted input", async () => {
   const app = await openFixture();
   await app.press("Click page");

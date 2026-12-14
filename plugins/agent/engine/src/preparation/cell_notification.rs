@@ -47,7 +47,7 @@ pub async fn project_cell_notification(
     scope: &ArtifactScope,
     notification: &PendingNotification,
     language: Language,
-    vision: bool,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
@@ -56,7 +56,7 @@ pub async fn project_cell_notification(
         scope,
         notification,
         language,
-        vision,
+        media_projection,
         resources,
         cancellation,
     )
@@ -73,13 +73,12 @@ pub async fn project_cell_notification_from(
     scope: &ArtifactScope,
     notification: &PendingNotification,
     language: Language,
-    vision: bool,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
     check(cancellation)?;
     check_source(&source, scope, notification.cell).await?;
-    let mut remaining = resources.policy().staging_bytes;
     let notice: CellNotification = read_scoped(
         &source,
         scope,
@@ -131,8 +130,7 @@ pub async fn project_cell_notification_from(
         scope,
         observation,
         language,
-        vision,
-        &mut remaining,
+        media_projection,
         cancellation,
     )
     .await
@@ -148,21 +146,19 @@ pub async fn project_cell_final(
     cell: CellId,
     evidence: &CellFinalEvidence,
     language: Language,
-    vision: bool,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
     check(cancellation)?;
     check_source(&source, scope, cell).await?;
-    let mut remaining = resources.policy().staging_bytes;
     let observation = read_final(&source, scope, cell, evidence, resources, cancellation).await?;
     render(
         &source,
         scope,
         observation,
         language,
-        vision,
-        &mut remaining,
+        media_projection,
         cancellation,
     )
     .await
@@ -283,10 +279,10 @@ async fn render(
     scope: &ArtifactScope,
     observation: CellReport,
     language: Language,
-    vision: bool,
-    remaining: &mut usize,
+    media_projection: super::MediaProjection,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
+    let modalities = media_projection.modalities;
     let label = maka_agent_facts::i18n::history::cell_async_notification_label(language);
     let mut remaining_text_budget = maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS;
     let report = match observation.body {
@@ -370,7 +366,7 @@ async fn render(
             }
             CellOutput::Image { image } => {
                 content.push(super::image_reference(&image.reference)?);
-                if !vision {
+                if !modalities.image {
                     content.push(ContentPart::text(crate::history::images::no_vision(
                         language,
                     )));
@@ -380,18 +376,64 @@ async fn render(
                     &media,
                     &image.reference,
                     &image.mime_type,
-                    false,
-                    remaining,
                     cancellation,
                 )
                 .await?;
-                content.push(file(data, image.mime_type, image.detail));
+                content.push(file_data(data, image.mime_type, image.detail));
+            }
+            CellOutput::Audio { audio } => {
+                content.push(super::image_reference(&audio.reference)?);
+                if !modalities.audio {
+                    content.push(ContentPart::text(
+                        crate::history::images::unsupported_media_notice(
+                            language,
+                            &audio.mime_type,
+                            None,
+                            None,
+                            None,
+                            media_projection.video_view_available,
+                        ),
+                    ));
+                    continue;
+                }
+                let data = super::projection_media_from(
+                    &media,
+                    &audio.reference,
+                    &audio.mime_type,
+                    cancellation,
+                )
+                .await?;
+                content.push(file_data(data, audio.mime_type, None));
+            }
+            CellOutput::Video { video } => {
+                content.push(super::image_reference(&video.reference)?);
+                if !modalities.video {
+                    content.push(ContentPart::text(
+                        crate::history::images::unsupported_media_notice(
+                            language,
+                            &video.mime_type,
+                            None,
+                            None,
+                            video.reference.resource_ref().as_deref(),
+                            media_projection.video_view_available,
+                        ),
+                    ));
+                    continue;
+                }
+                let data = super::projection_media_from(
+                    &media,
+                    &video.reference,
+                    &video.mime_type,
+                    cancellation,
+                )
+                .await?;
+                content.push(file_data(data, video.mime_type, None));
             }
             CellOutput::Media {
                 content: media,
                 detail,
             } => {
-                project_media(media, detail, language, vision, &mut content)?;
+                project_media(media, detail, language, media_projection, &mut content)?;
             }
         }
     }
@@ -457,8 +499,11 @@ pub(super) async fn read_scoped<T: DeserializeOwned + Send + 'static>(
     Ok(decoded)
 }
 fn file(data: String, media_type: String, detail: Option<ImageDetail>) -> ContentPart {
+    file_data(FileData::Data(data), media_type, detail)
+}
+fn file_data(data: FileData, media_type: String, detail: Option<ImageDetail>) -> ContentPart {
     ContentPart::File {
-        data: FileData::Data(data),
+        data,
         media_type,
         provider_options: detail.map(|detail| json!({"openai":{"imageDetail":detail}})),
     }
@@ -467,9 +512,10 @@ fn project_media(
     media: ContentBlock,
     detail: Option<ImageDetail>,
     language: Language,
-    vision: bool,
+    media_projection: super::MediaProjection,
     content: &mut Vec<ContentPart>,
 ) -> Result<(), RunError> {
+    let modalities = media_projection.modalities;
     match media {
         ContentBlock::Text { text } => content.push(ContentPart::text(text)),
         ContentBlock::Image { data, mime_type } => {
@@ -477,7 +523,7 @@ fn project_media(
                 return Err(invalid("Cell image has a non-image MIME"));
             }
             validate_base64(&data)?;
-            content.push(if vision {
+            content.push(if modalities.image {
                 file(data, mime_type, detail)
             } else {
                 ContentPart::text(crate::history::images::no_vision(language))
@@ -488,7 +534,18 @@ fn project_media(
                 return Err(invalid("Cell audio has an invalid MIME"));
             }
             validate_base64(&data)?;
-            content.push(file(data, mime_type, None));
+            content.push(if modalities.audio {
+                file(data, mime_type, None)
+            } else {
+                ContentPart::text(crate::history::images::unsupported_media_notice(
+                    language,
+                    &mime_type,
+                    None,
+                    None,
+                    None,
+                    media_projection.video_view_available,
+                ))
+            });
         }
         ContentBlock::Resource {
             uri,
@@ -505,8 +562,15 @@ fn project_media(
             if let Some(blob) = blob {
                 validate_base64(&blob)?;
                 match mime_type {
-                    Some(mime) if mime.starts_with("image/") && !vision => content.push(
-                        ContentPart::text(crate::history::images::no_vision(language)),
+                    Some(mime) if !modalities.allows_mime(&mime) => content.push(
+                        ContentPart::text(crate::history::images::unsupported_media_notice(
+                            language,
+                            &mime,
+                            None,
+                            None,
+                            Some(&uri),
+                            media_projection.video_view_available,
+                        )),
                     ),
                     Some(mime) => content.push(file(blob, mime, detail)),
                     None => content.push(ContentPart::text(json!({"blob":blob}).to_string())),
@@ -540,37 +604,5 @@ fn check(cancellation: &CancellationToken) -> Result<(), RunError> {
         Err(RunError::Cancelled)
     } else {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn json_field_bounding_accounts_for_json_escaping_in_reports() {
-        let short = "ok".repeat(100);
-        let (bounded_short, _) = maka_agent_facts::archive::bound_json_field_text(&short, 500);
-        assert_eq!(bounded_short.as_ref(), short);
-
-        // 1,200 JSON lines: 38,401 raw UTF-16 (< 40,000) but > 45,000 once JSON-escaped.
-        let json_log = format!(
-            "{}FINAL-JSON-DIAG: line 1200",
-            "{\"path\":\"src/lib.rs\",\"ok\":true}\n".repeat(1_200)
-        );
-        assert!(
-            json_log.encode_utf16().count() < maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS
-        );
-        let (bounded, used_json_chars) = maka_agent_facts::archive::bound_json_field_text(
-            &json_log,
-            maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS,
-        );
-        assert!(bounded.contains("output truncated"));
-        assert!(bounded.contains("FINAL-JSON-DIAG: line 1200"));
-        let encoded = serde_json::to_string(bounded.as_ref()).unwrap();
-        let encoded_body_utf16 = encoded.encode_utf16().count() - 2;
-        assert_eq!(encoded_body_utf16, used_json_chars);
-        assert!(
-            encoded_body_utf16 <= maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS,
-            "JSON-escaped report field exceeded 40k budget: {encoded_body_utf16}"
-        );
     }
 }

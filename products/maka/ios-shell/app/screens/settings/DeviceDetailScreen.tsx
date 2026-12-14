@@ -31,6 +31,7 @@ import {
   hostById,
   hostCheckMessage,
   hostConnectionState,
+  hostConnectionErrorDetail,
   hostReconnectNotice,
   hostStatusKind,
   hostStatusText,
@@ -80,7 +81,9 @@ export function DeviceDetailScreen(props: {
   const reconnecting = () => hostReconnectNotice(props.rootId);
   const connectionError = () => {
     const state = connState();
-    return state.status === 'error' && !reconnecting() ? state.error : undefined;
+    return state.status === 'error' && !reconnecting()
+      ? hostConnectionErrorDetail(state.error, state.serverConnectFailure)
+      : undefined;
   };
 
   const subtitle = () => {
@@ -180,6 +183,8 @@ export function DeviceDetailScreen(props: {
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
           style={{ flex: 1 }}
+          keyboardDismissMode="interactive"
+          keyboardShouldPersistTaps="handled"
           contentStyle={{
             paddingTop: 20,
             paddingBottom: Math.max(insets().bottom, 20) + 28,

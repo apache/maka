@@ -21,7 +21,7 @@ NSH 应用用元素和组件描述界面，可以用 TSX，也可以用 Rust。T
 | `image(src)` | `<Image>` | 图片视图（本地资源和 URL） | [Image](../elements/image.md) |
 | `scroll()` | `<Scroll>` | `UIScrollView` / `ScrollView` | [Scroll](../elements/scroll.md) |
 | `input()` | `<Input>` | `UITextField` / `UITextView` / `EditText` | [Input](../elements/input.md) |
-| `virtual_list(count, row)` | `<List>` | 虚拟化、可复用单元格的列表 | [List](../elements/list.md) |
+| `list(count, row)` | `<List>` | 虚拟化、可复用单元格的列表 | [List](../elements/list.md) |
 | `canvas(..)`、`web_view(url)`、`video(url)` | `<Canvas>`、`<WebView>`、`<Video>` | 绘图、网页、视频播放器 | [元素](../elements/index.md) |
 | `nsh_base::dialog()` | 来自 `nsh/base` 的 `<Dialog>` | 弹出层 | [元素](../elements/index.md) |
 | `when(..)`、`each(..)` | `<If>`、`<Each>` | 控制流，本身不产生视图 | [控制流](../elements/control-flow.md) |
@@ -31,7 +31,7 @@ import { Image, mount, Text, View } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*;   // view, text, image, scroll, input, virtual_list, ..., when, each
+use nsh_core::prelude::*;   // view, text, image, scroll, input, list, ..., when, each
 ```
 
 在 Rust 中，样式是与 Tailwind 工具类同名的带类型方法（`.px_4()`、`.rounded_lg()`、`.bg(..)`），监听器也是方法（`.on_press(..)`）；仅限某个平台的设置有各自的方法。在 TSX 中，props 保留 camelCase 命名（`onPress`、`allowFontScaling`、`backgroundColor`）；每个元素都接受 `style`、`class` / `classList`（[Tailwind](./tailwind.md)）、`ref`、触摸处理函数、无障碍属性和 `testID`，仅限某个平台的 props 放在 `ios={{…}}`、`android={{…}}`、`macos={{…}}`、`windows={{…}}`、`desktop={{…}}` 或 `web={{…}}` 中，只有当前平台的对象会被发送：
@@ -311,7 +311,7 @@ each(todos, |todo| todo.id, |todo, index| {
 
 在闭包中做出的选择（Rust 中的 `dynamic(move || if busy.get() { … } else { … })`，TSX 中的三元表达式或 `&&`）在它读取的任何内容变化时都会重新构建分支。分支包含较多元素时，优先使用 `when` / `<If>`。
 
-长列表或无限列表请使用 [`List`](./lists.md)（Rust 中是 `virtual_list`）：它只为屏幕上的行创建视图并复用它们。详见[控制流](../elements/control-flow.md)。
+长列表或无限列表请使用 [`List`](./lists.md)（Rust 中是 `list`）：它只为屏幕上的行创建视图并复用它们。详见[控制流](../elements/control-flow.md)。
 
 ## ref
 
@@ -359,7 +359,7 @@ ref 在元素创建时就被设置，早于组件返回，因此在 [effect](./r
 
 在 Rust 中，父组件调用需要的 prop 的设置方法，其余保持默认，包装组件把自己的 `Prop` 原样传下去（`card().title(props.title)`）：`Prop` 会继续跟随它被赋予的内容。
 
-在 TSX 中，用 `{...props}` 把一个 props 对象展开到元素或组件上。getter 仍然是 getter，所以展开的 props 会继续跟随它们读取的内容。要取出一部分 props 自己用、把其余的传下去，使用 `split`：
+在 TSX 中，用 `{...props}` 把一个 props 对象展开到元素或组件上。getter 仍然是 getter，所以展开的 props 会继续跟随它们读取的内容。调用了函数或读取了成员的展开，例如 `{...props()}` 或 `{...p.inner}`，在每次访问时都会重新读取，因此会像表达式 prop 一样跟随变化。要取出一部分 props 自己用、把其余的传下去，使用 `split`：
 
 ```tsx
 import { split, Text, View } from "nsh";

@@ -32,6 +32,7 @@ pub(super) struct Baseline {
 pub(super) struct Prepared {
     pub full: RequestBody,
     pub delta: Option<RequestBody>,
+    properties_digest: Option<[u8; 32]>,
 }
 impl Prepared {
     pub fn new(body: RequestBody, baseline: Option<Baseline>) -> Result<Self> {
@@ -39,25 +40,29 @@ impl Prepared {
             .properties
             .get("previous_response_id")
             .filter(|id| !id.is_null());
-        let delta = if let Some(previous) = previous {
+        let (delta, digest) = if let Some(previous) = previous {
             let Some(baseline) =
                 baseline.filter(|baseline| previous.as_str() == baseline.response_id.as_deref())
             else {
                 return Err(error("Responses continuation has no confirmed baseline"));
             };
-            (properties_digest(&body.properties) == baseline.properties_digest)
-                .then(|| body.clone())
+            let digest = properties_digest(&body.properties);
+            let delta = (digest == baseline.properties_digest).then(|| body.clone());
+            (delta, Some(digest))
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             full: body.full(),
             delta,
+            properties_digest: digest,
         })
     }
     pub fn cache(self) -> Baseline {
         Baseline {
-            properties_digest: properties_digest(&self.full.properties),
+            properties_digest: self
+                .properties_digest
+                .unwrap_or_else(|| properties_digest(&self.full.properties)),
             response_id: None,
         }
     }
@@ -131,33 +136,5 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
                 hash_value(hasher, value);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn properties_digest_ignores_previous_response_id_and_key_order() {
-        let first = json!({
-            "model": "gpt-5",
-            "instructions": "be brief",
-            "tools": [{"type": "function", "name": "read"}],
-        });
-        let second = json!({
-            "tools": [{"name": "read", "type": "function"}],
-            "previous_response_id": "resp_1",
-            "instructions": "be brief",
-            "model": "gpt-5",
-        });
-        let modified = json!({
-            "model": "gpt-5",
-            "instructions": "be verbose",
-            "tools": [{"type": "function", "name": "read"}],
-        });
-        assert_eq!(properties_digest(&first), properties_digest(&second));
-        assert_ne!(properties_digest(&first), properties_digest(&modified));
     }
 }

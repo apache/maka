@@ -33,12 +33,8 @@ impl Owner {
                 if session.configuration.permissions.access == WorkspaceAccess::ReadOnly {
                     return Ok(McpView::Absent);
                 }
-                workspace::validate(
-                    &owner.workspace_roots,
-                    &session.configuration.workspace,
-                    &owner.managed_worktrees,
-                )
-                .await?;
+                workspace::validate(&session.configuration.workspace, &owner.managed_worktrees)
+                    .await?;
                 let proposal = owner
                     .mcp_projects
                     .proposal(&session.configuration.workspace)
@@ -59,12 +55,8 @@ impl Owner {
         self.resource_work(scope, move |owner, _| {
             Box::pin(async move {
                 let session = owner.session(&input.session_id).await?;
-                workspace::validate(
-                    &owner.workspace_roots,
-                    &session.configuration.workspace,
-                    &owner.managed_worktrees,
-                )
-                .await?;
+                workspace::validate(&session.configuration.workspace, &owner.managed_worktrees)
+                    .await?;
                 let proposal = owner
                     .mcp_projects
                     .proposal(&session.configuration.workspace)
@@ -95,7 +87,6 @@ impl Owner {
             Box::pin(async move {
                 let session = owner.session(&input.session_id).await?;
                 workspace::validate(
-                    &owner.workspace_roots,
                     &session.configuration.workspace,
                     &owner.managed_worktrees,
                 )

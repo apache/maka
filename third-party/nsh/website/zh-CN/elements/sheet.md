@@ -87,12 +87,16 @@ Android、桌面和 Web 使用已有的原生 pan 支持拖动条及滚动区域
 
 ## 停靠高度（detents）
 
+Web 播放器设置 `dialogs: "viewport"` 时，停靠高度按对话框实际显示的视口高度计算。
+
 底部面板可以停在多个高度，就像地图或播放器的面板：设置 `detents`，可以是 `"medium"`（约半个屏幕）、
 `"large"`（状态栏以下的整个屏幕）、以点为单位的 `{ height }`，或 large 高度的一个比例 `{ fraction }`。
 面板的高度等于最大的停靠高度，停在较小的高度时位置更低，只露出上面一部分。拖动时面板跟随手指在各高度之间移动；
 松手后弹簧动画把它送到最近的停靠高度，快速甩动时则继续到甩动方向上的下一个。拖到最小高度以下时，
 `closeOnSwipe` 与没有停靠高度时一样关闭面板；没有 `closeOnSwipe` 则回弹。iOS 中，内部滚动到顶部后把下拉交给面板，
-因此最大高度下的列表先滚动，再把面板拉下来。在桌面平台和 Web 上，鼠标拖动同样有效。
+因此最大高度下的列表先滚动，再把面板拉下来。Android 中，在竖向 `Scroll` 或 `List` 内上滑时，面板先升到最大高度，
+剩余位移再滚动内容；下滑时，内容先回到顶部，剩余位移再下拉面板。交接在同一次拖动中发生，滚动惯性不会带动面板。
+在桌面平台和 Web 上，鼠标也可以拖动面板。
 
 没有 `detent` 时，面板自己记住停靠高度，从 `defaultDetent`（默认是最小的）开始。设置 `detent` 后由应用控制：
 在 `onDetentChange({ detent })` 中更新它，每次用户把面板移到另一个高度都会报告；应用保持原值时面板会回到原来的高度。
@@ -153,7 +157,7 @@ const detent = signal<SheetDetent>("medium");
 
 ## 读屏与键盘焦点
 
-与 [Dialog](./dialog.md) 一样，Sheet 在每个平台上都是模态对话框。读屏软件把它当作对话框，用 `accessibilityLabel`（填 sheet 的标题）为它命名，它显示期间读屏只在它里面移动。在桌面平台和 Web 上，它打开时键盘焦点离开下面的内容，Tab 在面板里的各个焦点停靠点之间循环，关闭时焦点回到原来的位置。要一打开就让面板里的某个控件获得焦点，在 `onOpen` 中聚焦它。
+与 [Dialog](./dialog.md) 一样，Sheet 在每个平台上都是模态对话框。读屏软件把它当作对话框，用 `accessibilityLabel`（填 sheet 的标题）为它命名，它显示期间读屏只在它里面移动。在桌面平台和 Web 上，它打开时键盘焦点移到面板里第一个可用的控件，Tab 在面板里的各个焦点停靠点之间循环，关闭时焦点回到原来的位置。要让焦点先落在别的控件上，给输入框设 `autoFocus`，或在 `onOpen` 中聚焦它。设 `autoFocus={false}` 时，用户按 Tab 之前面板里没有控件获得焦点，与 [Dialog](./dialog.md#键盘焦点) 相同。
 
 <a id="native-sheets"></a>
 
@@ -173,11 +177,13 @@ Sheet 由 NSH 在应用的窗口中绘制，样式由应用决定。要使用平
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape 和 Android 返回键会关闭它。 |
 | `closeOnBackdropPress` | `.close_on_backdrop_press(..)` | `boolean` | `true` | 按下背景层会关闭它。 |
 | `closeOnSwipe` | `.close_on_swipe(..)` | `boolean` | `false` | 底部面板跟随下拉，并在松手达到阈值时请求关闭。 |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | `true` | 桌面平台和 Web：打开时把键盘焦点交给面板里的第一个控件。设为 `false` 时，用户按 Tab 之前没有控件获得焦点。 |
 | `detents` | `.detents(..)` | `SheetDetent[]` | `[]` | 底部面板的停靠高度：`"medium"`、`"large"`、`{ height }`、`{ fraction }`。 |
 | `detent` | `.detent(..)` | `SheetDetent` | 无 | 当前停靠高度，由应用控制。 |
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | 最小的 | 没有 `detent` 时，初始的停靠高度。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 在面板顶部显示拖动条。 |
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 拖动条的外观。 |
+| `grabberContent` | `grabber_content` | `JSX.Element` | 无 | 拖动条内部渲染的视觉内容，与其触控和无障碍热区分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 读屏软件对拖动条的称呼。 |
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在面板底部的内容；有停靠高度时显示在可见部分的底部。 |
 | `footerClass`、`footerStyle` | `footer_class`、`footer_style` | `string`、`StyleProp<ViewStyle>` | 无 | 底栏的外观。 |

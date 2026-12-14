@@ -156,52 +156,75 @@ export function dialogText(): TextStyle {
 }
 
 /**
- * A toast (`nsh/base`'s `Toast`'s `style`): a row 12 points apart on the
- * raised fill and finish with the border's edge, 10-point corners
- * (`radius.inset`), 12 by 14 points of padding. Its title takes
+ * A toast (`nsh/base`'s `Toast`'s `style`): a row 12 points apart. With a
+ * pointer, a card of 10-point corners (`radius.inset`), 12 by 14 points
+ * of padding, on the raised fill and finish with the border's edge. On a
+ * touch screen, a capsule across the width above the bottom edge: fully
+ * round ends, 14 by 20 points of padding, the light glass of a bar
+ * (`finish.glass`, blurred behind) and a floating surface's soft shadow
+ * (`finish.menu`) to stand off the content it covers. Its title takes
  * `toastTitle`, its description `toastText`.
  */
 export function toastLook(): ViewStyle {
+  if (pointer) {
+    return {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 12,
+      paddingVertical: 12,
+      paddingHorizontal: 14,
+      borderRadius: radius.inset,
+      borderCurve: "continuous",
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.raised,
+      ...finish.raised,
+    };
+  }
   return {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: radius.inset,
+    minHeight: 56,
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: 999,
     borderCurve: "continuous",
     borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.raised,
-    ...finish.raised,
+    ...finish.glass,
+    boxShadow: `${finish.glass.boxShadow}, ${finish.menu.boxShadow}`,
   };
 }
 
-/** A toast's title: 14 points semibold. */
+/** A toast's title: 14 points semibold with a pointer, 16 on a touch screen. */
 export function toastTitle(): TextStyle {
-  return { fontSize: 14, fontWeight: "600", color: colors.text };
+  return { fontSize: pointer ? 14 : 16, fontWeight: "600", color: colors.text };
 }
 
-/** A toast's description: 13 points, muted, its figures tabular. */
+/** A toast's description: 13 points with a pointer, 14 on a touch screen, muted, its figures tabular. */
 export function toastText(): TextStyle {
-  return { fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] };
+  return { fontSize: pointer ? 13 : 14, color: colors.muted, fontVariant: ["tabular-nums"] };
 }
 
 /** The size of a toast's action: 28 points tall with a pointer, 10 points
- * of padding at its sides; `small` on a touch screen (36, a hit slop
- * making 44), so the toast stays a compact row. */
-const toastAction: ButtonLookOptions = pointer ? { style: { paddingHorizontal: 10 } } : { size: "small" };
+ * of padding at its sides; on a touch screen `small` (36, a hit slop
+ * making 44) with no fill, so the capsule ends in its label alone. */
+const toastAction: ButtonLookOptions = pointer ? { style: { paddingHorizontal: 10 } } : { size: "small", style: { paddingHorizontal: 4 } };
 
 /** A toast's action (an Undo, a Retry), spread on a `Button` or a pressable
- * view: the main action's citrus button (`buttonLook("primary")`). Its
- * label takes `toastActionLabel`. */
+ * view: with a pointer the main action's citrus button
+ * (`buttonLook("primary")`); on a touch screen a bare label in the info
+ * tone at the capsule's end (`buttonLook("ghost")`). Its label takes
+ * `toastActionLabel`. */
 export function toastActionLook() {
-  return buttonLook("primary", toastAction);
+  return buttonLook(pointer ? "primary" : "ghost", toastAction);
 }
 
-/** The label of a `toastActionLook` (`buttonLabel("primary")`). */
+/** The label of a `toastActionLook`: the primary button's with a pointer,
+ * 16 points semibold in the info tone on a touch screen. */
 export function toastActionLabel(): TextStyle {
-  return buttonLabel("primary", toastAction);
+  if (pointer) return buttonLabel("primary", toastAction);
+  return { ...buttonLabel("ghost", toastAction), fontSize: 16, fontWeight: "600", color: colors.info };
 }
 
 /** A toast's close button (its cross): a circle 24 points across, bare

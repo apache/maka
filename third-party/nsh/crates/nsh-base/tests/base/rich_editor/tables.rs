@@ -463,16 +463,21 @@ fn a_tables_handles_follow_it_and_the_quote_it_is_in() {
     })
     .unwrap();
     let moved = top(app.screen(), "a1") - table;
-    assert_eq!(
-        top(app.screen(), "q1") - quoted,
-        moved,
-        "the quote moves with the first table"
+    // Each edge snaps to a whole pixel on its own, so with fractional line
+    // heights two boxes that move by the same amount can land a pixel apart.
+    let quote_moved = top(app.screen(), "q1") - quoted;
+    assert!(
+        (quote_moved - moved).abs() <= 1.0,
+        "the quote moves with the first table: {quote_moved} vs {moved}"
     );
     app.wait_until("the handles move", Duration::from_secs(5), |s| {
         let after = bands(s);
         after.len() == before.len()
             && after.iter().zip(&before).all(|(a, b)| {
-                a.size == b.size && a.origin.x == b.origin.x && a.origin.y.0 - b.origin.y.0 == moved
+                (a.size.width - b.size.width).0.abs() <= 1.0
+                    && (a.size.height - b.size.height).0.abs() <= 1.0
+                    && a.origin.x == b.origin.x
+                    && (a.origin.y.0 - b.origin.y.0 - moved).abs() <= 1.0
             })
     })
     .unwrap_or_else(|e| {
@@ -595,8 +600,8 @@ fn table_grips_follow_the_hovered_or_pressed_cell_by_default() {
             |s| grips(s).is_some_and(|(x, y)| x > first.0 && y > first.1),
         )
         .unwrap();
-        app.press("text:b2").unwrap();
         if idiom == Idiom::Desktop {
+            app.press("text:b2").unwrap();
             app.hover("text:above").unwrap();
             assert!(grips(app.screen()).is_some_and(|(x, y)| x > first.0 && y > first.1));
         }
@@ -895,4 +900,151 @@ fn the_generated_js_event_passes_the_table_menu() {
     ] {
         assert!(declarations.contains(wanted), "{wanted}\n{declarations}");
     }
+}
+
+/// An editor 800 high over a long document.
+#[component]
+fn LongTables(props: HarnessProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    view().w(px(1000.0)).h(px(800.0)).child(
+        rich_editor()
+            .test_id("long-editor")
+            .editor(session)
+            .size_full(),
+    )
+}
+
+/// Twenty groups of fifteen paragraphs and a table (320 top-level blocks,
+/// past the count from which a document mounts only the blocks near the
+/// viewport), its tables `fullWidth`.
+fn long_tables_app() -> Headless {
+    let mut content = Vec::new();
+    for g in 0..20 {
+        for p in 0..15 {
+            content.push(json!({"type": "paragraph", "content": [{"type": "text", "text": format!("p{g}.{p}")}]}));
+        }
+        let rows: Vec<Vec<String>> = (0..4)
+            .map(|r| (0..4).map(|c| format!("c{g}.{r}.{c}")).collect())
+            .collect();
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
+        let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+        content.push(table(&rows));
+    }
+    let session = session_with_kit(
+        Value::Array(content),
+        kit::table_kit().configure(json!({"table": {"fullWidth": true}})),
+    );
+    let config = EngineConfig {
+        viewport: Size::new(px(1280.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<LongTables>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:p0.0").unwrap();
+    app
+}
+
+/// The height of the editor's content: the tallest scroll view's (the
+/// others are its tables' own).
+fn long_content_height(app: &Headless) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| n.scroll.and_then(|s| s.content_size))
+        .map(|c| c.height.0)
+        .fold(0.0, f32::max)
+}
+
+/// Once its first blocks are laid out, a long document's height counts the
+/// blocks not mounted at their measured pitch: scrolling a little and back
+/// leaves it as it was (the scroll bar does not jump on the first scroll).
+/// Exact because every 16 blocks (the window's step) are alike: fifteen
+/// paragraphs and a table, so the measured average is every group's.
+#[test]
+fn a_long_document_is_as_high_before_it_scrolls_as_after() {
+    let mut app = long_tables_app();
+    app.wait(Duration::from_millis(200)).unwrap();
+    let opened = long_content_height(&app);
+    app.wheel("id:long-editor", point(px(0.0), px(100.0)))
+        .unwrap();
+    app.wheel("id:long-editor", point(px(0.0), px(-100.0)))
+        .unwrap();
+    app.wait(Duration::from_millis(200)).unwrap();
+    assert_eq!(long_content_height(&app), opened);
+}
+
+/// Scrolled to its end, a long document of tables shows its last blocks and
+/// lets its first ones go: the window, no longer computed again for its
+/// tables' cells, still follows the scroll.
+#[test]
+fn a_long_document_of_tables_mounts_the_blocks_scrolled_to() {
+    let mut app = long_tables_app();
+    assert!(
+        app.screen().layout("text:c19.3.3").unwrap().is_none(),
+        "the last table waits until it is near"
+    );
+    for _ in 0..40 {
+        if app.screen().layout("text:c19.3.3").unwrap().is_some() {
+            break;
+        }
+        app.wheel("id:long-editor", point(px(0.0), px(2_000.0)))
+            .unwrap();
+    }
+    app.wait_for("text:c19.3.3").unwrap();
+    app.wait_for_gone("text:p0.0", Duration::from_secs(5))
+        .unwrap();
+}
+
+/// Backspace in an empty cell leaves the table alone: a cell is isolating,
+/// as `details` is, and an empty one is no fold to delete.
+#[test]
+fn backspace_in_an_empty_cell_leaves_the_table_alone() {
+    use nsh_base::rich_editor::state::TextSelection;
+
+    let manager = ExtensionManager::with_core(vec![
+        kit::starter_kit(),
+        kit::table_kit(),
+        kit::details_kit(),
+    ])
+    .expect("the kits resolve");
+    let schema = manager.schema().clone();
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [table(&[&["", "b1"]])]}))
+        .expect("a table with an empty first cell");
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(manager.plugins()),
+    )
+    .expect("a state");
+    // The start of the empty cell's paragraph: table, row, cell, paragraph.
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(state.doc(), 4, None));
+    let state = state.apply(tr).expect("the caret goes in the cell");
+
+    let mut applied = None;
+    for (name, command) in manager.keymap() {
+        if name != "Backspace" {
+            continue;
+        }
+        let mut out = None;
+        if command(&state, Some(&mut |tr| out = Some(tr))) {
+            applied = Some(out);
+            break;
+        }
+    }
+    assert!(
+        applied.is_none(),
+        "Backspace in an empty cell applies nothing: {applied:?}"
+    );
+    assert!(
+        state.doc().text_content().contains("b1"),
+        "the table still holds its other cell"
+    );
 }

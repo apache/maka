@@ -18,8 +18,6 @@
  */
 
 use crate::contract::*;
-#[cfg(test)]
-mod tests;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::configuration::*;
 use maka_host_runtime::application::{
@@ -29,10 +27,13 @@ use serde_json::Value;
 use std::sync::Arc;
 pub(crate) struct Settings {
     pub source: maka_plugin_core::deployment::DeploymentRef,
-    pub workspace_locations: Option<super::workspace_locations::Configuration>,
     pub catalog: Arc<maka_providers::catalog::Catalog>,
     pub configuration: Arc<maka_config::ConfigurationStore>,
     pub log: Arc<maka_event_log::root_store::RootStore>,
+    pub storage_tracker_root_id: Option<String>,
+    pub channel_deployment: Arc<super::channels::DeploymentIndex>,
+    pub usage_limits_cache:
+        Arc<super::usage_cache::UsageLimitsCache<super::usage_cache::UsageLimitsKey>>,
     pub configured_locale: maka_agent_facts::language::LanguagePreference,
     pub native_language: maka_agent_facts::language::Language,
 }
@@ -290,33 +291,37 @@ impl Handler for Settings {
         let store = self.configuration.clone();
         let public_catalog = self.catalog.clone();
         let log = self.log.clone();
+        let channel_deployment = self.channel_deployment.clone();
+        let usage_limits_cache = self.usage_limits_cache.clone();
         let configured_locale = self.configured_locale.clone();
         let native_language = self.native_language;
         let source = self.source.clone();
-        let workspace_locations = self.workspace_locations.clone();
         let result = async move {
             match method.as_str() {
-                "workspaceLocations" => {
-                    super::workspace_locations::read(
-                        &log,
-                        &source,
-                        workspace_locations.as_ref(),
-                        input,
-                    )
-                    .await
+                "channelQuery" => {
+                    super::channels::read(&store, &source, &channel_deployment, input, context)
+                        .await
                 }
-                "updateWorkspaceLocations" => {
-                    context.operation().ok_or("settings_mutation_required")?;
-                    super::workspace_locations::update(
-                        &log,
-                        &source,
-                        workspace_locations.as_ref(),
-                        input,
-                    )
-                    .await
+                "channelSave" => {
+                    super::channels::save(&store, &source, &channel_deployment, input, context)
+                        .await
+                }
+                "channelRemove" => super::channels::remove(&store, &source, input, context).await,
+                "channelPair" => super::channels::pair(&store, &source, input, context).await,
+                "channelBumpGeneration" => {
+                    super::channels::bump_generation(&store, &source, input, context).await
                 }
                 "network" => super::network::read(&store, &log, input).await,
                 "updateNetwork" => super::network::update(&store, input, context).await,
+                "storageOverview" => super::storage::overview_arc(&log, input).await,
+                "storageSessions" => super::storage::sessions(&log, input).await,
+                "storageArchivedSessions" => super::storage::archived_sessions(&log, input).await,
+                "storageWorktrees" => super::storage::worktrees(&log, input).await,
+                "storageCheckpoints" => super::storage::checkpoints(&log, input).await,
+                "storageCleanup" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::storage::cleanup(&log, &store, input).await
+                }
                 "usage" => super::usage::page(&log, input).await,
                 "usageSummary" => super::usage::summary(&log, input).await,
                 "prices" => super::usage::prices(&store, input).await,
@@ -325,8 +330,39 @@ impl Handler for Settings {
                     super::usage::update_price(&store, input).await
                 }
                 "assistantPreferences" => {
-                    super::preferences::read(&store, configured_locale, native_language, input)
+                    let snapshot = public_catalog
+                        .snapshot
+                        .read()
                         .await
+                        .as_ref()
+                        .map_err(|_| "settings_store_unavailable")?
+                        .clone();
+                    super::preferences::read(
+                        &store,
+                        &snapshot,
+                        configured_locale,
+                        native_language,
+                        input,
+                    )
+                    .await
+                }
+                "watchAssistantPreferences" => {
+                    let snapshot = public_catalog
+                        .snapshot
+                        .read()
+                        .await
+                        .as_ref()
+                        .map_err(|_| "settings_store_unavailable")?
+                        .clone();
+                    super::preferences::watch(
+                        &store,
+                        &snapshot,
+                        configured_locale,
+                        native_language,
+                        input,
+                        context,
+                    )
+                    .await
                 }
                 "updateAssistantPreferences" => {
                     context.operation().ok_or("settings_mutation_required")?;
@@ -361,6 +397,7 @@ impl Handler for Settings {
                         .clone();
                     super::connections::usage_limits(
                         &store,
+                        &usage_limits_cache,
                         input,
                         snapshot,
                         context.scope().cancellation.clone(),
@@ -723,6 +760,66 @@ impl Handler for Settings {
         })
     }
 }
+pub(crate) struct ChannelRuntime(pub(crate) Arc<Settings>);
+
+impl Handler for ChannelRuntime {
+    fn call(
+        &self,
+        method: String,
+        input: Value,
+        context: Context,
+    ) -> BoxFuture<'static, HandlerResult> {
+        let store = self.0.configuration.clone();
+        let source = self.0.source.clone();
+        let deployment = self.0.channel_deployment.clone();
+        let result = async move {
+            match method.as_str() {
+                "channelWorkerAccounts" => {
+                    super::channels::worker_accounts(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelCredentialRead" => {
+                    super::channels::credential_read(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelCredentialWrite" => {
+                    super::channels::credential_write(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelStatusReport" => {
+                    super::channels::status_report(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelInboundSubmit" => {
+                    super::channels::inbound_submit(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelOutboxPull" => {
+                    super::channels::outbox_pull(&store, &source, &deployment, input, context).await
+                }
+                "channelOutboxAck" => {
+                    super::channels::outbox_ack(&store, &source, &deployment, input, context).await
+                }
+                "channelFeedbackAck" => {
+                    super::channels::feedback_ack(&store, &source, &deployment, input, context)
+                        .await
+                }
+                "channelMediaPut" => {
+                    super::channels::media_put(&store, &source, &deployment, input, context).await
+                }
+                "channelMediaGet" => {
+                    super::channels::media_get(&store, &source, &deployment, input, context).await
+                }
+                _ => Err("settings_method_unknown".into()),
+            }
+        };
+        Box::pin(async move {
+            let result: std::result::Result<Value, String> = result.await;
+            result.map(HandlerValue::Json).map_err(HandlerError::from)
+        })
+    }
+}
+
 impl NativeOwner for Settings {
     fn prepare_retirement(
         &self,
@@ -731,11 +828,19 @@ impl NativeOwner for Settings {
     }
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         let store = self.configuration.clone();
+        let usage_limits_cache = self.usage_limits_cache.clone();
+        let storage_tracker_root_id = self.storage_tracker_root_id.clone();
+        let instance_id = self.log.instance_id();
         Box::pin(async move {
-            store
+            if let Some(root_id) = storage_tracker_root_id {
+                super::storage::evict_tracker_for_root(&root_id, instance_id);
+            }
+            let cache_closed = usage_limits_cache.close().await;
+            let store_closed = store
                 .shutdown()
                 .await
-                .map_err(|_| "settings_cleanup_unconfirmed".into())
+                .map_err(|_| "settings_cleanup_unconfirmed".to_owned());
+            cache_closed.and(store_closed)
         })
     }
 }

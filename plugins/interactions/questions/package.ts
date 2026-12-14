@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.questions',
   displayName: 'Assistant questions',
+  icon: 'conversation',
   description: 'Ask the user questions while a task is running.',
   application: {
     host: native(sdk.nativeImplementations.questions),

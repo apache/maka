@@ -30,6 +30,7 @@ maka-i18n.workspace = true
 maka-plugin-core.workspace = true
 maka-sandbox.workspace = true
 base64 = "0.23.1"
+imagesize = { workspace = true, features = ["heif"] }
 regress = "0.12.0"
 ropey = "1.6.1"
 ryu-js = "1.0.4"

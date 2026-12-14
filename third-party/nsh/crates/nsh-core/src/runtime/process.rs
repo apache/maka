@@ -1,7 +1,7 @@
 //! `process`: desktop subprocesses owned by one VM, and the VM's process
-//! metadata (`platform`, `arch`, `env`, `dataDir`, `exit`). `nsh-js` makes
-//! the module's default object the global `process` and adds `nextTick`
-//! (a JS job).
+//! metadata (`platform`, `arch`, `env`, `dataDir`, `cacheDir`, `exit`).
+//! `nsh-js` makes the module's default object the global `process` and
+//! adds `nextTick` (a JS job).
 //!
 //! A child runs under a supervisor thread with a reader per pipe and a
 //! writer for stdin; they never touch the VM. Output goes through a channel
@@ -41,7 +41,8 @@ impl Process {
     /// Runs `command` (granted by capabilities.process.execute; no shell)
     /// and captures up to 8 MiB per stream, with a default 30-second
     /// deadline. A child's environment is PATH, HOME, USERPROFILE,
-    /// SystemRoot, TEMP, TMP, TMPDIR, LANG and LC_* from the host, plus the
+    /// SystemRoot, TEMP, TMP, TMPDIR, LANG, LC_*, APPDATA, LOCALAPPDATA,
+    /// PATHEXT, ComSpec and ProgramFiles from the host, plus the
     /// names capabilities.process.env grants; never the whole host
     /// environment. Every failure rejects: a command
     /// capabilities.process.execute does not grant (or a `cwd` outside
@@ -158,6 +159,13 @@ impl Process {
     #[getter]
     pub(crate) fn data_dir(sys: System) -> Option<String> {
         sys.data_dir.map(|dir| dir.to_string_lossy().into_owned())
+    }
+
+    /// The app's own cache directory, `null` when the host has none (the
+    /// web, disk caching off).
+    #[getter]
+    pub(crate) fn cache_dir() -> Option<String> {
+        crate::app_dirs::cache_dir().map(|dir| dir.to_string_lossy().into_owned())
     }
 
     /// The file the app's log lines are written to (a packaged desktop
@@ -432,6 +440,7 @@ mod native {
     use crate::{
         access::{Access, env_names_match},
         element::{CallCx, Held, JsError, Later, System, codes},
+        image::AssetBase,
     };
 
     /// Output one VM holds in flight, and what `run` captures per stream
@@ -449,7 +458,10 @@ mod native {
     const MAX_STDIN: usize = 1024 * 1024;
     /// Host variables every child gets; others only when
     /// `capabilities.process.env` grants them. Names match regardless of
-    /// case; `LC_*` are included too.
+    /// case; `LC_*` are included too. The Windows names are system folders
+    /// and lookup settings, not user secrets: without `APPDATA` and
+    /// `LOCALAPPDATA`, CLIs installed by npm or mise lose their config and
+    /// data directories and fail as if they were not installed.
     const CHILD_ENV: &[&str] = &[
         "PATH",
         "HOME",
@@ -459,6 +471,11 @@ mod native {
         "TMP",
         "TMPDIR",
         "LANG",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATHEXT",
+        "COMSPEC",
+        "PROGRAMFILES",
     ];
 
     pub(super) enum Input {
@@ -538,7 +555,7 @@ mod native {
 
     /// A checked launch: the command, its arguments, where and how long.
     pub(super) struct Launch {
-        command: String,
+        pub(super) command: String,
         args: Vec<String>,
         cwd: PathBuf,
         timeout: Option<Duration>,
@@ -564,6 +581,10 @@ mod native {
             if command.is_empty() || command.contains('\0') {
                 return Err(JsError::Type("invalid executable".into()));
             }
+            // The manifest grants the `asset:/@<package>/<path>` name the
+            // app's source writes; the resolution to a real path (where the
+            // host put the file, in the packaged layout) comes after, and
+            // stays inside.
             if !sys.access.allows_process(&command) {
                 return Err(JsError::access_denied(
                     format!("`{command}` is not granted by capabilities.process.execute"),
@@ -571,6 +592,55 @@ mod native {
                     command,
                 ));
             }
+            // An `asset:/@<package>/<path>` command runs a file the app
+            // ships, where the host put it. The package-relative form is
+            // required: a tail with a root (`asset://bin/sh` strips to
+            // `/bin/sh`) or a `..` would leave the asset directories, and
+            // a file that has left them through a link does not run
+            // either.
+            let command = match command.strip_prefix("asset:/") {
+                Some(path) if !path.starts_with('@') => {
+                    return Err(JsError::Type(format!(
+                        "`{command}` is not an asset program: run \
+                         asset:/@<package>/<file> of a file the app ships"
+                    )));
+                }
+                Some(path) => {
+                    if path.contains("..") {
+                        return Err(JsError::Type(
+                            "an asset program path may not contain `..`".into(),
+                        ));
+                    }
+                    let Some(base) = sys.asset_base.as_ref() else {
+                        return Err(JsError::Error(format!(
+                            "`{command}` names a bundled file, and this host resolves no \
+                             asset paths (run the packaged app)"
+                        ))
+                        .with_code("ENOENT"));
+                    };
+                    if let AssetBase::Http(_) = base {
+                        return Err(JsError::Error(format!(
+                            "`{command}` names a bundled file, and in development the app's \
+                             assets are served over HTTP: run the packaged app"
+                        ))
+                        .with_code("ENOENT"));
+                    }
+                    // The first directory that has the file, which must
+                    // still be one of their files once the links of both
+                    // are resolved.
+                    match base
+                        .file(path)
+                        .filter(|file| file.is_file() && base.confines(file))
+                    {
+                        Some(file) => file.to_string_lossy().into_owned(),
+                        None => {
+                            return Err(JsError::Error(format!("the app ships no `{command}`"))
+                                .with_code("ENOENT"));
+                        }
+                    }
+                }
+                None => command,
+            };
             if args.len() > 4096 {
                 return Err(JsError::Type("too many arguments".into()));
             }
@@ -653,25 +723,37 @@ mod native {
             .with("path", command)
     }
 
-    fn resolve_executable(command: &str) -> Result<PathBuf, JsError> {
+    pub(super) fn resolve_executable(command: &str) -> Result<PathBuf, JsError> {
         let path = Path::new(command);
         if path.is_absolute() {
             return executable(path);
         }
-        if command.contains('/') || command.contains('\\') {
+        // On Windows `:` names a drive (`C:tool.exe` is relative to that
+        // drive's current directory, and joined to a PATH directory it
+        // replaces it) or a stream: neither is a bare name.
+        if command.contains(['/', '\\']) || (cfg!(windows) && command.contains(':')) {
             return Err(JsError::Type(
                 "use a bare executable name or an absolute path".into(),
             ));
         }
         let host_path = std::env::var_os("PATH")
             .ok_or_else(|| JsError::Error("host PATH is unset".into()).with_code("ENOENT"))?;
-        for directory in std::env::split_paths(&host_path).filter(|p| p.is_absolute()) {
+        resolve_in(command, &host_path)
+    }
+
+    /// Bare name `command` in the absolute directories of `host_path`.
+    pub(super) fn resolve_in(
+        command: &str,
+        host_path: &std::ffi::OsStr,
+    ) -> Result<PathBuf, JsError> {
+        for directory in std::env::split_paths(host_path).filter(|p| p.is_absolute()) {
             let candidate = directory.join(command);
-            if let Ok(path) = executable(&candidate) {
-                return Ok(path);
-            }
-            // Programs only, in PATHEXT's default order: a batch file runs
-            // through a granted cmd.exe, whose quoting the app then controls.
+            // Windows runs no file without an extension: a name without one
+            // is a program, `.com` then `.exe` (PATHEXT's default order), as
+            // Node finds it. The file of that name beside it is not taken
+            // (npm puts a shell script `codex` next to `codex.cmd`). Batch
+            // files are not either: they run through a granted cmd.exe,
+            // whose quoting the app then controls.
             #[cfg(target_os = "windows")]
             if candidate.extension().is_none() {
                 for extension in ["com", "exe"] {
@@ -679,6 +761,10 @@ mod native {
                         return Ok(path);
                     }
                 }
+                continue;
+            }
+            if let Ok(path) = executable(&candidate) {
+                return Ok(path);
             }
         }
         Err(JsError::Error(format!(
@@ -1009,6 +1095,14 @@ mod native {
                 libc::SIGABRT => "SIGABRT",
                 libc::SIGSEGV => "SIGSEGV",
                 libc::SIGPIPE => "SIGPIPE",
+                libc::SIGILL => "SIGILL",
+                libc::SIGTRAP => "SIGTRAP",
+                libc::SIGBUS => "SIGBUS",
+                libc::SIGFPE => "SIGFPE",
+                libc::SIGUSR1 => "SIGUSR1",
+                libc::SIGUSR2 => "SIGUSR2",
+                libc::SIGALRM => "SIGALRM",
+                libc::SIGSYS => "SIGSYS",
                 _ => return format!("signal {signal}"),
             }
             .to_owned()
@@ -1053,11 +1147,11 @@ mod native {
     }
 
     #[cfg(unix)]
-    trait Pipe: std::os::fd::AsRawFd {}
+    pub(super) trait Pipe: std::os::fd::AsRawFd {}
     #[cfg(unix)]
     impl<T: std::os::fd::AsRawFd> Pipe for T {}
     #[cfg(not(unix))]
-    trait Pipe {}
+    pub(super) trait Pipe {}
     #[cfg(not(unix))]
     impl<T> Pipe for T {}
 
@@ -1077,6 +1171,30 @@ mod native {
         #[cfg(not(unix))]
         let _ = pipe;
         Ok(())
+    }
+
+    /// How long a blocked pipe waits before its thread checks `stop` again.
+    #[cfg(unix)]
+    const PIPE_WAIT: Duration = Duration::from_millis(50);
+
+    /// Waits until the non-blocking pipe can be read (or written), it closes,
+    /// or [`PIPE_WAIT`] passes. Data wakes the thread at once instead of after
+    /// a fixed sleep, so a reply reaches the VM without a polling delay.
+    pub(super) fn wait_ready(pipe: &impl Pipe, write: bool) {
+        #[cfg(unix)]
+        {
+            let mut fd = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: if write { libc::POLLOUT } else { libc::POLLIN },
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for a live fd the caller borrows.
+            if unsafe { libc::poll(&mut fd, 1, PIPE_WAIT.as_millis() as libc::c_int) } >= 0 {
+                return;
+            }
+        }
+        let _ = (pipe, write);
+        thread::sleep(Duration::from_millis(5));
     }
 
     fn read_pipe(
@@ -1131,7 +1249,7 @@ mod native {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5));
+                    wait_ready(&pipe, false);
                 }
                 Err(_) => break,
             }
@@ -1165,7 +1283,7 @@ mod native {
                     Ok(n) => remaining = &remaining[n..],
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        wait_ready(&pipe, true);
                     }
                     Err(_) => return,
                 }
@@ -1667,6 +1785,7 @@ mod tests {
             "export declare const platform: string;",
             "  readonly env: Record<string, string>;",
             "  readonly dataDir: string | null;",
+            "  readonly cacheDir: string | null;",
             "  readonly logFile: string | null;",
             "} & { nextTick: typeof nextTick };",
             "  on(event: ExitEvent, handler: (result: ExitResult) => void): ChildProcess;",
@@ -1693,6 +1812,229 @@ mod tests {
         drop(tx);
     }
 
+    /// A pipe that has data wakes its reader at once; an empty one blocks
+    /// in the kernel until the stop check, instead of spinning (#5801).
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_reader_wakes_when_data_arrives() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let start = Instant::now();
+        super::native::wait_ready(&reader, false);
+        assert!(
+            start.elapsed() >= Duration::from_millis(30),
+            "{:?}",
+            start.elapsed()
+        );
+        let feed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            writer.write_all(b"x").unwrap();
+            writer
+        });
+        let start = Instant::now();
+        super::native::wait_ready(&reader, false);
+        let woke = start.elapsed();
+        drop(feed.join());
+        assert!(woke < Duration::from_millis(30), "{woke:?}");
+    }
+
+    /// An `asset:/…` command resolves to the file the host's asset
+    /// directories have, and refuses what would leave them: a tail with a
+    /// root (a host executable's path), a `..`, a link inside that leads
+    /// out. It refuses too where there is no file to run (the dev server,
+    /// a host with no asset directories).
+    #[test]
+    fn an_asset_program_resolves_within_the_asset_directories() {
+        use std::sync::Arc;
+
+        use super::native::Launch;
+        use crate::{
+            access::{Access, Capabilities},
+            element::{JsError, System},
+            image::AssetBase,
+        };
+
+        let temp = std::env::temp_dir();
+        let assets = temp.join(format!("nsh-asset-run-{}", std::process::id()));
+        let tool = assets.join("@app/tools/tool.exe");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&tool, b"MZ").unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let base = AssetBase::Directories(vec![
+            assets.clone(),
+            temp.join(format!("nsh-asset-run-other-{}", std::process::id())),
+        ]);
+        let message_of = |error: JsError| match error {
+            JsError::Type(message) | JsError::Range(message) | JsError::Error(message) => message,
+            JsError::Fields(fields) => fields.message,
+        };
+        // The file `launch` names and `tool` are one file, links resolved.
+        let same_file = |command: &str| {
+            assert_eq!(
+                crate::access::canonicalize(std::path::Path::new(command)).unwrap(),
+                crate::access::canonicalize(&tool).unwrap()
+            );
+        };
+        // A system whose asset directories are `base` and which grants
+        // `name` alone, on a desktop OS (the default is a mobile one, which
+        // `Launch` refuses before anything else).
+        let granted = |name: &str| System {
+            access: Arc::new(Access {
+                declared: Capabilities {
+                    process: crate::access::ProcessGrants {
+                        execute: vec![name.into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                granted: None,
+            }),
+            data_dir: Some(assets.parent().unwrap().join("data")),
+            asset_base: Some(base.clone()),
+            paths: Default::default(),
+            quotas: Default::default(),
+            locals: Default::default(),
+            os: if cfg!(target_os = "windows") {
+                crate::platform::Os::Windows
+            } else if cfg!(target_os = "macos") {
+                crate::platform::Os::MacOs
+            } else {
+                crate::platform::Os::Linux
+            },
+            ..Default::default()
+        };
+
+        // Resolved where the directories have it.
+        let launch = Launch::new(
+            &granted("asset:/@app/tools/tool.exe"),
+            "asset:/@app/tools/tool.exe".into(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        same_file(&launch.command);
+
+        // A path leading out of the asset directories is refused, granted
+        // as written.
+        let error = Launch::new(
+            &granted("asset:/@app/../../outside.exe"),
+            "asset:/@app/../../outside.exe".into(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(message_of(error).contains(".."));
+
+        // A tail with a root is not a bundled file, however it is granted:
+        // joined to a directory it would replace that directory and run a
+        // host executable (`asset://bin/sh` strips to `/bin/sh`; a Windows
+        // drive, or a share, the same). A name without the `@<package>`
+        // root is the same refusal.
+        for name in [
+            "asset://bin/sh",
+            "asset:/C:/Windows/System32/cmd.exe",
+            "asset://localhost/C$/Windows/System32/cmd.exe",
+            "asset:/\\\\localhost\\c$\\Windows\\System32\\cmd.exe",
+            "asset:/app",
+        ] {
+            let error = Launch::new(&granted(name), name.into(), Vec::new(), None, None)
+                .err()
+                .unwrap();
+            let message = message_of(error);
+            assert!(
+                message.contains("not an asset program"),
+                "{name}: {message}"
+            );
+        }
+
+        // A link inside the asset directories that leads out of them does
+        // not run, granted by the name it has there: the file it names is
+        // not one of their files once the links are resolved. (Windows
+        // makes a symbolic link a privilege, so there the case is not
+        // made.) The directories themselves reached through a link still
+        // hold their own.
+        #[cfg(unix)]
+        {
+            let outside = temp.join(format!("nsh-asset-run-outside-{}", std::process::id()));
+            std::fs::write(&outside, b"#!/bin/sh\n").unwrap();
+            let link = assets.join("@app/link.exe");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let error = Launch::new(
+                &granted("asset:/@app/link.exe"),
+                "asset:/@app/link.exe".into(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(message_of(error).contains("the app ships no"));
+            std::fs::remove_file(&link).unwrap();
+            std::fs::remove_file(&outside).unwrap();
+
+            let alias = temp.join(format!("nsh-asset-run-alias-{}", std::process::id()));
+            std::os::unix::fs::symlink(&assets, &alias).unwrap();
+            let linked = System {
+                asset_base: Some(AssetBase::Directory(alias.clone())),
+                ..granted("asset:/@app/tools/tool.exe")
+            };
+            let launch = Launch::new(
+                &linked,
+                "asset:/@app/tools/tool.exe".into(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .unwrap();
+            same_file(&launch.command);
+            std::fs::remove_file(&alias).unwrap();
+        }
+
+        // Served over HTTP (the dev server): no file to run.
+        let http = System {
+            asset_base: Some(AssetBase::Http("http://127.0.0.1:8799/assets/".into())),
+            ..granted("asset:/@app/tools/tool.exe")
+        };
+        let error = Launch::new(
+            &http,
+            "asset:/@app/tools/tool.exe".into(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(message_of(error).contains("HTTP"));
+
+        // No asset directories at all.
+        let none = System {
+            asset_base: None,
+            ..granted("asset:/@app/tools/tool.exe")
+        };
+        let error = Launch::new(
+            &none,
+            "asset:/@app/tools/tool.exe".into(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(message_of(error).contains("resolves no asset paths"));
+
+        std::fs::remove_dir_all(&assets).unwrap();
+    }
+
     /// A child the system reaped (its host ignores SIGCHLD) is not
     /// signalled: its pid may be another process's.
     #[cfg(unix)]
@@ -1709,5 +2051,50 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!super::native::waitable(pid));
+    }
+
+    /// A bare name on Windows is a program (`.com`, `.exe`): the file of
+    /// that name with no extension beside it (npm's shell script) and a
+    /// batch file are not taken.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_bare_name_on_windows_is_a_program_not_a_file_without_an_extension() {
+        let dir = std::env::temp_dir().join(format!("nsh-resolve-{}", std::process::id()));
+        let npm = dir.join("npm");
+        let native = dir.join("native");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::create_dir_all(&native).unwrap();
+        for file in [
+            npm.join("tool"),
+            npm.join("tool.cmd"),
+            native.join("tool.exe"),
+        ] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let only_npm = super::native::resolve_in("tool", npm.as_os_str());
+        let path = std::env::join_paths([&npm, &native]).unwrap();
+        let found = super::native::resolve_in("tool", &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(only_npm.is_err(), "{only_npm:?}");
+        let found = found.unwrap();
+        assert!(found.ends_with("tool.exe"), "{}", found.display());
+    }
+
+    /// A drive-relative name (`C:tool.exe`) is no bare name: joined to a PATH
+    /// directory it would replace it and run what the process's current
+    /// directory holds.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_drive_relative_name_is_not_a_bare_name() {
+        let cwd = std::env::current_dir().unwrap();
+        let file = cwd.join(format!("nsh-drive-relative-{}.exe", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let drive = cwd.to_string_lossy()[..2].to_owned();
+        let name = format!("{drive}{}", file.file_name().unwrap().to_string_lossy());
+        let found = super::native::resolve_executable(&name);
+        let _ = std::fs::remove_file(&file);
+        let message = format!("{found:?}");
+        assert!(found.is_err(), "{message}");
+        assert!(message.contains("bare executable name"), "{message}");
     }
 }

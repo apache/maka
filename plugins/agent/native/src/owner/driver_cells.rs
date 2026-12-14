@@ -46,12 +46,15 @@ use maka_agent_facts::{
     tools::{EffectCustody, ToolCallContext, ToolError, ToolFuture},
 };
 use maka_agent_state::fold::RunView;
-use maka_agent_state::{Change, ContentBlob, Head, cells::CellsStore, fold::tool_key};
+use maka_agent_state::{
+    Change, ContentBlob, Head, artifacts::ArtifactStore, cells::CellsStore, fold::tool_key,
+};
 use maka_capabilities::call::Identity;
 use maka_host_runtime::application::NativeRequest;
 use maka_plugin_core::operation::{OperationCleanup, OperationReply, Receipt};
 use maka_tools::{
-    CellChange, CellContent, CellFuture, CellPersistence, CodeCells, CodeExecutor, ToolCatalog,
+    CellChange, CellContent, CellFuture, CellPersistence, ChildToolOutput, CodeCells, CodeExecutor,
+    ToolCatalog,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -75,15 +78,87 @@ pub(super) struct RunCells {
     pub(super) coordinator: CodeCells,
     executor: CodeExecutor,
     closures: Arc<Mutex<BTreeMap<CellId, PendingVmPublication>>>,
-    #[cfg(test)]
-    before_vm_publication: Arc<Mutex<Option<CellFuture<'static, ()>>>>,
     publications: Arc<Mutex<BTreeMap<FactId, Arc<OriginalPublication>>>>,
     owned: Arc<Mutex<BTreeSet<CellId>>>,
     effects: Arc<Mutex<BTreeMap<(CellId, Uuid), EffectCustody>>>,
     readers: Arc<Mutex<Vec<Arc<NativeRequest>>>>,
-    workers: TaskTracker,
-    cleanup_signals_armed: Arc<std::sync::OnceLock<()>>,
+    workers: CellWorkers,
     cleanup: Evidence,
+}
+#[derive(Clone, Default)]
+struct CellWorkers {
+    vm: TaskTracker,
+    child: TaskTracker,
+    in_flight_children: Arc<std::sync::atomic::AtomicUsize>,
+    vm_signal_armed: Arc<std::sync::atomic::AtomicBool>,
+    child_signal_armed: Arc<std::sync::atomic::AtomicBool>,
+}
+struct InFlightChildGuard {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Drop for InFlightChildGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+struct SignalArmedGuard {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for SignalArmedGuard {
+    fn drop(&mut self) {
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+impl CellWorkers {
+    fn enter_child_invocation(&self) -> InFlightChildGuard {
+        self.in_flight_children
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        InFlightChildGuard {
+            count: self.in_flight_children.clone(),
+        }
+    }
+    fn has_in_flight_children(&self) -> bool {
+        self.in_flight_children
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+    fn has_original_workers(&self) -> bool {
+        !self.vm.is_empty() || !self.child.is_empty()
+    }
+    fn close_original_workers(&self) {
+        self.vm.close();
+        self.child.close();
+    }
+    async fn join_original_workers(&self, coordinator_idle: bool) {
+        self.vm.close();
+        self.vm.wait().await;
+        self.child.close();
+        if coordinator_idle && !self.has_in_flight_children() {
+            // Safe once in-flight children hit zero: only synchronous task drop can remain.
+            self.child.wait().await;
+        }
+    }
+    fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
+        let mut signals: Vec<BoxFuture<'static, ()>> = Vec::new();
+        for (tracker, armed) in [
+            (&self.vm, &self.vm_signal_armed),
+            (&self.child, &self.child_signal_armed),
+        ] {
+            if !tracker.is_empty() && !armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let tracker = tracker.clone();
+                tracker.close();
+                let guard = SignalArmedGuard {
+                    armed: armed.clone(),
+                };
+                signals.push(Box::pin(async move {
+                    let _guard = guard;
+                    tracker.wait().await;
+                }));
+            }
+        }
+        signals
+    }
 }
 struct OriginalPublication {
     changes: Vec<Change>,
@@ -97,11 +172,13 @@ struct OriginalPublication {
 enum PublicationOutcome {
     Published { sequence: u64 },
     BusinessFailed { sequence: u64, message: String },
+    Rejected { message: String },
 }
 impl PublicationOutcome {
-    fn sequence(&self) -> u64 {
+    fn sequence(&self) -> Option<u64> {
         match self {
-            Self::Published { sequence } | Self::BusinessFailed { sequence, .. } => *sequence,
+            Self::Published { sequence } | Self::BusinessFailed { sequence, .. } => Some(*sequence),
+            Self::Rejected { .. } => None,
         }
     }
 }
@@ -129,16 +206,10 @@ struct VmPublication {
     batch: Mutex<Option<(Vec<Change>, ContentBlob)>>,
 }
 impl RunCells {
-    #[cfg(test)]
-    pub(super) fn retain_vm_for_test(&self, cell: CellId) {
-        self.owned.lock().unwrap().insert(cell);
-    }
-
     pub(super) fn new(
         owner: Arc<Owner>,
         access: Arc<RunAccess>,
         executor: CodeExecutor,
-        workers: TaskTracker,
         cleanup: Evidence,
     ) -> Result<Arc<Self>, ToolError> {
         owner
@@ -158,13 +229,20 @@ impl RunCells {
             .durable
             .with_data_writer(data.clone())
             .map_err(persistence)?;
+        let runtime = tokio::runtime::Handle::current();
+        let artifacts = ArtifactStore::new(data.clone());
         let cells = CellsStore::new(data);
-        let reader = cells.reader(
-            access.execution().session_id.clone(),
-            tokio::runtime::Handle::current(),
+        let reader = cells.reader(access.execution().session_id.clone(), runtime.clone());
+        let authorizer = Arc::new(RunImageAuthorizer {
+            artifacts,
+            run: access.execution().run_id,
+            runtime,
+        });
+        let coordinator = CodeCells::with_image_authorizer(
+            executor.clone(),
+            maka_code_runtime::CellStore::new(reader),
+            authorizer,
         );
-        let coordinator =
-            CodeCells::new(executor.clone(), maka_code_runtime::CellStore::new(reader));
         Ok(Arc::new(Self {
             owner,
             access,
@@ -173,14 +251,11 @@ impl RunCells {
             coordinator,
             executor,
             closures: Arc::default(),
-            #[cfg(test)]
-            before_vm_publication: Arc::default(),
             publications: Arc::default(),
             owned: Arc::default(),
             effects: Arc::default(),
             readers: Arc::default(),
-            workers,
-            cleanup_signals_armed: Arc::default(),
+            workers: CellWorkers::default(),
             cleanup,
         }))
     }
@@ -194,30 +269,35 @@ impl RunCells {
         let (javascript, python) = self.executor.physical_changes();
         (javascript, python, self.coordinator.physical_changes())
     }
+    fn enter_child_invocation(&self) -> InFlightChildGuard {
+        self.workers.enter_child_invocation()
+    }
     pub(super) fn has_original_workers(&self) -> bool {
-        !self.workers.is_empty()
+        self.workers.has_original_workers()
     }
     pub(super) fn close_original_workers(&self) {
-        self.workers.close();
+        self.workers.close_original_workers();
     }
     pub(super) async fn join_original_workers(&self) {
-        self.workers.close();
-        self.workers.wait().await;
+        self.coordinator.join_local_teardown().await;
+        self.workers
+            .join_original_workers(
+                self.coordinator.is_idle() && !self.coordinator.has_active_nested_tools(),
+            )
+            .await;
     }
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
-        if self.cleanup_signals_armed.set(()).is_err() {
-            return Vec::new();
-        }
-        let workers = self.workers.clone();
-        workers.close();
-        vec![Box::pin(async move {
-            workers.wait().await;
-        })]
+        self.workers.original_cleanup_signals()
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+        self.coordinator.cancel();
+        self.close_original_workers();
+        if !self.coordinator.is_idle() || self.has_original_workers() {
+            return Ok(false);
+        }
         // Shutdown joins the original coordinator tasks; its historical error is not positive or negative cleanup truth.
         let _shutdown = self.coordinator.shutdown().await;
-        if !self.coordinator.is_idle() || !self.workers.is_empty() {
+        if !self.coordinator.is_idle() || self.has_original_workers() {
             return Ok(false);
         }
         let publications: Vec<_> = self
@@ -490,7 +570,8 @@ impl RunCells {
         let original = self.retain_publication(changes, contents, artifacts, false, None)?;
         match self.settle_publication(&original).await? {
             PublicationOutcome::Published { sequence } => Ok(sequence),
-            PublicationOutcome::BusinessFailed { message, .. } => Err(ToolError::Failed(message)),
+            PublicationOutcome::BusinessFailed { message, .. }
+            | PublicationOutcome::Rejected { message } => Err(ToolError::Failed(message)),
         }
     }
     async fn settle_publication(
@@ -511,7 +592,10 @@ impl RunCells {
                 } => {
                     let sequence = Box::pin(self.settle_publication(publication))
                         .await?
-                        .sequence();
+                        .sequence()
+                        .ok_or_else(|| {
+                            persistence("Rejected local publication failed to settle")
+                        })?;
                     let outcome = PublicationOutcome::BusinessFailed {
                         sequence,
                         message: message.clone(),
@@ -626,6 +710,16 @@ impl RunCells {
                         message,
                     };
                 }
+                Err(ref error)
+                    if let Some(message) = rejected_completed_message(original, error) =>
+                {
+                    let outcome = PublicationOutcome::Rejected {
+                        message: message.to_owned(),
+                    };
+                    *settling = PublicationState::Settled(outcome.clone());
+                    self.release_publication(original)?;
+                    return Ok(outcome);
+                }
                 Err(error) => return Err(persistence(error)),
             }
         }
@@ -676,40 +770,66 @@ impl RunCells {
             .children
             .get(&operation)
             .ok_or_else(|| persistence("Cell child not recorded"))?;
-        let (reply, material) = maka_agent_state::operation::prepare_reply(reply)
+        let classified_error = crate::tools::workspace_operation_is_error(&reply);
+        let (recorded, material) = maka_agent_state::operation::prepare_reply(reply)
             .await
             .map_err(persistence)?;
-        if child.reference.as_ref() == Some(&reply.reference)
-            && child.reply.as_ref() == Some(&reply)
-        {
+        let observed_same = child.reference.as_ref() == Some(&recorded.reference)
+            && child.reply.as_ref() == Some(&recorded);
+        let host_result = match classified_error {
+            Some(is_error) if child.provider_result.is_none() => {
+                let blob = maka_agent_state::operation::recovered_cell_return(&recorded, is_error)
+                    .map_err(persistence)?;
+                Some((is_error, blob))
+            }
+            _ => None,
+        };
+        if observed_same && host_result.is_none() {
             return Ok(());
         }
         let at = self.now();
         let mut changes = Vec::new();
+        let mut contents = Vec::new();
         if child.reference.is_none() {
             changes.push(Change::new(
                 Fact::Cell {
                     event: CellEvent::ChildBound {
                         cell,
                         operation,
-                        reference: reply.reference.clone(),
+                        reference: recorded.reference.clone(),
                     },
                 },
                 at,
             ));
         }
-        changes.push(Change::new(
-            Fact::Cell {
-                event: CellEvent::ChildObserved {
-                    cell,
-                    operation,
-                    reply,
+        if !observed_same {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildObserved {
+                        cell,
+                        operation,
+                        reply: recorded,
+                    },
                 },
-            },
-            at,
-        ));
-        self.publish(changes, material.into_iter().collect(), vec![])
-            .await?;
+                at,
+            ));
+            contents.extend(material);
+        }
+        if let Some((is_error, blob)) = host_result {
+            changes.push(Change::new(
+                Fact::Cell {
+                    event: CellEvent::ChildResultRecorded {
+                        cell,
+                        operation,
+                        result: blob.reference().clone(),
+                        is_error,
+                    },
+                },
+                at,
+            ));
+            contents.push(blob);
+        }
+        self.publish(changes, contents, vec![]).await?;
         Ok(())
     }
     /// Observation always uses the actual current scope. A historical operation
@@ -919,7 +1039,11 @@ impl RunCells {
         }
         result
     }
-    async fn child_result(&self, cell: CellId, child: &CellChild) -> Result<ToolOutput, ToolError> {
+    async fn child_result(
+        &self,
+        cell: CellId,
+        child: &CellChild,
+    ) -> Result<ChildToolOutput, ToolError> {
         if child
             .local_result
             .as_ref()
@@ -932,6 +1056,7 @@ impl RunCells {
         if let Some(rejected) = &child.rejected {
             return Err(ToolError::Failed(rejected.diagnostic.clone()));
         }
+        let mut recorded_projection = None;
         if let Some(result) = child
             .provider_result
             .as_ref()
@@ -958,10 +1083,23 @@ impl RunCells {
                         "local Cell return cannot contain a Host operation",
                     ));
                 };
-                return output(body.output, body.is_error);
+                if result.settlement == ToolSettlement::Failed {
+                    let message = match body.output {
+                        ToolOutput::Text(text) => text,
+                        other => other
+                            .into_code_value()
+                            .map_err(ToolError::Failed)?
+                            .to_string(),
+                    };
+                    return Err(ToolError::Failed(message));
+                }
+                return Ok(ChildToolOutput::from(body.output));
             }
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
+            }
+            if let StoredCellReturn::Operation(body) = returned.body {
+                recorded_projection = Some(body.projection);
             }
         }
         if let Some(reply) = &child.reply {
@@ -970,7 +1108,10 @@ impl RunCells {
                 .operation_reply(&self.access.execution().session_id, cell, reply.clone())
                 .await
                 .map_err(persistence)?;
-            return operation_output(reply);
+            return operation_output_with_images(
+                reply,
+                recorded_projection.map(OperationImageProjection::Stored),
+            );
         }
         Err(ToolError::OutcomeUnknown(
             "Original Cell child has no recorded outcome; it will not be resent".into(),
@@ -1125,7 +1266,7 @@ impl RunCells {
                         result: result.clone(),
                     });
                     let run = self.clone();
-                    self.workers.spawn(async move {
+                    self.workers.vm.spawn(async move {
                         let outcome = AssertUnwindSafe(run.publish_vm_gone(&original))
                             .catch_unwind()
                             .await
@@ -1259,13 +1400,6 @@ impl RunCells {
                 .as_ref()
                 .ok_or_else(|| persistence("Original VM publication was not prepared"))?
                 .clone();
-            #[cfg(test)]
-            {
-                let before = self.before_vm_publication.lock().unwrap().take();
-                if let Some(before) = before {
-                    before.await?;
-                }
-            }
             let committed = if replay {
                 self.state
                     .observe_at_head(run, head, changes.clone(), vec![blob])
@@ -1492,99 +1626,6 @@ impl OwnedCellWait {
         }))
     }
 }
-#[cfg(test)]
-impl RunCells {
-    pub(super) fn before_vm_publication_for_test(&self, before: CellFuture<'static, ()>) {
-        assert!(
-            self.before_vm_publication
-                .lock()
-                .unwrap()
-                .replace(before)
-                .is_none()
-        );
-    }
-
-    pub(super) async fn prepare_wait_read_failure(
-        self: &Arc<Self>,
-        parent: ToolCallContext,
-        input: &Value,
-        catalog: ToolCatalog,
-        cancellation: CancellationToken,
-    ) -> Result<
-        (
-            maka_agent_facts::tools::PreparedEffect,
-            super::driver::DispatchSource,
-        ),
-        ToolError,
-    > {
-        let port = NativeCellPort::new(self.clone(), parent).await?;
-        let observer = Arc::new(FailFirstCellRead {
-            port: port.clone(),
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let effect = self
-            .coordinator
-            .prepare(
-                "wait",
-                input,
-                catalog,
-                observer,
-                cancellation,
-                CancellationToken::new(),
-            )
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
-        Ok((
-            effect,
-            super::driver::DispatchSource::CellWait(OwnedCellWait { port }),
-        ))
-    }
-}
-
-#[cfg(test)]
-struct FailFirstCellRead {
-    port: Arc<NativeCellPort>,
-    failed: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(test)]
-impl CellPersistence for FailFirstCellRead {
-    fn owner(&self) -> CellOwner {
-        self.port.owner()
-    }
-    fn now(&self) -> UnixMillis {
-        self.port.now()
-    }
-    fn append(&self, changes: Vec<CellChange>, contents: Vec<CellContent>) -> CellFuture<'_, ()> {
-        self.port.append(changes, contents)
-    }
-    fn read(&self, cell: CellId) -> CellFuture<'_, Option<CellView>> {
-        Box::pin(async move {
-            let original = self.port.read(cell).await?;
-            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(ToolError::Persistence(
-                    "native-wait-original-read-once".into(),
-                ));
-            }
-            Ok(original)
-        })
-    }
-    fn content(&self, cell: CellId, reference: ContentRef) -> CellFuture<'_, Vec<u8>> {
-        self.port.content(cell, reference)
-    }
-    fn invoke(
-        &self,
-        cell: CellId,
-        operation: Uuid,
-        name: String,
-        input: Value,
-        catalog: ToolCatalog,
-        cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput> {
-        self.port
-            .invoke(cell, operation, name, input, catalog, cancellation)
-    }
-}
-
 impl NativeCellPort {
     async fn new(run: Arc<RunCells>, parent: ToolCallContext) -> Result<Arc<Self>, ToolError> {
         run.access.check_context(&parent).await?;
@@ -1942,7 +1983,7 @@ impl NativeCellPort {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> Result<ToolOutput, ToolError> {
+    ) -> Result<ChildToolOutput, ToolError> {
         let view = self.original_cell(cell).await?;
         if let Some(child) = view.children.get(&operation) {
             if child.name != name {
@@ -2148,8 +2189,8 @@ impl NativeCellPort {
     async fn fence_uncertain(
         &self,
         cell: CellId,
-        result: Result<ToolOutput, ToolError>,
-    ) -> Result<ToolOutput, ToolError> {
+        result: Result<ChildToolOutput, ToolError>,
+    ) -> Result<ChildToolOutput, ToolError> {
         if let Err(error) = &result
             && uncertain(error)
         {
@@ -2172,7 +2213,7 @@ impl NativeCellPort {
         operation: Uuid,
         result: Result<ToolSuccess, ToolError>,
         local: Option<LocalCompletion>,
-    ) -> Result<ToolOutput, ToolError> {
+    ) -> Result<ChildToolOutput, ToolError> {
         let local = if result.is_ok() { local } else { None };
         let mut local_error = None;
         let (success, settlement) = match result {
@@ -2207,6 +2248,7 @@ impl NativeCellPort {
         let PreparedChildReturn {
             blob,
             value,
+            tool_provider_images,
             is_error,
             observed,
             material,
@@ -2278,14 +2320,55 @@ impl NativeCellPort {
             return Err(error);
         }
         match value {
-            ToolOutput::Operation(reply) => operation_output(*reply),
-            value => output(value, is_error),
+            ToolOutput::Operation(reply) => operation_output_with_images(
+                *reply,
+                tool_provider_images.map(OperationImageProjection::Prepared),
+            ),
+            value => Ok(ChildToolOutput::from(value)),
         }
     }
 }
+
+pub(super) enum ToolProviderImageProjection {
+    Ready(Vec<maka_agent_facts::tool_output::ImageOutput>),
+    Failed,
+}
+
+pub(super) enum OperationImageProjection {
+    Prepared(ToolProviderImageProjection),
+    Stored(maka_agent_facts::tool_output::OperationProjection),
+}
+
+fn is_tool_provider_call(reply: &OperationReply) -> bool {
+    reply.reference.contract.name == maka_agent_api::tool_provider::CONTRACT_NAME
+        && reply.reference.contract.version == 1
+        && reply.reference.method == "callTool"
+}
+
+fn extract_tool_provider_images(
+    projection: &maka_agent_facts::tool_output::DurableToolProjection,
+) -> Option<ToolProviderImageProjection> {
+    use maka_agent_facts::tool_output::{DurableToolProjection, ProjectionPart};
+    match projection {
+        DurableToolProjection::Content { parts } => {
+            let images: Vec<_> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    ProjectionPart::Artifact { image } => Some(image.clone()),
+                    _ => None,
+                })
+                .collect();
+            Some(ToolProviderImageProjection::Ready(images))
+        }
+        DurableToolProjection::Failure => Some(ToolProviderImageProjection::Failed),
+        _ => None,
+    }
+}
+
 pub(super) struct PreparedChildReturn {
     pub(super) blob: ContentBlob,
     value: ToolOutput,
+    tool_provider_images: Option<ToolProviderImageProjection>,
     pub(super) is_error: bool,
     pub(super) observed: Option<maka_agent_facts::operation::RecordedOperationReply>,
     pub(super) material: Option<ContentBlob>,
@@ -2321,8 +2404,13 @@ pub(super) fn prepare_child_return(
         })
         .collect();
     let is_error = normalized.is_error;
-    let (blob, value, observed, material) = match normalized.output {
+    let (blob, value, tool_provider_images, observed, material) = match normalized.output {
         ToolOutput::Operation(reply) => {
+            let tool_provider_images = if is_tool_provider_call(&reply) {
+                extract_tool_provider_images(&normalized.projection)
+            } else {
+                None
+            };
             let (recorded, material) =
                 maka_agent_state::operation::record_reply((*reply).clone()).map_err(persistence)?;
             let blob = ContentBlob::json(&ToolReturn {
@@ -2337,7 +2425,13 @@ pub(super) fn prepare_child_return(
                 },
             })
             .map_err(persistence)?;
-            (blob, ToolOutput::Operation(reply), Some(recorded), material)
+            (
+                blob,
+                ToolOutput::Operation(reply),
+                tool_provider_images,
+                Some(recorded),
+                material,
+            )
         }
         output => {
             let returned = ToolReturn {
@@ -2350,12 +2444,13 @@ pub(super) fn prepare_child_return(
                 },
             };
             let blob = ContentBlob::json(&returned).map_err(persistence)?;
-            (blob, returned.body.output, None, None)
+            (blob, returned.body.output, None, None, None)
         }
     };
     Ok(PreparedChildReturn {
         blob,
         value,
+        tool_provider_images,
         is_error,
         observed,
         material,
@@ -2402,28 +2497,32 @@ impl CellPersistence for NativeCellPort {
         input: Value,
         catalog: ToolCatalog,
         cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput> {
+    ) -> ToolFuture<ChildToolOutput> {
         let port = self.clone();
         Box::pin(async move {
             let (send, receive) = oneshot::channel();
-            let workers = port.run.workers.clone();
+            let workers = port.run.workers.child.clone();
+            let in_flight = port.run.enter_child_invocation();
             workers.spawn(async move {
-                let result = AssertUnwindSafe(port.invoke_child(
-                    cell,
-                    operation,
-                    name,
-                    input,
-                    catalog,
-                    cancellation,
-                ))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ToolError::OutcomeUnknown(
-                        "Cell child worker panicked".into(),
+                let result = {
+                    let _in_flight = in_flight;
+                    let result = AssertUnwindSafe(port.invoke_child(
+                        cell,
+                        operation,
+                        name,
+                        input,
+                        catalog,
+                        cancellation,
                     ))
-                });
-                let result = port.fence_uncertain(cell, result).await;
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ToolError::OutcomeUnknown(
+                            "Cell child worker panicked".into(),
+                        ))
+                    });
+                    port.fence_uncertain(cell, result).await
+                };
                 let _ = send.send(result);
             });
             receive.await.map_err(|_| {
@@ -2454,19 +2553,19 @@ impl ChildAdmissionCommitError {
 fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
 }
-fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
-    if is_error {
-        return Err(ToolError::Failed(
-            output
-                .into_code_value()
-                .map_err(ToolError::Failed)?
-                .to_string(),
-        ));
-    }
-    Ok(output)
+#[cfg(test)]
+pub(super) fn operation_output(
+    reply: OperationReply,
+    projection: Option<OperationImageProjection>,
+) -> Result<ToolOutput, ToolError> {
+    operation_output_with_images(reply, projection).map(|returned| returned.output)
 }
-fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
-    use maka_plugin_core::operation::OperationOutcome;
+
+pub(super) fn operation_output_with_images(
+    reply: OperationReply,
+    projection: Option<OperationImageProjection>,
+) -> Result<ChildToolOutput, ToolError> {
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult};
     if !matches!(
         &reply.receipt,
         Receipt::Recorded {
@@ -2491,7 +2590,116 @@ fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
             observation: Box::new(reply),
         });
     }
-    Ok(ToolOutput::Operation(Box::new(reply)))
+    if is_tool_provider_call(&reply) {
+        let resolved_images = match projection {
+            Some(OperationImageProjection::Prepared(images)) => Some(images),
+            Some(OperationImageProjection::Stored(stored)) => {
+                // Resolve only for ToolProvider replies that actually carry images.
+                let has_images = matches!(
+                    &reply.receipt,
+                    Receipt::Recorded {
+                        outcome: OperationOutcome::Returned {
+                            result: OperationResult::Success { value },
+                        },
+                        ..
+                    } if value
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .is_some_and(|images| !images.is_empty())
+                );
+                if has_images {
+                    let resolved = stored.resolve(&reply).map_err(persistence)?;
+                    extract_tool_provider_images(&resolved)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        return match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => {
+                let out: maka_agent_api::tool_provider::CallToolOutput =
+                    serde_json::from_value(value).map_err(|error| {
+                        ToolError::Failed(format!("invalid plugin tool output: {error}"))
+                    })?;
+                if out.is_error {
+                    let message = out
+                        .content
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| out.content.to_string());
+                    Err(ToolError::Failed(message))
+                } else if !out.images.is_empty() {
+                    match resolved_images {
+                        Some(ToolProviderImageProjection::Ready(images)) => {
+                            if images.len() != out.images.len() {
+                                return Err(ToolError::Failed(
+                                    "plugin tool returned invalid image output".into(),
+                                ));
+                            }
+                            let mut blocks = Vec::with_capacity(images.len() + 1);
+                            let structured_content = match out.content {
+                                Value::Null => None,
+                                Value::String(text) => {
+                                    if !text.is_empty() {
+                                        blocks.push(serde_json::json!({
+                                            "type": "text",
+                                            "text": text,
+                                        }));
+                                    }
+                                    None
+                                }
+                                other => Some(other),
+                            };
+                            for image in &images {
+                                blocks.push(image.to_json());
+                            }
+                            let mut response = serde_json::Map::new();
+                            response.insert("content".into(), Value::Array(blocks));
+                            if let Some(structured) = structured_content {
+                                response.insert("structuredContent".into(), structured);
+                            }
+                            Ok(ChildToolOutput {
+                                output: ToolOutput::Json(Value::Object(response)),
+                                images,
+                            })
+                        }
+                        Some(ToolProviderImageProjection::Failed) => Err(ToolError::Failed(
+                            "plugin tool returned invalid image output".into(),
+                        )),
+                        None => Err(ToolError::OutcomeUnknown(
+                            "plugin tool image projection is unavailable".into(),
+                        )),
+                    }
+                } else {
+                    Ok(ChildToolOutput::from(ToolOutput::Json(out.content)))
+                }
+            }
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                ..
+            } => Err(ToolError::Failed(diagnostic)),
+            Receipt::Recorded {
+                outcome: OperationOutcome::NotExecuted { .. },
+                ..
+            } => Err(ToolError::Failed(
+                "plugin tool call was not executed".into(),
+            )),
+            _ => unreachable!("outcome verified above"),
+        };
+    }
+    Ok(ChildToolOutput::from(ToolOutput::Operation(Box::new(
+        reply,
+    ))))
 }
 
 fn needs_observation(child: &CellChild) -> bool {
@@ -2501,14 +2709,72 @@ fn needs_observation(child: &CellChild) -> bool {
             .as_ref()
             .is_none_or(|result| result.settlement == ToolSettlement::Unknown)
         && child.rejected.is_none()
-        && (!child.known()
-            || !matches!(
-                child.reply.as_ref().map(|reply| &reply.receipt),
-                Some(Receipt::Recorded {
-                    cleanup: OperationCleanup::Confirmed,
-                    ..
-                })
-            ))
+        && (!child.known() || !child.cleanup_terminal())
+}
+
+// Only top-level InvalidTransition comes from this statement's own isolated rejection;
+// StoreError::Shared means a peer statement aborted the DataWriter batch.
+fn rejected_completed_message<'a>(
+    original: &OriginalPublication,
+    error: &'a maka_event_log::StoreError,
+) -> Option<&'a str> {
+    if original.local.is_none()
+        && original.changes.len() == 1
+        && matches!(
+            original.changes[0].fact,
+            Fact::Cell {
+                event: CellEvent::Completed { .. }
+            }
+        )
+        && let maka_event_log::StoreError::InvalidTransition(reason) = error
+    {
+        Some(reason.as_str())
+    } else {
+        None
+    }
+}
+
+struct RunImageAuthorizer {
+    artifacts: ArtifactStore,
+    run: maka_agent_facts::durable::RunId,
+    runtime: tokio::runtime::Handle,
+}
+
+impl maka_code_runtime::ImageAuthorizer for RunImageAuthorizer {
+    fn verify(
+        &self,
+        image: &maka_agent_facts::tool_output::ImageOutput,
+    ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
+        self.verify_media(image, maka_agent_facts::artifact::ArtifactKind::Image)
+    }
+
+    fn verify_media(
+        &self,
+        image: &maka_agent_facts::tool_output::ImageOutput,
+        expected_kind: maka_agent_facts::artifact::ArtifactKind,
+    ) -> Result<(), maka_code_runtime::ImageAuthorizationError> {
+        let artifacts = self.artifacts.clone();
+        let run = self.run;
+        let image = image.clone();
+        let (reply, observed) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            let _ = reply.send(artifacts.verify_cell_media(run, image, expected_kind).await);
+        });
+        let result = observed.recv().map_err(|_| {
+            maka_code_runtime::ImageAuthorizationError::Unavailable(
+                "canonical artifact verifier closed".into(),
+            )
+        })?;
+        match result {
+            Ok(()) => Ok(()),
+            Err(maka_event_log::StoreError::InvalidTransition(reason)) => {
+                Err(maka_code_runtime::ImageAuthorizationError::Rejected(reason))
+            }
+            Err(error) => Err(maka_code_runtime::ImageAuthorizationError::Unavailable(
+                error.to_string(),
+            )),
+        }
+    }
 }
 
 fn uncertain(error: &ToolError) -> bool {
@@ -2569,5 +2835,675 @@ impl CellPorts for RunCells {
                 }))
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::{
+        artifact::{Artifact, ArtifactKind, ArtifactSource},
+        attachment::StorageRef,
+        cells::{CellObservation, CellPriorOutput, SessionPublication},
+        durable::{RunOwner, RunSpec, Terminal},
+        tool_output::ImageOutput,
+    };
+    use maka_agent_state::{
+        Admission, DriverDomain, Store as AgentStateStore,
+        artifacts::{SessionScope, Upload},
+    };
+    use maka_code_runtime::{CellOutput, ImageAuthorizationError, ImageAuthorizer};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, StoreError,
+        root::{RootNamespaces, RootOwner},
+        root_store::RootStore,
+    };
+    use serde_json::json;
+
+    fn test_run_spec(
+        session: &str,
+        owner: &RunOwner,
+        turn: &str,
+        placeholder: &ContentRef,
+        input: &ContentRef,
+    ) -> RunSpec {
+        serde_json::from_value(json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "sessionId": session,
+            "owner": owner,
+            "turnId": turn,
+            "origin": { "kind": "local" },
+            "trigger": { "kind": "message", "message_id": turn },
+            "workspace": "/",
+            "permissionBasis": {
+                "boundaryRevision": 0,
+                "binding": { "id": Uuid::new_v4(), "permissionEpoch": 0 }
+            },
+            "permissionCeiling": {
+                "sandbox": { "kind": "disabled" },
+                "approval": { "kind": "never" }
+            },
+            "backend": {
+                "kind": "executor",
+                "selection": {
+                    "executor": "external",
+                    "settings": {}
+                },
+                "descriptor": placeholder
+            },
+            "collaboration": "agent",
+            "language": "en",
+            "toolDiscovery": false,
+            "memoryAdmission": "disabled",
+            "automaticMemoryEpoch": null,
+            "systemPrompt": placeholder,
+            "toolSelection": placeholder,
+            "input": input,
+            "budget": { "retries": 0 }
+        }))
+        .expect("build test RunSpec")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_store_image_authorizer_and_completed_rejection_preserve_followup_admission() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create isolated root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root_store = RootStore::open(root, &migrations)
+            .await
+            .expect("open root store");
+        let data = root_store.data_writer().expect("data writer");
+        let state = AgentStateStore::new(
+            data.clone(),
+            DriverDomain::new(data.clone()).expect("driver domain"),
+        )
+        .expect("agent state");
+        let artifacts = ArtifactStore::new(data);
+
+        let owner: RunOwner = serde_json::from_value(json!({
+            "deployment": Uuid::new_v4(),
+            "namespace": [Uuid::new_v4()]
+        }))
+        .expect("build RunOwner");
+        let session = "session-native-boundary";
+        let placeholder = ContentBlob::json(&json!({})).expect("placeholder blob");
+        let placeholder_ref = placeholder.reference().clone();
+        let input_blob = ContentBlob::json(&maka_agent_facts::input::RunInput::Message {
+            content: "hello".into(),
+            request_fingerprint: None,
+            source_messages: vec![],
+        })
+        .expect("input blob");
+        let input_ref = input_blob.reference().clone();
+
+        // Register a same-session user upload (e.g. later surfaced by Recall).
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
+        let logical_id = "upload-png-1";
+        let upload_id = maka_agent_facts::artifact::upload_artifact_id(session, logical_id);
+        let upload_artifact = Artifact {
+            id: upload_id.clone(),
+            session_id: session.into(),
+            turn_id: format!("upload_{logical_id}"),
+            created_at: 1_796_804_700_000,
+            name: "photo.png".into(),
+            kind: ArtifactKind::Image,
+            size_bytes: png_bytes.len() as u64,
+            mime_type: Some("image/png".into()),
+            source: ArtifactSource::UserUpload,
+            summary: Some(maka_agent_facts::artifact::content_digest(&png_bytes)),
+        };
+        let upload = Upload::new(
+            SessionScope {
+                owner: owner.clone(),
+                session: session.into(),
+            },
+            "upload-op-1".into(),
+            logical_id.into(),
+            upload_artifact,
+            png_bytes,
+        );
+        artifacts.upload(upload).await.expect("commit upload");
+
+        let pdf_bytes = b"%PDF-1.4\n%fake-pdf".to_vec();
+        let pdf_logical_id = "upload-pdf-1";
+        let pdf_upload_id = maka_agent_facts::artifact::upload_artifact_id(session, pdf_logical_id);
+        let pdf_artifact = Artifact {
+            id: pdf_upload_id.clone(),
+            session_id: session.into(),
+            turn_id: format!("upload_{pdf_logical_id}"),
+            created_at: 1_796_804_700_001,
+            name: "spec.pdf".into(),
+            kind: ArtifactKind::Pdf,
+            size_bytes: pdf_bytes.len() as u64,
+            mime_type: Some("application/pdf".into()),
+            source: ArtifactSource::UserUpload,
+            summary: Some(maka_agent_facts::artifact::content_digest(&pdf_bytes)),
+        };
+        artifacts
+            .upload(Upload::new(
+                SessionScope {
+                    owner: owner.clone(),
+                    session: session.into(),
+                },
+                "upload-op-pdf".into(),
+                pdf_logical_id.into(),
+                pdf_artifact,
+                pdf_bytes,
+            ))
+            .await
+            .expect("commit pdf upload");
+
+        // Admit Run 1 and terminate it.
+        let run1_spec = test_run_spec(session, &owner, "turn-1", &placeholder_ref, &input_ref);
+        let run1_admission = Admission::new(
+            run1_spec,
+            UnixMillis(1),
+            vec![placeholder.clone(), input_blob.clone()],
+        );
+        let run1 = run1_admission.run();
+        let run1_commit = state.admit(run1_admission).await.expect("admit run 1");
+        let run1_claim = state.claim(run1).await.expect("claim run 1");
+        state
+            .append(
+                &run1_claim,
+                run1_commit.head,
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Completed,
+                        diagnostic: None,
+                    },
+                    UnixMillis(2),
+                )],
+                vec![],
+            )
+            .await
+            .expect("terminate run 1");
+
+        // Admit Run 2 and verify RunImageAuthorizer matches canonical store scope.
+        let run2_spec = test_run_spec(session, &owner, "turn-2", &placeholder_ref, &input_ref);
+        let run2_admission = Admission::new(
+            run2_spec,
+            UnixMillis(3),
+            vec![placeholder.clone(), input_blob.clone()],
+        );
+        let run2 = run2_admission.run();
+        let run2_commit = state.admit(run2_admission).await.expect("admit run 2");
+        let run2_claim = state.claim(run2).await.expect("claim run 2");
+
+        let authorizer = RunImageAuthorizer {
+            artifacts: artifacts.clone(),
+            run: run2,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let uploaded_img = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: session.into(),
+                relative_path: upload_id.clone(),
+            },
+        };
+        let tampered_mime = ImageOutput {
+            detail: None,
+            mime_type: "image/jpeg".into(),
+            reference: uploaded_img.reference.clone(),
+        };
+        let forged_img = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: session.into(),
+                relative_path: "tool-projection-from-earlier-run".into(),
+            },
+        };
+        let foreign_img = ImageOutput {
+            detail: None,
+            mime_type: "image/png".into(),
+            reference: StorageRef::SessionFile {
+                session_id: "other-session".into(),
+                relative_path: upload_id,
+            },
+        };
+        let pdf_as_img = ImageOutput {
+            detail: None,
+            mime_type: "application/pdf".into(),
+            reference: StorageRef::SessionFile {
+                session_id: session.into(),
+                relative_path: pdf_upload_id,
+            },
+        };
+
+        let verify_result = tokio::task::spawn_blocking(move || {
+            let ok = authorizer.verify(&uploaded_img);
+            let bad_mime = authorizer.verify(&tampered_mime);
+            let bad_forged = authorizer.verify(&forged_img);
+            let bad_foreign = authorizer.verify(&foreign_img);
+            let bad_pdf = authorizer.verify(&pdf_as_img);
+            (ok, bad_mime, bad_forged, bad_foreign, bad_pdf)
+        })
+        .await
+        .expect("blocking verify");
+
+        assert_eq!(verify_result.0, Ok(()));
+        assert!(matches!(
+            verify_result.1,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("MIME")
+        ));
+        assert!(matches!(
+            verify_result.2,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("artifact evidence")
+        ));
+        assert!(matches!(
+            verify_result.3,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("session copy")
+        ));
+        assert!(matches!(
+            verify_result.4,
+            Err(ImageAuthorizationError::Rejected(msg)) if msg.contains("supported image artifact")
+        ));
+
+        // Start a real cell on Run 2, attempt to publish a Completed event with a forged image
+        // through real SQLite observe_artifacts, and verify it yields an isolated InvalidTransition.
+        let task_id = maka_agent_facts::durable::ExternalTaskId::new();
+        let effect_key = maka_agent_facts::external_effects::ExternalEffectKey {
+            task: task_id,
+            operation: Uuid::new_v4(),
+        };
+        let source_blob = ContentBlob::new(b"text('hi')".to_vec());
+        let vm_blob = ContentBlob::json(&json!({ "pid": 1 })).expect("vm descriptor");
+        let activation = Uuid::new_v4();
+        let task_desc_blob = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .expect("task desc");
+        let def_blob = ContentBlob::json(&json!({
+            "name": "exec",
+            "description": "run script",
+            "inputSchema": { "type": "object" }
+        }))
+        .expect("tool def blob");
+        let effect_desc_blob = ContentBlob::json(&json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "protocol": "maka.external-host-effect",
+            "execution": {
+                "sessionId": session,
+                "turnId": "turn-2",
+                "runId": run2
+            },
+            "key": effect_key,
+            "origin": {
+                "kind": "external",
+                "task": task_id,
+                "operation": effect_key.operation,
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "operationId": format!("external:{}:{}", task_id, effect_key.operation),
+            "name": "exec",
+            "input": { "code": "text('hi')" },
+            "definitionRef": def_blob.reference(),
+            "catalogDigest": placeholder_ref.digest,
+            "resources": []
+        }))
+        .expect("effect desc");
+        let cell_owner = CellOwner::External {
+            run: run2,
+            key: effect_key,
+        };
+        let cell_id = cell_owner.cell_id().expect("external cell id");
+        let task_head = state
+            .append(
+                &run2_claim,
+                run2_commit.head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task: task_id,
+                            descriptor: task_desc_blob.reference().clone(),
+                            live_workspace: false,
+                        },
+                        UnixMillis(4),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task: task_id }, UnixMillis(5)),
+                ],
+                vec![task_desc_blob],
+            )
+            .await
+            .expect("admit external task")
+            .head;
+        let started_head = state
+            .append(
+                &run2_claim,
+                task_head,
+                vec![
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Prepared {
+                                    key: effect_key,
+                                    descriptor: effect_desc_blob.reference().clone(),
+                                },
+                        },
+                        UnixMillis(6),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Admitted {
+                                    key: effect_key,
+                                    approval: None,
+                                },
+                        },
+                        UnixMillis(7),
+                    ),
+                    Change {
+                        id: cell_id.started_fact_id(),
+                        at: UnixMillis(8),
+                        fact: Fact::Cell {
+                            event: CellEvent::Started {
+                                cell: cell_id,
+                                owner: cell_owner,
+                                source: source_blob.reference().clone(),
+                            },
+                        },
+                    },
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::VmBound {
+                                cell: cell_id,
+                                binding: CellVmBinding {
+                                    runtime: "maka.javascript.v8-host".into(),
+                                    version: 1,
+                                    descriptor: vm_blob.reference().clone(),
+                                },
+                            },
+                        },
+                        UnixMillis(9),
+                    ),
+                ],
+                vec![def_blob, effect_desc_blob, source_blob, vm_blob],
+            )
+            .await
+            .expect("start cell on run 2")
+            .head;
+
+        let bad_completed_obs = CellObservation::Completed {
+            cell_id,
+            content: vec![CellOutput::Image {
+                image: ImageOutput {
+                    detail: None,
+                    mime_type: "image/png".into(),
+                    reference: StorageRef::SessionFile {
+                        session_id: session.into(),
+                        relative_path: "tool-projection-missing".into(),
+                    },
+                },
+            }],
+            result: json!({ "ok": true }),
+        };
+        let bad_completed_blob = ContentBlob::json(&bad_completed_obs).expect("completed blob");
+        let completed_change = Change::new(
+            Fact::Cell {
+                event: CellEvent::Completed {
+                    cell: cell_id,
+                    result: bad_completed_blob.reference().clone(),
+                    publication: SessionPublication {
+                        values: BTreeMap::new(),
+                        loaded_tools: None,
+                    },
+                },
+            },
+            UnixMillis(6),
+        );
+        let original = OriginalPublication {
+            changes: vec![completed_change.clone()],
+            contents: vec![bad_completed_blob.clone()],
+            artifacts: vec![],
+            admission: false,
+            local: None,
+            settling: tokio::sync::Mutex::new(PublicationState::Pending { attempted: true }),
+        };
+
+        let store_err = state
+            .observe_artifacts(
+                run2,
+                vec![completed_change],
+                vec![bad_completed_blob],
+                vec![],
+            )
+            .await
+            .expect_err("SQLite artifacts::cell::completed must reject missing artifact");
+        assert!(
+            rejected_completed_message(&original, &store_err)
+                .is_some_and(|msg| msg.contains("lacks original Run/session artifact evidence")),
+            "real top-level InvalidTransition must classify as deterministic rejection: {store_err}"
+        );
+
+        // Peer batch abort wrapped in StoreError::Shared must NOT be misclassified as Rejected.
+        let shared_peer_abort = StoreError::Shared(Arc::new(store_err));
+        assert_eq!(
+            rejected_completed_message(&original, &shared_peer_abort),
+            None,
+            "StoreError::Shared from a peer statement abort must never discard a completed cell"
+        );
+        let rollback_failed = StoreError::RollbackFailed {
+            cause: Arc::new(StoreError::InvalidTransition("bad image".into())),
+            cleanup: rusqlite::Error::InvalidQuery,
+        };
+        assert_eq!(
+            rejected_completed_message(&original, &rollback_failed),
+            None
+        );
+
+        // Settle the rejected cell as Interrupted and terminate Run 2 -> blocks_followup stays false
+        // and Run 3 admission succeeds cleanly.
+        let interruption_blob = ContentBlob::json(&CellInterruption {
+            cell: cell_id,
+            diagnostic: "Cell image lacks original Run/session artifact evidence".into(),
+            children: BTreeMap::new(),
+            prior_output: Some(CellPriorOutput { content: vec![] }),
+        })
+        .expect("interruption blob");
+        let returned_blob = ContentBlob::json(
+            &maka_agent_facts::external_effects::StoredExternalReturn::from_output(
+                &ToolOutput::Text("interrupted".into()),
+                true,
+                &maka_agent_facts::tool_output::DurableToolProjection::Text {
+                    text: "interrupted".into(),
+                },
+                vec![],
+                None,
+            ),
+        )
+        .expect("external return blob");
+        state
+            .append(
+                &run2_claim,
+                started_head,
+                vec![
+                    Change::new(
+                        Fact::Cell {
+                            event: CellEvent::Interrupted {
+                                cell: cell_id,
+                                report: interruption_blob.reference().clone(),
+                            },
+                        },
+                        UnixMillis(10),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::CleanupObserved {
+                                    key: effect_key,
+                                    cleanup: OperationCleanup::Confirmed,
+                                },
+                        },
+                        UnixMillis(10),
+                    ),
+                    Change::new(
+                        Fact::ExternalEffect {
+                            event:
+                                maka_agent_facts::external_effects::ExternalEffectEvent::Returned {
+                                    key: effect_key,
+                                    output: returned_blob.reference().clone(),
+                                    finish_turn: false,
+                                },
+                        },
+                        UnixMillis(11),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskClosed {
+                            task: task_id,
+                            outcome: Terminal::Failed,
+                            diagnostic: Some("cell interrupted".into()),
+                            final_message: None,
+                        },
+                        UnixMillis(12),
+                    ),
+                    Change::new(
+                        Fact::ExternalTaskCleanupObserved {
+                            task: task_id,
+                            cleanup: OperationCleanup::Confirmed,
+                        },
+                        UnixMillis(13),
+                    ),
+                    Change::new(
+                        Fact::RunTerminated {
+                            terminal: Terminal::Failed,
+                            diagnostic: Some("cell interrupted".into()),
+                        },
+                        UnixMillis(14),
+                    ),
+                ],
+                vec![interruption_blob, returned_blob],
+            )
+            .await
+            .expect("settle cell as interrupted and complete run 2");
+
+        let run2_view = state.frontier(run2).await.expect("read run 2 frontier");
+        assert!(
+            !run2_view.blocks_followup(),
+            "settled Interrupted cell must never lock subsequent turns"
+        );
+
+        let run3_spec = test_run_spec(session, &owner, "turn-3", &placeholder_ref, &input_ref);
+        let run3_admission =
+            Admission::new(run3_spec, UnixMillis(9), vec![placeholder, input_blob]);
+        state
+            .admit(run3_admission)
+            .await
+            .expect("follow-up Run 3 admission must succeed");
+    }
+
+    #[tokio::test]
+    async fn cell_workers_join_isolates_shared_driver_workers_and_never_blocks_on_stuck_child() {
+        let driver_workers = TaskTracker::new();
+        let (_driver_release_tx, driver_release_rx) = oneshot::channel::<()>();
+        driver_workers.spawn(async move {
+            let _ = driver_release_rx.await;
+        });
+
+        let cell_workers = CellWorkers::default();
+        let (vm_release_tx, vm_release_rx) = oneshot::channel::<()>();
+        cell_workers.vm.spawn(async move {
+            let _ = vm_release_rx.await;
+        });
+        let (child_release_tx, child_release_rx) = oneshot::channel::<()>();
+        let in_flight = cell_workers.enter_child_invocation();
+        cell_workers.child.spawn(async move {
+            let _in_flight = in_flight;
+            let _ = child_release_rx.await;
+        });
+
+        // Releasing vm_workers lets join_original_workers return immediately without blocking
+        // on either the stuck child worker or an unrelated shared driver TaskTracker.
+        let _ = vm_release_tx.send(());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cell_workers.join_original_workers(true),
+        )
+        .await
+        .expect("join_original_workers must not block on stuck child or shared driver workers");
+        assert!(cell_workers.has_original_workers());
+        assert!(!driver_workers.is_empty());
+
+        // Once the child releases, join_original_workers drains child_workers too.
+        let _ = child_release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), cell_workers.child.wait())
+            .await
+            .expect("released child worker must exit");
+        cell_workers.join_original_workers(true).await;
+        assert!(!cell_workers.has_original_workers());
+    }
+
+    #[tokio::test]
+    async fn cell_workers_cleanup_signals_rearm_after_drop_or_completion_without_duplication() {
+        let cell_workers = CellWorkers::default();
+        let (vm_tx1, vm_rx1) = oneshot::channel::<()>();
+        let (child_tx1, child_rx1) = oneshot::channel::<()>();
+        cell_workers.vm.spawn(async move {
+            let _ = vm_rx1.await;
+        });
+        cell_workers.child.spawn(async move {
+            let _ = child_rx1.await;
+        });
+
+        let first = cell_workers.original_cleanup_signals();
+        assert_eq!(first.len(), 2, "must arm one signal per non-empty pool");
+        assert!(
+            cell_workers.original_cleanup_signals().is_empty(),
+            "must not duplicate signals while armed"
+        );
+
+        // Dropping armed signals resets their guards so subsequent polls can re-arm.
+        drop(first);
+        let mut second = cell_workers.original_cleanup_signals();
+        assert_eq!(second.len(), 2, "dropped signals must re-arm");
+        let _ = vm_tx1.send(());
+        let _ = child_tx1.send(());
+        for sig in second.drain(..) {
+            tokio::time::timeout(std::time::Duration::from_secs(2), sig)
+                .await
+                .expect("signal must resolve after workers drain");
+        }
+
+        // Late-spawned worker after previous signal completed must still arm a fresh signal.
+        let late_workers = TaskTracker::new();
+        let (late_tx, late_rx) = oneshot::channel::<()>();
+        late_workers.spawn(async move {
+            let _ = late_rx.await;
+        });
+        let cell_workers = CellWorkers {
+            vm: late_workers,
+            ..cell_workers
+        };
+        let mut late = cell_workers.original_cleanup_signals();
+        assert_eq!(
+            late.len(),
+            1,
+            "completed signal must re-arm for late worker"
+        );
+        let _ = late_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), late.remove(0))
+            .await
+            .expect("late signal must resolve");
     }
 }

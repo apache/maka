@@ -45,7 +45,8 @@ impl DriverModel {
         original_cells: &BTreeMap<maka_agent_facts::cells::CellId, FrozenCellKnowledge>,
         fact: &RecordedFact,
         call: &ModelToolCall,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
+        preloaded: Option<&PreloadedContents>,
     ) -> Result<ToolOutput, RunError> {
         let Fact::ToolResultAccepted { result, .. } = &fact.fact else {
             return Err(RunError::InvalidInput(
@@ -63,8 +64,11 @@ impl DriverModel {
         };
         // Legacy Operation evidence can embed a large receipt alongside the
         // original return ref. Classify it before any typed decode.
-        let (original, selected) = reader
-            .tool_result_reader(view.run, &self.cancellation)
+        let mut tool_reader = reader.tool_result_reader(view.run, &self.cancellation);
+        if let Some(preloaded) = preloaded {
+            tool_reader = tool_reader.with_preloaded(preloaded.clone());
+        }
+        let (original, selected) = tool_reader
             .result_for_replay(&fact.fact, result, MAX_INLINE_REPLAY_BYTES, budget.clone())
             .await
             .map_err(failed)?;
@@ -112,7 +116,7 @@ impl DriverModel {
                     &archived,
                     is_error,
                     view.spec.language,
-                    vision,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -137,7 +141,7 @@ impl DriverModel {
             through,
             original_cells,
             evidence,
-            vision,
+            modalities,
             inline.as_deref(),
         )
         .await
@@ -150,7 +154,7 @@ impl DriverModel {
         through: u64,
         result: &ContentRef,
         inline: Option<&[u8]>,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
     ) -> Result<ToolOutput, RunError> {
         let returned: ToolReturn<StoredToolResult> = match inline {
             Some(bytes) => serde_json::from_slice(bytes).map_err(RunError::Json)?,
@@ -190,7 +194,7 @@ impl DriverModel {
             ),
             &body,
             view.spec.language,
-            vision,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -207,7 +211,7 @@ impl DriverModel {
         part_ordinal: u64,
         reference: &ContentRef,
         language: maka_agent_facts::language::Language,
-        vision: bool,
+        modalities: maka_agent_facts::configuration::InputModalities,
     ) -> Result<Option<(String, String, ToolOutput)>, RunError> {
         use maka_agent_state::session_history::tool_result_source::ToolResultReader;
         let result = async {
@@ -286,7 +290,7 @@ impl DriverModel {
                 &archived,
                 is_error,
                 language,
-                vision,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )

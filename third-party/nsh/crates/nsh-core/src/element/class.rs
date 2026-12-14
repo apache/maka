@@ -475,6 +475,16 @@ pub trait Ret: Sized {
     /// Adds the classes the type names (an instance's).
     #[doc(hidden)]
     fn classes(_out: &mut Vec<&'static ClassDef>) {}
+    /// The value boxed for a call JS waits for, where Rust's reactive graph
+    /// runs (a function with `cx`, a task): a [`super::Signal`] starts
+    /// mirroring itself to JS here.
+    #[doc(hidden)]
+    fn boxed(self) -> Box<dyn super::ToJs>
+    where
+        Self: 'static,
+    {
+        Box::new(self)
+    }
 }
 
 impl<T: JsValue> Ret for T {
@@ -600,22 +610,41 @@ impl ClassSpec {
                 params: m
                     .params
                     .iter()
-                    .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                    .collect(),
-                returns: m.returns.map(|ts| ts(&mut types)),
-                is_async: m.call.is_async(),
-                overloads: m
-                    .overloads
-                    .iter()
-                    .map(|o| {
-                        let params = o
-                            .params
-                            .iter()
-                            .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
-                            .collect();
-                        (params, o.returns.map(|ts| ts(&mut types)))
+                    .map(|(n, ts, optional)| {
+                        (
+                            *n,
+                            if crate::element::DECLARATIONS {
+                                ts(&mut types)
+                            } else {
+                                String::new()
+                            },
+                            *optional,
+                        )
                     })
                     .collect(),
+                returns: m.returns.map(|ts| {
+                    if crate::element::DECLARATIONS {
+                        ts(&mut types)
+                    } else {
+                        String::new()
+                    }
+                }),
+                is_async: m.call.is_async(),
+                overloads: if crate::element::DECLARATIONS {
+                    m.overloads
+                        .iter()
+                        .map(|o| {
+                            let params = o
+                                .params
+                                .iter()
+                                .map(|(n, ts, optional)| (*n, ts(&mut types), *optional))
+                                .collect();
+                            (params, o.returns.map(|ts| ts(&mut types)))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
             .collect();
         Self {
@@ -826,7 +855,7 @@ pub(crate) mod __private {
 
     /// The result of a call JS waits for, boxed for its reply.
     pub fn boxed<T: Ret + 'static>(value: T) -> JsResult {
-        Ok(Box::new(value))
+        Ok(value.boxed())
     }
 
     /// [`boxed`] of a `Result`: an `Err` rejects (a [`crate::element::JsError`]
@@ -835,7 +864,7 @@ pub(crate) mod __private {
         value: Result<T, E>,
     ) -> JsResult {
         match value {
-            Ok(v) => Ok(Box::new(v)),
+            Ok(v) => Ok(v.boxed()),
             Err(e) => Err(e.into_thrown()),
         }
     }

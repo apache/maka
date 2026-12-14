@@ -22,23 +22,24 @@ use super::{
     directory::{self, Error, Store, TokenHash},
     wire::*,
 };
-use crate::{Result, peer::validate_bearer};
+use crate::{Result, network::validate_advertised_host, peer::validate_bearer};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{
         HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CONNECTION},
+        header::{AUTHORIZATION, CONNECTION, HOST},
     },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use maka_remote_pairing::RelayEndpoint;
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
 mod config;
 mod mirror;
+mod storage;
 pub(super) mod web;
 
 #[derive(Clone)]
@@ -50,11 +51,154 @@ pub(super) struct Api {
     pub(super) notifications: Option<mpsc::Sender<Notification>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListenerScope {
+    LoopbackOnly,
+    External,
+}
+
+#[derive(Clone)]
+pub(super) struct CoLocatedRelay {
+    pub(super) https: bool,
+    pub(super) port: u16,
+    pub(super) quic_port: Option<u16>,
+    pub(super) cert_sha256: Option<String>,
+}
+
+impl CoLocatedRelay {
+    pub(super) fn route_for_host(&self, host: &str) -> Option<RelayEndpoint> {
+        let scheme = if self.https { "https" } else { "http" };
+        let formatted = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let route = RelayEndpoint {
+            url: format!("{scheme}://{formatted}:{}/", self.port),
+            quic_port: self.quic_port,
+            cert_sha256: self.cert_sha256.clone(),
+        };
+        route.validate().ok()?;
+        Some(route)
+    }
+}
+
 pub(super) struct Public {
     pub(super) server_url: String,
+    pub(super) server_urls: Vec<String>,
     pub(super) cert_sha256: Option<String>,
     pub(super) relay_urls: Vec<RelayEndpoint>,
+    pub(super) local_relay_url: Option<RelayEndpoint>,
+    pub(super) co_located_relay: Option<CoLocatedRelay>,
+    /// All known relay routes belonging to this server's own co-located relay (canonical,
+    /// loopback, and every advertised host in `server_urls`) so a Host roaming between channels
+    /// has its prior channel's relay normalized immediately on the very first heartbeat.
+    pub(super) own_relay_routes: Vec<RelayEndpoint>,
     pub(super) relay_auth_token: Option<String>,
+}
+
+impl Public {
+    pub(super) fn caller_relay_urls(
+        &self,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
+    ) -> Vec<RelayEndpoint> {
+        let host = headers.and_then(parse_request_host);
+        let is_loopback = scope == ListenerScope::LoopbackOnly
+            || host.as_deref().is_some_and(is_loopback_host_str);
+        if is_loopback {
+            if let Some(local) = &self.local_relay_url {
+                return vec![local.clone()];
+            }
+            return self.relay_urls.clone();
+        }
+        if let Some(host) = host.as_deref()
+            && let Some(co) = &self.co_located_relay
+            && let Some(route) = co.route_for_host(host)
+        {
+            return vec![route];
+        }
+        self.relay_urls.clone()
+    }
+
+    pub(super) fn normalize_host_relay_urls(
+        &self,
+        routes: Vec<RelayEndpoint>,
+        caller_relays: &[RelayEndpoint],
+    ) -> Vec<RelayEndpoint> {
+        let mut normalized = Vec::with_capacity(routes.len());
+        for route in routes {
+            let is_own = self.local_relay_url.as_ref() == Some(&route)
+                || self.relay_urls.contains(&route)
+                || self.own_relay_routes.contains(&route)
+                || caller_relays.contains(&route);
+            if is_own {
+                for canonical in &self.relay_urls {
+                    if !normalized.contains(canonical) {
+                        normalized.push(canonical.clone());
+                    }
+                }
+            } else if !normalized.contains(&route) {
+                normalized.push(route);
+            }
+        }
+        normalized
+    }
+
+    pub(super) fn project_directory(
+        &self,
+        snapshot: &mut ServerDirectorySnapshot,
+        caller_relays: &[RelayEndpoint],
+    ) {
+        if caller_relays.is_empty() {
+            return;
+        }
+        for host in &mut snapshot.hosts {
+            let mut projected = Vec::with_capacity(host.relay_urls.len());
+            for route in &host.relay_urls {
+                if self.relay_urls.contains(route) {
+                    for candidate in caller_relays {
+                        if !projected.contains(candidate) {
+                            projected.push(candidate.clone());
+                        }
+                    }
+                } else if !projected.contains(route) {
+                    projected.push(route.clone());
+                }
+            }
+            host.relay_urls = projected;
+        }
+    }
+}
+
+fn is_loopback_host_str(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn parse_request_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(HOST)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host_part = if let Some(rest) = raw.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']')?;
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        addr
+    } else if let Some((host, port)) = raw.rsplit_once(':') {
+        if host.contains(':') || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        host
+    } else {
+        raw
+    };
+    validate_advertised_host(host_part).ok()
 }
 
 struct TimedJson<T>(T);
@@ -122,13 +266,20 @@ fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
     Ok(token)
 }
 
-pub(super) fn router(api: Api, https: bool) -> Router {
+pub(super) fn router(
+    api: Api,
+    https: bool,
+    web_ui: Option<&'static [WebAsset]>,
+    scope: ListenerScope,
+) -> Router {
     let router = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/invites", post(invite))
         .route("/api/v1/hosts/join", post(host_join))
         .route("/api/v1/hosts/heartbeat", post(heartbeat))
         .route("/api/v1/hosts/revoke", post(revoke_host))
+        .route("/api/v1/hosts/check-device", post(check_host_device))
         .route("/api/v1/devices/join", post(device_join))
         .route("/api/v1/directory", get(directory))
         .route("/api/v1/devices/revoke", post(revoke_device))
@@ -136,11 +287,30 @@ pub(super) fn router(api: Api, https: bool) -> Router {
         .route("/api/v1/hosts/offline", post(offline))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(mirror::router())
-        .merge(config::router());
-    match api.web.as_ref().filter(|_| https) {
-        Some(gateway) => web::router(router, gateway.clone()).with_state(api),
+        .merge(config::router())
+        .merge(storage::router());
+    let mount_web = https || web_ui.is_some();
+    let router = match api.web.as_ref().filter(|_| mount_web) {
+        Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
         None => router.with_state(api),
-    }
+    };
+    router.layer(Extension(scope))
+}
+
+async fn whoami(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<WhoAmI>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let (role, peer_id, display_name) = api
+        .store
+        .transaction(move |db, _| directory::web::whoami(db, token))
+        .await?;
+    Ok(Json(WhoAmI {
+        role,
+        peer_id,
+        display_name,
+        server_url: api.public.server_url.clone(),
+        cert_sha256: api.public.cert_sha256.clone(),
+        web_gateway: api.web.is_some(),
+    }))
 }
 
 async fn offline(State(api): State<Api>, headers: HeaderMap) -> ApiResult<StatusCode> {
@@ -151,15 +321,21 @@ async fn offline(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Status
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {
+async fn health(
+    State(api): State<Api>,
+    Extension(scope): Extension<ListenerScope>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Health>> {
     let directory_revision = api
         .store
         .transaction(|db, _| Ok(directory::revision(db)?))
         .await?;
+    let relay_urls = api.public.caller_relay_urls(scope, Some(&headers));
     Ok(Json(Health {
         ok: true,
         directory_revision,
-        relay_urls: api.public.relay_urls.clone(),
+        relay_urls,
+        server_urls: api.public.server_urls.clone(),
     }))
 }
 
@@ -174,14 +350,19 @@ async fn invite(
 
 async fn host_join(
     State(api): State<Api>,
+    Extension(scope): Extension<ListenerScope>,
     headers: HeaderMap,
     TimedJson(request): TimedJson<HostJoinRequest>,
 ) -> ApiResult<Json<HostJoined>> {
-    Ok(Json(api.join_host(bearer(&headers)?, request).await?))
+    Ok(Json(
+        api.join_host(bearer(&headers)?, request, scope, Some(&headers))
+            .await?,
+    ))
 }
 
 async fn device_join(
     State(api): State<Api>,
+    Extension(scope): Extension<ListenerScope>,
     headers: HeaderMap,
     TimedJson(request): TimedJson<DeviceJoinRequest>,
 ) -> ApiResult<Json<DeviceJoined>> {
@@ -191,14 +372,16 @@ async fn device_join(
         .map_err(|_| Error::Unauthorized)?;
     let member = TokenHash::new(&device_token);
     let invite = TokenHash::new(invite);
-    let public = api.public;
-    let directory = api
+    let public = api.public.clone();
+    let caller_relays = public.caller_relay_urls(scope, Some(&headers));
+    let mut directory = api
         .store
         .transaction(move |db, now| {
             directory::join_device(db, request, invite, member, now)?;
             directory::snapshot(db, None, now, public.relay_auth_token.clone())
         })
         .await?;
+    api.public.project_directory(&mut directory, &caller_relays);
     Ok(Json(DeviceJoined {
         device_token,
         directory,
@@ -207,8 +390,9 @@ async fn device_join(
 
 async fn heartbeat(
     State(api): State<Api>,
+    Extension(scope): Extension<ListenerScope>,
     headers: HeaderMap,
-    TimedJson(request): TimedJson<HeartbeatRequest>,
+    TimedJson(mut request): TimedJson<HeartbeatRequest>,
 ) -> ApiResult<Json<Heartbeat>> {
     let token = TokenHash::new(bearer(&headers)?);
     for route in &request.relay_urls {
@@ -216,7 +400,11 @@ async fn heartbeat(
             .validate()
             .map_err(|_| Error::Invalid("invalid Host relay route"))?;
     }
-    let public = api.public;
+    let caller_relays = api.public.caller_relay_urls(scope, Some(&headers));
+    request.relay_urls = api
+        .public
+        .normalize_host_relay_urls(request.relay_urls, &caller_relays);
+    let public = api.public.clone();
     let mut heartbeat = api
         .store
         .transaction(move |db, now| {
@@ -225,28 +413,45 @@ async fn heartbeat(
                 token,
                 request,
                 now,
-                public.relay_urls.clone(),
+                caller_relays,
                 public.relay_auth_token.clone(),
             )
         })
         .await?;
     heartbeat.web_gateway = api.web.is_some();
+    heartbeat.server_urls = api.public.server_urls.clone();
     Ok(Json(heartbeat))
 }
 
 async fn directory(
     State(api): State<Api>,
+    Extension(scope): Extension<ListenerScope>,
     headers: HeaderMap,
 ) -> ApiResult<Json<ServerDirectorySnapshot>> {
     let token = TokenHash::new(bearer(&headers)?);
-    let public = api.public;
-    Ok(Json(
-        api.store
-            .transaction(move |db, now| {
-                directory::snapshot(db, Some(token), now, public.relay_auth_token.clone())
-            })
-            .await?,
-    ))
+    let public = api.public.clone();
+    let caller_relays = public.caller_relay_urls(scope, Some(&headers));
+    let mut snapshot = api
+        .store
+        .transaction(move |db, now| {
+            directory::snapshot(db, Some(token), now, public.relay_auth_token.clone())
+        })
+        .await?;
+    api.public.project_directory(&mut snapshot, &caller_relays);
+    Ok(Json(snapshot))
+}
+
+async fn check_host_device(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    TimedJson(request): TimedJson<CheckHostDeviceRequest>,
+) -> ApiResult<Json<bool>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let allowed = api
+        .store
+        .transaction(move |db, _| directory::check_host_device(db, token, request))
+        .await?;
+    Ok(Json(allowed))
 }
 
 async fn revoke_host(
@@ -256,19 +461,59 @@ async fn revoke_host(
 ) -> ApiResult<Json<Revoked>> {
     let token = TokenHash::new(bearer(&headers)?);
     let web = api.web;
+    let purge_mirror = request.purge_mirror;
+    let root_for_mirror = request.root_id.clone();
+    // Single lock order (mirror permit -> directory tx -> mirror op): finishes any previously
+    // admitted mirror write, enforces Admin authority BEFORE side effects when purge_mirror=true,
+    // and purges mirror rows atomically without TOCTOU races.
     let revoked = api
         .store
-        .transaction(move |db, now| {
-            let root = request.root_id.clone();
-            let revoked = directory::revoke_host(db, token, request, now)?;
-            if let Some(gateway) = web {
-                gateway.disconnect_host(&root);
-            }
-            Ok(revoked)
-        })
+        .mirror
+        .with_directory_outbox_and_connection(
+            &api.store,
+            move |db, now| {
+                if purge_mirror {
+                    directory::storage::require_admin(db, token)?;
+                }
+                let root = request.root_id.clone();
+                let revoked = directory::revoke_host(db, token, request, now)?;
+                if let Some(gateway) = web {
+                    gateway.disconnect_host(&root);
+                }
+                let op_ids = if purge_mirror {
+                    directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
+                    vec![directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteRoot,
+                        Some(root.as_str()),
+                        None,
+                        now,
+                    )?]
+                } else {
+                    Vec::new()
+                };
+                Ok((revoked, op_ids))
+            },
+            move |db, path, revoked, op_ids| {
+                if !purge_mirror {
+                    return Ok(revoked);
+                }
+                let (removed_roots, removed_sessions, _) = {
+                    let tx = db.transaction()?;
+                    for &op_id in op_ids {
+                        let _ = super::mirror::storage::claim_pending_op(&tx, op_id)?;
+                    }
+                    let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                if removed_roots > 0 || removed_sessions > 0 {
+                    let _ = super::mirror::storage::best_effort_compact(db, path);
+                }
+                Ok(revoked)
+            },
+        )
         .await?;
-    // Finish any previously admitted mirror write before acknowledging revocation.
-    api.store.mirror.transaction(|_| Ok(())).await?;
     Ok(Json(revoked))
 }
 
@@ -319,6 +564,7 @@ impl Api {
             .await?;
         Ok(Invite {
             server_url: self.public.server_url.clone(),
+            server_urls: self.public.server_urls.clone(),
             cert_sha256: self.public.cert_sha256.clone(),
             token,
             role,
@@ -331,24 +577,79 @@ impl Api {
         &self,
         invite: &str,
         request: HostJoinRequest,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
+    ) -> ApiResult<HostJoined> {
+        self.join_host_inner(invite, request, false, scope, headers)
+            .await
+    }
+
+    pub(super) async fn join_local_host(
+        &self,
+        invite: &str,
+        request: HostJoinRequest,
+    ) -> ApiResult<HostJoined> {
+        self.join_host_inner(invite, request, true, ListenerScope::LoopbackOnly, None)
+            .await
+    }
+
+    async fn join_host_inner(
+        &self,
+        invite: &str,
+        mut request: HostJoinRequest,
+        allow_rejoin_revoked: bool,
+        scope: ListenerScope,
+        headers: Option<&HeaderMap>,
     ) -> ApiResult<HostJoined> {
         let host_token = Enrollment::Host(&request.root_id)
             .token(&request.peer_id, invite, &request.proof)
             .map_err(|_| Error::Unauthorized)?;
         let member = TokenHash::new(&host_token);
+        let companion = match request.device.take() {
+            Some(dev) => {
+                let dev_token = Enrollment::Device
+                    .token(&dev.peer_id, invite, &dev.proof)
+                    .map_err(|_| Error::Unauthorized)?;
+                let dev_hash = TokenHash::new(&dev_token);
+                Some((dev, dev_hash, dev_token))
+            }
+            None => None,
+        };
+        let dev_token_out = companion.as_ref().map(|(_, _, t)| t.clone());
+        let companion_for_db = companion.map(|(dev, hash, _)| (dev, hash));
         let invite = TokenHash::new(invite);
         let public = self.public.clone();
-        let directory = self
+        let caller_relays = public.caller_relay_urls(scope, headers);
+        let mut directory = self
             .store
             .transaction(move |db, now| {
-                directory::join_host(db, request, invite, member, &public.relay_urls, now)?;
+                directory::join_host(
+                    db,
+                    directory::HostJoinParams {
+                        request,
+                        invite,
+                        member,
+                        companion: companion_for_db,
+                        relays: &public.relay_urls,
+                        now,
+                        allow_rejoin_revoked,
+                    },
+                )?;
                 directory::snapshot(db, None, now, public.relay_auth_token.clone())
             })
             .await?;
+        self.public
+            .project_directory(&mut directory, &caller_relays);
+        let device = dev_token_out.map(|device_token| DeviceJoined {
+            device_token,
+            directory: directory.clone(),
+        });
         Ok(HostJoined {
             host_token,
             directory,
-            relay_urls: self.public.relay_urls.clone(),
+            relay_urls: caller_relays,
+            server_urls: self.public.server_urls.clone(),
+            device,
         })
     }
 }

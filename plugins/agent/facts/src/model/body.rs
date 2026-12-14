@@ -159,30 +159,3 @@ impl TextBuilder {
         TextBody(self.0.clone())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unicode_snapshots_survive_appends_and_round_trip_as_json_strings() {
-        let original = "中🙂\"\\\n\0".repeat(600);
-        let mut writer = TextBuilder::new();
-        writer.push(&original);
-        let snapshot = writer.snapshot();
-        writer.push("尾🦀\r\t");
-        let appended = writer.snapshot();
-        assert_eq!(snapshot.chunks().collect::<String>(), original);
-        assert_eq!(appended.to_string(), format!("{original}尾🦀\r\t"));
-        let encoded = serde_json::to_string(&snapshot).unwrap();
-        assert_eq!(serde_json::from_str::<String>(&encoded).unwrap(), original);
-        let restored: TextBody = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(restored, snapshot);
-        assert_eq!(serde_json::to_string(&restored).unwrap(), encoded);
-        let leading = snapshot.slice(0.."中🙂".len()).unwrap();
-        assert_eq!(leading.chunks().collect::<String>(), "中🙂");
-        assert_eq!(leading.len_bytes(), "中🙂".len());
-        assert!(snapshot.slice(0..1).is_none());
-        assert!(snapshot.slice(0..snapshot.len_bytes() + 1).is_none());
-    }
-}

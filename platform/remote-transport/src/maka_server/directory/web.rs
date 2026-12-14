@@ -18,8 +18,32 @@
  */
 
 use super::{DbResult, Error, Principal, TokenHash, authenticate, peer_id};
-use crate::maka_server::wire::{RegisteredRootId, WebPrincipal};
+use crate::maka_server::wire::{
+    CallerRole, RegisteredRootId, ServerDeviceRole, ServerPeerId, WebPrincipal,
+};
 use rusqlite::{Connection, OptionalExtension};
+
+pub(in crate::maka_server) fn whoami(
+    db: &Connection,
+    token: TokenHash,
+) -> DbResult<(CallerRole, Option<ServerPeerId>, Option<String>)> {
+    match authenticate(db, token)? {
+        Principal::Admin => Ok((CallerRole::Admin, None, None)),
+        Principal::Host => Err(Error::Forbidden),
+        Principal::Device(role) => {
+            let (peer, display_name) = db.query_row(
+                "SELECT peer_id, display_name FROM devices WHERE token_hash = ?1",
+                [token.bytes()],
+                |row| Ok((peer_id(row, 0)?, row.get::<_, String>(1)?)),
+            )?;
+            let caller = match role {
+                ServerDeviceRole::Control => CallerRole::Control,
+                ServerDeviceRole::Device => CallerRole::Device,
+            };
+            Ok((caller, Some(peer), Some(display_name)))
+        }
+    }
+}
 
 pub(in crate::maka_server) fn authorize(
     db: &Connection,

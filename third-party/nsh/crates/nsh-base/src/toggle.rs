@@ -4,7 +4,7 @@
 //! between its toggles without pressing them (`roving.rs`); inside a
 //! `Toolbar` it is a group of the toolbar's, whose stop it shares.
 
-use nsh_core::{AccessibilityState, Checked, element::Style, prelude::*};
+use nsh_core::{AccessibilityState, Checked, element::Style, geometry::Axis, prelude::*};
 
 use crate::roving::{Bar, Pattern, Roving, bar, bar_item, nested_bar, provide_bar};
 
@@ -97,6 +97,14 @@ pub fn Toggle(props: ToggleProps, cx: Scope<ToggleEvent>) -> impl IntoElement {
 /// The props of [`ToggleGroup`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ToggleGroupProps {
+    /// The direction its toggles run, which picks the arrow keys that move
+    /// between them: `"horizontal"` Left and Right, `"vertical"` Up and
+    /// Down; the other pair is left to the page. Without one both pairs
+    /// move, as a group laid out either way, and screen readers hear no
+    /// orientation. It does not lay the group out: the app's `class` does
+    /// (`flex-row` for a row). Inside a `Toolbar` the toolbar's axis wins
+    /// and this is ignored. Read when the group is made.
+    pub axis: Prop<Option<Axis>>,
     /// Every toggle of the group is disabled, whatever its own `disabled`;
     /// the arrow keys have nothing to move to.
     #[prop(default)]
@@ -118,24 +126,38 @@ pub struct ToggleGroupProps {
 /// The keyboard, as WAI-ARIA's toolbar pattern has it, where views that
 /// take presses are stops of the keyboard focus (macOS, the web): the
 /// group is one stop of Tab, at the first pressed toggle (else the first
-/// that is not disabled); Left and Right, and Up and Down, move the focus
-/// to the previous and next toggle, around the ends, Home and End to the
-/// first and last, past disabled toggles, without pressing them; Space and
-/// Return press the focused toggle.
+/// that is not disabled); with an `axis`, its arrows (Left and Right in a
+/// row, Up and Down in a column) move the focus to the previous and next
+/// toggle, the other pair left to the page; without one both pairs move,
+/// as a group laid out either way; Home and End go to the first and last,
+/// past disabled toggles, without pressing them; Space and Return press
+/// the focused toggle. Screen readers hear the orientation of an `axis`.
 ///
 /// Inside a `Toolbar` the toolbar is the stop and the group one of its
 /// parts: its toggles join the toolbar's items, its arrows and its entry,
 /// and screen readers hear the group's role (one toolbar, not one inside
-/// another). Its `disabled` still disables its own toggles.
+/// another). Its `axis` is ignored there: the toolbar's wins. Its
+/// `disabled` still disables its own toggles.
 #[component]
 pub fn ToggleGroup(props: ToggleGroupProps, _cx: Scope<NoEvent>) -> impl IntoElement {
-    let (bar, role) = match bar() {
-        Some(outer) => (nested_bar(outer, props.disabled), AccessibilityRole::Group),
+    let axis = props.axis.get_untracked();
+    let (bar, role, orientation) = match bar() {
+        Some(outer) => (
+            nested_bar(outer, props.disabled),
+            AccessibilityRole::Group,
+            None,
+        ),
         None => (
-            Bar::new(Roving::new(Pattern::Toggles), props.disabled, None),
+            Bar::new(Roving::new(Pattern::Toggles(axis)), props.disabled, None),
             AccessibilityRole::Toolbar,
+            axis,
         ),
     };
     provide_bar(bar);
-    view().role(role).child(props.children)
+    view()
+        .role(role)
+        .when_some(orientation, |v, axis| {
+            v.accessibility_orientation(Some(axis))
+        })
+        .child(props.children)
 }

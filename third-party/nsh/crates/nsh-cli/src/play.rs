@@ -615,11 +615,10 @@ fn send(transport: &mut dyn Transport, request: Request) -> anyhow::Result<Value
 /// Which app on Google Play, as which service account.
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct AppArgs {
-    /// The app's directory or entry, whose `nsh.json` `id` is the
-    /// package name.
+    /// The app's directory or entry, where `nsh.json` sets its package name.
     #[arg(long, default_value = ".")]
     pub entry: PathBuf,
-    /// The package name on Google Play (default: `nsh.json` `id`).
+    /// The package name on Google Play (default: derived from `nsh.json` `id`).
     #[arg(long)]
     pub package: Option<String>,
     /// The service account's JSON key; keep it out of the repository.
@@ -665,15 +664,22 @@ pub(crate) struct PublishArgs {
     pub listing: bool,
 }
 
-/// The package name: `--package`, else `nsh.json` `id`.
+/// The package name: `--package` or the Android ID derived from `nsh.json`.
 fn package_name(app: &AppArgs) -> anyhow::Result<String> {
     if let Some(package) = &app.package {
+        crate::android::check_application_id(package, "--package")?;
         return Ok(package.clone());
     }
-    match crate::package::read_config(&app.entry)?.id {
-        Some(id) => Ok(id),
-        None => bail!("nsh.json has no `id`: give the app's package name with --package"),
-    }
+    let entry = if app.entry.is_dir() {
+        app.entry.join(nsh_bundler::app_dir::CONFIG)
+    } else {
+        app.entry.clone()
+    };
+    let config = crate::package::read_config(&entry)?;
+    let id = config
+        .id
+        .context("nsh.json has no `id`: give the app's package name with --package")?;
+    crate::android::derive_application_id(&id)
 }
 
 fn credentials(app: &AppArgs) -> anyhow::Result<&Path> {
@@ -707,7 +713,6 @@ pub(crate) fn publish(args: &PublishArgs) -> anyhow::Result<()> {
             bundle.display()
         );
     }
-    let credentials = credentials(&args.app)?;
     let status = release_status(
         args.draft.then_some(ReleaseStatus::Draft).or(args.status),
         args.rollout,
@@ -716,6 +721,7 @@ pub(crate) fn publish(args: &PublishArgs) -> anyhow::Result<()> {
         bail!("--from and --track name the same track");
     }
     let package = package_name(&args.app)?;
+    let credentials = credentials(&args.app)?;
     let locales = store::read_with(&args.app.entry, args.store.as_deref())?.locales("android");
     let account = ServiceAccount::read(credentials)?;
     let source = match (&args.bundle, &args.from) {
@@ -757,8 +763,8 @@ pub(crate) fn publish(args: &PublishArgs) -> anyhow::Result<()> {
 
 /// `nsh publish status android`.
 pub(crate) fn print_status(app: &AppArgs, as_json: bool) -> anyhow::Result<()> {
-    let account = ServiceAccount::read(credentials(app)?)?;
     let package = package_name(app)?;
+    let account = ServiceAccount::read(credentials(app)?)?;
     let releases = status(&mut Http::new(), &package, &account, now()?)?;
     if as_json {
         println!(
@@ -1485,5 +1491,35 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("--rollout"), "{error}");
+    }
+
+    #[test]
+    fn play_uses_the_android_id_unless_given_a_package() {
+        let dir = std::env::temp_dir().join(format!("nsh-play-app-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = AppArgs {
+            entry: dir.clone(),
+            package: None,
+            credentials: None,
+        };
+        let path = dir.join("nsh.json");
+        std::fs::write(&path, r#"{ "id": "com.acme.notes" }"#).unwrap();
+        assert_eq!(package_name(&app).unwrap(), "com.acme.notes");
+        std::fs::write(&path, r#"{ "id": "com.acme.notes-app.2x" }"#).unwrap();
+        assert_eq!(package_name(&app).unwrap(), "com.acme.notes_app.a2x");
+        std::fs::write(&path, r#"{ "id": "com..notes" }"#).unwrap();
+        let error = package_name(&app).unwrap_err().to_string();
+        assert!(error.contains("nsh.json id \"com..notes\""), "{error}");
+        app.package = Some("com.acme.flag".to_owned());
+        assert_eq!(package_name(&app).unwrap(), "com.acme.flag");
+        app.package = Some("com.acme.notes-app".to_owned());
+        let error = package_name(&app).unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "--package: \"com.acme.notes-app\" is not a valid Android application ID"
+            ),
+            "{error}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

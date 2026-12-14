@@ -187,13 +187,9 @@ impl Owner {
         ) {
             return rejected(CompactRejection::BackendUnavailable);
         }
-        if workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .is_err()
+        if workspace::validate(&session.configuration.workspace, &self.managed_worktrees)
+            .await
+            .is_err()
         {
             return rejected(CompactRejection::WorkspaceChanged);
         }
@@ -299,10 +295,12 @@ impl super::driver::NativeDriver {
             view.spec.allowed_tools.as_deref(),
             source.accepted.editing_tools,
         );
-        // Switch only the editing tools. Other bindings retain their original declarations.
+        // The handoff uses the target's editing tools and has no original user message to mark.
         let edit = |name: &str| owner.editing_tools.iter().any(|(tool, _)| tool == name);
-        selection.definitions.retain(|tool| !edit(&tool.name));
-        selection.direct_only.retain(|name| !edit(name));
+        let markers: Vec<_> = owner.memory_extraction_tool_names().collect();
+        let keep = |name: &str| !edit(name) && !markers.contains(&name);
+        selection.definitions.retain(|tool| keep(&tool.name));
+        selection.direct_only.retain(|name| keep(name));
         selection.definitions.extend(
             target_tools
                 .definitions()
@@ -351,6 +349,7 @@ impl super::driver::NativeDriver {
         }
         let memory = memory.as_deref().map(ContentBlob::json).transpose()?;
         let mut spec = view.spec.clone();
+        spec.automatic_memory_epoch = None;
         spec.memory_admission = admission_kind;
         spec.memory_projection = memory.as_ref().map(|blob| blob.reference().clone());
         spec.tool_selection = tools.reference().clone();
@@ -371,9 +370,6 @@ impl super::driver::NativeDriver {
             ),
             contents,
         );
-        let statement =
-            self.state
-                .checkpoint_handoff(self.access.claim(), view.into(), baseline, admission)?;
         let _ordered = owner.runs.ordered(session).await;
         if metadata.archived
             || metadata.configuration.permission_basis() != view.spec.permission_basis
@@ -382,6 +378,10 @@ impl super::driver::NativeDriver {
                 "Session workspace or availability changed before model handoff".into(),
             ));
         }
+        let statement = self
+            .state
+            .checkpoint_handoff(self.access.claim(), view.into(), baseline, admission)
+            .await?;
         owner
             .store
             .write_session_metadata_with(

@@ -98,7 +98,7 @@ export function createTerminalInterrupt(options: {
       }, 1000);
     }
   };
-  keymap.bind('ctrl+c', interrupt, { when: 'always', fallback: true });
+  keymap.bind('ctrl+c', interrupt, { when: 'always' });
   host.on('terminal.activity', reset);
   cleanup(() => {
     alive = false;

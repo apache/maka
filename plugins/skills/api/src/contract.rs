@@ -38,9 +38,6 @@ pub struct Configuration {
     /// Explicit user root; only its standard .maka/skills and .agents/skills collections are scanned.
     #[schemars(length(min = 1))]
     pub home: Option<String>,
-    /// Explicit ceilings for a request's selected project. An observation grants no access.
-    #[serde(default)]
-    pub project_roots: Vec<maka_host_runtime::DirectoryRootSpec>,
     /// Include the immutable skill instructions and resources shipped with this build.
     #[serde(default)]
     pub bundled: bool,

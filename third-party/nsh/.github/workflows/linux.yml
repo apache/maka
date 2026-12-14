@@ -159,7 +159,7 @@ jobs:
       # decodes and mixes sounds; its base and good plug-ins are what the
       # sound tests decode (WAV) and mix with.
       - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -258,7 +258,7 @@ jobs:
       # Pango, WebKitGTK 6.0 for web views, GStreamer for sound, and Xvfb is
       # the display the tests open their windows on.
       - name: Install clang, GTK 4, WebKitGTK and GStreamer
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev xvfb xauth at-spi2-core python3 libxtst6 libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good fonts-noto-color-emoji
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -277,7 +277,7 @@ jobs:
           # accessibility lookups wait for D-Bus autolaunch on each display.
           run() { dbus-run-session -- xvfb-run -a ./target/debug/nsh test "$@" --target linux; }
           run examples/counter
-          for file in combobox-click context-menu device dock form gestures hover links navigation network photos resizable shortcuts storage timers; do
+          for file in combobox-click context-menu device dock form gestures hover keymap-defaults links navigation network photos resizable shortcuts storage timers; do
             run "examples/gallery/tests/$file.test.tsx"
           done
           run examples/gallery/tests/environment.test.tsx --filter appearance

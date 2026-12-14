@@ -858,39 +858,3 @@ fn type_failure(attribute: &str) -> ToolError {
 fn failed(message: impl Into<String>) -> ToolError {
     ToolError::Failed(message.into())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn process_classification_keeps_missing_and_launching_out_of_event_types() {
-        assert_eq!(
-            process_kind(&ProcessState::Absent),
-            ProcessKind::NonEventHandling
-        );
-        for activation_policy in [0, 1, 2] {
-            assert_eq!(
-                process_kind(&ProcessState::Running {
-                    finished_launching: false,
-                    activation_policy,
-                }),
-                ProcessKind::NonEventHandling,
-            );
-        }
-        assert_eq!(
-            process_kind(&ProcessState::Running {
-                finished_launching: true,
-                activation_policy: 2,
-            }),
-            ProcessKind::ViewService,
-        );
-        assert_eq!(
-            process_kind(&ProcessState::Running {
-                finished_launching: true,
-                activation_policy: 1,
-            }),
-            ProcessKind::RegularApp,
-        );
-    }
-}

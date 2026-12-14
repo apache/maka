@@ -10,6 +10,8 @@ if (host.modules.get("process")) Object.defineProperty(globalThis, "process", { 
 Object.defineProperty(globalThis, "Buffer", { value: host.modules.get("buffer").Buffer, writable: true, configurable: true });
 // Keep browser WebCrypto and extend only this app realm with NSH utilities.
 for (const name of ["createHash", "createHmac", "randomBytes", "randomInt", "randomFill", "randomFillSync"]) globalThis.crypto[name] = host.modules.get("crypto")[name];
+// Browsers omit randomUUID outside secure contexts, such as plain HTTP on a phone.
+if (!globalThis.crypto.randomUUID) globalThis.crypto.randomUUID = host.modules.get("crypto").randomUUID;
 try {
   await import(host.entry);
   host.ready();

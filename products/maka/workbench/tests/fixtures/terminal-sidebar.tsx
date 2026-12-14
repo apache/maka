@@ -18,8 +18,8 @@
  */
 
 import { keymap, mount, signal, Text, View, type JSX } from 'nsh';
-import { createResources } from '../../../../../plugins/workspace/workspace-files/ui/resources';
-import { ResourcePane } from '../../../../../plugins/workspace/workspace-files/ui/ResourcePane';
+import { createResources } from '../../app/stage/resources';
+import { ResourcePane } from '../../app/stage/ResourcePane';
 import { HostProvider, type Host } from '../../app/host';
 import { ToolCard } from '../../app/ToolCard';
 import { viewRuntimeContext } from '../../app/plugins/viewContext';

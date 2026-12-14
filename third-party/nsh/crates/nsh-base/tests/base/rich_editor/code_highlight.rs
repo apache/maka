@@ -33,16 +33,31 @@ fn color(app: &mut Headless, text: &str) -> nsh_core::Color {
         .color
 }
 
-/// The color of `text` once the code is highlighted (off the engine
-/// thread the first time), or after a while when it never is.
-fn settled_color(app: &mut Headless, text: &str, plain: nsh_core::Color) -> nsh_core::Color {
-    for _ in 0..100 {
-        let now = color(app, text);
-        if now != plain {
-            return now;
-        }
-        app.wait(Duration::from_millis(50)).unwrap();
-    }
+/// How long the code may take to be highlighted. The first time it is
+/// highlighted off the engine thread, in real time, which a wait that
+/// only moves the manual clock doesn't give it: `wait_until` waits this
+/// long in real time too.
+const HIGHLIGHTED: Duration = Duration::from_secs(5);
+
+/// How long code that stays plain is watched for a color it shouldn't
+/// take, in real time too.
+const STAYS_PLAIN: Duration = Duration::from_millis(300);
+
+/// The color of `text` once the code is highlighted, or after `within`
+/// when it never is.
+fn settled_color(
+    app: &mut Headless,
+    text: &str,
+    plain: nsh_core::Color,
+    within: Duration,
+) -> nsh_core::Color {
+    let selector = format!("id:editor >> text:{text}");
+    // Never colored is an answer too: the caller checks the color.
+    let _ = app.wait_until(&format!("{text} colored"), within, |screen| {
+        screen
+            .span_style(&selector)
+            .is_ok_and(|style| style.color != plain)
+    });
     color(app, text)
 }
 
@@ -50,7 +65,7 @@ fn settled_color(app: &mut Headless, text: &str, plain: nsh_core::Color) -> nsh_
 fn a_code_block_with_a_language_is_highlighted() {
     let mut app = start(code_doc());
     let plain = color(&mut app, "plain words");
-    let keyword = settled_color(&mut app, "fn main", plain);
+    let keyword = settled_color(&mut app, "fn main", plain, HIGHLIGHTED);
     assert_ne!(keyword, plain, "`fn` is colored");
     let title = color(&mut app, "main()");
     assert_ne!(title, plain, "`main` is colored");
@@ -72,9 +87,9 @@ fn a_language_with_a_fences_suffix_is_highlighted() {
         {"type": "codeBlock", "attrs": {"language": "ts title=\"a.ts\""},
          "content": [{"type": "text", "text": "const s = \"x\";"}]},
     ]}));
-    let (keyword, title) = settled_pair(&mut app, "fn main", "main()");
+    let (keyword, title) = settled_pair(&mut app, "fn main", "main()", HIGHLIGHTED);
     assert_ne!(keyword, title, "`rust,ignore` colors the block");
-    let (keyword, string) = settled_pair(&mut app, "const s", "\"x\"");
+    let (keyword, string) = settled_pair(&mut app, "const s", "\"x\"", HIGHLIGHTED);
     assert_ne!(keyword, string, "`ts title=\"a.ts\"` colors the block");
 }
 
@@ -103,8 +118,10 @@ fn without_the_extension_code_stays_plain() {
         Idiom::Desktop,
     );
     let plain = color(&mut app, "plain words");
-    app.wait(Duration::from_millis(300)).unwrap();
-    assert_eq!(color(&mut app, "fn main"), plain);
+    assert_eq!(
+        settled_color(&mut app, "fn main", plain, STAYS_PLAIN),
+        plain
+    );
     assert_eq!(color(&mut app, "main()"), plain);
 }
 
@@ -132,16 +149,27 @@ fn start_highlighting(session: EditorSession) -> Headless {
     start_session(move || session.clone(), Os::Linux, false, Idiom::Desktop)
 }
 
-/// The colors of `a` and `b` once they differ (the code highlighted, off
-/// the engine thread the first time), or after a while when they never do.
-fn settled_pair(app: &mut Headless, a: &str, b: &str) -> (nsh_core::Color, nsh_core::Color) {
-    for _ in 0..100 {
-        let pair = (color(app, a), color(app, b));
-        if pair.0 != pair.1 {
-            return pair;
-        }
-        app.wait(Duration::from_millis(50)).unwrap();
-    }
+/// The colors of `a` and `b` once they differ (the code highlighted), or
+/// after `within` when they never do.
+fn settled_pair(
+    app: &mut Headless,
+    a: &str,
+    b: &str,
+    within: Duration,
+) -> (nsh_core::Color, nsh_core::Color) {
+    let (sa, sb) = (
+        format!("id:editor >> text:{a}"),
+        format!("id:editor >> text:{b}"),
+    );
+    // Never apart is an answer too: the caller checks the pair.
+    let _ = app.wait_until(
+        &format!("{a} and {b} colored apart"),
+        within,
+        |screen| match (screen.span_style(&sa), screen.span_style(&sb)) {
+            (Ok(x), Ok(y)) => x.color != y.color,
+            _ => false,
+        },
+    );
     (color(app, a), color(app, b))
 }
 
@@ -181,12 +209,12 @@ fn a_block_without_a_language_takes_the_detected_one() {
     let session = session_highlighting(unlabelled_doc(), &kit::code_block_highlight_with(options));
     let mut app = start_highlighting(session.clone());
 
-    let (keyword, title) = settled_pair(&mut app, "fn main", "main()");
+    let (keyword, title) = settled_pair(&mut app, "fn main", "main()", HIGHLIGHTED);
     assert_ne!(keyword, title, "the detected language colors the block");
     // The guess is `None` for the last block, and nothing else names one:
     // it stays plain.
-    app.wait(Duration::from_millis(300)).unwrap();
-    assert_eq!(color(&mut app, "let x"), color(&mut app, "\"s\""));
+    let (keyword, string) = settled_pair(&mut app, "let x", "\"s\"", STAYS_PLAIN);
+    assert_eq!(keyword, string);
     // The guess is the view's: the document names no language.
     assert_eq!(
         languages(&session),
@@ -204,14 +232,12 @@ fn a_block_without_a_language_takes_the_detected_one() {
     tr.insert_text(" // c", Some(39), None);
     session.dispatch(tr).unwrap();
     let edited = "fn main() { let ok = 1; } // c";
-    for _ in 0..100 {
-        if calls(edited) > 0 {
-            break;
-        }
-        app.wait(Duration::from_millis(50)).unwrap();
-    }
+    app.wait_until("the edited code asked for", HIGHLIGHTED, |_| {
+        calls(edited) > 0
+    })
+    .unwrap();
     assert_eq!(calls(edited), 1);
-    let (keyword, title) = settled_pair(&mut app, "fn main", "main()");
+    let (keyword, title) = settled_pair(&mut app, "fn main", "main()", HIGHLIGHTED);
     assert_ne!(keyword, title);
     assert_eq!(calls("fn one() {}"), 0);
 }
@@ -226,7 +252,7 @@ fn the_default_language_colors_blocks_without_one() {
         kit::code_block_highlight_with(options).configure(json!({ "defaultLanguage": "rust" }));
     let session = session_highlighting(unlabelled_doc(), &extension);
     let mut app = start_highlighting(session.clone());
-    let (keyword, string) = settled_pair(&mut app, "let x", "\"s\"");
+    let (keyword, string) = settled_pair(&mut app, "let x", "\"s\"", HIGHLIGHTED);
     assert_ne!(keyword, string, "the default language colors the block");
     assert_eq!(
         languages(&session),
@@ -242,6 +268,6 @@ fn the_detected_language_comes_before_the_default_one() {
     options.detect_language = Some(Arc::new(|_: &str| Some("txt".to_owned())));
     let session = session_highlighting(unlabelled_doc(), &kit::code_block_highlight_with(options));
     let mut app = start_highlighting(session);
-    app.wait(Duration::from_millis(300)).unwrap();
-    assert_eq!(color(&mut app, "let x"), color(&mut app, "\"s\""));
+    let (keyword, string) = settled_pair(&mut app, "let x", "\"s\"", STAYS_PLAIN);
+    assert_eq!(keyword, string);
 }

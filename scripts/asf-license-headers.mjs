@@ -163,18 +163,17 @@ const isUnder =
     startsWith(prefix)(path) && hasExtension(...extensions)(path);
 
 // Finite reviewed upstream files, not a blanket third-party directory exemption.
-// New Maka-only files (including platform/cleanup.rs) still require ASF headers.
+// New Maka-only source files still require ASF headers.
 const upstreamFiles = new Set(
   [
     'async-io',
-    'deno-tls',
-    'deno-node-sqlite',
     'gix-index',
     'gix-discover',
     'reqwest',
     'image-webp',
     'termina',
     'nsh',
+    'nsh-system-controls',
     'playwright',
   ].flatMap((project) =>
     Object.keys(
@@ -277,7 +276,25 @@ export const exclusionRules = [
       'platform/computer-use/locales/docs/api.pt-BR.md',
       'platform/computer-use/locales/docs/api.ru.md',
       'platform/computer-use/locales/docs/api.it.md',
+      'plugins/agent/native/src/owner/memory/extraction-relations.md',
+      'plugins/agent/native/src/owner/memory/resolution-prompt.md',
       'plugins/agent/tools/src/cell/python.md',
+      'skills/maka-generative-ui/SKILL.md',
+      'skills/maka-generative-ui/references/charts-and-overlays.md',
+      'skills/maka-generative-ui/references/forms-and-actions.md',
+      'skills/maka-generative-ui/references/layout-and-data.md',
+      'skills/maka-plugin-authoring/SKILL.md',
+      'skills/maka-plugin-authoring/references/api-map.md',
+      'skills/maka-plugin-authoring/references/models-and-execution.md',
+      'skills/maka-plugin-authoring/references/native-rust.md',
+      'skills/maka-plugin-authoring/references/product-sources.md',
+      'skills/maka-plugin-authoring/references/quickstart.md',
+      'skills/maka-plugin-authoring/references/runtime-ui.md',
+      'skills/maka-plugin-authoring/references/state-and-authority.md',
+      'skills/maka-plugin-authoring/references/testing-and-shipping.md',
+      'skills/maka-plugin-authoring/references/tools-and-input.md',
+      'skills/maka-plugin-authoring/references/ui-plugins.md',
+      'skills/maka-theme/SKILL.md',
     ),
   },
   {

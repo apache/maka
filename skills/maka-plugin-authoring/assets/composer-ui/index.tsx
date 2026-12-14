@@ -114,8 +114,23 @@ function Composer(props: UiEmbeddedViewProps<ComposerViewInput<JSX.Element>, JSX
                   editor.set(node);
                   input.attach({
                     focus: () => node.focus(),
-                    bindKey: (key, action, options) =>
-                      keymap.bind(key, action, { when: 'always', within: node, ...options }),
+                    bindKey: (key, action, options) => {
+                      const { fallback: _, ...rest } = options ?? {};
+                      let active = true;
+                      let unbind: (() => void) | undefined;
+                      effect(() => {
+                        unbind?.();
+                        unbind = undefined;
+                        if (active && focused()) {
+                          unbind = keymap.bind(key, action, { when: 'always', ...rest });
+                        }
+                      });
+                      return () => {
+                        active = false;
+                        unbind?.();
+                        unbind = undefined;
+                      };
+                    },
                   });
                 }}
                 value={session.draft()}

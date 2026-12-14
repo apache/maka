@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Endpoint-bound decisions over explicit JEV and OpenAI protocols.
+//! Endpoint-bound decisions over explicit JEV, OpenAI, and Gemini protocols.
 use maka_workspace_api::decisions_api as contract;
 mod network;
 use contract::*;
@@ -131,11 +131,19 @@ impl Handler for Service {
             if owner.stopping.is_cancelled() || context.scope().cancellation.is_cancelled() {
                 return Err("decisions_api_closed".into());
             }
-            if name != "snapshot" && context.operation().is_none() {
+            if !matches!(name.as_str(), "snapshot" | "status") && context.operation().is_none() {
                 return Err("decisions_api_mutation_required".into());
             }
             match name.as_str() {
                 "snapshot" => encode(owner.repository.snapshot().await.map_err(message)?),
+                "status" => {
+                    let snapshot = owner.repository.snapshot().await.map_err(message)?;
+                    let available = snapshot.settings.enabled && snapshot.configured;
+                    encode(contract::Status {
+                        available,
+                        protocol: available.then_some(snapshot.settings.protocol),
+                    })
+                }
                 "save" => {
                     let input: Set = serde_json::from_value(input).map_err(message)?;
                     if input.settings.validate().is_err() {
@@ -185,7 +193,6 @@ impl Handler for Service {
                             headers: vec![HeaderPatch { name, change }],
                         },
                     };
-                    // Validate against the stored key as well, for Authorization conflicts.
                     let result = owner
                         .repository
                         .patch_credentials(input.url, input.revision, patch)
@@ -240,6 +247,9 @@ impl Handler for Service {
     }
 }
 impl NativeOwner for Service {
+    fn execution_basis(&self) -> Option<Value> {
+        self.0.storage.execution_basis()
+    }
     fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {

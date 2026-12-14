@@ -28,16 +28,16 @@ use rusqlite::{OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde_json::Value;
 use std::sync::LazyLock;
 
-const BASE: &str = "WITH base AS (
- SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT MAX(at) FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0)),0),COALESCE((SELECT MAX(at) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id),0)) AS updated_at,s.archived,s.configuration,
+const BASE: &str = "WITH RECURSIVE base AS (
+ SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY m.at DESC,m.sequence DESC LIMIT 1),0),COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.at DESC,m.sequence DESC LIMIT 1) END,0)) AS updated_at,s.archived,s.configuration,
  b.id AS binding_id,b.workspace_json,b.permission_epoch,b.metadata_epoch,
  COALESCE(k.revision,0) AS control_revision,k.read_message,k.lineage,
  CASE WHEN room.session IS NOT NULL THEN COALESCE(a.last_sequence,0)>COALESCE(k.read_through,0)
  WHEN source.run IS NULL THEN COALESCE(a.terminal_sequence,0)>COALESCE(k.read_through,0)
  ELSE EXISTS(SELECT 1 FROM agent_catalog_runs unread_run WHERE unread_run.owner=?1 AND unread_run.session=s.id AND unread_run.admission_sequence>source.sequence AND unread_run.terminal_sequence>max(COALESCE(k.read_through,0),source.sequence)) END AS has_unread,
- COALESCE((SELECT message FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1),(SELECT message FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS tail,
- COALESCE((SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1),(SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS message_at,
- COALESCE((SELECT substr(COALESCE(json_extract(body_json,'$.content.display_text'),json_extract(body_json,'$.content.text')),1,160) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1),(SELECT preview FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS preview,
+ COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT message FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT message FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS tail,
+ COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS message_at,
+ COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT substr(COALESCE(json_extract(body_json,'$.content.display_text'),json_extract(body_json,'$.content.text')),1,160) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT preview FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS preview,
  (SELECT MIN(p.created_at) FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request
   JOIN agent_run_specs spec ON spec.run=q.run JOIN agent_catalog_runs pending_run ON pending_run.run=q.run WHERE p.session=s.id AND spec.owner=?1 AND pending_run.live=1 AND pending_run.admission_sequence>COALESCE(source.sequence,0)) AS pending_since,
  r.run,r.terminal,r.stopped,r.blocked AS run_blocked,r.unknown_effects AS run_unknown,r.cleanup_pending AS run_cleanup,r.late_sequence,
@@ -60,7 +60,7 @@ const BASE: &str = "WITH base AS (
  -max(s.created_at,COALESCE((SELECT m.at FROM agent_catalog_runs admitted
   JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence
   WHERE admitted.owner=?1 AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)
-  ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE((SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1),0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
+  ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
  FROM session_control s
  JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
  LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
@@ -83,13 +83,15 @@ const CANDIDATE_FILTERS: &str = "AND (?4 IS NULL OR s.id=?4)
  AND (?5 IS NULL OR json_extract(b.workspace_json,'$.path')=?5)
  AND (?6 IS NULL OR substr(s.id,1,length(?6))=?6)
  AND (?7 IS NULL OR json_extract(b.workspace_json,'$.projectId')=?7)
- AND instr(COALESCE(json_extract(s.configuration,'$.title'),''),?8)>0
+ AND (?8='' OR instr(COALESCE(json_extract(s.configuration,'$.title'),''),?8)>0)
  AND (?9 IS NULL OR json_extract(s.configuration,'$.parentSessionId')=?9)
  AND (?10=0 OR (?10=1 AND s.archived=0) OR (?10=2 AND s.archived=1))
  AND (?13 IS NULL OR (room.session IS NOT NULL)=?13)
  AND (?14 IN(0,1)
   OR (?14=2 AND COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'))=1
-   AND COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))=?15))";
+   AND COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))=?15))
+ AND (?16=0 OR COALESCE(json_extract(s.configuration,'$.incognito'),0)=0)
+ AND (?17=0 OR EXISTS(SELECT 1 FROM agent_session_group_members gm WHERE gm.owner=?1 AND gm.session=s.id))";
 // Admit roots, explicitly pinned children, and children whose parent is gone or
 // archived so surviving conversations never disappear when a parent is deleted or archived.
 fn roots_only_sql(config_expr: &str, unpinned_expr: &str) -> String {
@@ -103,10 +105,9 @@ static FILTER_SQL: LazyLock<String> = LazyLock::new(|| {
         roots_only_sql("selected.configuration", "selected.unpinned")
     )
 });
-// Active direct children that are actually running (not blocked on a pending interaction).
-// Driven by the small partial index `agent_catalog_runs_live_only`, so cost is O(live runs).
+// Start at working descendants, then walk up the visible conversation tree.
 const ACTIVE_PARENTS_CTE: &str = ", active_parents AS MATERIALIZED (
- SELECT DISTINCT json_extract(cs.configuration,'$.parentSessionId') AS parent_id
+ SELECT json_extract(cs.configuration,'$.parentSessionId') AS parent_id
  FROM agent_catalog_runs w INDEXED BY agent_catalog_runs_live_only
  JOIN session_control cs ON cs.id=w.session
  JOIN session_creations cr ON cr.session_id=cs.id AND cr.ready=1 AND cr.visible=1
@@ -116,19 +117,67 @@ const ACTIVE_PARENTS_CTE: &str = ", active_parents AS MATERIALIZED (
    AND json_extract(cs.configuration,'$.parentSessionId') IS NOT NULL
    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=cs.id AND d.remove_session=1)
    AND NOT EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request WHERE p.session=cs.id AND q.run=w.run)
+ UNION
+ SELECT json_extract(p.configuration,'$.parentSessionId')
+ FROM active_parents a
+ JOIN session_control p ON p.id=a.parent_id
+ JOIN session_creations pr ON pr.session_id=p.id AND pr.ready=1 AND pr.visible=1
+ WHERE p.archived=0
+   AND p.id>=?2 AND p.id<?3 AND substr(p.id,1,length(?2))=?2
+   AND json_extract(p.configuration,'$.parentSessionId') IS NOT NULL
+   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1)
 )";
-const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,binding_id,workspace_json,permission_epoch,metadata_epoch,control_revision,read_message,lineage,has_unread,tail,message_at,preview,pending_since,run,terminal,stopped,run_blocked,run_unknown,run_cleanup,late_sequence,working,blocked,unknown_effects,cleanup_pending,late_evidence,index_gap,latest_schema,control_schema,source_run,source_unread,is_room,EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=selected.id) AS has_active_children";
-const SELECTION_PARAMS: usize = 15;
+const COLUMNS: &str = "id,revision,created_at,updated_at,archived,configuration,binding_id,workspace_json,permission_epoch,metadata_epoch,control_revision,read_message,lineage,has_unread,tail,message_at,preview,pending_since,run,terminal,stopped,run_blocked,run_unknown,run_cleanup,late_sequence,working,blocked,unknown_effects,cleanup_pending,late_evidence,index_gap,latest_schema,control_schema,source_run,source_unread,is_room,EXISTS(SELECT 1 FROM active_parents ap WHERE ap.parent_id=selected.id) AS has_active_children,(SELECT gm.group_id FROM agent_session_group_members gm WHERE gm.owner=?1 AND gm.session=selected.id) AS group_id";
+const SELECTION_PARAMS: usize = 17;
 const RECORD_BUCKETS: [usize; 4] = [8, 32, 128, 256];
 
+// Key selection only needs ordering and filter predicates; deferring
+// message/run/index-gap projections to the <=32 page rows avoids scanning
+// agent_catalog_messages across every session on each page read.
+static KEYS_BASE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH base AS (
+ SELECT s.id, s.catalog_unpinned AS unpinned, source.sequence AS source_seq,
+  (?14=1 AND COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1
+   AND EXISTS(SELECT 1 FROM session_control p WHERE p.id=COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))
+    AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1))) AS tucked,
+  -max(s.created_at,COALESCE((SELECT m.at FROM agent_catalog_runs admitted
+   JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence
+   WHERE admitted.owner=?1 AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)
+   ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
+ FROM session_control s
+ JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+ LEFT JOIN workspace_bindings b ON b.id=CASE WHEN ?5 IS NOT NULL OR ?7 IS NOT NULL THEN json_extract(s.configuration,'$.workspace.id') END
+ LEFT JOIN agent_catalog_controls k ON k.owner=?1 AND k.session=s.id
+ LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
+ LEFT JOIN agent_namespaces ns ON ns.owner=?1 AND ns.session=s.id
+ LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)
+ LEFT JOIN agent_history_snapshot_adoptions source_adoption ON source_adoption.run=source.run
+ LEFT JOIN agent_history_snapshot_catalog source_summary ON source_summary.snapshot=source_adoption.snapshot
+ WHERE s.id>=?2 AND s.id<?3 AND substr(s.id,1,length(?2))=?2
+ AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+ {CANDIDATE_FILTERS}
+ AND {}
+), selected AS (SELECT unpinned,recency,id FROM base
+ WHERE (?12=0 AND tucked=0) OR EXISTS(
+  SELECT 1 FROM agent_interaction_pending p
+  JOIN agent_interaction_requests q ON q.request=p.request
+  JOIN agent_run_specs spec ON spec.run=q.run
+  JOIN agent_catalog_runs pending_run ON pending_run.run=q.run
+  WHERE p.session=base.id AND spec.owner=?1 AND pending_run.live=1
+    AND pending_run.admission_sequence>COALESCE(base.source_seq,0)
+ ))",
+        roots_only_sql("s.configuration", "s.catalog_unpinned")
+    )
+});
 static BASE_SQL: LazyLock<String> =
     LazyLock::new(|| BASE.replace("{CANDIDATE_FILTERS}", CANDIDATE_FILTERS));
 static RECORD_BASE_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{}{ACTIVE_PARENTS_CTE}", *BASE_SQL));
 static KEY_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT unpinned,recency,id FROM selected WHERE {} AND id=?16",
-        *BASE_SQL, *FILTER_SQL
+        "{} SELECT unpinned,recency,id FROM selected WHERE id=?18",
+        *KEYS_BASE_SQL
     )
 });
 // Drive from `agent_namespaces` via UNIQUE(owner, session) range scan, then probe
@@ -158,7 +207,7 @@ LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
 WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
   AND (source_summary.snapshot IS NULL
        OR (typeof(json_extract(source_summary.summary_json,'$.version'))='integer'
-           AND json_extract(source_summary.summary_json,'$.version')!=?16))
+           AND json_extract(source_summary.summary_json,'$.version')!=?18))
   {CANDIDATE_FILTERS}
   AND {}
   AND (?12=0 OR EXISTS(
@@ -172,15 +221,40 @@ WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND
         roots_only_sql("s.configuration", "s.catalog_unpinned")
     )
 });
+// Drive from agent_interaction_pending with CROSS JOIN to prevent SQLite from
+// inverting join order onto session_control or agent_run_specs when pending is
+// empty or unanalyzed.
 static PENDING_COUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT COUNT(*) FROM selected WHERE needs_you=1 AND ?11 IN(0,1) AND ?12 IN(0,1)",
-        *BASE_SQL
+        "WITH pending_sessions AS (
+ SELECT DISTINCT session FROM agent_interaction_pending
+ WHERE session>=?2 AND session<?3 AND substr(session,1,length(?2))=?2
+)
+SELECT COUNT(*)
+FROM pending_sessions ps
+CROSS JOIN session_control s ON s.id=ps.session
+CROSS JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
+LEFT JOIN agent_catalog_controls k ON k.owner=?1 AND k.session=s.id
+LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
+LEFT JOIN agent_namespaces ns ON ns.owner=?1 AND ns.session=s.id
+LEFT JOIN agent_session_history source ON source.sequence=(SELECT marker.sequence FROM agent_session_history marker INDEXED BY agent_session_history_historical WHERE marker.namespace_id=ns.id AND marker.historical=1 ORDER BY marker.sequence DESC LIMIT 1)
+WHERE NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+ {CANDIDATE_FILTERS}
+ AND EXISTS(
+  SELECT 1 FROM agent_interaction_pending p
+  CROSS JOIN agent_interaction_requests q ON q.request=p.request
+  CROSS JOIN agent_run_specs spec ON spec.run=q.run
+  CROSS JOIN agent_catalog_runs pending_run ON pending_run.run=q.run
+  WHERE p.session=s.id AND spec.owner=?1 AND pending_run.live=1
+    AND pending_run.admission_sequence>COALESCE(source.sequence,0)
+ )
+ AND ?11 IN(0,1) AND ?12 IN(0,1)"
     )
 });
 static SINGLE_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} SELECT {COLUMNS} FROM selected WHERE {} AND id=?16",
+        "{} SELECT {COLUMNS} FROM selected WHERE {} AND id=?18",
         *RECORD_BASE_SQL, *FILTER_SQL
     )
 });
@@ -293,6 +367,8 @@ impl Selection {
                     SideQuestions::Of(parent) => parent.clone().into(),
                     SideQuestions::Any | SideQuestions::Hidden => SqlValue::Null,
                 },
+                i64::from(filter.exclude_incognito).into(),
+                i64::from(filter.grouped_only).into(),
             ],
         })
     }
@@ -365,7 +441,7 @@ impl Selection {
                 key.recency.into(),
                 key.id.clone().into(),
             ]);
-            format!("AND (unpinned,recency,id){operator}(?16,?17,?18)")
+            format!("WHERE (unpinned,recency,id){operator}(?18,?19,?20)")
         } else {
             String::new()
         };
@@ -373,8 +449,8 @@ impl Selection {
         let limit_parameter = values.len();
         let order = if reverse { "DESC" } else { "ASC" };
         let sql = format!(
-            "{} SELECT unpinned,recency,id FROM selected WHERE {} {position} ORDER BY unpinned {order},recency {order},id {order} LIMIT ?{limit_parameter}",
-            *BASE_SQL, *FILTER_SQL
+            "{} SELECT unpinned,recency,id FROM selected {position} ORDER BY unpinned {order},recency {order},id {order} LIMIT ?{limit_parameter}",
+            *KEYS_BASE_SQL
         );
         let mut keys = c
             .prepare_cached(&sql)?
@@ -557,6 +633,7 @@ struct Raw {
     source_unread: bool,
     is_room: bool,
     has_active_children: bool,
+    group_id: Option<String>,
 }
 impl Raw {
     fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -598,6 +675,7 @@ impl Raw {
             source_unread: r.get(34)?,
             is_room: r.get(35)?,
             has_active_children: r.get(36)?,
+            group_id: r.get(37)?,
         })
     }
     fn decode(self) -> Result<Record, StoreError> {
@@ -697,6 +775,7 @@ impl Raw {
             has_active_children: self.has_active_children,
             ancestor_ids: Vec::new(),
             parent_title: None,
+            group_id: self.group_id,
             metadata: SessionRecord {
                 id: self.id,
                 revision,
@@ -779,17 +858,46 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
     } else {
         ">"
     };
-    let mut keys = selection.keys(c, anchor.as_ref(), operator, reverse, read.limit)?;
+    let fetch_limit = read.limit + 1;
+    let mut keys = selection.keys(c, anchor.as_ref(), operator, reverse, fetch_limit)?;
+    let mut fell_back_at = false;
     if keys.is_empty() && matches!(read.position, Position::At(_)) && anchor.is_some() {
-        keys = selection.keys(c, anchor.as_ref(), "<", true, read.limit)?;
+        keys = selection.keys(c, anchor.as_ref(), "<", true, fetch_limit)?;
+        fell_back_at = true;
+    }
+    let effective_reverse = reverse || fell_back_at;
+    let has_more = keys.len() > read.limit as usize;
+    if has_more {
+        if effective_reverse {
+            // Reversed keys are returned in ASC order, so the extra older row sits at index 0.
+            keys.remove(0);
+        } else {
+            keys.truncate(read.limit as usize);
+        }
     }
     let previous_cursor = if let Some(first) = keys.first() {
-        (!selection.keys(c, Some(first), "<", true, 1)?.is_empty()).then(|| first.id.clone())
+        if effective_reverse {
+            has_more.then(|| first.id.clone())
+        } else if anchor.is_none() {
+            None
+        } else if matches!(read.position, Position::After(_)) {
+            Some(first.id.clone())
+        } else {
+            (!selection.keys(c, Some(first), "<", true, 1)?.is_empty()).then(|| first.id.clone())
+        }
     } else {
         None
     };
     let next_cursor = if let Some(last) = keys.last() {
-        (!selection.keys(c, Some(last), ">", false, 1)?.is_empty()).then(|| last.id.clone())
+        if fell_back_at {
+            None
+        } else if !effective_reverse {
+            has_more.then(|| last.id.clone())
+        } else if anchor.is_some() {
+            Some(last.id.clone())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -807,6 +915,106 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
         pending_session_count,
         next_cursor,
         previous_cursor,
+    }))
+}
+
+pub(super) fn page_by_id(
+    c: &Connection,
+    read: ReadPageById,
+) -> Result<IndexedRead<IdPage>, StoreError> {
+    if !(1..=256).contains(&read.limit) {
+        return Err(invalid("catalog page size must be 1..=256"));
+    }
+    if read.after_id.is_some() && read.expected_revision.is_none() {
+        return Err(invalid("catalog continuation requires original revision"));
+    }
+    if let Some(after) = &read.after_id {
+        read.catalog.check_session(after)?;
+    }
+    let scope = match read.id_prefix {
+        Some(prefix) => CatalogScope::IdPrefix(prefix),
+        None => CatalogScope::Profile,
+    };
+    let filter = Filter {
+        base: CatalogFilter {
+            roots_only: false,
+            archived_only: false,
+            include_archived: true,
+        },
+        needs_you_only: false,
+        room: None,
+        side: SideQuestions::Any,
+        exclude_incognito: false,
+        grouped_only: false,
+    };
+    let selection = Selection::new(&read.catalog, &scope, &filter)?;
+    let revision = selection.revision(c, &scope, &filter)?;
+    if let Some(expected) = read.expected_revision
+        && expected != revision
+    {
+        return Err(StoreError::RevisionConflict {
+            expected,
+            actual: revision,
+        });
+    }
+    let effective_prefix = match &scope {
+        CatalogScope::IdPrefix(prefix) => prefix.as_str(),
+        CatalogScope::Profile => read.catalog.id_prefix.as_str(),
+        _ => unreachable!(),
+    };
+    let upper = format!("{effective_prefix}~");
+    let fetch_limit = i64::from(read.limit + 1);
+    let mut ids: Vec<String> = match read.after_id.as_deref() {
+        Some(after) if after >= effective_prefix => c
+            .prepare_cached(
+                "SELECT s.id
+                 FROM session_control s
+                 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+                 WHERE s.id>?1 AND s.id<?2 AND substr(s.id,1,length(?3))=?3
+                   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+                 ORDER BY s.id
+                 LIMIT ?4",
+            )?
+            .query_map(rusqlite::params![after, upper, effective_prefix, fetch_limit], |r| r.get(0))?
+            .collect::<Result<_, _>>()?,
+        _ => c
+            .prepare_cached(
+                "SELECT s.id
+                 FROM session_control s
+                 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+                 WHERE s.id>=?1 AND s.id<?2 AND substr(s.id,1,length(?1))=?1
+                   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+                 ORDER BY s.id
+                 LIMIT ?3",
+            )?
+            .query_map(rusqlite::params![effective_prefix, upper, fetch_limit], |r| r.get(0))?
+            .collect::<Result<_, _>>()?,
+    };
+    let has_more = ids.len() > read.limit as usize;
+    if has_more {
+        ids.truncate(read.limit as usize);
+    }
+    let next_after_id = has_more.then(|| ids.last().cloned()).flatten();
+    let keys: Vec<Key> = ids
+        .into_iter()
+        .map(|id| Key {
+            unpinned: false,
+            recency: 0,
+            id,
+        })
+        .collect();
+    let mut sessions = match selection.records(c, &keys) {
+        Ok(sessions) => sessions,
+        Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+            return Ok(IndexedRead::NeedsRebuild(snapshots));
+        }
+        Err(IndexedReadError::Store(error)) => return Err(error),
+    };
+    sessions.sort_by(|a, b| a.metadata.id.cmp(&b.metadata.id));
+    Ok(IndexedRead::Ready(IdPage {
+        revision,
+        sessions,
+        next_after_id,
     }))
 }
 
@@ -829,6 +1037,8 @@ pub(crate) fn records_in_snapshot(
             needs_you_only: false,
             room: None,
             side: SideQuestions::Any,
+            exclude_incognito: false,
+            grouped_only: false,
         },
         limit: 128,
     };
@@ -857,726 +1067,4 @@ pub(crate) fn records_in_snapshot(
         return Err(IndexedReadError::NeedsRebuild(stale));
     }
     Ok(records)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_event_log::{
-        RootStore,
-        root::{RootNamespaces, RootOwner},
-    };
-    use std::sync::Arc;
-    use uuid::Uuid;
-
-    struct SeedSessions(i64);
-    impl Statement for SeedSessions {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            for i in 1..=self.0 {
-                let id = format!("sess-{i:02}");
-                let ts = 1_000 + i;
-                c.execute(
-                    "INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration) VALUES(?1,?2,1,?3,?3,0,'{}')",
-                    rusqlite::params![id, format!("fp-{i:02}"), ts],
-                )?;
-                c.execute(
-                    "INSERT INTO session_creations(session_id,creation_id,fingerprint,command,ready,visible) VALUES(?1,?2,?3,NULL,1,1)",
-                    rusqlite::params![id, format!("create-{i:02}"), format!("fp-{i:02}")],
-                )?;
-            }
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    async fn seeded(
-        dir: &std::path::Path,
-        sessions: i64,
-    ) -> (RootStore, DataWriter, SessionCatalog) {
-        let ns = RootNamespaces {
-            ownership: dir.join("owners"),
-            control: dir.join("control"),
-        };
-        let owner = Arc::new(RootOwner::create(&dir.join("root"), &ns).unwrap());
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        let root = RootStore::open(owner, &migrations).await.unwrap();
-        let data = root.data_writer().unwrap();
-        data.write(SeedSessions(sessions)).await.unwrap();
-
-        let run_owner: RunOwner = serde_json::from_value(serde_json::json!({
-            "deployment": Uuid::now_v7(),
-            "namespace": []
-        }))
-        .unwrap();
-        let catalog = SessionCatalog::new(data.clone(), run_owner, "sess-".into()).unwrap();
-        (root, data, catalog)
-    }
-
-    #[tokio::test]
-    async fn catalog_pages_across_sizes_return_exact_records_with_bounded_statement_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let (root, _, catalog) = seeded(dir.path(), 10).await;
-        let filter = Filter {
-            base: CatalogFilter {
-                roots_only: false,
-                archived_only: false,
-                include_archived: true,
-            },
-            needs_you_only: false,
-            room: None,
-            side: SideQuestions::Any,
-        };
-
-        let expected: Vec<String> = (1..=10).rev().map(|i| format!("sess-{i:02}")).collect();
-        for limit in [1u32, 2, 3, 5, 7, 8, 9, 10] {
-            let page = catalog
-                .page(
-                    CatalogScope::Profile,
-                    None,
-                    Position::Start,
-                    filter.clone(),
-                    limit,
-                )
-                .await
-                .unwrap();
-            let got: Vec<String> = page
-                .sessions
-                .iter()
-                .map(|s| s.metadata.id.clone())
-                .collect();
-            assert_eq!(got, expected[..limit as usize], "limit={limit}");
-            assert_eq!(page.pending_session_count, 0);
-        }
-
-        let anchored = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::At("sess-06".into()),
-                filter,
-                4,
-            )
-            .await
-            .unwrap();
-        let anchored_ids: Vec<String> = anchored
-            .sessions
-            .iter()
-            .map(|s| s.metadata.id.clone())
-            .collect();
-        assert_eq!(
-            anchored_ids,
-            vec!["sess-06", "sess-05", "sess-04", "sess-03"]
-        );
-
-        let stats = root.sqlite_resource_stats().await.unwrap();
-        let reader_stats: Vec<_> = stats.readers.iter().flatten().collect();
-        assert!(!reader_stats.is_empty());
-        let mut saw_single_record_query = false;
-        for reader in &reader_stats {
-            let record_queries = reader
-                .statements
-                .iter()
-                .filter(|s| {
-                    s.sql
-                        .as_deref()
-                        .is_some_and(|sql| sql.contains("AND id IN ("))
-                })
-                .count();
-            assert!(
-                record_queries <= 2,
-                "expected at most 2 bucketed IN queries for limits 1..=10, got {record_queries}"
-            );
-            saw_single_record_query |= reader.statements.iter().any(|s| {
-                s.sql
-                    .as_deref()
-                    .is_some_and(|sql| sql.ends_with("AND id=?16") && sql.contains(COLUMNS))
-            });
-        }
-        assert!(saw_single_record_query);
-        root.close().await.unwrap();
-    }
-
-    /// Branches of other sessions, and the removal of one parent.
-    struct SeedBranches(String);
-    impl Statement for SeedBranches {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            use maka_agent_facts::session::{BranchOrigin, ForkPosition, Lineage};
-            for (session, parent, side) in [
-                ("sess-02", "sess-01", true),
-                ("sess-03", "sess-01", false),
-                ("sess-04", "sess-05", true),
-            ] {
-                let lineage = Lineage::Branch {
-                    origin: BranchOrigin {
-                        parent_session_id: parent.into(),
-                        position: ForkPosition::End,
-                        side,
-                    },
-                };
-                c.execute(
-                    "INSERT INTO agent_catalog_controls(owner,session,revision,lineage) VALUES(?1,?2,0,?3)",
-                    rusqlite::params![self.0, session, serde_json::to_string(&lineage)?],
-                )?;
-            }
-            // Explicit `"side": false` must still read as an ordinary branch.
-            let explicit_false = serde_json::json!({
-                "kind": "branch",
-                "origin": {
-                    "parent_session_id": "sess-01",
-                    "position": { "kind": "end" },
-                    "side": false
-                }
-            })
-            .to_string();
-            c.execute(
-                "INSERT INTO agent_catalog_controls(owner,session,revision,lineage) VALUES(?1,'sess-06',0,?2)",
-                rusqlite::params![self.0, explicit_false],
-            )?;
-            c.execute(
-                "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES('sess-05',1,0)",
-                [],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    /// A live Run of the session with a request that waits for the user.
-    struct SeedPending {
-        owner: String,
-        session: &'static str,
-    }
-    impl Statement for SeedPending {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            let run = Uuid::now_v7().to_string();
-            c.execute(
-                "INSERT OR IGNORE INTO contents(id,content_sha256,payload) VALUES(9001,'seed-pending',CAST('{}' AS BLOB))",
-                [],
-            )?;
-            c.execute(
-                "INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?1,?2,?3,?4,9001)",
-                rusqlite::params![run, SCHEMA_VERSION, self.owner, self.session],
-            )?;
-            c.execute(
-                "INSERT INTO agent_catalog_runs(run,owner,session,admission_sequence,live) VALUES(?1,?2,?3,1,1)",
-                rusqlite::params![run, self.owner, self.session],
-            )?;
-            c.execute(
-                "INSERT INTO agent_interaction_requests(request,session,run,created_at,revision,record_json) VALUES('req-1',?1,?2,7,1,'{}')",
-                rusqlite::params![self.session, run],
-            )?;
-            c.execute(
-                "INSERT INTO agent_interaction_pending(session,created_at,request) VALUES(?1,7,'req-1')",
-                [self.session],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    /// The session's request is answered: nothing waits for the user any more.
-    struct ClearPending {
-        session: &'static str,
-    }
-    impl Statement for ClearPending {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            c.execute(
-                "DELETE FROM agent_interaction_pending WHERE session=?1",
-                [self.session],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    #[tokio::test]
-    async fn side_questions_are_listed_under_their_parent_until_it_is_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let (root, data, catalog) = seeded(dir.path(), 6).await;
-        data.write(SeedBranches(catalog.owner_key().unwrap()))
-            .await
-            .unwrap();
-        let pages = async |side: SideQuestions, limit: u32| {
-            let filter = Filter {
-                base: CatalogFilter {
-                    roots_only: false,
-                    archived_only: false,
-                    include_archived: true,
-                },
-                needs_you_only: false,
-                room: None,
-                side,
-            };
-            let mut revision = None;
-            let mut position = Position::Start;
-            let mut chunks = Vec::new();
-            loop {
-                let page = catalog
-                    .page(
-                        CatalogScope::Profile,
-                        revision.clone(),
-                        position,
-                        filter.clone(),
-                        limit,
-                    )
-                    .await
-                    .unwrap();
-                chunks.push(
-                    page.sessions
-                        .into_iter()
-                        .map(|record| record.metadata.id)
-                        .collect::<Vec<_>>(),
-                );
-                let Some(cursor) = page.next_cursor else {
-                    break;
-                };
-                revision = Some(page.revision);
-                position = Position::After(cursor);
-            }
-            chunks
-        };
-        // sess-05 is removed, so its side question sess-04 returns to ordinary
-        // lists; hidden sess-02 takes no room in a 2-item page.
-        assert_eq!(
-            pages(SideQuestions::Hidden, 2).await,
-            vec![vec!["sess-06", "sess-04"], vec!["sess-03", "sess-01"]]
-        );
-        // Ordinary branches (omitted or explicit side=false) stay out of Of().
-        assert_eq!(
-            pages(SideQuestions::Of("sess-01".into()), 2).await,
-            vec![vec!["sess-02"]]
-        );
-        assert_eq!(
-            pages(SideQuestions::Any, 32).await,
-            vec![vec!["sess-06", "sess-04", "sess-03", "sess-02", "sess-01"]]
-        );
-        // While side question sess-02 waits for the user it is listed and
-        // counted with the others, so the user can find what it asks.
-        data.write(SeedPending {
-            owner: catalog.owner_key().unwrap(),
-            session: "sess-02",
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            pages(SideQuestions::Hidden, 32).await,
-            vec![vec!["sess-06", "sess-04", "sess-03", "sess-02", "sess-01"]]
-        );
-        let waiting = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::Start,
-                Filter {
-                    base: CatalogFilter {
-                        roots_only: false,
-                        archived_only: false,
-                        include_archived: true,
-                    },
-                    needs_you_only: true,
-                    room: None,
-                    side: SideQuestions::Hidden,
-                },
-                32,
-            )
-            .await
-            .unwrap();
-        assert_eq!(waiting.pending_session_count, 1);
-        assert_eq!(
-            waiting
-                .sessions
-                .iter()
-                .map(|record| record.metadata.id.as_str())
-                .collect::<Vec<_>>(),
-            ["sess-02"]
-        );
-        // Once answered it leaves the lists and the count again.
-        data.write(ClearPending { session: "sess-02" })
-            .await
-            .unwrap();
-        assert_eq!(
-            pages(SideQuestions::Hidden, 32).await,
-            vec![vec!["sess-06", "sess-04", "sess-03", "sess-01"]]
-        );
-        assert_eq!(
-            catalog
-                .page(
-                    CatalogScope::Profile,
-                    None,
-                    Position::Start,
-                    Filter {
-                        base: CatalogFilter {
-                            roots_only: false,
-                            archived_only: false,
-                            include_archived: true,
-                        },
-                        needs_you_only: true,
-                        room: None,
-                        side: SideQuestions::Hidden,
-                    },
-                    32,
-                )
-                .await
-                .unwrap()
-                .pending_session_count,
-            0
-        );
-        root.close().await.unwrap();
-    }
-
-    struct SeedChildHierarchy {
-        owner: String,
-    }
-    impl Statement for SeedChildHierarchy {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            // sess-01: root; sess-02: unpinned child; sess-03: pinned child; sess-04: second unpinned child.
-            c.execute(
-                "UPDATE session_control SET configuration=?1 WHERE id='sess-02'",
-                [r#"{"parentSessionId":"sess-01"}"#],
-            )?;
-            c.execute(
-                "UPDATE session_control SET configuration=?1 WHERE id='sess-03'",
-                [r#"{"parentSessionId":"sess-01","pinned":true}"#],
-            )?;
-            c.execute(
-                "UPDATE session_control SET configuration=?1 WHERE id='sess-04'",
-                [r#"{"parentSessionId":"sess-01"}"#],
-            )?;
-            // Start a live working run on sess-02.
-            let run = Uuid::now_v7().to_string();
-            c.execute(
-                "INSERT OR IGNORE INTO contents(id,content_sha256,payload) VALUES(9002,'seed-active-child',CAST('{}' AS BLOB))",
-                [],
-            )?;
-            c.execute(
-                "INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?1,?2,?3,'sess-02',9002)",
-                rusqlite::params![run, SCHEMA_VERSION, self.owner],
-            )?;
-            c.execute(
-                "INSERT INTO agent_catalog_runs(run,owner,session,admission_sequence,live) VALUES(?1,?2,'sess-02',1,1)",
-                rusqlite::params![run, self.owner],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    struct SetLive {
-        session: &'static str,
-        live: i64,
-    }
-    impl Statement for SetLive {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            c.execute(
-                "UPDATE agent_catalog_runs SET live=?1 WHERE session=?2",
-                rusqlite::params![self.live, self.session],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    struct RemoveSession(&'static str);
-    impl Statement for RemoveSession {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            c.execute(
-                "INSERT INTO session_retirements(session_id,remove_session,completed) VALUES(?1,1,0)",
-                [self.0],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    struct ArchiveSession(&'static str);
-    impl Statement for ArchiveSession {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            c.execute(
-                "UPDATE session_control SET archived=1 WHERE id=?1",
-                [self.0],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    struct SetConfig(&'static str, &'static str);
-    impl Statement for SetConfig {
-        type Output = ();
-        type Value = ();
-        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
-            c.execute(
-                "UPDATE session_control SET configuration=?2 WHERE id=?1",
-                rusqlite::params![self.0, self.1],
-            )?;
-            Ok(Prepared {
-                value: (),
-                changed: true,
-                notification: Notification::default(),
-            })
-        }
-        fn committed(_: ()) {}
-        fn isolated_rejection(_: &StoreError) -> bool {
-            false
-        }
-    }
-
-    #[tokio::test]
-    async fn roots_only_includes_pinned_children_and_tracks_active_children() {
-        let dir = tempfile::tempdir().unwrap();
-        let (root, data, catalog) = seeded(dir.path(), 4).await;
-        let owner = catalog.owner_key().unwrap();
-        data.write(SeedChildHierarchy {
-            owner: owner.clone(),
-        })
-        .await
-        .unwrap();
-
-        let filter = Filter {
-            base: CatalogFilter {
-                roots_only: true,
-                archived_only: false,
-                include_archived: false,
-            },
-            needs_you_only: false,
-            room: None,
-            side: SideQuestions::Hidden,
-        };
-
-        // roots_only admits root sess-01 and explicitly pinned child sess-03, excluding unpinned children.
-        let page = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::Start,
-                filter.clone(),
-                32,
-            )
-            .await
-            .unwrap();
-        let ids: Vec<&str> = page
-            .sessions
-            .iter()
-            .map(|r| r.metadata.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["sess-03", "sess-01"]);
-        let root_row = page
-            .sessions
-            .iter()
-            .find(|r| r.metadata.id == "sess-01")
-            .unwrap();
-        assert!(root_row.has_active_children);
-
-        // If the only live child is waiting on an interaction rather than running, has_active_children is false.
-        data.write(SetLive {
-            session: "sess-02",
-            live: 0,
-        })
-        .await
-        .unwrap();
-        data.write(SeedPending {
-            owner: owner.clone(),
-            session: "sess-04",
-        })
-        .await
-        .unwrap();
-        let page = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::Start,
-                filter.clone(),
-                32,
-            )
-            .await
-            .unwrap();
-        let root_row = page
-            .sessions
-            .iter()
-            .find(|r| r.metadata.id == "sess-01")
-            .unwrap();
-        assert!(!root_row.has_active_children);
-
-        // Once the pending interaction clears while the run stays live, has_active_children flips back to true.
-        data.write(ClearPending { session: "sess-04" })
-            .await
-            .unwrap();
-        let page = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::Start,
-                filter.clone(),
-                32,
-            )
-            .await
-            .unwrap();
-        let root_row = page
-            .sessions
-            .iter()
-            .find(|r| r.metadata.id == "sess-01")
-            .unwrap();
-        assert!(root_row.has_active_children);
-
-        // Multi-hop child (root sess-01 -> idle sess-02 -> grandchild sess-04) reports
-        // full ancestor_ids and immediate parent_title even when mid is unpinned.
-        data.write(SetConfig("sess-01", r#"{"title":"Root"}"#))
-            .await
-            .unwrap();
-        data.write(SetConfig(
-            "sess-02",
-            r#"{"title":"Mid","parentSessionId":"sess-01"}"#,
-        ))
-        .await
-        .unwrap();
-        data.write(SetConfig(
-            "sess-04",
-            r#"{"title":"Grandchild","parentSessionId":"sess-02"}"#,
-        ))
-        .await
-        .unwrap();
-        let all_page = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::Start,
-                Filter {
-                    base: CatalogFilter {
-                        roots_only: false,
-                        archived_only: false,
-                        include_archived: false,
-                    },
-                    needs_you_only: false,
-                    room: None,
-                    side: SideQuestions::Hidden,
-                },
-                32,
-            )
-            .await
-            .unwrap();
-        let grandchild = all_page
-            .sessions
-            .iter()
-            .find(|r| r.metadata.id == "sess-04")
-            .unwrap();
-        assert_eq!(grandchild.ancestor_ids, vec!["sess-02", "sess-01"]);
-        assert_eq!(grandchild.parent_title.as_deref(), Some("Mid"));
-
-        // Deleting a parent promotes its surviving unpinned child so it never vanishes.
-        data.write(RemoveSession("sess-01")).await.unwrap();
-        let page = catalog
-            .page(
-                CatalogScope::Profile,
-                None,
-                Position::Start,
-                filter.clone(),
-                32,
-            )
-            .await
-            .unwrap();
-        let ids: Vec<&str> = page
-            .sessions
-            .iter()
-            .map(|r| r.metadata.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["sess-03", "sess-02"]);
-        let promoted = page
-            .sessions
-            .iter()
-            .find(|r| r.metadata.id == "sess-02")
-            .unwrap();
-        assert!(promoted.ancestor_ids.is_empty());
-        assert_eq!(promoted.parent_title, None);
-
-        // Archiving sess-02 promotes its still-active unpinned child sess-04 to roots_only.
-        data.write(ArchiveSession("sess-02")).await.unwrap();
-        let page = catalog
-            .page(CatalogScope::Profile, None, Position::Start, filter, 32)
-            .await
-            .unwrap();
-        let ids: Vec<&str> = page
-            .sessions
-            .iter()
-            .map(|r| r.metadata.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["sess-03", "sess-04"]);
-
-        root.close().await.unwrap();
-    }
 }

@@ -52,3 +52,14 @@ fn rust_notes_under_a_heading_stay_out_of_ts() {
     );
     assert!(!ts.contains("cx"), "the `# Rust` section is Rust's:\n{ts}");
 }
+
+#[test]
+fn a_signal_rust_owns_is_a_read_only_accessor() {
+    let ts = declarations();
+    for line in [
+        "export interface Accessor<T> {\n  (): T;\n}",
+        "  copies(): Promise<Accessor<Copies>>;",
+    ] {
+        assert!(ts.contains(line), "missing {line:?} in\n{ts}");
+    }
+}

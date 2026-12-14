@@ -19,8 +19,7 @@
 
 #[path = "support/acp_release.rs"]
 mod acp_release;
-#[path = "support/host.rs"]
-mod host;
+use crate::host_support as host;
 
 use futures_util::FutureExt;
 use host::{Host, Result, Sandbox};
@@ -430,6 +429,15 @@ impl Rig {
         sdk: &Client,
         runtime: &str,
     ) -> Result<DeploymentRef> {
+        self.configure_with_env(anchor, sdk, runtime, &[]).await
+    }
+    async fn configure_with_env(
+        &mut self,
+        anchor: &mut HostClient,
+        sdk: &Client,
+        runtime: &str,
+        extra_env: &[(&str, String)],
+    ) -> Result<DeploymentRef> {
         let node = node_executable().await?;
         let path = self.sandbox.workspace.join("external-codex-cli.mjs");
         tokio::fs::write(&path, include_bytes!("support/external_codex_cli.mjs"))
@@ -452,11 +460,16 @@ impl Rig {
             serde_json::from_value(source).map_err(|error| error.to_string())?;
         let external_path: Vec<String> =
             serde_json::from_value(target["path"].clone()).map_err(|error| error.to_string())?;
+        let mut env = serde_json::Map::from_iter([
+            ("FAKE_CONTROL".into(), json!(self.controller.address)),
+            ("FAKE_ROOT_PID".into(), json!(status.pid.get().to_string())),
+        ]);
+        for (key, value) in extra_env {
+            env.insert((*key).to_owned(), json!(value));
+        }
         let runtime_config = json!({
             "runtimes": {runtime: true},
-            "commands": {runtime: {"executable": node, "args":[path], "env":{
-                "FAKE_CONTROL": self.controller.address, "FAKE_ROOT_PID": status.pid.get().to_string()
-            }}}
+            "commands": {runtime: {"executable": node, "args":[path], "env": env}}
         });
         deployment
             .source
@@ -1224,7 +1237,7 @@ async fn run_case(crash: bool) {
 
 #[cfg(windows)]
 #[path = "support/windows_sandbox.rs"]
-mod windows_sandbox;
+pub(crate) mod windows_sandbox;
 #[cfg(windows)]
 use windows_sandbox::WindowsSandboxGuard;
 
@@ -1304,8 +1317,7 @@ async fn composed_acp_setup_checks_a_provider_without_exposing_state_root()
     let helper = std::env::var_os("CARGO_BIN_EXE_maka").ok_or("missing CLI helper")?;
     let configuration = json!({
         "locale":"en","hostDeployment":deployment,
-        "agent":{"workspaceRoots":[{"path":sandbox.workspace,"label":"fixture"}],
-                 "permissions":{"access":"read_only","requestPermissions":false},"tools":[]},
+        "agent":{"permissions":{"access":"read_only","requestPermissions":false},"tools":[]},
         "acpExecutors":[{"name":"probe","configuration":{"agent":{"id":"probe","displayName":"Probe",
             "executable":executable,"args":args,"env":{"ACP_PRIVATE_PROBE":secret}}}}],
         "executorProcesses":{"setupDirectory":sandbox.workspace, "helper":PathBuf::from(helper),
@@ -1346,9 +1358,7 @@ async fn composed_acp_setup_checks_a_provider_without_exposing_state_root()
         .args(["application", "serve", "--root"])
         .arg(&sandbox.root)
         .args(["--deployment", &deployment, "--endpoints"])
-        .arg(source.join("endpoints.json"))
-        .arg("--native")
-        .arg(source.join("native-grants.json"));
+        .arg(source.join("endpoints.json"));
     let mut host = Host::spawn_service(serve)?;
     let result = phase("composed ACP setup", async {
         let (mut anchor, address) = host.ready().await?;
@@ -2612,15 +2622,44 @@ async fn antigravity_accepts_steers_through_cancel_and_resume() {
         let cancel = rig.controller.event("ACP-manual", "cancel_pending").await?;
         let rejected = steer("unexpected", Some(&manual)).await?;
         assert_eq!(rejected["reason"], "turn_stopped", "{rejected}");
-        let error = steer("unexpected", None)
-            .await
-            .expect_err("manual stop still owns the session");
-        assert!(error.contains("agent_admission_failed"), "{error}");
+        let after_manual = steer("ACP-steer-after-manual-stop", None).await?;
+        let after_manual_msg = after_manual["messageId"]
+            .as_str()
+            .ok_or_else(|| format!("queued messageId missing: {after_manual}"))?
+            .to_owned();
+        let pending_work = query(
+            &sdk,
+            "agent",
+            "work",
+            json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+        )
+        .await?;
+        assert_eq!(
+            pending_work["kind"], "pending",
+            "follow-up must stay pending while manual stop still owns the session: {pending_work}"
+        );
         rig.controller.send(
             cancel["pid"].as_u64().unwrap(),
             json!({"action":"release_cancel"}),
         )?;
         terminal_state(&sdk, &session, &manual, "cancelled").await?;
+        rig.controller
+            .event("ACP-steer-after-manual-stop", "ready")
+            .await?;
+        let after_manual_run = loop {
+            let work = query(
+                &sdk,
+                "agent",
+                "work",
+                json!({"sessionId":session,"target":{"kind":"message","messageId":after_manual_msg}}),
+            )
+            .await?;
+            if work["kind"] == "delivered" {
+                break work["execution"]["runId"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        terminal_state(&sdk, &session, &after_manual_run, "completed").await?;
         sdk.close().await?;
         rig.clients.pop();
         rig.hosts[0].quit(&mut anchor).await?;
@@ -3600,6 +3639,1048 @@ async fn antigravity_falls_back_to_user_block_and_supersedes_after_upgrade() {
         next_sdk.close().await?;
         rig.clients.pop();
         phase("quit upgraded Host", rig.hosts[1].quit(&mut upgraded)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_recovers_after_front_supervisor_sigkill_without_closure_receipt() {
+    let mut rig = Rig::new().await.expect("isolated Host and ACP fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        phase(
+            "enable Antigravity ACP",
+            rig.configure(&mut anchor, &bootstrap, "antigravity"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let (session, run) = phase(
+            "send first prompt",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-sigkill-front",
+                "Antigravity front crash",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let original = phase(
+            "first ACP prompt delivered",
+            rig.controller.event("ACP-sigkill-front", "ready"),
+        )
+        .await?;
+        let _before = phase(
+            "first ACP output saved",
+            checkpoint(&sdk, &session, &run, &original["checkpoint"]),
+        )
+        .await?;
+        let agy_pid = original["pid"].as_u64().unwrap();
+        let resource = rig.resource(agy_pid).await?;
+        let started: Value = serde_json::from_slice(
+            &tokio::fs::read(resource.resource_ref.join("owner/started.json"))
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let helper_pid = started["helperPid"].as_u64().unwrap() as i32;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        // Kill the front supervisor process group with SIGKILL so owner/closure.json is never written.
+        // SAFETY: sending SIGKILL to isolated test-owned child process group and worker PID.
+        unsafe {
+            libc::kill(-helper_pid, libc::SIGKILL);
+            libc::kill(agy_pid as i32, libc::SIGKILL);
+        }
+        phase("kill and reap original Host", rig.hosts[0].sigkill()).await?;
+        assert!(
+            !resource.resource_ref.join("owner/closure.json").exists(),
+            "SIGKILLed supervisor must not have written closure.json"
+        );
+
+        let (mut reopened, recovery) = phase("reopen the same Root", rig.start()).await?;
+        phase(
+            "interrupted Run converges via released session.lock",
+            terminal_state(&recovery, &session, &run, "cancelled"),
+        )
+        .await?;
+        let next = phase(
+            "send a follow-up message after unsealed crash recovery",
+            send_native(
+                &recovery,
+                &session,
+                "ACP-wake",
+                "Antigravity front crash",
+                false,
+            ),
+        )
+        .await?;
+        assert_ne!(next, run);
+        let resumed = phase(
+            "follow-up prompt reaches Antigravity",
+            rig.controller.event("ACP-wake", "ready"),
+        )
+        .await?;
+        assert_eq!(resumed["thread"], original["thread"]);
+        phase(
+            "follow-up completes",
+            terminal_state(&recovery, &session, &next, "completed"),
+        )
+        .await?;
+
+        recovery.close().await?;
+        rig.clients.pop();
+        phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_recovery_survives_unrelated_agent_configuration_change() {
+    use maka_event_log::root::{RootNamespaces, RootOwner};
+
+    let mut rig = Rig::new()
+        .await
+        .expect("isolated Host and external fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        let deployment = phase(
+            "enable codex runtime",
+            rig.configure(&mut anchor, &bootstrap, "codex"),
+        )
+        .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let external = query(&sdk, "agent", "externalAgents", json!({"inspect":true})).await?;
+        let target = external["target"].clone();
+        let title = format!("external-unrelated-config-{}", Uuid::new_v4().simple());
+        let (session, run) = phase(
+            "launch original external task",
+            launch(&sdk, &rig.sandbox.workspace, "C", &title, true, "codex"),
+        )
+        .await?;
+        let ready = phase("original turn ready", rig.controller.event("C", "ready")).await?;
+        let pid = ready["pid"].as_u64().ok_or("original PID missing")?;
+        let before = phase(
+            "canonical bound-task output prefix",
+            checkpoint(&sdk, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("SIGKILL original Host", rig.hosts[0].sigkill()).await?;
+        rig.controller.send(
+            pid,
+            json!({"action":"root_reaped","pid":rig.root_pid.ok_or("original Root PID missing")?}),
+        )?;
+        phase("original process observes Root death", rig.controller.event("C", "root_gone")).await?;
+        let _ = phase("original helper closed", rig.transcript(pid)).await?;
+
+        let directory = rig.sandbox.directory.path();
+        let owner = RootOwner::open(
+            &rig.sandbox.root,
+            &RootNamespaces {
+                ownership: directory.join("unrelated-config-owners"),
+                control: directory.join("unrelated-config-control"),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let store =
+            maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
+                .await
+                .map_err(|e| e.to_string())?;
+        let loaded = store
+            .load_application_at(&deployment)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("deployment missing")?;
+        let (mut source, packages, plan, _) = loaded.into_parts();
+        let namespace = serde_json::from_value(target["source"]["namespace"].clone())
+            .map_err(|e| e.to_string())?;
+        let instance = plan
+            .instances()
+            .get(&namespace)
+            .ok_or("agent instance missing")?;
+        source
+            .input
+            .configure(
+                &instance.path,
+                vec![ConfigurationField {
+                    path: vec!["locale".into()],
+                    value: Some(json!("zh-CN")),
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+        store
+            .commit_application(
+                deployment.deployment,
+                deployment.revision,
+                source.input,
+                source.remote_exports,
+                packages,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        store.shutdown().await.map_err(|e| e.to_string())?;
+        drop(store);
+
+        let (mut reopened, recovery) = phase("reopen Host with unrelated agent config", rig.start()).await?;
+        phase(
+            "original run settles without executor-changed retirement",
+            terminal_state(&recovery, &session, &run, "cancelled"),
+        )
+        .await?;
+        let after = phase(
+            "same canonical output prefix after unrelated config change",
+            checkpoint(&recovery, &session, &run, &ready["checkpoint"]),
+        )
+        .await?;
+        assert_eq!(after["prefix"], before["prefix"]);
+        rig.controller.assert_submissions(1, 0);
+        recovery.close().await?;
+        rig.clients.pop();
+        phase("quit reopened Host", rig.hosts[1].quit(&mut reopened)).await?;
+
+        let recovered = phase("inspect reconciled facts", rig.inspect(&session, &run)).await?;
+        assert!(
+            recovered
+                .iter()
+                .any(|f| f["kind"] == "external_task_closed" && f["outcome"] == "cancelled"),
+            "expected normal replay closure, got: {recovered:?}"
+        );
+        assert!(
+            !recovered.iter().any(|f| {
+                f["diagnostic"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("external executor changed"))
+            }),
+            "unrelated agent configuration must not trigger replaced-executor retirement: {recovered:?}"
+        );
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disable() {
+    let run_scenario = |extra_env: Vec<(&'static str, String)>, expect_update: bool| async move {
+        let mut rig = Rig::new().await.expect("isolated ACP Host");
+        let update_log = rig.sandbox.directory.path().join("agy-update.log");
+        let mut env = extra_env;
+        env.push(("FAKE_AGY_UPDATE_LOG", update_log.display().to_string()));
+        let outcome = AssertUnwindSafe(async {
+            let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+            phase(
+                "enable Antigravity",
+                rig.configure_with_env(&mut anchor, &bootstrap, "antigravity", &env),
+            )
+            .await?;
+            bootstrap.close().await?;
+            rig.clients.pop();
+            let sdk = connect_sdk(&mut rig, &anchor).await?;
+            let (session, first_run) = phase(
+                "run first Antigravity turn",
+                launch(
+                    &sdk,
+                    &rig.sandbox.workspace,
+                    "ACP-followup",
+                    "Windows background update 1",
+                    false,
+                    "antigravity",
+                ),
+            )
+            .await?;
+            phase(
+                "first turn completes",
+                terminal_state(&sdk, &session, &first_run, "completed"),
+            )
+            .await?;
+            let count_lines = || async {
+                match tokio::fs::read_to_string(&update_log).await {
+                    Ok(text) => Ok::<_, String>(text.lines().count()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(error.to_string()),
+                }
+            };
+            if expect_update {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    if count_lines().await? > 0 {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("expected Windows background agy update to run".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let second_run = phase(
+                "run second Antigravity turn while Host stays alive",
+                send_native(
+                    &sdk,
+                    &session,
+                    "ACP-followup",
+                    "Windows background update 2",
+                    false,
+                ),
+            )
+            .await?;
+            phase(
+                "second turn completes",
+                terminal_state(&sdk, &session, &second_run, "completed"),
+            )
+            .await?;
+            if expect_update {
+                let third_run = phase(
+                    "run third Antigravity turn to ensure second turn exited before observing log",
+                    send_native(
+                        &sdk,
+                        &session,
+                        "ACP-followup",
+                        "Windows background update 3",
+                        false,
+                    ),
+                )
+                .await?;
+                phase(
+                    "third turn completes",
+                    terminal_state(&sdk, &session, &third_run, "completed"),
+                )
+                .await?;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines before Host shutdown",
+            );
+            sdk.close().await?;
+            rig.clients.pop();
+            phase(
+                "quit Host after background update assertions",
+                rig.hosts[0].quit(&mut anchor),
+            )
+            .await?;
+            assert_eq!(
+                count_lines().await?,
+                usize::from(expect_update),
+                "update log lines after Host shutdown",
+            );
+            Ok::<_, String>(())
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = rig.cleanup().await;
+        match outcome {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+            Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+        }
+    };
+
+    run_scenario(vec![], true).await;
+    run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
+}
+
+#[tokio::test]
+async fn custom_acp_v2_and_v1_persistent_stdio_agents_complete_and_redact_env() {
+    let mut rig = Rig::new().await.expect("rig");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start Host", rig.start()).await?;
+        let node = node_executable().await?;
+
+        // Persistent stdio ACP v2 CLI: keeps listening after session/close and writes >128 KiB to stderr.
+        let v2_script = rig.sandbox.workspace.join("custom-acp-v2-persistent.cjs");
+        tokio::fs::write(
+            &v2_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'persistent-v2', version: '2.0.0' },
+        capabilities: { session: {} },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_v2_live', configOptions: [] } });
+  } else if (method === 'session/resume') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    send({ jsonrpc: '2.0', id, result: { configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    const body = JSON.stringify(req.params || {});
+    if (body.includes('REJECT_PROMPT')) {
+      send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'explicit prompt rejection' } });
+      return;
+    }
+    // Wait for >160 KiB stderr write flush before responding to prove active stderr draining.
+    process.stderr.write('diag-line\n'.repeat(16000), () => {
+      send({ jsonrpc: '2.0', id, result: { messageId: 'u_v2_1' } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'running' } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'agent_message_chunk', messageId: 'm_v2_1', content: { type: 'text', text: 'persistent-v2-ok' } } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v2_live', update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' } } });
+    });
+  } else if (method === 'session/close') {
+    send({ jsonrpc: '2.0', id, result: {} });
+    // Intentionally stay alive after session/close (standard persistent stdio ACP server).
+  }
+});
+"#,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        // Persistent stdio ACP v1 CLI: downgrades from v2 on OneShotStdio and keeps listening after prompt.
+        let v1_script = rig.sandbox.workspace.join("custom-acp-v1-persistent.cjs");
+        tokio::fs::write(
+            &v1_script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const keepAlive = setInterval(() => {}, 60000);
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method } = req;
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'persistent-v1', version: '1.0.0' },
+        agentCapabilities: { loadSession: false, mcpCapabilities: { http: false } },
+        authMethods: [],
+      },
+    });
+  } else if (method === 'session/new') {
+    send({ jsonrpc: '2.0', id, result: { sessionId: 's_v1_live', configOptions: [] } });
+  } else if (method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_v1_live', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'persistent-v1-ok' } } } });
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    // Intentionally stay alive after completing prompt.
+  }
+});
+"#,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+        let external =
+            query(&bootstrap, "agent", "externalAgents", json!({"inspect": true})).await?;
+        assert_eq!(external["configured"], false);
+        let source = query(&bootstrap, "management", "read", json!({})).await?;
+        let revision = source["source"]["reference"]["revision"]
+            .as_u64()
+            .ok_or("missing deployment revision")?;
+        let target_namespace = external["target"]["source"]["namespace"].clone();
+        let target_path: Vec<String> = serde_json::from_value(external["target"]["path"].clone())
+            .map_err(|error| error.to_string())?;
+
+        // 1. Schema boundary rejects reserved runtime IDs atomically before commit.
+        let mut bad_path = target_path.clone();
+        bad_path.extend(["acpAgents".into(), "codex".into()]);
+        let rejected = mutate(
+            &bootstrap,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        {"path": target_path},
+                        {
+                            "path": bad_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Bad",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
+
+        // 2. First-time add from external: null succeeds with configureBatch.
+        let original_epoch = anchor.catalogue().describe("agent")?.registration_epoch;
+        let mut v2_path = target_path.clone();
+        v2_path.extend(["acpAgents".into(), "mock-v2".into()]);
+        let mut v1_path = target_path.clone();
+        v1_path.extend(["acpAgents".into(), "mock-v1".into()]);
+        let secret = "SECRET_ACP_TOKEN_VALUE_98765";
+        let committed = mutate(
+            &bootstrap,
+            "management",
+            "configureBatch",
+            json!({
+                "expectedRevision": revision,
+                "edits": [{
+                    "instance": target_namespace,
+                    "changes": [
+                        {"path": target_path},
+                        {
+                            "path": v2_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Persistent V2",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [v2_script],
+                                    "env": {"API_SECRET_TOKEN": secret}
+                                }
+                            }
+                        },
+                        {
+                            "path": v1_path,
+                            "value": {
+                                "kind": "json",
+                                "value": {
+                                    "name": "Persistent V1",
+                                    "enabled": true,
+                                    "executable": node,
+                                    "args": [v1_script],
+                                    "env": {}
+                                }
+                            }
+                        }
+                    ]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(committed["status"], "committed", "{committed}");
+        let new_source_ref = committed["value"].clone();
+        loop {
+            anchor.refresh().await?;
+            let current = anchor.catalogue().describe("agent")?.registration_epoch;
+            if current.is_some() && current != original_epoch {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+
+        // 3. Ordinary agent.externalAgents status query must never expose env secrets.
+        let status = query(&sdk, "agent", "externalAgents", json!({"inspect": true})).await?;
+        assert!(
+            !status.to_string().contains(secret),
+            "externalAgents leaked env secret: {status}"
+        );
+        // Authorized management.readSettings path returns the env value for the editor.
+        let mut env_path = target_path.clone();
+        env_path.extend(["acpAgents".into(), "mock-v2".into(), "env".into()]);
+        let settings_env = query(
+            &sdk,
+            "management",
+            "readSettings",
+            json!({
+                "source": new_source_ref,
+                "instance": target_namespace,
+                "path": env_path,
+                "after": null
+            }),
+        )
+        .await?;
+        assert!(
+            settings_env.to_string().contains(secret),
+            "management.readSettings must return configured env for editor: {settings_env}"
+        );
+
+        // 4. Execute a real turn on persistent stdio ACP v2 agent (must not hang on settlement).
+        let (session_v2, run_v2) = phase(
+            "run custom ACP v2 turn",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "v2",
+                "Custom ACP v2",
+                false,
+                "mock-v2",
+            ),
+        )
+        .await?;
+        phase(
+            "custom ACP v2 turn settles cleanly",
+            terminal_state(&sdk, &session_v2, &run_v2, "completed"),
+        )
+        .await?;
+
+        // 5. Execute a real turn on persistent stdio ACP v1 agent (one-shot downgrade + settlement).
+        let (session_v1, run_v1) = phase(
+            "run custom ACP v1 turn",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "v1",
+                "Custom ACP v1",
+                false,
+                "mock-v1",
+            ),
+        )
+        .await?;
+        phase(
+            "custom ACP v1 turn settles cleanly",
+            terminal_state(&sdk, &session_v1, &run_v1, "completed"),
+        )
+        .await?;
+
+        // 6. Persistent stdio ACP CLI explicitly rejecting session/prompt must terminate and confirm cleanup.
+        let reject_v2_run = phase(
+            "send prompt rejected by persistent stdio v2 CLI",
+            send_native(&sdk, &session_v2, "reject", "REJECT_PROMPT", false),
+        )
+        .await?;
+        phase(
+            "rejected prompt fails and settles physical cleanup cleanly",
+            terminal_state(&sdk, &session_v2, &reject_v2_run, "failed"),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_delayed_close_completes_without_unconfirmed_cleanup_errors() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let endpoint = rig
+            .endpoint
+            .as_ref()
+            .ok_or("missing Host endpoint")?
+            .clone();
+
+        // Phase 1: with zero active subscriptions or pending calls, idle retirement must still
+        // be rejected while the completed external executor run is in pending teardown.
+        let (session, run_idle) = phase(
+            "launch delayed-close ACP run without subscriptions",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-delayed-close-idle",
+                "Delayed close idle",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let started_idle = phase(
+            "idle-check delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close-idle", "ready"),
+        )
+        .await?;
+        let pid_idle = started_idle["pid"].as_u64().ok_or("missing worker pid")?;
+        let original_idle = rig.resource(pid_idle).await?;
+
+        rig.controller.send(
+            pid_idle,
+            json!({"action":"complete","promptId":started_idle["promptId"]}),
+        )?;
+        phase(
+            "idle-check worker enters session/close",
+            rig.controller
+                .event("ACP-delayed-close-idle", "close_pending"),
+        )
+        .await?;
+        phase(
+            "idle-check run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run_idle, "completed"),
+        )
+        .await?;
+        assert!(
+            isolated::cleanup_evidence(&original_idle)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be alive before close is released"
+        );
+        let while_closing = query(
+            &sdk,
+            "agent",
+            "workReadiness",
+            json!({"sessionId": &session, "target": {"kind": "run", "runId": &run_idle}}),
+        )
+        .await?;
+        assert_eq!(
+            while_closing["kind"], "pending",
+            "original work lease must stay pending during normal teardown: {while_closing}"
+        );
+        let retired_while_pending =
+            HostClient::retire_with_options(&endpoint, anchor.epoch(), false, true).await?;
+        assert!(
+            !retired_while_pending,
+            "idle retirement must be rejected by Agent Owner while teardown is pending"
+        );
+        rig.controller
+            .send(pid_idle, json!({"action":"release_close"}))?;
+        phase(
+            "idle-check worker acknowledges release_close",
+            rig.controller
+                .event("ACP-delayed-close-idle", "close_released"),
+        )
+        .await?;
+        phase("idle-check worker seals after delayed close", sealed(original_idle)).await?;
+        phase(
+            "idle-check work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run_idle),
+        )
+        .await?;
+
+        // Phase 2: disconnecting sessionMcp during pending teardown awaits normal settlement
+        // without poisoning subsequent MCP attaches.
+        let mcp_lease = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(
+            mcp_lease.next().await?.is_some(),
+            "sessionMcp must emit initial attached event"
+        );
+        let run_mcp = phase(
+            "send delayed-close ACP run with sessionMcp attached",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-delayed-close-mcp",
+                "Delayed close MCP",
+                true,
+            ),
+        )
+        .await?;
+        let started_mcp = phase(
+            "MCP delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close-mcp", "ready"),
+        )
+        .await?;
+        let pid_mcp = started_mcp["pid"].as_u64().ok_or("missing worker pid")?;
+        let original_mcp = rig.resource(pid_mcp).await?;
+
+        rig.controller.send(
+            pid_mcp,
+            json!({"action":"complete","promptId":started_mcp["promptId"]}),
+        )?;
+        phase(
+            "MCP worker enters session/close",
+            rig.controller
+                .event("ACP-delayed-close-mcp", "close_pending"),
+        )
+        .await?;
+        phase(
+            "MCP run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run_mcp, "completed"),
+        )
+        .await?;
+
+        let mcp_close = tokio::spawn(async move { mcp_lease.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !mcp_close.is_finished(),
+            "sessionMcp disconnect must await pending teardown settlement rather than failing or releasing early"
+        );
+        assert!(
+            isolated::cleanup_evidence(&original_mcp)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be awaiting release_close before MCP settlement completes"
+        );
+
+        rig.controller
+            .send(pid_mcp, json!({"action":"release_close"}))?;
+        phase(
+            "MCP worker acknowledges release_close",
+            rig.controller
+                .event("ACP-delayed-close-mcp", "close_released"),
+        )
+        .await?;
+        phase("MCP worker seals after delayed close", sealed(original_mcp)).await?;
+        phase(
+            "sessionMcp close settles cleanly after pending teardown",
+            async {
+                mcp_close
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await?;
+        phase(
+            "MCP run work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run_mcp),
+        )
+        .await?;
+
+        let reattached = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(
+            reattached.next().await?.is_some(),
+            "sessionMcp must re-attach cleanly without poisoned cleanup state"
+        );
+        reattached.close().await?;
+
+        let follow_up = phase(
+            "send follow-up turn on same session",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-steer-after-delayed-close",
+                "Follow-up after delayed close",
+                true,
+            ),
+        )
+        .await?;
+        phase(
+            "follow-up turn completes cleanly",
+            terminal_state(&sdk, &session, &follow_up, "completed"),
+        )
+        .await?;
+        phase(
+            "follow-up work readiness settles cleanly",
+            readiness(&sdk, &session, &follow_up),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+
+        let resolved =
+            maka_event_log::root::resolve(&rig.sandbox.root).map_err(|e| e.to_string())?;
+        let namespaces = RootNamespaces::for_current_account().map_err(|e| e.to_string())?;
+        let log_source = maka_host_runtime::logs::Source::for_root(resolved.root_id(), &namespaces)
+            .map_err(|e| e.to_string())?;
+        let host_logs = std::fs::read_to_string(log_source.path()).map_err(|e| e.to_string())?;
+        assert!(
+            !host_logs.trim().is_empty(),
+            "isolated Host must write diagnostics to {}",
+            log_source.path().display()
+        );
+        for forbidden in [
+            "Original driver finish left cleanup unconfirmed",
+            "queue_cleanup_unconfirmed",
+            "Original executor cleanup remained unconfirmed after teardown",
+        ] {
+            assert!(
+                !host_logs.contains(forbidden),
+                "normal delayed ACP teardown must not log {forbidden}:\n{host_logs}"
+            );
+        }
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_pending_teardown_with_session_mcp_unblocks_host_quit() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title": "External job ACP-delayed-close quit",
+                "automaticTitle": false,
+                "labels": [],
+                "workspace": {"kind": "directory", "path": &rig.sandbox.workspace},
+                "backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "antigravity", "model": "default"}}},
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session = created["session"]["id"]
+            .as_str()
+            .ok_or("session id missing")?
+            .to_owned();
+        let changed = mutate(
+            &sdk,
+            "agent",
+            "metadata",
+            json!({
+                "sessionId": &session,
+                "expectedRevision": created["session"]["revision"],
+                "title": created["session"]["title"],
+                "labels": [],
+                "permissions": {"settings": {"access": "danger_full_access", "requestPermissions": true}, "revokeGrants": false},
+            }),
+        )
+        .await?;
+        assert_eq!(changed["kind"], "committed", "{changed}");
+
+        let mcp_lease = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(mcp_lease.next().await?.is_some());
+
+        let run = phase(
+            "send delayed-close ACP run",
+            send_native(&sdk, &session, "ACP-delayed-close", "Delayed close quit", true),
+        )
+        .await?;
+        let started = phase(
+            "delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close", "ready"),
+        )
+        .await?;
+        let pid = started["pid"].as_u64().ok_or("missing worker pid")?;
+        let original = rig.resource(pid).await?;
+
+        rig.controller.send(
+            pid,
+            json!({"action":"complete","promptId":started["promptId"]}),
+        )?;
+        phase(
+            "worker enters session/close",
+            rig.controller.event("ACP-delayed-close", "close_pending"),
+        )
+        .await?;
+        phase(
+            "run commits terminal completed state",
+            terminal_state(&sdk, &session, &run, "completed"),
+        )
+        .await?;
+
+        let mcp_close = tokio::spawn(async move { mcp_lease.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!mcp_close.is_finished());
+
+        // Trigger interrupting Host retirement while child is still blocked in session/close:
+        // Host::drain notifies native retiring before transport drain, waking the Pending observer
+        // to escalate and unblock the MCP waiter before supervisor close timeout expires.
+        let endpoint = rig.endpoint.as_ref().ok_or("missing Host endpoint")?;
+        let retiring =
+            HostClient::retire_with_options(endpoint, anchor.epoch(), true, true).await?;
+        assert!(retiring, "interrupting Host retirement must be accepted");
+        let close_result = tokio::time::timeout(Duration::from_secs(1), mcp_close)
+            .await
+            .map_err(|_| "sessionMcp waiter did not unblock promptly on Host shutdown".to_owned())?
+            .map_err(|e| e.to_string())?;
+        assert!(
+            close_result.is_err(),
+            "sessionMcp close must not report clean confirmation when shutdown interrupts pending teardown: {close_result:?}"
+        );
+        assert!(
+            isolated::cleanup_evidence(&original)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "MCP waiter must unblock before child close finishes or hits supervisor timeout"
+        );
+
+        rig.controller
+            .send(pid, json!({"action":"release_close"}))?;
+        phase(
+            "worker acknowledges release_close after shutdown unblocked MCP waiter",
+            rig.controller.event("ACP-delayed-close", "close_released"),
+        )
+        .await?;
+        phase("worker seals after delayed close", sealed(original)).await?;
+        let _ = sdk.close().await;
+        rig.clients.pop();
+        let _ = anchor.close().await;
+        let host_status = phase("Host exits on its own after shutdown", rig.hosts[0].wait_exit())
+            .await?;
+        assert!(
+            host_status.code().is_some(),
+            "Host must exit cleanly on its own rather than requiring SIGKILL: {host_status}"
+        );
         Ok::<_, String>(())
     })
     .catch_unwind()

@@ -259,7 +259,6 @@ async fn logs_host_with_cleanup(
             "probe":{"consumer":[consumer],"import":"probe","grant":{"methods":["commit","inspect","record"],"recovery":false}},
             "receipts":{"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}}
         })).unwrap(),
-        native: Default::default(),
         product_methods: Default::default(),
     };
     store
@@ -496,9 +495,9 @@ async fn cancelling_mid_upload_releases_host_attachment_budget() {
     use tokio_tungstenite::accept_async;
 
     timeout(DEADLINE, async {
-        let (dir, host) = logs_host().await;
+        let (_dir, host) = logs_host().await;
         #[cfg(unix)]
-        let local = dir.path().join("upload.sock");
+        let local = _dir.path().join("upload.sock");
         #[cfg(windows)]
         let local = std::path::PathBuf::from(format!(r"\\.\pipe\maka-upload-{}", Uuid::new_v4()));
         let local = LocalListener::bind(&local).unwrap();

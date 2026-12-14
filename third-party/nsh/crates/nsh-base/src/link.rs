@@ -147,7 +147,13 @@ pub fn Link(props: LinkProps, cx: Scope<LinkEvent>) -> impl IntoElement {
                         props.href.get()
                     }
                 },
-                move || props.title.get(),
+                move || {
+                    if disabled.get() {
+                        None
+                    } else {
+                        props.title.get()
+                    }
+                },
                 HintAt::Link,
             ))
         })

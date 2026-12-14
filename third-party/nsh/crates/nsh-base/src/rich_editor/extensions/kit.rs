@@ -407,9 +407,10 @@ pub fn mark_rules(schema: &Schema, name: &str) -> Vec<InputRule> {
     if name == "code" {
         // Tiptap's finder: the backticks alone (the character before
         // stays), not after another backtick.
+        let code_re = regex("`([^`]+)`$");
         return vec![
-            mark_input_rule(regex("`([^`]+)`$"), ty, None).with_finder(|text| {
-                let captures = regex("`([^`]+)`$").captures(text)?;
+            mark_input_rule(code_re.clone(), ty, None).with_finder(move |text| {
+                let captures = code_re.captures(text)?;
                 let start = captures.get(0)?.start();
                 if text[..start].ends_with('`') {
                     return None;
@@ -1200,6 +1201,13 @@ pub fn table_kit() -> Extension {
     })
 }
 
+/// `details`: a block that folds its content away behind a summary line
+/// (`<details><summary>`), the summary edited in place. Not part of
+/// [`starter_kit`]: an app that does not add it leaves it out.
+pub fn details_kit() -> Extension {
+    crate::rich_editor::details::extension()
+}
+
 /// The starter kit's extensions with their option keys (Tiptap's
 /// StarterKit names, `document` for the `doc` node), in the order the
 /// starter schema has its types.
@@ -1269,6 +1277,7 @@ pub fn builtin(name: &str) -> Option<Extension> {
         "doc" | "document" => return Some(document()),
         "undoRedo" => return Some(history()),
         "tableKit" => return Some(table_kit()),
+        "details" => return Some(details_kit()),
         _ => {}
     }
     starter_kit_extensions()

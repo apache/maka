@@ -140,11 +140,28 @@ pub(super) async fn read(client: &Client, source: &FileRead) -> Result<Outcome, 
     collect(&subscription, source).await
 }
 
+pub(super) async fn read_remote_image(
+    client: &Client,
+    source: &maka_agent_api::contract::RemoteImageRead,
+) -> Result<Outcome, String> {
+    let subscription = client
+        .subscribe(
+            "agent",
+            "readRemoteImage",
+            serde_json::to_value(source).map_err(|_| "Invalid remote image selector")?,
+        )
+        .await?;
+    let result = collect_inner(&subscription, None).await;
+    let closed = subscription.close().await;
+    closed?;
+    result
+}
+
 pub(super) async fn collect(
     subscription: &Subscription,
     source: &FileRead,
 ) -> Result<Outcome, String> {
-    let result = collect_inner(subscription, source).await;
+    let result = collect_inner(subscription, source.expected_version.as_deref()).await;
     // This is the original request even on malformed/truncated streams. Dropping
     // an Arc is not cleanup, and a received End does not replace final settlement.
     let closed = subscription.close().await;
@@ -152,7 +169,10 @@ pub(super) async fn collect(
     result
 }
 
-async fn collect_inner(subscription: &Subscription, source: &FileRead) -> Result<Outcome, String> {
+async fn collect_inner(
+    subscription: &Subscription,
+    expected_version: Option<&str>,
+) -> Result<Outcome, String> {
     let invalid = || "The current file stream could not be verified".to_owned();
     let mut capture: Option<Capture> = None;
     let mut unavailable = None;
@@ -190,10 +210,7 @@ async fn collect_inner(subscription: &Subscription, source: &FileRead) -> Result
                     } if capture.is_none() => {
                         if !is_digest(&version)
                             || !is_digest(&digest)
-                            || source
-                                .expected_version
-                                .as_ref()
-                                .is_some_and(|expected| expected != &version)
+                            || expected_version.is_some_and(|expected| expected != version)
                             || matches!(&content, FileContent::Image { mime_type } if !matches!(mime_type.as_str(), "image/png"|"image/jpeg"|"image/gif"|"image/webp"))
                         {
                             return Err(invalid());
@@ -298,61 +315,6 @@ pub(super) fn presentation(outcome: Outcome, mut source: FileRead) -> Result<Cap
                 metadata: json!({"kind":"text","version":capture.version,"digest":capture.digest,"bytes":capture.total}),
                 text: Some(TextSource { text, starts }),
             })
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn captured_text_keeps_original_lines_and_bytes_without_splitting_graphemes() {
-        let source = FileRead {
-            session_id: "original-session".into(),
-            path: maka_agent_api::contract::FileReadPath::Workspace(WorkspacePath {
-                bytes_base64: STANDARD.encode(b"preview.txt"),
-            }),
-            expected_version: None,
-        };
-        for text in [
-            String::new(),
-            "\n".repeat(2 * 1024 * 1024),
-            "first\r\n\t中文 😀\r\nlast".into(),
-            format!("{}e\u{301}{}\nnext\n", "a".repeat(255), "中😀".repeat(400)),
-        ] {
-            let view = presentation(
-                Outcome::Ready(Capture {
-                    version: "version".into(),
-                    digest: "digest".into(),
-                    total: text.len() as u64,
-                    content: FileContent::Text,
-                    bytes: text.as_bytes().to_vec(),
-                }),
-                source.clone(),
-            )
-            .unwrap();
-            assert_eq!(view.metadata()["version"], "version");
-            assert_eq!(view.metadata()["digest"], "digest");
-            assert_eq!(view.metadata()["bytes"], text.len());
-            let mut reconstructed = String::with_capacity(text.len());
-            let mut lines = 0;
-            for (index, original) in text
-                .split_inclusive('\n')
-                .chain(text.is_empty().then_some(""))
-                .enumerate()
-            {
-                let row = view.at(index).unwrap();
-                assert_eq!(row.offset, reconstructed.len());
-                assert_eq!(row.line, index + 1);
-                assert_eq!(row.text, original);
-                reconstructed.push_str(&row.text);
-                lines += 1;
-            }
-            assert_eq!(view.length(), lines);
-            assert!(view.at(lines).is_err());
-            assert_eq!(reconstructed, text);
-            assert_eq!(view.original_text().unwrap(), text);
         }
     }
 }

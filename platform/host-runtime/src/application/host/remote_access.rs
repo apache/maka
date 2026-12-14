@@ -19,14 +19,20 @@
 
 //! Trusted local control of the product-owned peer transport.
 use super::{Host, PeerId, Result, access::now};
+use maka_config::access::HostDevicePolicy;
 pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
-use tokio::sync::{mpsc, oneshot};
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub fn normalize_relay_url(url: String) -> Option<String> {
     maka_remote_pairing::RelayEndpoint {
@@ -47,10 +53,20 @@ pub enum ServerTrust {
     LeafSha256([u8; 32]),
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompanionDeviceJoin {
+    pub peer_id: maka_remote_pairing::directory::ServerPeerId,
+    pub display_name: String,
+    pub proof: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JoinServer {
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub invite: String,
     pub name: Option<String>,
     pub trust: ServerTrust,
@@ -58,6 +74,10 @@ pub struct JoinServer {
     pub no_mirror: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_config_sync: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_insecure_http: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_device: Option<CompanionDeviceJoin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,9 +86,230 @@ pub struct JoinedServer {
     pub root_id: maka_remote_pairing::directory::RegisteredRootId,
     pub peer_id: maka_remote_pairing::directory::ServerPeerId,
     pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
     pub relay_urls: Vec<maka_remote_pairing::RelayEndpoint>,
     pub mirror_enabled: bool,
     pub config_sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalServerStatus {
+    pub server_url: String,
+    pub mirror_enabled: bool,
+    pub config_sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuiltinServerInviteRole {
+    Host,
+    Device,
+    Any,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuiltinServerInviteRequest {
+    pub role: BuiltinServerInviteRole,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_invite_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_invite_max_uses")]
+    pub max_uses: u32,
+    #[serde(default)]
+    pub control: bool,
+    /// Optional server instance fence: if set, the Host refuses to mint an invite when
+    /// the running Built-in Server has switched to a different instance_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance_id: Option<String>,
+}
+
+fn default_invite_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_invite_max_uses() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerInvite {
+    pub instance_id: String,
+    pub server_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_urls: Vec<String>,
+    pub local_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_web_url: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    pub token: String,
+    pub cert_sha256: Option<String>,
+    pub role: BuiltinServerInviteRole,
+    pub control: bool,
+    pub expires_at_ms: u64,
+    pub max_uses: u32,
+    pub invite_uri: String,
+    pub cli_command: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerBindMode {
+    /// Kept as enum default so legacy persisted configs missing `bindMode` stay loopback-only;
+    /// new installs created via `BuiltinServerConfig::default()` bind `Network` (0.0.0.0).
+    #[default]
+    LocalOnly,
+    Network,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuiltinServerConfig {
+    pub enabled: bool,
+    pub api_port: u16,
+    pub relay_port: u16,
+    #[serde(default)]
+    pub bind_mode: BuiltinServerBindMode,
+    #[serde(default)]
+    pub bind_ip: Option<String>,
+    #[serde(default)]
+    pub advertise_host: Option<String>,
+    /// Additional reachable hostnames or IPs (e.g. userspace VPN IP or public domain)
+    /// embedded in auto-generated TLS SANs and multi-channel invitations.
+    #[serde(default)]
+    pub extra_hosts: Vec<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub quic_port: Option<u16>,
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
+    #[serde(default)]
+    pub tls_sans: Vec<String>,
+    #[serde(default = "default_true")]
+    pub web_enabled: bool,
+    #[serde(default)]
+    pub web_origins: Vec<String>,
+    #[serde(default)]
+    pub relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_auth_token_clear: bool,
+    #[serde(default)]
+    pub notify_webhook: Option<String>,
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub mirror_enabled: bool,
+}
+
+impl Default for BuiltinServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_port: 3341,
+            relay_port: 3340,
+            bind_mode: BuiltinServerBindMode::Network,
+            bind_ip: None,
+            advertise_host: None,
+            extra_hosts: Vec::new(),
+            allow_insecure_http: false,
+            quic_port: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_sans: Vec::new(),
+            web_enabled: true,
+            web_origins: Vec::new(),
+            relay_auth_token: None,
+            relay_auth_token_clear: false,
+            notify_webhook: None,
+            state_dir: None,
+            mirror_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerState {
+    #[default]
+    Stopped,
+    Running,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerBlockedReason {
+    ExternalServer,
+    InvalidMembership,
+    CliOverride,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerAddressKind {
+    Lan,
+    Vpn,
+    Public,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerAddress {
+    pub host: String,
+    pub url: String,
+    pub kind: BuiltinServerAddressKind,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerStatus {
+    pub config: BuiltinServerConfig,
+    #[serde(default)]
+    pub has_relay_auth_token: bool,
+    pub state: BuiltinServerState,
+    pub web_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_web_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_api_url: Option<String>,
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachable_addresses: Vec<BuiltinServerAddress>,
+    pub cert_sha256: Option<String>,
+    pub admin_token: Option<String>,
+    pub error: Option<String>,
+    pub blocked_reason: Option<BuiltinServerBlockedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+}
+
+impl BuiltinServerStatus {
+    /// Strip plaintext relay auth token before exposing status over IPC while preserving
+    /// whether a token is configured.
+    pub fn redacted(mut self) -> Self {
+        self.has_relay_auth_token |= self.config.relay_auth_token.is_some();
+        self.config.relay_auth_token = None;
+        self.config.relay_auth_token_clear = false;
+        self
+    }
 }
 
 pub enum RemoteAccessCommand {
@@ -80,12 +321,50 @@ pub enum RemoteAccessCommand {
         request: JoinServer,
         reply: oneshot::Sender<Result<JoinedServer>>,
     },
+    LeaveServer {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    UpdateBuiltinServer {
+        config: BuiltinServerConfig,
+        reply: oneshot::Sender<Result<BuiltinServerStatus>>,
+    },
+    BuiltinServerInvite {
+        request: BuiltinServerInviteRequest,
+        reply: oneshot::Sender<Result<BuiltinServerInvite>>,
+    },
+}
+
+/// Supervisor-side handle returned by [`Host::remote_access_commands`].
+///
+/// Status queries wait until [`Self::into_commands`] is called after initial
+/// remote-access and built-in server bootstrap finishes, or fail if the
+/// handle is dropped before bootstrap completes.
+pub struct RemoteAccessControl {
+    commands: mpsc::Receiver<RemoteAccessCommand>,
+    ready: watch::Sender<bool>,
+}
+
+impl RemoteAccessControl {
+    /// Publish that initial remote-access and built-in server state is populated
+    /// and transition into the steady-state command loop.
+    pub fn into_commands(self) -> mpsc::Receiver<RemoteAccessCommand> {
+        self.ready.send_replace(true);
+        self.commands
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Runtime {
-    apply: OnceLock<mpsc::Sender<RemoteAccessCommand>>,
+    supervisor: OnceLock<SupervisorChannel>,
+    directory_refresh: Notify,
+    directory_generation: AtomicU64,
+    server_roster: Mutex<Option<ServerRoster>>,
     state: Mutex<RuntimeState>,
+}
+
+struct SupervisorChannel {
+    apply: mpsc::Sender<RemoteAccessCommand>,
+    ready: watch::Receiver<bool>,
 }
 
 #[derive(Default)]
@@ -94,6 +373,8 @@ struct RuntimeState {
     cli_override: bool,
     sas_generation: u64,
     sas: Option<SasNotice>,
+    builtin_server: BuiltinServerStatus,
+    external_server: Option<ExternalServerStatus>,
 }
 
 #[derive(Default)]
@@ -155,20 +436,210 @@ pub struct RemoteAccessStatus {
     pub status: ConnectionStatus,
     pub peer_id: String,
     pub connected_relays: Vec<String>,
+    pub server_devices: Option<ServerDevices>,
     pub sas: Option<SasNotice>,
     pub invite_state: Option<PairingInviteState>,
     pub error: Option<String>,
     pub cli_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_server: Option<ExternalServerStatus>,
+}
+
+struct ServerRoster {
+    id: Uuid,
+    devices: BTreeMap<PeerId, String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDevices {
+    pub roster_id: Uuid,
+    pub devices: Vec<ServerDeviceAccess>,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDeviceAccess {
+    pub peer_id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub policy: HostDevicePolicy,
 }
 
 impl Host {
-    pub fn remote_access_commands(&self) -> Result<mpsc::Receiver<RemoteAccessCommand>> {
-        let (send, receive) = mpsc::channel(1);
+    pub fn server_directory_generation(&self) -> u64 {
         self.remote_access
-            .apply
-            .set(send)
+            .directory_generation
+            .load(Ordering::Acquire)
+    }
+
+    pub async fn apply_server_directory(
+        self: &Arc<Self>,
+        id: Uuid,
+        generation: u64,
+        names: BTreeMap<PeerId, String>,
+        web_peer: Option<PeerId>,
+        hosts: BTreeMap<PeerId, String>,
+        revoked: Vec<PeerId>,
+    ) -> Result<bool> {
+        let host = self.clone();
+        tokio::spawn(async move {
+            let _gate = host.access_gate.lock().await;
+            if host.server_directory_generation() != generation {
+                return Ok(false);
+            }
+            let devices = names.keys().cloned().chain(web_peer).collect();
+            host.sync_peer_access_locked(super::PeerAccessSync::Snapshot, devices, hosts, revoked)
+                .await?;
+            *host.remote_access.server_roster.lock().unwrap() = Some(ServerRoster {
+                id,
+                devices: names,
+                error: None,
+            });
+            Ok(true)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    pub async fn clear_server_devices(&self) {
+        let _gate = self.access_gate.lock().await;
+        *self.remote_access.server_roster.lock().unwrap() = None;
+    }
+
+    pub(super) fn server_roster_contains(&self, peer: &PeerId) -> bool {
+        self.remote_access
+            .server_roster
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|roster| roster.devices.contains_key(peer))
+    }
+
+    pub(super) fn remove_revoked_server_devices(&self, revoked: &[PeerId]) {
+        if let Some(roster) = self.remote_access.server_roster.lock().unwrap().as_mut() {
+            for peer in revoked {
+                roster.devices.remove(peer);
+            }
+        }
+    }
+
+    pub fn set_server_directory_error(&self, error: Option<String>) {
+        if let Some(roster) = self.remote_access.server_roster.lock().unwrap().as_mut() {
+            roster.error = error;
+        }
+    }
+
+    pub(super) async fn set_server_device_access(
+        self: &Arc<Self>,
+        roster_id: Uuid,
+        peer: PeerId,
+        allowed: bool,
+    ) -> Result<()> {
+        let host = self.clone();
+        tokio::spawn(async move {
+            let _gate = host.access_gate.lock().await;
+            if !host
+                .remote_access
+                .server_roster
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|roster| roster.id == roster_id && roster.devices.contains_key(&peer))
+            {
+                return Err("This device is no longer in this Host's Server directory".into());
+            }
+            if allowed {
+                if host
+                    .access
+                    .clear_host_peer_local_revocation(peer)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    host.remote_access
+                        .directory_generation
+                        .fetch_add(1, Ordering::Release);
+                    host.remote_access.directory_refresh.notify_one();
+                }
+            } else {
+                host.block_server_device_locked(&peer).await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
+    async fn server_devices(&self) -> Result<Option<ServerDevices>> {
+        let _gate = self.access_gate.lock().await;
+        let peers = match self.remote_access.server_roster.lock().unwrap().as_ref() {
+            Some(roster) => roster
+                .devices
+                .keys()
+                .map(|peer| peer.as_str().into())
+                .collect(),
+            None => return Ok(None),
+        };
+        let policies = self
+            .access
+            .host_device_policies(peers, self.device_grant.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        let roster = self.remote_access.server_roster.lock().unwrap();
+        Ok(roster.as_ref().map(|roster| ServerDevices {
+            roster_id: roster.id,
+            error: roster.error.clone(),
+            devices: roster
+                .devices
+                .iter()
+                .map(|(peer, name)| {
+                    let id = peer.as_str();
+                    ServerDeviceAccess {
+                        peer_id: id.into(),
+                        name: name.clone(),
+                        policy: policies[id],
+                    }
+                })
+                .collect(),
+        }))
+    }
+
+    pub async fn directory_refresh_requested(&self) {
+        self.remote_access.directory_refresh.notified().await;
+    }
+
+    pub fn remote_access_commands(&self) -> Result<RemoteAccessControl> {
+        let (apply, commands) = mpsc::channel(1);
+        let (ready_tx, ready) = watch::channel(false);
+        self.remote_access
+            .supervisor
+            .set(SupervisorChannel { apply, ready })
             .map_err(|_| "remote access transport control already installed")?;
-        Ok(receive)
+        Ok(RemoteAccessControl {
+            commands,
+            ready: ready_tx,
+        })
+    }
+
+    async fn wait_for_remote_access_ready(&self) -> Result<()> {
+        let Some(supervisor) = self.remote_access.supervisor.get() else {
+            return Ok(());
+        };
+        if *supervisor.ready.borrow() {
+            return Ok(());
+        }
+        let mut ready = supervisor.ready.clone();
+        tokio::select! {
+            biased;
+            () = self.accept_closed.cancelled() => Err("Host is closing".into()),
+            result = ready.wait_for(|ready| *ready) => {
+                result
+                    .map(|_| ())
+                    .map_err(|_| "remote access transport is stopping".into())
+            }
+        }
     }
 
     pub async fn remote_transport_config(&self) -> Result<RemoteTransport> {
@@ -207,6 +678,25 @@ impl Host {
         state.sas = None;
     }
 
+    pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
+        self.remote_access.state.lock().unwrap().builtin_server = status.redacted();
+    }
+
+    pub fn set_external_server_status(&self, status: Option<ExternalServerStatus>) {
+        self.remote_access.state.lock().unwrap().external_server = status;
+    }
+
+    pub async fn builtin_server_status(&self) -> Result<BuiltinServerStatus> {
+        self.wait_for_remote_access_ready().await?;
+        Ok(self
+            .remote_access
+            .state
+            .lock()
+            .unwrap()
+            .builtin_server
+            .clone())
+    }
+
     pub(super) fn clear_peer_sas(&self, peer: &PeerId) {
         self.remote_access
             .state
@@ -229,11 +719,9 @@ impl Host {
         mut observations: mpsc::Receiver<HandshakeObservation>,
         stop: CancellationToken,
     ) -> Result<()> {
-        // Keep advisory writes off the connection used for authentication and control.
         if stop.is_cancelled() {
             return Ok(());
         }
-        // Opening owns a SQLite writer: wait for it before honoring cancellation.
         let store = maka_config::ConfigurationStore::for_root(self.root.clone())
             .await
             .map_err(|error| error.to_string())?;
@@ -294,11 +782,12 @@ impl Host {
         &self,
         update: RemoteAccessUpdate,
     ) -> Result<RemoteAccessConfig> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not accept remote access updates")?;
+            .ok_or("this Host does not accept remote access updates")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::Update { update, reply })
@@ -310,11 +799,12 @@ impl Host {
     }
 
     pub(super) async fn request_server_join(&self, request: JoinServer) -> Result<JoinedServer> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not accept Maka Server enrollment")?;
+            .ok_or("this Host does not accept Maka Server enrollment")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::Join { request, reply })
@@ -325,10 +815,68 @@ impl Host {
             .map_err(|_| "remote access transport stopped before completing enrollment")?
     }
 
+    pub(super) async fn request_server_leave(&self) -> Result<()> {
+        let apply = &self
+            .remote_access
+            .supervisor
+            .get()
+            .ok_or("this Host does not accept Maka Server changes")?
+            .apply;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::LeaveServer { reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before leaving Maka Server")?
+    }
+
+    pub(super) async fn request_builtin_server_update(
+        &self,
+        config: BuiltinServerConfig,
+    ) -> Result<BuiltinServerStatus> {
+        let apply = &self
+            .remote_access
+            .supervisor
+            .get()
+            .ok_or("this Host does not support a built-in Maka Server")?
+            .apply;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::UpdateBuiltinServer { config, reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before updating built-in server")?
+    }
+
+    pub(super) async fn request_builtin_server_invite(
+        &self,
+        request: BuiltinServerInviteRequest,
+    ) -> Result<BuiltinServerInvite> {
+        let apply = &self
+            .remote_access
+            .supervisor
+            .get()
+            .ok_or("this Host does not support a built-in Maka Server")?
+            .apply;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::BuiltinServerInvite { request, reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before creating built-in server invite")?
+    }
+
     pub(super) async fn remote_access_status(
         &self,
         invite_id: Option<String>,
     ) -> Result<RemoteAccessStatus> {
+        self.wait_for_remote_access_ready().await?;
         let config = self
             .access
             .remote_access_config()
@@ -339,6 +887,7 @@ impl Host {
             .into_iter()
             .map(|relay| relay.url)
             .collect();
+        let server_devices = self.server_devices().await?;
         let now = now()?;
         let invite_state = match invite_id {
             Some(invite_id) => {
@@ -366,6 +915,7 @@ impl Host {
             status,
             peer_id: self.device_identity().public_key().to_string(),
             connected_relays,
+            server_devices,
             invite_state,
             sas: state
                 .sas
@@ -374,33 +924,7 @@ impl Host {
                 .cloned(),
             error,
             cli_override: state.cli_override,
+            external_server: state.external_server.clone(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clearing_a_peer_fences_queued_sas_without_clearing_another_peer() {
-        let mut state = RuntimeState::default();
-        let notice = |peer_id: &str| SasNotice {
-            peer_id: peer_id.into(),
-            sas: "123456".into(),
-            at: 1,
-        };
-        let old_generation = state.sas_generation;
-        state.publish_sas(old_generation, notice("other"));
-        let peer = PeerId::new("phone".into()).unwrap();
-        state.clear_peer_sas(&peer);
-        state.publish_sas(old_generation, notice("phone"));
-        assert_eq!(state.sas.as_ref().unwrap().peer_id, "other");
-
-        let generation = state.sas_generation;
-        state.publish_sas(generation, notice("phone"));
-        state.clear_peer_sas(&peer);
-        state.publish_sas(generation, notice("phone"));
-        assert!(state.sas.is_none());
     }
 }

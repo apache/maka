@@ -24,6 +24,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const GENERATIVE_UI_RESOURCES: &[&str] = &[
+    "references/charts-and-overlays.md",
+    "references/forms-and-actions.md",
+    "references/layout-and-data.md",
+];
 const AUTHORING_RESOURCES: &[&str] = &[
     "agents/openai.yaml",
     "assets/composer-ui/README.md",
@@ -199,11 +204,14 @@ fn main() {
         .parent()
         .unwrap();
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut originals = String::from("#[cfg(test)] const ORIGINALS: &[(&str, &str, &[u8])] = &[\n");
     let mut source = String::from("const BUNDLED: &[Bundled] = &[\n");
     for (id, relative, resources) in [
         ("maka-cua", "platform/computer-use/skills/maka-cua", &[][..]),
-        ("maka-generative-ui", "skills/maka-generative-ui", &[][..]),
+        (
+            "maka-generative-ui",
+            "skills/maka-generative-ui",
+            GENERATIVE_UI_RESOURCES,
+        ),
         ("maka-theme", "skills/maka-theme", &[][..]),
         (
             "maka-plugin-authoring",
@@ -260,12 +268,9 @@ fn main() {
                 "None".into()
             };
             source.push_str(&format!("({name:?}, {text}),\n"));
-            originals.push_str(&format!("({id:?}, {name:?}, include_bytes!({path:?})),\n"));
         }
         source.push_str("] },\n");
     }
-    source.push_str("];\n");
-    source.push_str(&originals);
     source.push_str("];\n");
     fs::write(output.join("bundled.rs"), source).unwrap();
 }

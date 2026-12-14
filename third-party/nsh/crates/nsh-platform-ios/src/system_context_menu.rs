@@ -31,7 +31,7 @@ use objc2_ui_kit::{
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
-    system_menu_button::{Choose, Entry, elements, parse_items},
+    system_menu_button::{Choose, Entry, elements, keep_item_order, parse_items},
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -371,7 +371,7 @@ impl NshContextMenu {
         }
         let host = interaction.view()?;
         let (_, wrapper) = self.host()?;
-        let trigger = trigger_at(&host, &wrapper, location)?;
+        let trigger = drawn(trigger_at(&host, &wrapper, location)?);
         ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
         let mtm = self.mtm();
         let opening = Rc::new(Opening::default());
@@ -420,6 +420,7 @@ impl NshContextMenu {
                 mtm,
             )
         };
+        keep_item_order(&configuration);
         Some(configuration)
     }
 
@@ -478,6 +479,45 @@ fn trigger_at(host: &UIView, wrapper: &UIView, location: CGPoint) -> Option<Reta
             && !view.isHidden()
             && contains(view.frame(), location)
     })
+}
+
+/// What `view` draws: through the views that draw nothing of their own
+/// and only hold one subview, as the holder a TSX slot's element is put
+/// in does. Such a view shows exactly what its subview draws (it clips
+/// nothing, is opaque and untransformed), so the lift and its outline
+/// follow the app's element, its corners and size included, not a plain
+/// rectangle around it.
+fn drawn(mut view: Retained<UIView>) -> Retained<UIView> {
+    loop {
+        let subviews = view.subviews();
+        let ([only], layer) = (&subviews.to_vec()[..], view.layer()) else {
+            return view;
+        };
+        // SAFETY: a snapshot of the sublayers and whether the layer has
+        // contents, read on the main thread; neither is kept.
+        let (sublayers, contents) = unsafe {
+            (
+                layer.sublayers().map_or(0, |s| s.count()),
+                layer.contents().is_some(),
+            )
+        };
+        let plain = sublayers == 1
+            && !contents
+            && layer.mask().is_none()
+            && !layer.masksToBounds()
+            && layer.cornerRadius() == 0.0
+            && layer.borderWidth() == 0.0
+            && layer.shadowOpacity() == 0.0
+            && layer.opacity() == 1.0
+            && layer.transform().is_identity()
+            && layer
+                .backgroundColor()
+                .is_none_or(|c| objc2_core_graphics::CGColor::alpha(Some(&c)) == 0.0);
+        if !plain || only.isHidden() {
+            return view;
+        }
+        view = only.clone();
+    }
 }
 
 fn contains(frame: objc2_core_foundation::CGRect, p: CGPoint) -> bool {

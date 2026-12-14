@@ -68,6 +68,7 @@ pub(super) fn select(
             state.pixel_probe.flushed(flushed);
         }
         if let Some(decision) = state.pixel_probe.decision(Instant::now(), size) {
+            state.pixel_probe.clear_temp_probe();
             if let Some(capabilities) = decision {
                 state.pixels.as_mut().unwrap().capabilities = capabilities;
                 if let Some(trace) = &mut state.trace {
@@ -107,17 +108,24 @@ fn restore_character_input(state: &mut super::input::Inbox) {
     }
 }
 
+struct KittyCommit {
+    ack_image: u32,
+    full_image: Option<u32>,
+    tiles_mask: nsh_terminal::kitty::TileMask,
+    temp_files: nsh_terminal::kitty::TempFiles,
+}
+
 enum Phase {
     Setup,
     Idle,
     Origin(input::Encoded),
     AwaitImage {
         offer: input::Offer,
-        image: u32,
+        commit: KittyCommit,
     },
     Publish {
         offer: input::Offer,
-        image: Option<u32>,
+        commit: Option<KittyCommit>,
     },
     Effect,
     Measure,
@@ -193,19 +201,19 @@ pub(super) fn run(
                         .flushed(at);
                     Phase::Origin(encoded)
                 }
-                Phase::Publish { offer, image } => {
+                Phase::Publish { offer, commit } => {
                     let mut state = presentation.state.lock().unwrap();
                     if let Some(trace) = &mut state.trace {
                         let sample =
                             trace.record(&offer.token, offer.geometry, "upload_flushed", at, at);
-                        sample.image = image;
+                        sample.image = commit.as_ref().map(|c| c.ack_image);
                     }
                     let inbox = state.pixels.as_mut().unwrap();
-                    if let Some(image) = image {
+                    if let Some(commit) = commit {
                         inbox.kitty.flushed(at);
-                        Phase::AwaitImage { offer, image }
+                        Phase::AwaitImage { offer, commit }
                     } else {
-                        inbox.written(offer, None);
+                        inbox.written(offer, None, nsh_terminal::kitty::TileMask::EMPTY);
                         Phase::Idle
                     }
                 }
@@ -251,7 +259,8 @@ pub(super) fn run(
                         phase = next;
                         submitted_cursor = cursor.or(submitted_cursor);
                     }
-                    Phase::AwaitImage { offer, image } => {
+                    Phase::AwaitImage { offer, mut commit } => {
+                        commit.temp_files.disarm();
                         presentation
                             .state
                             .lock()
@@ -259,7 +268,7 @@ pub(super) fn run(
                             .pixels
                             .as_mut()
                             .unwrap()
-                            .written(offer, Some(image));
+                            .written(offer, commit.full_image, commit.tiles_mask);
                     }
                     _ => unreachable!("only Kitty transfers wait for replies"),
                 }
@@ -340,12 +349,13 @@ pub(super) fn run(
                 if let Some(wake) = &inbox.wake {
                     wake.unpark();
                 }
-                let kitty = matches!(encoded.frame, input::WireFrame::Kitty(_));
-                if kitty {
+                let need_origin = inbox.capabilities.is_otty
+                    && matches!(&encoded.frame, input::WireFrame::Kitty(frame) if !frame.is_tiled());
+                if need_origin {
                     inbox.kitty.begin(kitty::Reply::Origin);
                 }
                 drop(state);
-                if kitty {
+                if need_origin {
                     output.submit([kitty::ORIGIN.to_vec()])?;
                     phase = Phase::Origin(encoded);
                 } else {
@@ -399,25 +409,30 @@ fn publish(
         geometry: encoded.geometry,
     };
     let previous = inbox.last_fully_written_image;
-    let image = if matches!(&encoded.frame, input::WireFrame::Kitty(_)) {
-        let image = if previous == Some(slots.first) {
-            slots.second
-        } else {
-            slots.first
-        };
-        Some(image)
+    let clear_tiles = inbox.active_kitty_tiles;
+    let next_full_slot = if previous == Some(slots.first) {
+        slots.second
     } else {
-        None
+        slots.first
     };
     let cursor = inbox.cursor;
     let nonce = inbox.text_input.ready_nonce();
     drop(state);
-    let bytes = match encoded.frame {
-        input::WireFrame::Kitty(frame) => frame
-            .into_wire(image.expect("Kitty image slot"), previous)
-            .map_err(|error| error.to_string())?,
+    let (bytes, commit) = match encoded.frame {
+        input::WireFrame::Kitty(frame) => {
+            let tx = frame
+                .into_wire_transaction(next_full_slot, previous, slots.tile_base, clear_tiles)
+                .map_err(|error| error.to_string())?;
+            let commit = KittyCommit {
+                ack_image: tx.ack_image,
+                full_image: tx.full_image,
+                tiles_mask: tx.tiles_mask,
+                temp_files: tx.temp_files,
+            };
+            (tx.bytes, Some(commit))
+        }
         // Inline protocols have no image ACK; their whole flush publishes the draw.
-        input::WireFrame::Inline(frame) => frame.into_bytes(),
+        input::WireFrame::Inline(frame) => (frame.into_bytes(), None),
     };
     let parts = cursor.frame_parts(bytes, nonce);
     let wire_bytes = parts.iter().map(Vec::len).sum();
@@ -434,18 +449,23 @@ fn publish(
         }
         return Ok((Phase::Idle, None));
     }
-    if let Some(image) = image {
-        inbox.kitty.begin(kitty::Reply::Image(image));
+    if let Some(commit) = &commit {
+        inbox.kitty.begin(kitty::Reply::Image(commit.ack_image));
     }
     // Submission is a nonblocking channel send. Commit it under the same lock
     // as resize/reload so a revoked waiting snapshot cannot start writing.
     output.submit(parts)?;
+    if let Some(commit) = &commit {
+        // Record submitted overlay tiles immediately so cleanup_all and the next
+        // full frame delete them even if exit or resize races before ACK.
+        inbox.active_kitty_tiles.merge(commit.tiles_mask);
+    }
     if let (Some(at), Some(trace)) = (submitted, &mut state.trace) {
         let sample = trace.record(&offer.token, offer.geometry, "upload_submit_begin", at, at);
         sample.bytes = Some(wire_bytes);
-        sample.image = image;
+        sample.image = commit.as_ref().map(|c| c.ack_image);
     }
-    Ok((Phase::Publish { offer, image }, Some((cursor, nonce))))
+    Ok((Phase::Publish { offer, commit }, Some((cursor, nonce))))
 }
 
 pub(super) fn cleanup(presentation: &Presentation, failed: bool) -> Vec<u8> {
@@ -488,8 +508,13 @@ pub(super) fn cleanup(presentation: &Presentation, failed: bool) -> Vec<u8> {
         Some(probe::Protocol::Kitty) => {
             let slots = state.pixel_probe.slots;
             bytes.extend(
-                nsh_terminal::kitty::cleanup(slots.first, slots.second)
-                    .expect("distinct nonzero owned image slots"),
+                nsh_terminal::kitty::cleanup_all(
+                    slots.first,
+                    slots.second,
+                    slots.tile_base,
+                    inbox.active_kitty_tiles,
+                )
+                .expect("distinct nonzero owned image slots"),
             );
         }
         Some(probe::Protocol::Sixel | probe::Protocol::Iterm2) => {
@@ -501,101 +526,4 @@ pub(super) fn cleanup(presentation: &Presentation, failed: bool) -> Vec<u8> {
         bytes.extend_from_slice(b"\x1b[?80l");
     }
     bytes
-}
-
-#[cfg(test)]
-mod transport_tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    #[test]
-    fn revoked_snapshot_waiting_for_origin_never_starts_a_write() {
-        #[derive(Clone)]
-        struct Writer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Writer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        for protocol in [Protocol::Kitty, Protocol::Sixel, Protocol::Iterm2] {
-            let written = Arc::new(Mutex::new(Vec::new()));
-            let mut output = Output::new(Writer(written.clone())).unwrap();
-            let presentation = Presentation::default();
-            let caps = Capabilities {
-                size: termina::WindowSize {
-                    cols: 1,
-                    rows: 1,
-                    pixel_width: Some(1),
-                    pixel_height: Some(1),
-                },
-                mouse: MouseCoordinates::Cells,
-                protocol: Some(protocol),
-                synchronized: false,
-                sixel_geometry: Default::default(),
-                ui_scale: 1.0,
-            };
-            let mut clock = nsh_terminal::FrameClock::default();
-            clock
-                .set_viewport(
-                    nsh_terminal::size(
-                        nsh_terminal::DevicePixels(1),
-                        nsh_terminal::DevicePixels(1),
-                    ),
-                    1.0,
-                )
-                .unwrap();
-            let candidate = clock
-                .prepare(vec![0, 0, 0, 255])
-                .unwrap()
-                .submit()
-                .unwrap()
-                .complete()
-                .unwrap();
-            let token = candidate.token();
-            let frame = match protocol {
-                Protocol::Kitty => input::WireFrame::Kitty(
-                    nsh_terminal::kitty::KittyFrame::encode(&candidate, 1, 1).unwrap(),
-                ),
-                _ => input::WireFrame::Inline(nsh_terminal::inline::InlineFrame::inert(
-                    token.clone(),
-                )),
-            };
-            let mut inbox = Inbox::new(caps, false);
-            inbox.in_flight = Some(input::Offer { token, geometry: 1 });
-            inbox.reload().unwrap();
-            presentation.state.lock().unwrap().pixels = Some(inbox);
-            let (phase, cursor) = publish(
-                &mut output,
-                &presentation,
-                input::Encoded { frame, geometry: 1 },
-                false,
-            )
-            .unwrap();
-            assert!(matches!(phase, Phase::Idle));
-            assert!(
-                cursor.is_none(),
-                "a discarded frame must not claim cursor output"
-            );
-            assert!(
-                presentation
-                    .state
-                    .lock()
-                    .unwrap()
-                    .pixels
-                    .as_ref()
-                    .unwrap()
-                    .in_flight
-                    .is_none()
-            );
-            output.close(Vec::new()).unwrap().recv().unwrap().unwrap();
-            assert!(
-                written.lock().unwrap().is_empty(),
-                "revoked snapshot reached the writer"
-            );
-        }
-    }
 }

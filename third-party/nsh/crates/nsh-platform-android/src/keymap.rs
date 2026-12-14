@@ -35,8 +35,11 @@
 //! `defaultPrevented` is. A release is decided from the focus, listeners
 //! and mounted rules at the moment it arrives (a shortcut whose press it
 //! consumed keeps the release consumed, while a view listening now still
-//! hears the `KeyUp`); releasing, cancelling or losing the window forgets
-//! the held keys, and no release is invented (`Native.keyReset`).
+//! hears the `KeyUp`; a cancelled release with `FLAG_CANCELED` or
+//! `onBackCancelled` is still reported as a `KeyUp` with `cancelled: true`
+//! without newly capturing a default Android already cancelled); losing
+//! the window forgets the held keys, and no release is invented
+//! (`Native.keyReset`).
 //!
 //! Managed views take real focus, not only the root: `focusable={true}`,
 //! or unset on a view that takes presses, is an Android focus stop
@@ -122,7 +125,7 @@ use jni::{
 use nsh_core::{
     EventKind, EventPayload, KeyEvent, NodeId, PayloadValue, ROOT_ID,
     element::SharedString,
-    keymap::{Key, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
 };
 
 /// `KeyEvent.META_*_ON`.
@@ -130,6 +133,8 @@ const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
 const META_CTRL_ON: i32 = 0x1000;
 const META_META_ON: i32 = 0x10000;
+/// The right Alt key: AltGr on the layouts that have it.
+const META_ALT_RIGHT_ON: i32 = 0x20;
 
 /// A view's table, and the keys whose press the table consumed and that
 /// are still down.
@@ -143,7 +148,8 @@ pub(crate) struct KeymapState {
 impl KeymapState {
     /// `MountItem::Keymap`: replaces the table.
     pub(crate) fn set(&mut self, keymap: Arc<Keymap>) {
-        self.table = (!keymap.is_empty()).then_some(keymap);
+        let used = !keymap.is_empty() || keymap.takes_typed();
+        self.table = used.then_some(keymap);
     }
 
     /// A new app: no bindings yet.
@@ -166,12 +172,6 @@ impl KeymapState {
     /// Removes key `code` from the held keys: `true` when the table
     /// consumed its press (then its release is consumed too).
     fn release(&mut self, code: i32) -> bool {
-        remove(&mut self.held, code)
-    }
-
-    /// Forgets key `code` without reporting a release: `true` when its
-    /// press was consumed.
-    fn cancel(&mut self, code: i32) -> bool {
         remove(&mut self.held, code)
     }
 }
@@ -197,8 +197,11 @@ fn remove(keys: &mut Vec<i32>, code: i32) -> bool {
 /// (`KeyEvent.getUnicodeChar(0)`, 0 for none), `meta` its meta state.
 /// This is the app's shortcut vocabulary, not the raw event: a key that
 /// types no ASCII there is the US layout's key of the same code.
+/// Bindings name keys by the US layout's characters, so the keypad's `+`
+/// and `*` are `shift+=` and `shift+8`, as on the main keyboard (`"+"` is
+/// no valid binding); its `-`, `/` and `.` are themselves.
 pub(crate) fn keystroke(code: i32, unicode: i32, meta: i32) -> Option<Keystroke> {
-    let modifiers = modifiers(meta);
+    let mut modifiers = modifiers(meta);
     let key = match Key::from_android_keycode(code)? {
         us @ Key::Char(c) if c != ' ' => match char::from_u32(unicode as u32) {
             Some(c) if c.is_ascii_graphic() => Key::Char(c.to_ascii_lowercase()),
@@ -206,7 +209,27 @@ pub(crate) fn keystroke(code: i32, unicode: i32, meta: i32) -> Option<Keystroke>
         },
         named => named,
     };
+    let key = match key {
+        Key::Char(c) if is_keypad_operator(code) => match c {
+            '+' => {
+                modifiers.shift = true;
+                Key::Char('=')
+            }
+            '*' => {
+                modifiers.shift = true;
+                Key::Char('8')
+            }
+            c => Key::Char(c),
+        },
+        key => key,
+    };
     Some(Keystroke { modifiers, key })
+}
+
+/// Whether key `code` is one of the keypad's operators or its decimal
+/// point (`KEYCODE_NUMPAD_DIVIDE` to `KEYCODE_NUMPAD_DOT`).
+fn is_keypad_operator(code: i32) -> bool {
+    (154..=158).contains(&code)
 }
 
 /// The core's modifiers for Android's meta state.
@@ -252,8 +275,8 @@ pub(crate) fn capture_modifiers(m: Modifiers) -> i32 {
     (m.ctrl as i32) | (m.alt as i32) << 1 | (m.shift as i32) << 2 | (m.cmd as i32) << 3
 }
 
-/// A key went down (`repeat`: an auto-repeat of a held key).
-/// `focused` is the node that has the focus (`ROOT_ID` for `NshView`, a
+/// A key went down (`repeat`: an auto-repeat of a held key) at `time`
+/// (`KeyEvent.getEventTime()`). `focused` is the node that has the focus (`ROOT_ID` for `NshView`, a
 /// modal's id in its dialog); `window` names the binding window;
 /// `control` says the focused view takes presses ([`Keymap::find_at`]);
 /// `default_prevented`/`raw` are the mounted decisions for this
@@ -270,6 +293,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
     text: jint,
     meta: jint,
     scan_code: jint,
+    time: jlong,
     repeat: jboolean,
     editing: jboolean,
     focused: jint,
@@ -280,12 +304,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { crate::host::host(handle) };
-    note_key(host, code);
+    // A shortcut (held with Control, Alt or Meta, not AltGr typing) is
+    // no keyboard input for `focus-visible:`.
+    let held = typed_text(unicode, text, meta).map_or(modifiers(meta), |(_, m)| m);
+    note_key(host, code, held.holds_shortcut());
     if shortcut(
         host,
         window,
         code,
         unicode,
+        Some(text),
         meta,
         editing != 0,
         control != 0,
@@ -297,7 +325,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
         return JNI_FALSE;
     }
     let prevented = default_prevented != 0;
-    let event = key_event(code, unicode, text, meta, scan_code, repeat != 0, prevented);
+    let mut event = key_event(code, unicode, text, meta, scan_code, repeat != 0, prevented);
+    // Uptime milliseconds, the clock of the touches' `timestamp`.
+    event.timestamp = time as f64;
     host.dispatch(
         focused as NodeId,
         EventKind::KeyDown,
@@ -309,8 +339,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
 /// A key came up (`focused`: the node focused now, 0 when a native child
 /// owns the keys): the release uses the current `default_prevented` and
 /// `raw` decisions, not what its down happened to do. A view listening now
-/// hears the `KeyUp` even when the app's shortcuts consumed its press;
-/// only the consumption carries over (`true`: Android runs no default).
+/// hears the `KeyUp` even when the app's shortcuts consumed its press or
+/// when Android cancelled the release (`cancelled`: `FLAG_CANCELED` or
+/// `onBackCancelled`, reported with [`KeyEvent::cancelled`] set and
+/// `default_prevented: false`); only the consumption carries over (`true`:
+/// Android runs no default).
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
@@ -322,8 +355,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     text: jint,
     meta: jint,
     scan_code: jint,
+    time: jlong,
     focused: jint,
     default_prevented: jboolean,
+    cancelled: jboolean,
     raw: jboolean,
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
@@ -332,9 +367,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
         let mut state = host.keymap.lock().unwrap_or_else(|e| e.into_inner());
         state.release(code)
     };
-    let prevented = default_prevented != 0;
+    let cancelled = cancelled != 0;
+    let prevented = release_prevented(default_prevented != 0, cancelled);
     if release_observed(raw != 0, focused) {
-        let event = key_event(code, unicode, text, meta, scan_code, false, prevented);
+        let event = release_event(
+            code, unicode, text, meta, scan_code, time, prevented, cancelled,
+        );
         host.dispatch(
             focused as NodeId,
             EventKind::KeyUp,
@@ -346,25 +384,6 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyUp(
     } else {
         JNI_FALSE
     }
-}
-
-/// A key's release was cancelled (the system took the gesture): forget it
-/// without reporting a `KeyUp`; `true` when its press was consumed.
-#[unsafe(no_mangle)]
-extern "system" fn Java_com_longbridge_nsh_Native_keyCancel(
-    _: JNIEnv<'_>,
-    _: JClass<'_>,
-    handle: jlong,
-    code: jint,
-) -> jboolean {
-    // SAFETY: Java passes its live handle.
-    let host = unsafe { crate::host::host(handle) };
-    let consumed = host
-        .keymap
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cancel(code);
-    if consumed { JNI_TRUE } else { JNI_FALSE }
 }
 
 /// The window lost the focus or the app went away: no held key has a
@@ -417,12 +436,13 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyShortcut(
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { crate::host::host(handle) };
-    note_key(host, code);
+    note_key(host, code, modifiers(meta).holds_shortcut());
     if shortcut(
         host,
         window,
         code,
         unicode,
+        None,
         meta,
         editing != 0,
         control != 0,
@@ -435,9 +455,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyShortcut(
 }
 
 /// Every key down passes here before it acts: the focus it moves shows
-/// (`focus-visible:`) when it is a keyboard's ([`keyboard_key`]).
-fn note_key(host: &crate::host::Host, code: i32) {
-    if keyboard_key(code) {
+/// (`focus-visible:`) when it is a keyboard's ([`keyboard_key`]) and no
+/// `shortcut` ([`Modifiers::holds_shortcut`]).
+fn note_key(host: &crate::host::Host, code: i32, shortcut: bool) {
+    if keyboard_key(code) && !shortcut {
         host.input_with(nsh_core::platform::InputModality::Keyboard);
     }
 }
@@ -474,40 +495,76 @@ fn keyboard_key(code: i32) -> bool {
 }
 
 /// Whether the table takes key `code` (firing its binding) in `window`,
-/// where `control` is a focused view that takes presses.
+/// where `control` is a focused view that takes presses. A key no binding
+/// takes that types `text` (`KeyEvent.getUnicodeChar(metaState)`: the
+/// character with the modifiers held, Shift's `A`, AltGr's `@`, the
+/// layout's `é` or `ж`) goes to the bindings of typed characters (a
+/// list's typeahead, [`Keymap::find_typed`]), which report it with the
+/// text. The core takes none while a field edits, so an input method's
+/// composing keys never do.
 #[allow(clippy::too_many_arguments)]
 fn shortcut(
     host: &crate::host::Host,
     window: i32,
     code: i32,
     unicode: i32,
+    text: Option<i32>,
     meta: i32,
     editing: bool,
     control: bool,
     repeat: bool,
 ) -> bool {
-    let Some(stroke) = keystroke(code, unicode, meta) else {
+    let stroke = keystroke(code, unicode, meta);
+    let typed = text.and_then(|text| typed_text(unicode, text, meta));
+    if stroke.is_none() && typed.is_none() {
         return false;
-    };
-    let found = {
+    }
+    let window = window.max(1) as NodeId;
+    let (found, fired_text) = {
         let mut state = host.keymap.lock().unwrap_or_else(|e| e.into_inner());
         let Some(table) = state.table.clone() else {
             return false;
         };
-        let found = table.find_at(window.max(1) as NodeId, stroke, editing, control, repeat);
+        let mut found = match stroke {
+            Some(stroke) => table.find_at(window, stroke, editing, control, repeat),
+            None => KeyMatch::None,
+        };
+        let mut typed_fired = None;
+        if found == KeyMatch::None
+            && table.takes_typed()
+            && let Some((text, modifiers)) = &typed
+        {
+            let mut focus = nsh_core::keymap::KeyFocus::default();
+            focus.editing = editing;
+            focus.control = control;
+            found = table.find_typed(window, text, *modifiers, focus, repeat, false);
+            typed_fired = typed.as_ref().map(|(text, _)| text.clone());
+        }
         if found.consumed() {
             state.consume(code);
         }
-        found
+        (found, typed_fired)
     };
     if let Some(id) = found.fired() {
-        host.dispatch(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(f64::from(id))),
-        );
+        let payload = match &fired_text {
+            Some(text) => nsh_core::keymap::typed_payload(id, text),
+            None => EventPayload::Value(PayloadValue::Number(f64::from(id))),
+        };
+        host.dispatch(ROOT_ID, EventKind::KeyCommand, payload);
     }
     found.consumed()
+}
+
+/// The text a key down types for the bindings of typed characters, and the
+/// modifiers it typed it with: `text` (`getUnicodeChar(metaState)`) when
+/// printable. Right Alt typing another character than the key's own
+/// (`unicode`, `getUnicodeChar(0)`) is AltGr.
+fn typed_text(unicode: i32, text: i32, meta: i32) -> Option<(String, Modifiers)> {
+    let c = printable(text)?;
+    let mut modifiers = modifiers(meta);
+    modifiers.alt_graph = meta & META_ALT_RIGHT_ON != 0
+        && printable(unicode).is_none_or(|own| own.to_lowercase().ne(c.to_lowercase()));
+    Some((c.to_string(), modifiers))
 }
 
 /// The shared [`KeyEvent`] of a press or release. Android's key code names
@@ -794,6 +851,39 @@ fn named_key(code: i32) -> Option<&'static str> {
     })
 }
 
+/// Whether a release is prevented by a mounted capture rule: a cancelled
+/// release (`FLAG_CANCELED`, `onBackCancelled`) is never newly captured, as
+/// Android has already cancelled its default.
+fn release_prevented(default_prevented: bool, cancelled: bool) -> bool {
+    !cancelled && default_prevented
+}
+
+/// Builds the [`KeyEvent`] for a normal or cancelled release.
+#[allow(clippy::too_many_arguments)]
+fn release_event(
+    code: i32,
+    unicode: i32,
+    text: i32,
+    meta: i32,
+    scan_code: i32,
+    time: i64,
+    default_prevented: bool,
+    cancelled: bool,
+) -> KeyEvent {
+    let mut event = key_event(
+        code,
+        unicode,
+        text,
+        meta,
+        scan_code,
+        false,
+        release_prevented(default_prevented, cancelled),
+    );
+    event.timestamp = time as f64;
+    event.cancelled = cancelled;
+    event
+}
+
 /// Whether a release is observed at the current focus: the current
 /// listeners/capture rules accept it. A shortcut's release is consumed
 /// on its own ([`release_consumed`]) without suppressing the observation.
@@ -828,6 +918,23 @@ mod tests {
     }
 
     #[test]
+    fn a_key_types_its_character_with_the_modifiers_held() {
+        use super::typed_text;
+        let (text, m) = typed_text('a' as i32, 'A' as i32, META_SHIFT_ON).unwrap();
+        assert_eq!(text, "A");
+        assert!(m.shift && !m.alt_graph);
+        assert_eq!(typed_text('л' as i32, 'ж' as i32, 0).unwrap().0, "ж");
+        // Right Alt typing `@` on Q's key is AltGr.
+        let altgr = META_ALT_ON | super::META_ALT_RIGHT_ON;
+        let (text, m) = typed_text('q' as i32, '@' as i32, altgr).unwrap();
+        assert_eq!(text, "@");
+        assert!(m.alt_graph);
+        // Nothing typed, or a control character.
+        assert!(typed_text(0, 0, 0).is_none());
+        assert!(typed_text('\t' as i32, '\t' as i32, 0).is_none());
+    }
+
+    #[test]
     fn names_keys_by_what_they_type() {
         let parse = |t| Keystroke::parse(t, nsh_core::platform::Os::Android).ok();
         assert_eq!(keystroke(20, 0, 0), parse("down"));
@@ -839,6 +946,33 @@ mod tests {
         // A layout typing another letter there (AZERTY's A on Q's key).
         assert_eq!(keystroke(45, 'a' as i32, 0), parse("a"));
         assert_eq!(keystroke(59, 0, META_SHIFT_ON), None);
+    }
+
+    /// The keypad's operators match the bindings the main keyboard's
+    /// characters do: `+` is `shift+=`, `*` is `shift+8`, and `-`, `/`
+    /// and `.` are themselves (#5083).
+    #[test]
+    fn keypad_operators_match_their_bindings() {
+        let parse = |t| Keystroke::parse(t, nsh_core::platform::Os::Android).ok();
+        // `KEYCODE_NUMPAD_ADD` etc. with `getUnicodeChar(0)` as the
+        // emulator's keyboard reports it.
+        assert_eq!(keystroke(157, '+' as i32, 0), parse("shift+="));
+        assert_eq!(keystroke(155, '*' as i32, 0), parse("shift+8"));
+        assert_eq!(keystroke(156, '-' as i32, 0), parse("minus"));
+        assert_eq!(keystroke(154, '/' as i32, 0), parse("/"));
+        // The decimal point types nothing without Num Lock.
+        assert_eq!(keystroke(158, 0, 0), parse("."));
+        assert_eq!(keystroke(158, '.' as i32, 0), parse("."));
+        // Modifiers held stay.
+        assert_eq!(
+            keystroke(157, '+' as i32, META_CTRL_ON),
+            parse("ctrl+shift+=")
+        );
+        // The keypad's digits and Enter as before; the main keyboard's
+        // minus too.
+        assert_eq!(keystroke(145, '1' as i32, 0), parse("1"));
+        assert_eq!(keystroke(160, '\n' as i32, 0), parse("enter"));
+        assert_eq!(keystroke(69, '-' as i32, 0), parse("minus"));
     }
 
     #[test]
@@ -940,6 +1074,28 @@ mod tests {
         assert!(release_consumed(true, false));
         assert!(release_consumed(false, true));
         assert!(!release_consumed(false, false));
+
+        // A cancelled release (`FLAG_CANCELED` / `onBackCancelled`) is still
+        // observed at a listening focus with `cancelled: true`, never newly
+        // sets `default_prevented`, and only consumes the event if a shortcut
+        // held its press.
+        assert!(!release_prevented(true, true));
+        assert!(release_prevented(true, false));
+        assert!(release_consumed(true, release_prevented(true, true)));
+        assert!(!release_consumed(false, release_prevented(true, true)));
+
+        let cancelled = release_event(23, 0, 0, 0, 28, 4200, true, true);
+        assert_eq!(&*cancelled.key, "Enter");
+        assert_eq!(&*cancelled.code, "Enter");
+        assert!(cancelled.cancelled);
+        assert!(!cancelled.default_prevented);
+        assert!(!cancelled.repeat);
+        assert_eq!(cancelled.timestamp, 4200.0);
+
+        let normal = release_event(23, 0, 0, 0, 28, 4300, true, false);
+        assert!(!normal.cancelled);
+        assert!(normal.default_prevented);
+        assert_eq!(normal.timestamp, 4300.0);
     }
 
     #[test]
@@ -956,11 +1112,6 @@ mod tests {
         assert!(state.release(29));
         assert!(!state.release(29));
         assert!(state.held.is_empty());
-
-        // A cancel reports what its press did without a `KeyUp`.
-        state.consume(31);
-        assert!(state.cancel(31));
-        assert!(!state.release(31));
 
         state.consume(32);
         state.reset_keys();

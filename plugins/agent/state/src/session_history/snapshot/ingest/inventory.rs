@@ -113,7 +113,8 @@ impl Query for ArtifactRecord {
             return Ok(None);
         };
         let encoded: String = row.get(1)?;
-        let record = serde_json::from_str(&encoded)?;
+        let mut record: PublishedArtifact = serde_json::from_str(&encoded)?;
+        crate::migrate_v96::normalize_media_kind(&mut record);
         if rows.next()?.is_some() {
             return Err(invalid(
                 "historical artifact has ambiguous original scopes or records",
@@ -176,7 +177,10 @@ impl Query for Entries {
             })?
             .map(|row| {
                 let (ordinal, encoded) = row?;
-                let entry: Entry = serde_json::from_str(&encoded)?;
+                let mut entry: Entry = serde_json::from_str(&encoded)?;
+                if let Entry::Artifact { record, .. } = &mut entry {
+                    crate::migrate_v96::normalize_media_kind(record);
+                }
                 Ok((ordinal, entry))
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
@@ -209,7 +213,7 @@ fn inventory_page(
     while let Some(row) = rows.next()? {
         let first: i64 = row.get(0)?;
         let page: InventoryPage = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
-        for (offset, entry) in page.entries.into_iter().enumerate() {
+        for (offset, mut entry) in page.entries.into_iter().enumerate() {
             let ordinal = first + offset as i64;
             if ordinal <= after {
                 continue;
@@ -217,6 +221,9 @@ fn inventory_page(
             if entries.len() == limit as usize {
                 let next = entries.last().map(|(ordinal, _)| *ordinal);
                 return Ok((entries, next));
+            }
+            if let Entry::Artifact { record, .. } = &mut entry {
+                crate::migrate_v96::normalize_media_kind(record);
             }
             entries.push((ordinal as u64, entry));
         }

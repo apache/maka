@@ -20,4 +20,6 @@
 /// Runtime-wide Responses transport anchor. Per-attempt fallback and backoff
 /// stay scoped to each conversation rather than deferring unrelated sessions.
 #[derive(Default)]
-pub struct Shared;
+pub struct Shared {
+    pub(in super::super) files: super::super::files::FileStageCache,
+}

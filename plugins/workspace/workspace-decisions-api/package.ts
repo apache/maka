@@ -23,7 +23,8 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.workspace-decisions-api',
   displayName: 'Decisions API',
-  description: 'Evaluate structured questions with JEV or OpenAI Decisions.',
+  icon: 'approval',
+  description: 'Evaluate structured questions with JEV, OpenAI, or Gemini Decisions.',
   application: {
     host: native(sdk.nativeImplementations.workspaceDecisionsApi),
   },

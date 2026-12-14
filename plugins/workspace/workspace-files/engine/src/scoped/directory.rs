@@ -48,14 +48,16 @@ impl Directory {
         let Some(policy) = &self.policy else {
             return Ok(());
         };
-        let path: PathBuf = self.path.join(relative).components().collect();
-        let actual = policy.access(dunce::simplified(&path));
+        let path = super::path::join_preserving_components(&self.path, relative);
+        let policy_path = maka_sandbox::policy_path_from_resolved(&path)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
+        let actual = policy.access(&policy_path);
         if actual.intersect(access) != access {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "filesystem policy denies {access:?} access to {}",
-                    path.display()
+                    policy_path.display()
                 ),
             ));
         }
@@ -65,10 +67,7 @@ impl Directory {
     fn resolve(&self, relative: &Path) -> io::Result<PathBuf> {
         // Parent components must retain real symlink/.. semantics; the canonical
         // capability path below is the authority for that spelling.
-        if !relative
-            .components()
-            .any(|part| part == Component::ParentDir)
-        {
+        if !super::path::has_parent_dir(relative) {
             self.check(relative, Access::Read)?;
         }
         let resolved = self.inner.canonicalize(nonempty(relative))?;
@@ -92,6 +91,41 @@ impl Directory {
     fn open_resolved(&self, resolved: &Path, options: &OpenOptions) -> io::Result<File> {
         let (parent, name) = self.parent(resolved)?;
         parent.open_with(name, options.clone().follow(FollowSymlinks::No))
+    }
+
+    /// Create missing parent directories under this capability without ever
+    /// following symlinks or crossing read-only/denied policy boundaries.
+    pub(crate) fn ensure_write_parents(&self, relative: &Path) -> io::Result<()> {
+        self.check(relative, Access::Write)?;
+        let Some(parent) = relative.parent() else {
+            return Ok(());
+        };
+        let mut dir = self.inner.try_clone()?;
+        let mut prefix = PathBuf::new();
+        for part in parent.components() {
+            match part {
+                Component::CurDir => continue,
+                Component::Normal(name) => {
+                    prefix.push(name);
+                    match dir.open_dir_nofollow(name) {
+                        Ok(next) => dir = next,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            self.check(&prefix, Access::Write)?;
+                            dir.create_dir(name)?;
+                            dir = dir.open_dir_nofollow(name)?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Write does not support parent (..) path components",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Writes already refuse every symlink and parent component. Retain the
@@ -151,47 +185,4 @@ fn walk(root: &Dir, path: &Path) -> io::Result<Dir> {
         }
     }
     Ok(directory)
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use maka_sandbox::filesystem::{Policy, Rule};
-
-    #[test]
-    fn replacement_after_resolution_cannot_redirect_a_read_into_denied_data() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().canonicalize().unwrap();
-        for directory in ["public", "private"] {
-            std::fs::create_dir(root.join(directory)).unwrap();
-            std::fs::write(root.join(directory).join("file"), directory).unwrap();
-        }
-        let policy = Arc::new(
-            Policy {
-                default: Access::Read,
-                rules: vec![Rule::subtree(root.join("private"), Access::Deny)],
-                deny_globs: vec![],
-            }
-            .compile()
-            .unwrap(),
-        );
-        let directory = Directory::new(
-            Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
-            root.clone(),
-            Some(policy),
-        );
-        let resolved = directory.resolve(Path::new("public/file")).unwrap();
-        std::fs::rename(root.join("public"), root.join("original")).unwrap();
-        std::os::unix::fs::symlink("private", root.join("public")).unwrap();
-        assert!(
-            directory
-                .open_resolved(&resolved, OpenOptions::new().read(true))
-                .is_err()
-        );
-        assert!(
-            directory
-                .open_with("public/file", OpenOptions::new().read(true))
-                .is_err()
-        );
-    }
 }

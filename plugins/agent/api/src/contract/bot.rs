@@ -26,8 +26,8 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentBotOpen")]
 pub struct BotOpen {
-    /// Where the Bot Session is created on first use. Absent: the Host's first
-    /// configured workspace root, so opening the Bot never needs another conversation.
+    /// Where the Bot Session is created on first use. Absent: the Host's default
+    /// filesystem root (home directory when available), so opening the Bot never needs another conversation.
     #[serde(default)]
     pub workspace: Option<WorkspaceSelection>,
     #[serde(default)]
@@ -62,7 +62,7 @@ pub enum BotRejection {
     Disabled,
     /// The Session could not be created; see the creation reason.
     CreationRejected,
-    /// No workspace was given and the Host has no configured workspace root.
+    /// No workspace was given and no Host filesystem root is available.
     NoWorkspace,
 }
 
@@ -88,6 +88,22 @@ fn default_limit() -> u32 {
     100
 }
 
+const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
+
+/// One attachment delivered by the Bot inside a `SendUser` message.
+/// Always owned by the Bot Session itself (zero-byte projected via `CopyArtifact`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentBotAttachment")]
+pub struct BotAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub bytes: u64,
+    pub kind: maka_agent_facts::attachment::AttachmentKind,
+}
+
 /// One message the Bot deliberately sent to its user.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -103,6 +119,9 @@ pub struct BotMessage {
     /// Position of this message within its `SendUser` call.
     pub index: u32,
     pub text: String,
+    /// Optional attachments delivered alongside or instead of text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<BotAttachment>,
     /// Milliseconds since the Unix epoch when the message was recorded.
     pub at: i64,
     /// The Turn whose work sent this message, so clients can show it as that

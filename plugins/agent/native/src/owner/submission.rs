@@ -118,6 +118,7 @@ impl Owner {
                 on_complete: None,
                 expected_run_id: None,
                 reply_to: None,
+                stage_context: None,
             };
             match self
                 .prepare_user_send(send, &attempt, operation, scope)

@@ -28,15 +28,17 @@ function App() {
       testID="outer"
       captureKeys={["mod+k"]}
       onKeyDown={(e) =>
-        note(`outer down ${e.key} ${e.code} ${e.defaultPrevented}`)
+        note(`outer down ${e.key} ${e.code} ${e.defaultPrevented} ${e.cancelled} ${e.isComposing}`)
       }
-      onKeyUp={(e) => note(`outer up ${e.key} ${e.defaultPrevented}`)}
+      onKeyUp={(e) =>
+        note(`outer up ${e.key} ${e.defaultPrevented} ${e.cancelled} ${e.isComposing} ${e.timestamp}`)
+      }
     >
       <View testID="mid" onKeyDown={(e) => note(`mid down ${e.key}`)}>
         <View
           testID="inner"
           focusable
-          onKeyDown={(e) => note(`inner down ${e.key}`)}
+          onKeyDown={(e) => note(`inner down ${e.key} at ${e.timestamp}`)}
           onKeyUp={(e) => note(`inner up ${e.key}`)}
         />
       </View>
@@ -135,19 +137,47 @@ fn one_key_event_bubbles_once_with_its_capture() {
     down.code = "KeyK".into();
     down.modifiers = modifiers;
     down.default_prevented = true;
+    down.timestamp = 1000.5;
     control.dispatch_event(inner.0, EventKind::KeyDown, EventPayload::Key(down));
     // One platform event, one delivery per listening ancestor: the exact
     // log would repeat a view that heard it twice.
-    until_log(&rx, "log inner down k|mid down k|outer down k KeyK true");
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false",
+    );
 
     let mut up = KeyEvent::default();
     up.key = "k".into();
     up.code = "KeyK".into();
     up.modifiers = modifiers;
     up.default_prevented = true;
+    up.timestamp = 1250.5;
     control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(up));
     until_log(
         &rx,
-        "log inner down k|mid down k|outer down k KeyK true|inner up k|outer up k true",
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5",
+    );
+
+    let mut cancelled = KeyEvent::default();
+    cancelled.key = "k".into();
+    cancelled.code = "KeyK".into();
+    cancelled.modifiers = modifiers;
+    cancelled.cancelled = true;
+    cancelled.timestamp = 1500.0;
+    control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(cancelled));
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5|inner up k|outer up k false true false 1500",
+    );
+
+    let mut composing = KeyEvent::default();
+    composing.key = "a".into();
+    composing.code = "KeyA".into();
+    composing.is_composing = true;
+    composing.timestamp = 1750.0;
+    control.dispatch_event(inner.0, EventKind::KeyDown, EventPayload::Key(composing));
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true false false|inner up k|outer up k true false false 1250.5|inner up k|outer up k false true false 1500|inner down a at 1750|mid down a|outer down a KeyA false false true",
     );
 }

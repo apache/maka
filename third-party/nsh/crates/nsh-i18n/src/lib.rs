@@ -1,8 +1,10 @@
 //! Native Shell's languages, for the toolchain: what an app's bundle carries
 //! so that it shows in the languages it lists.
 //!
-//! - **Language data**: what `Intl` formats a language's numbers and dates
-//!   with (separators, digits, compact units, date patterns, month and day
+//! - **Language data**: what `Intl` formats a language's numbers, dates,
+//!   relative times and units with (separators, digits, the symbols of
+//!   another numbering system a locale tag asks for, compact units, date
+//!   patterns, relative time patterns, unit patterns, month and day
 //!   names), one file per language in `data/`. The runtime has English
 //!   ([`ENGLISH`]); an app ships the other languages its `nsh.json`
 //!   `locales` lists, or, without that key, the languages of its
@@ -42,8 +44,8 @@ pub const ENGLISH: &str = include_str!("../data/en.json");
 /// The languages with data here an app ships (English is the runtime's
 /// own: [`ENGLISH`]).
 pub const LANGUAGES: &[&str] = &[
-    "de", "es", "fr", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt", "ru", "sv", "th", "tr", "vi",
-    "zh",
+    "de", "es", "fa", "fr", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt", "ru", "sv", "th", "tr",
+    "vi", "zh",
 ];
 
 /// The data of `language` (`"de"`, a language subtag): JSON, as the
@@ -53,6 +55,7 @@ pub fn language_data(language: &str) -> Option<&'static str> {
     Some(match language {
         "de" => include_str!("../data/de.json"),
         "es" => include_str!("../data/es.json"),
+        "fa" => include_str!("../data/fa.json"),
         "fr" => include_str!("../data/fr.json"),
         "hi" => include_str!("../data/hi.json"),
         "id" => include_str!("../data/id.json"),

@@ -144,25 +144,74 @@ pub fn is_link_whitespace(c: char) -> bool {
 /// `protocols`. `javascript:`, `data:`, `vbscript:` and other schemes are
 /// refused.
 pub fn is_allowed_uri(uri: &str, protocols: &[String]) -> bool {
-    let uri: String = uri.chars().filter(|c| !is_link_whitespace(*c)).collect();
-    if uri.is_empty() {
+    let cleaned: std::borrow::Cow<'_, str> = if uri.chars().any(is_link_whitespace) {
+        std::borrow::Cow::Owned(uri.chars().filter(|c| !is_link_whitespace(*c)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(uri)
+    };
+    let s = cleaned.as_ref();
+    let Some(first) = s.chars().next() else {
         return true;
-    }
-    let schemes: Vec<String> = DEFAULT_PROTOCOLS
-        .iter()
-        .map(|p| regex::escape(p))
-        .chain(
+    };
+
+    // Match Tiptap's `(?i)^(?:(?:<schemes>):|[^a-z]|[a-z0-9+.-]+(?:[^a-z+.-:]|$))`
+    // without compiling a regex on every call.
+    if starts_with_scheme(s, DEFAULT_PROTOCOLS.iter().copied())
+        || starts_with_scheme(
+            s,
             protocols
                 .iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| regex::escape(p)),
+                .map(String::as_str)
+                .filter(|p| !p.is_empty()),
         )
-        .collect();
-    let pattern = format!(
-        r"(?i)^(?:(?:{}):|[^a-z]|[a-z0-9+.\-]+(?:[^a-z+.\-:]|$))",
-        schemes.join("|")
-    );
-    Regex::new(&pattern).is_ok_and(|re| re.is_match(&uri))
+    {
+        return true;
+    }
+    if !first.is_ascii_alphabetic() {
+        return true;
+    }
+
+    // `s` starts with an ASCII letter. Scan the leading `[a-zA-Z0-9+.-]+` run:
+    // if it ends at EOF or at anything other than `:`, or contains an ASCII
+    // digit after the first character (matching `[^a-z+.-:]`), it is allowed.
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    let mut has_digit = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || matches!(b, b'+' | b'.' | b'-') {
+            i += 1;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i == bytes.len() || bytes[i] != b':' || has_digit
+}
+
+fn starts_with_scheme<'a>(uri: &str, mut schemes: impl Iterator<Item = &'a str>) -> bool {
+    schemes.any(|scheme| {
+        if scheme.is_ascii() {
+            let n = scheme.len();
+            uri.len() > n
+                && uri.as_bytes()[n] == b':'
+                && uri.is_char_boundary(n)
+                && uri[..n].eq_ignore_ascii_case(scheme)
+        } else {
+            let mut u = uri.chars();
+            for sc in scheme.chars() {
+                let Some(uc) = u.next() else {
+                    return false;
+                };
+                if !uc.to_lowercase().eq(sc.to_lowercase()) {
+                    return false;
+                }
+            }
+            u.next() == Some(':')
+        }
+    })
 }
 
 static HAS_PROTOCOL: LazyLock<Regex> =
@@ -1177,6 +1226,57 @@ mod tests {
         assert!(!is_allowed_uri("data:text/html,x", &[]));
         assert!(!is_allowed_uri("web+app:x", &[]));
         assert!(is_allowed_uri("web+app:x", &["web+app".into()]));
+    }
+
+    #[test]
+    fn allowed_uris_match_tiptap_regex_on_edge_cases() {
+        let protocols = vec!["web+app".to_owned(), "custom.proto".to_owned()];
+        let schemes: Vec<String> = DEFAULT_PROTOCOLS
+            .iter()
+            .map(|p| regex::escape(p))
+            .chain(protocols.iter().map(|p| regex::escape(p)))
+            .collect();
+        let reference = Regex::new(&format!(
+            r"(?i)^(?:(?:{}):|[^a-z]|[a-z0-9+.\-]+(?:[^a-z+.\-:]|$))",
+            schemes.join("|")
+        ))
+        .unwrap();
+
+        let cases = [
+            "",
+            "   \t\n\u{3000}",
+            "https://a.com",
+            "HTTPS://a.com",
+            "mailto:a@b.co",
+            "/relative/path",
+            "#section",
+            "?query=1",
+            "relative/path:with-colon",
+            "plain-word",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "java\u{0000}script:alert(1)",
+            "java\u{2003}script:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,x",
+            "web+app:open",
+            "WEB+APP:open",
+            "custom.proto:x",
+            "other.proto:x",
+            "h2:foo",
+            "123:foo",
+            "中文:foo",
+            "a:",
+        ];
+        for case in cases {
+            let stripped: String = case.chars().filter(|c| !is_link_whitespace(*c)).collect();
+            let expected = stripped.is_empty() || reference.is_match(&stripped);
+            assert_eq!(
+                is_allowed_uri(case, &protocols),
+                expected,
+                "mismatch for {case:?}"
+            );
+        }
     }
 
     #[test]

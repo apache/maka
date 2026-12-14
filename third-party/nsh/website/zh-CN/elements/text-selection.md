@@ -8,7 +8,7 @@ demo: el-text-selection
 
 # 文字选择
 
-设置了 `selectable` 的 [`View`](./view.md) 让其中的文字一起选择，就像网页一样：一个选区可以从一段文字中的某处延伸到另一段文字中的某处，按阅读顺序跨越视图、[`Text`](./text.md) 元素和 [`TextView`](./text-view.md)。让聊天记录可选择后，选区可以从一条消息开始、在下一条结束；复制会把选中的文字放到剪贴板，并排的文字用制表符连接，其他用换行连接。Rust 用 `view().selectable(true)` 设置，TSX 用 `<View selectable>`；单段文字能否被选择由它的 `userSelect` 样式决定。
+设置了 `selectable` 的 [`View`](./view.md) 让其中的文字一起选择，就像网页一样：一个选区可以从一段文字中的某处延伸到另一段文字中的某处，按阅读顺序跨越视图、[`Text`](./text.md) 元素和 [`TextView`](./text-view.md)。让聊天记录可选择后，选区可以从一条消息开始、在下一条结束；复制会把选中的文字放到剪贴板，并排的文字用制表符连接，下一行的文字用换行连接，分开的块（段落、消息）用空行连接。Rust 用 `view().selectable(true)` 设置，TSX 用 `<View selectable>`；单段文字能否被选择由它的 `userSelect` 样式决定。
 
 ```tsx tabs
 import { Text, View } from "nsh";
@@ -83,7 +83,7 @@ fn transcript(replies: Signal<Vec<SharedString>>) -> impl IntoElement {
 
 ## 读取选中的文字
 
-在可选择视图上设置 `onSelectionChange`（Rust 中为 `.on_text_selection_change(..)`），每次选区变化时都会收到选中的文字：`{ text, start, bounds, pageBounds, anchor, focus }`，即复制会得到的内容、它在整个视图文字中的起始位置、它在视图中和所在根视图中的外框（macOS 和 Windows；锚定在 `pageBounds` 的 `Overlay` 就是选区上方的操作栏），以及两端所在的列表项（见下文）；不再有选中内容时（点击别处、按 Escape、另一个视图开始选择）收到 `""`。只在文字、外框或两端变化时报告。可选择视图嵌套时由外层视图报告，因为选区只有一个。设置了 `selectable` 的 [`TextView`](./text-view.md) 也以同样方式报告自己的选区（`onSelectionChange`，Rust 中为 `.on_selection_change(..)`）。聊天应用可以用它引用读者在回答中选中的部分：
+在可选择视图上设置 `onSelectionChange`（Rust 中为 `.on_text_selection_change(..)`），每次选区变化时都会收到选中的文字：`{ text, start, bounds, pageBounds, anchor, focus, dragging }`，即复制会得到的内容、它在整个视图文字中的起始位置、它在视图中和所在根视图中的外框（macOS 和 Windows；锚定在 `pageBounds` 的 `Overlay` 就是选区上方的操作栏）、两端所在的列表项（见下文），以及指针或选区手柄是否仍在拖拽中（`dragging`，松手后翻为 `false`，方便操作栏在拖拽稳定后再弹出而不闪烁）；不再有选中内容时（点击别处、按 Escape、另一个视图开始选择）收到 `""`。只在文字、外框、两端或 `dragging` 变化时报告。可选择视图嵌套时由外层视图报告，因为选区只有一个。设置了 `selectable` 的 [`TextView`](./text-view.md) 也以同样方式报告自己的选区（`onSelectionChange`，Rust 中为 `.on_selection_change(..)`）。聊天应用可以用它引用读者在回答中选中的部分：
 
 ```tsx tabs
 import { signal, View } from "nsh";
@@ -119,7 +119,7 @@ fn reply(markdown: SharedString, quote: Signal<String>) -> impl IntoElement {
 </View>
 ```
 
-Rust 中对应的是 `TextSelectionEvent::anchor` 和 `focus`（`TextSelectionEndpoint { key, offset }`）。外层没有 TSX 列表为其命名时，Rust `virtual_list` 的行按下标命名（`"3"`），因为它的 `.keys(..)` 可以是任意可哈希的值。Web 目前还不报告这两端。
+Rust 中对应的是 `TextSelectionEvent::anchor` 和 `focus`（`TextSelectionEndpoint { key, offset }`）。外层没有 TSX 列表为其命名时，Rust `list` 的行按下标命名（`"3"`），因为它的 `.keys(..)` 可以是任意可哈希的值。Web 目前还不报告这两端。
 
 在可选择视图（或它里面的视图）的 ref 上调用 `clearSelection()` 会清除选区，效果和点击别处一样：高亮消失，`onSelectionChange` 收到 `""`。选区上方的操作栏在完成操作后调用它即可。Rust 中为 `ElementRef::clear_selection`。
 
@@ -180,7 +180,7 @@ fn reply(markdown: SharedString, quote: Signal<String>) -> impl IntoElement {
 
 它读取的是该视图持有的选区：可选择视图嵌套时选区由外层视图持有，内层 `TextView` 的 ref 返回 `""`。
 
-在 Windows 上，可选择视图的文字被右键单击时，如果该视图（或其中包住这段文字的视图）监听了 `onContextMenu`，就由它收到事件，选区保持不变：应用用 `Menu.popup` 显示自己的菜单，其中 `copy` 和 `selectAll` 角色作用于选区，旁边是应用针对选中内容的菜单项。没有监听时，Windows 显示“复制”和“全选”。
+在 macOS、Windows 和 Linux 上，可选择视图的文字被右键单击时，如果该视图（或其中包住这段文字的视图）监听了 `onContextMenu`，就由它收到事件，选区保持不变，即使文字本身可选择：应用用 `Menu.popup` 显示自己的菜单。在 Windows 上，该菜单的 `copy` 和 `selectAll` 角色作用于选区，旁边是应用针对选中内容的菜单项。没有监听时，平台会打开编辑菜单（“复制”和“全选”）。
 
 [`Input`](./input.md) 的 `onSelectionChange` 是它自己的：输入框文字中的光标和选区（`{ start, end }`）。
 

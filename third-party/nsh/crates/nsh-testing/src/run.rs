@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant},
@@ -296,6 +296,7 @@ pub fn run_file(
         run: run.clone(),
         built: Mutex::new(HashMap::new()),
         apps: Mutex::new(Vec::new()),
+        clocks: Mutex::new(Vec::new()),
         events: events.clone(),
     });
     let ended = drive(
@@ -378,6 +379,13 @@ fn drive(
     }
 }
 
+/// Makes the test file's `performance.now()` read the manual clock of the
+/// app it opened, when there is one ([`Session::performance_now`]); its
+/// other members, `timeOrigin` included, stay the system's. It runs after
+/// the test file's top level (the file is imported first), so the file
+/// reads `performance.now()` as its tests run.
+const PERFORMANCE: &str = "{\n  const system = globalThis.performance;\n  const now = () => performanceNow() ?? system.now();\n  globalThis.performance = Object.create(system, { now: { value: now, enumerable: true } });\n}\n";
+
 /// The test file bundled under the entry made for it, and compiled: the
 /// VM's app, its source map and the directory its assets are named from.
 fn compile_test_file(
@@ -395,12 +403,13 @@ fn compile_test_file(
     let entry = entry_path(&work_dir, file);
     let dir = entry.parent().unwrap_or(&work_dir);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = serde_json::to_string(&file.to_string_lossy().replace('\\', "/"))
-        .map_err(|e| e.to_string())?;
+    let path = serde_json::to_string(&import_specifier(dir, file)).map_err(|e| e.to_string())?;
     // The test file's import is the second line, which `test_file_of`
-    // reads back.
+    // reads back. Before its tests run, its `performance.now()` comes to
+    // read the manual clock of the app it opened, as the app's does
+    // ([`PERFORMANCE`]).
     let code = format!(
-        "// Made by `nsh test`: runs the tests of {name}.\nimport {path};\nimport {{ run }} from \"{}\";\nrun();\n",
+        "// Made by `nsh test`: runs the tests of {name}.\nimport {path};\nimport {{ performanceNow, run }} from \"{}\";\n{PERFORMANCE}run();\n",
         crate::module::RUNNER
     );
     write_whole(&entry, &code).map_err(|e| format!("{}: {e}", entry.display()))?;
@@ -444,6 +453,101 @@ fn entry_path(work_dir: &Path, file: &Path) -> PathBuf {
     name.into()
 }
 
+/// Module specifier for `to_file` written into a generated entry inside
+/// `from_dir`: relative when both share a filesystem root, else an absolute
+/// path that Rolldown resolves on this host. On Windows UNC shares, slash-
+/// normalized paths (`//...` / `//?/UNC/...`) are treated as external URLs by
+/// Rolldown, so cross-root UNC targets keep native backslash UNC form
+/// (`\\server\share\...`) with any verbatim `\\?\UNC\` prefix stripped.
+fn import_specifier(from_dir: &Path, to_file: &Path) -> String {
+    if let Some(rel) = relative_import(from_dir, to_file) {
+        return rel;
+    }
+    if let Some(unc) = ordinary_unc_specifier(to_file) {
+        return unc;
+    }
+    to_file.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(windows)]
+fn ordinary_unc_specifier(path: &Path) -> Option<String> {
+    use std::path::Prefix;
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    let (server, share) = match prefix.kind() {
+        Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => (server, share),
+        _ => return None,
+    };
+    let mut out = format!(
+        r"\\{}\{}",
+        server.to_string_lossy(),
+        share.to_string_lossy()
+    );
+    for component in components {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                out.push('\\');
+                out.push_str(&name.to_string_lossy());
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[cfg(not(windows))]
+fn ordinary_unc_specifier(_path: &Path) -> Option<String> {
+    None
+}
+
+fn relative_import(from_dir: &Path, to_file: &Path) -> Option<String> {
+    let from: Vec<_> = from_dir.components().collect();
+    let to: Vec<_> = to_file.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    if common == 0 {
+        return None;
+    }
+    if matches!(from[0], Component::Prefix(_)) && common < 2 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from.len() {
+        parts.push("..".to_string());
+    }
+    for component in &to[common..] {
+        parts.push(component.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.first().is_none_or(|p| p != "..") {
+        parts.insert(0, ".".to_string());
+    }
+    Some(parts.join("/"))
+}
+
+/// Resolves a relative POSIX import specifier (from [`import_specifier`])
+/// against `base_dir` lexically before canonicalizing, because Win32 verbatim
+/// paths (`\\?\...`) do not normalize `..` or `/` themselves.
+#[cfg(feature = "bundle")]
+fn resolve_import_specifier(base_dir: &Path, spec: &str) -> PathBuf {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let mut resolved = base_dir.to_path_buf();
+        for part in spec.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    resolved.pop();
+                }
+                other => resolved.push(other),
+            }
+        }
+        dunce::canonicalize(&resolved).unwrap_or(resolved)
+    } else {
+        PathBuf::from(spec)
+    }
+}
+
 /// The test file the entry `entry` made for it imports
 /// ([`compile_test_file`]); `None` when `entry` is not such an entry.
 #[cfg(feature = "bundle")]
@@ -454,9 +558,8 @@ pub(crate) fn test_file_of(entry: &Path) -> Option<PathBuf> {
         return None;
     }
     let import = lines.next()?.strip_prefix("import ")?.strip_suffix(';')?;
-    serde_json::from_str::<String>(import)
-        .ok()
-        .map(PathBuf::from)
+    let spec = serde_json::from_str::<String>(import).ok()?;
+    Some(resolve_import_specifier(entry.parent()?, &spec))
 }
 
 /// Writes `contents` to `path` so that a reader sees it whole, never cut
@@ -506,7 +609,13 @@ fn readable_sources(map: &str, dir: &Path) -> String {
 fn set_files(sets: &[Registry]) -> Vec<(String, PathBuf)> {
     sets.iter()
         .flat_map(Registry::asset_files)
-        .map(|file| (file.path().to_owned(), PathBuf::from(file.source)))
+        .map(|file| {
+            // This crate turns on nsh-core's `declarations`, which keeps them.
+            let source = file
+                .source
+                .expect("nsh-testing builds keep the files' paths");
+            (file.path().to_owned(), PathBuf::from(source))
+        })
         .collect()
 }
 
@@ -589,6 +698,9 @@ pub(crate) type Opened = (
     Option<Arc<RecordingNetwork>>,
 );
 
+/// An app's manual clock, with its instant when the app started.
+type AppClock = (nsh_engine::Clock, Instant);
+
 /// The test file being run, for its VM's calls.
 pub(crate) struct Session {
     /// The test file's directory: `open`'s entries are relative to it.
@@ -598,6 +710,11 @@ pub(crate) struct Session {
     built: Mutex<HashMap<PathBuf, Built>>,
     /// The apps the running test opened, in order.
     apps: Mutex<Vec<OpenApp>>,
+    /// The open apps that run on a manual clock, in the order they
+    /// opened: on a headless engine its clock and its instant when the app
+    /// started, on a host `None`. What `performance.now()` reads in the
+    /// test file ([`Session::performance_now`]).
+    clocks: Mutex<Vec<(OpenApp, Option<AppClock>)>>,
     events: Sender<Event>,
 }
 
@@ -643,15 +760,22 @@ impl Session {
         let clock = launch
             .clock
             .map_or_else(nsh_engine::Clock::system, nsh_engine::Clock::manual);
+        // Where the app's `performance.now()` counts from: the clock has
+        // not moved yet.
+        let manual = clock.is_manual().then(|| (clock.clone(), clock.now()));
         // Off the network unless the test asks: requests no route answers
         // fail, and so do sockets and WebSockets.
         let live = matches!(launch.network, NetworkSetup::Live);
-        let inner: Arc<dyn nsh_engine::Network> = match launch.network {
-            NetworkSetup::Live => Arc::new(UreqNetwork::new()),
+        let stub = match launch.network {
+            NetworkSetup::Live => None,
             NetworkSetup::Stub(routes) => {
-                Arc::new(StubNetwork::new(routes).with_clock(clock.clone()))
+                Some(Arc::new(StubNetwork::new(routes).with_clock(clock.clone())))
             }
-            NetworkSetup::None => Arc::new(StubNetwork::default()),
+            NetworkSetup::None => Some(Arc::new(StubNetwork::default())),
+        };
+        let inner: Arc<dyn nsh_engine::Network> = match &stub {
+            Some(stub) => stub.clone(),
+            None => Arc::new(UreqNetwork::new()),
         };
         let requests = RecordingNetwork::new(inner);
         let locale = match &launch.locale {
@@ -696,12 +820,14 @@ impl Session {
                 reserved_regions: nsh_core::platform::ReservedRegions::new(
                     launch.reserved_regions.iter().flatten().copied(),
                 ),
+                keyboard_height: launch.keyboard_height.unwrap_or_default(),
                 color_scheme: launch.color_scheme.unwrap_or_default().into(),
                 locale: locale.unwrap_or(Locale::EN_US),
                 // The locale's (it alone as the languages, its region's
                 // preferences) in UTC, but for what the test sets.
                 locale_settings: LocaleSettings::of(locale.unwrap_or(Locale::EN_US)),
                 reduce_motion: launch.reduced_motion.unwrap_or(false),
+                font_scale: launch.font_scale.unwrap_or(1.0) as f32,
                 os: match platform {
                     Platform::Ios => Os::Ios,
                     Platform::Android => Os::Android,
@@ -723,13 +849,22 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
-        // The link that launched it, there before the app's code runs.
-        let started = match &launch.url_scheme {
-            Some(url) => Headless::start_with_link(config, url),
-            None => Headless::start(config),
+        // The link that launched it, there before the app's code runs. A
+        // size the test gave (both sides) is the size of a desktop app's
+        // window.
+        let started = if launch.width.is_some() && launch.height.is_some() {
+            Headless::start_sized(config, launch.url_scheme.as_deref())
+        } else {
+            match &launch.url_scheme {
+                Some(url) => Headless::start_with_link(config, url),
+                None => Headless::start(config),
+            }
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
+        if let Some(stub) = &stub {
+            app.watch_stub(stub);
+        }
         if let Some(host) = page_host {
             host.attach(app.engine().control());
             let poster = host.clone();
@@ -759,6 +894,10 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(app.clone());
+        if manual.is_some() {
+            let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+            clocks.push((app.clone(), manual));
+        }
         Ok((app, Some(storage), Some(requests)))
     }
 
@@ -797,6 +936,10 @@ impl Session {
         environment.measurement_system = settings.measurement_system.map(|s| s.name().to_owned());
         environment.temperature_unit = settings.temperature_unit.map(|u| u.name().to_owned());
         environment.reduced_motion = launch.reduced_motion;
+        // The text size holds at 1 unless the test gives one: a desktop's
+        // text size setting would change the layout from machine to machine.
+        let attached = self.run.target.as_ref().is_some_and(|t| t.attached);
+        environment.font_scale = (!attached).then(|| launch.font_scale.unwrap_or(1.0));
         environment.safe_area = launch.safe_area.map(|safe_area| {
             [
                 safe_area.top.0,
@@ -876,6 +1019,10 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(app.clone());
+        if manual_clock {
+            let mut clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+            clocks.push((app.clone(), None));
+        }
         Ok((app, None, Some(requests)))
     }
 
@@ -905,27 +1052,53 @@ impl Session {
 
     /// Closes the apps opened since `mark`, and returns the texts on
     /// screen of the newest app open before (a failure's screen, which
-    /// may be an app a `beforeAll` opened).
-    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Option<Vec<String>> {
+    /// may be an app a `beforeAll` opened) and why an open app stopped,
+    /// if no step failed with it yet.
+    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Closed {
         let session = self.clone();
         nsh_core::prelude::blocking(move || session.close_apps(mark))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     }
 
     /// [`Self::close_apps_since`], on this thread.
-    fn close_apps(&self, mark: usize) -> Option<Vec<String>> {
+    fn close_apps(&self, mark: usize) -> Closed {
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
         let screen = apps.iter().rev().find_map(|app| {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
             app.as_mut()?.texts().ok()
         });
+        // An app open before `mark` (a `beforeAll`'s) that stopped meanwhile
+        // fails what ran too, once.
+        let stopped = apps.iter().find_map(|app| {
+            let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
+            app.as_mut()?.unreported_stop()
+        });
         let mark = mark.min(apps.len());
         for app in apps.drain(mark..) {
             drop(app.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
-        screen
+        self.clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(app, ..)| apps.iter().any(|open| Arc::ptr_eq(open, app)));
+        Closed { screen, stopped }
+    }
+
+    /// `performance.now()` in the test file while an app it opened runs on
+    /// a manual clock (the newest such): the milliseconds that clock moved
+    /// since the app started, the app's own `performance.now()`,
+    /// unrounded. `None` without one: the system's. Headless only for now:
+    /// an error when that app's clock is on a host (`--target`).
+    pub(crate) fn performance_now(&self) -> Result<Option<f64>, String> {
+        let clocks = self.clocks.lock().unwrap_or_else(|e| e.into_inner());
+        match clocks.last() {
+            None => Ok(None),
+            Some((_, None)) => Err(crate::driver::headless_only("performance.now")),
+            Some((_, Some((clock, origin)))) => Ok(Some(
+                clock.now().saturating_duration_since(*origin).as_secs_f64() * 1000.0,
+            )),
+        }
     }
 
     fn wants(&self, name: &str) -> bool {
@@ -968,6 +1141,12 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
             "the device reports the regions it reserves: run the test without --target",
         );
     }
+    if launch.keyboard_height.is_some_and(|height| height.0 != 0.0) {
+        return unsupported(
+            "keyboardHeight",
+            "the device shows its own software keyboard: run the test without --target",
+        );
+    }
     let Some(target) = target else {
         return Ok(());
     };
@@ -986,6 +1165,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
                 launch.locale_settings != crate::module::LocaleSettingsOptions::default(),
             ),
             ("reducedMotion", launch.reduced_motion.is_some()),
+            ("fontScale", launch.font_scale.is_some()),
             ("platform", launch.platform.is_some()),
             ("clock", launch.clock.is_some()),
             ("host.params", !launch.host.params().is_empty()),
@@ -1173,9 +1353,8 @@ impl Run {
                         failed.get_or_insert(failure);
                     }
                 }
-                let screen = self.session.close_apps_since(mark).await;
-                if let Some(mut failure) = failed {
-                    failure.screen = failure.screen.or(screen);
+                let closed = self.session.close_apps_since(mark).await;
+                if let Some(failure) = closed.failure(failed) {
                     self.report(
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
@@ -1231,13 +1410,10 @@ impl Run {
         }
         // The apps go before the next test starts, whatever this one left
         // running.
-        let screen = self.session.close_apps_since(mark).await;
-        let outcome = match failed {
+        let closed = self.session.close_apps_since(mark).await;
+        let outcome = match closed.failure(failed) {
             None => Ok(()),
-            Some(mut failure) => {
-                failure.screen = failure.screen.or(screen);
-                Err(failure)
-            }
+            Some(failure) => Err(failure),
         };
         self.report(name, start.elapsed(), outcome);
     }
@@ -1294,6 +1470,35 @@ impl Suite {
             what.to_owned()
         } else {
             format!("{} › {what}", self.name)
+        }
+    }
+}
+
+/// What closing a test's apps found ([`Session::close_apps_since`]).
+#[derive(Default)]
+struct Closed {
+    /// The texts on screen of the newest app open before them.
+    screen: Option<Vec<String>>,
+    /// Why an open app stopped (its engine's thread panicked) without a
+    /// step failing with it: after the test's last step, it fails the test
+    /// all the same.
+    stopped: Option<String>,
+}
+
+impl Closed {
+    /// `failed`, the test's or hook's failure, given this screen; else a
+    /// failure for an app that stopped.
+    fn failure(self, failed: Option<Failure>) -> Option<Failure> {
+        match failed {
+            Some(mut failure) => {
+                failure.screen = failure.screen.or(self.screen);
+                Some(failure)
+            }
+            None => self.stopped.map(|message| Failure {
+                message,
+                stack: None,
+                screen: self.screen,
+            }),
         }
     }
 }
@@ -1358,11 +1563,13 @@ mod tests {
             height: None,
             safe_area: None,
             reserved_regions: None,
+            keyboard_height: None,
             clipboard: None,
             color_scheme: None,
             locale: None,
             locale_settings: Default::default(),
             reduced_motion: None,
+            font_scale: None,
             platform: None,
             clock: None,
             host: nsh_engine::HostChannel::new(),
@@ -1438,6 +1645,20 @@ mod tests {
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));
+
+        // The software keyboard: the device shows its own, the test's is
+        // headless only. A height of 0 asks for none, which a device has.
+        let mut typing = launch();
+        typing.keyboard_height = Some(Points(336.0));
+        let error = check(&typing, &ios).unwrap_err();
+        assert!(
+            error.contains("`keyboardHeight` is unsupported on --target ios"),
+            "{error}"
+        );
+        assert_eq!(code_of(&error), Some(UNSUPPORTED));
+        let mut no_keyboard = launch();
+        no_keyboard.keyboard_height = Some(Points(0.0));
+        assert_eq!(check(&no_keyboard, &ios), Ok(()));
 
         // A size: a desktop's window takes it, a device's screen does not.
         let mut sized = launch();
@@ -1571,5 +1792,73 @@ mod tests {
             .collect();
         assert_eq!(left, [std::ffi::OsString::from("App.test.tsx.run.js")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn import_specifier_uses_relative_paths_for_shared_roots() {
+        assert_eq!(
+            import_specifier(
+                Path::new("/home/me/app/.nsh/test/tests"),
+                Path::new("/home/me/app/tests/a.test.tsx"),
+            ),
+            "../../../tests/a.test.tsx"
+        );
+        assert_eq!(
+            import_specifier(
+                Path::new("/home/me/app/tests"),
+                Path::new("/home/me/app/tests/a.test.tsx"),
+            ),
+            "./a.test.tsx"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_specifier_keeps_native_unc_for_cross_root_targets() {
+        assert_eq!(
+            import_specifier(
+                Path::new(r"C:\Users\me\AppData\Local\Temp\nsh-testing\abc"),
+                Path::new(r"\\?\UNC\host.lan\data\repo\tests\a.test.tsx"),
+            ),
+            r"\\host.lan\data\repo\tests\a.test.tsx"
+        );
+        assert_eq!(
+            import_specifier(
+                Path::new(r"\\?\UNC\host.lan\data\app\.nsh\test\tests"),
+                Path::new(r"\\?\UNC\host.lan\data\app\tests\a.test.tsx"),
+            ),
+            "../../../tests/a.test.tsx"
+        );
+    }
+
+    #[cfg(feature = "bundle")]
+    #[test]
+    fn test_file_of_resolves_relative_imports_against_the_entry_directory() {
+        let dir = std::env::temp_dir().join(format!("nsh-test-file-of-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let test_file = dir.join("tests/Assets.test.ts");
+        let entry_dir = dir.join(".nsh/test/tests");
+        std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(&test_file, "").unwrap();
+        let entry = entry_dir.join("Assets.test.ts.run.js");
+        let spec = import_specifier(&entry_dir, &test_file);
+        assert!(
+            spec.starts_with("../"),
+            "expected relative specifier, got {spec}"
+        );
+        let encoded = serde_json::to_string(&spec).unwrap();
+        std::fs::write(
+            &entry,
+            format!(
+                "// Made by `nsh test`: runs the tests of Assets.test.ts.\nimport {encoded};\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            test_file_of(&entry).unwrap(),
+            dunce::canonicalize(&test_file).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

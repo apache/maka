@@ -49,8 +49,10 @@ pub struct ToastStackProps {
     /// `Overlay` at that edge, inside the safe area).
     #[prop(default)]
     pub placement: Prop<Anchor>,
-    /// Escape and the Android back button are heard while it holds toasts
-    /// (`onCancel`; default true).
+    /// Escape is heard while it holds toasts (`onCancel`; default true).
+    /// The back button (and VoiceOver's escape gesture) is not: it goes to
+    /// a dialog, the page or the app's back listeners, as if no toast were
+    /// shown.
     #[prop(default = true)]
     pub close_on_escape: Prop<bool>,
     /// The toasts, oldest first: each child is an item, keyed by its node.
@@ -65,8 +67,7 @@ pub enum ToastStackEvent {
     /// `advance`.
     #[args(expanded)]
     ExpandedChange(bool),
-    /// Escape or the Android back button while it holds toasts: dismiss
-    /// the newest.
+    /// Escape while it holds toasts: dismiss the newest.
     Cancel,
 }
 
@@ -155,9 +156,9 @@ fn spring_of(motion: ToastMotion) -> Spring {
 /// only `collapsedVisible` shown; expanded (the pointer on it, a finger
 /// down on it: `onExpandedChange`), they are a list `expandedGap` apart.
 /// Arrivals, departures and expansion move them with springs of the
-/// motion's `duration`. It hears Escape and back while it holds toasts
-/// (`onCancel`). It looks like nothing: its `class` and `style` give its
-/// width; the app places it.
+/// motion's `duration`. It hears Escape, not the back button, while it
+/// holds toasts (`onCancel`). It looks like nothing: its `class` and
+/// `style` give its width; the app places it.
 ///
 /// In a terminal only the newest toast shows, on the status line: the
 /// viewport's bottom row, whatever the stack's place; a newer toast
@@ -309,8 +310,9 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
                 })
                 .child(child)
         })
-        // Escape and back, only while it holds toasts: an overlay of no
-        // size, so nothing else loses them to an empty stack.
+        // Escape, only while it holds toasts: an overlay of no size, so
+        // nothing else loses it to an empty stack. Back is not its: a
+        // toast is not modal, so back goes past it to the page.
         .child(when(
             move || any() && props.close_on_escape.get(),
             move || {
@@ -318,6 +320,7 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
                     .size_0()
                     .pointer_events(PointerEvents::None)
                     .focusable(false)
+                    .escape_only(true)
                     .on_cancel(move || cx.emit(ToastStackEvent::Cancel))
             },
         ))
@@ -329,7 +332,8 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
 /// and which a hint (a tooltip) gets back once no toast is left. Nothing
 /// stacks, expands or moves: the others stay mounted, hidden, so the stack
 /// knows how many it holds. The stack itself takes no Cell where the app
-/// places it, and it hears Escape and back while it holds a toast.
+/// places it, and it hears Escape (not the back button) while it holds a
+/// toast.
 fn terminal_stack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl IntoElement {
     let held = signal(0usize);
     let any = move || held.get() > 0;
@@ -361,6 +365,7 @@ fn terminal_stack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
                     .size_0()
                     .pointer_events(PointerEvents::None)
                     .focusable(false)
+                    .escape_only(true)
                     .on_cancel(move || cx.emit(ToastStackEvent::Cancel))
             },
         ))

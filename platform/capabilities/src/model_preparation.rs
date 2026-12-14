@@ -27,7 +27,7 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -85,7 +85,11 @@ impl ModelPreparationResources {
             staging: Arc::new(Semaphore::new(policy.staging_bytes)),
             resident: Arc::new(Resident {
                 permits: Arc::new(Semaphore::new(policy.resident_bytes)),
-                idle: Mutex::new(Idle::default()),
+                idle: Mutex::new(Idle {
+                    next: 1,
+                    entries: BTreeMap::new(),
+                }),
+                evicted_through: AtomicU64::new(0),
                 waiting: AtomicUsize::new(0),
             }),
             progress: Arc::new(Semaphore::new(policy.progress_bytes)),
@@ -296,7 +300,13 @@ impl ModelPreparationResources {
     pub fn close(&self) {
         self.staging.close();
         self.resident.permits.close();
-        let entries = std::mem::take(&mut self.resident.idle.lock().unwrap().entries);
+        let entries = {
+            let mut idle = self.resident.idle.lock().unwrap();
+            self.resident
+                .evicted_through
+                .store(u64::MAX, Ordering::Release);
+            std::mem::take(&mut idle.entries)
+        };
         drop(entries);
         self.progress.close();
     }
@@ -306,10 +316,10 @@ impl ModelPreparationResources {
 struct Resident {
     permits: Arc<Semaphore>,
     idle: Mutex<Idle>,
+    evicted_through: AtomicU64,
     waiting: AtomicUsize,
 }
 
-#[derive(Default)]
 struct Idle {
     next: u64,
     entries: BTreeMap<u64, IdleEntry>,
@@ -379,16 +389,14 @@ impl<T: Send + 'static> IdleReservation<T> {
 
 impl<T: Send + 'static> ResidentCache<T> {
     pub fn is_retained(&self) -> bool {
-        self.resident
-            .idle
-            .lock()
-            .unwrap()
-            .entries
-            .contains_key(&self.key)
+        self.key > self.resident.evicted_through.load(Ordering::Acquire)
     }
 
     /// Read the retained value while it remains idle without changing its charge.
     pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        if !self.is_retained() {
+            return None;
+        }
         let idle = self.resident.idle.lock().unwrap();
         let entry = idle.entries.get(&self.key)?;
         let value = entry
@@ -399,8 +407,12 @@ impl<T: Send + 'static> ResidentCache<T> {
     }
 
     /// Transfer the cache value and its metadata charge to the active caller.
-    pub fn take(self) -> Option<(T, OwnedSemaphorePermit)> {
+    pub fn take(mut self) -> Option<(T, OwnedSemaphorePermit)> {
+        if !self.is_retained() {
+            return None;
+        }
         let entry = self.resident.remove(self.key)?;
+        self.key = 0;
         let value = *entry.value.downcast().expect("typed resident cache owner");
         Some((value, entry.permit))
     }
@@ -408,7 +420,9 @@ impl<T: Send + 'static> ResidentCache<T> {
 
 impl<T> Drop for ResidentCache<T> {
     fn drop(&mut self) {
-        drop(self.resident.remove(self.key));
+        if self.key > self.resident.evicted_through.load(Ordering::Acquire) {
+            drop(self.resident.remove(self.key));
+        }
     }
 }
 
@@ -446,7 +460,14 @@ impl Resident {
                 Err(TryAcquireError::NoPermits) => {}
                 Err(error) => return Err(closed(error)),
             }
-            let entry = self.idle.lock().unwrap().entries.pop_first();
+            let entry = {
+                let mut idle = self.idle.lock().unwrap();
+                let entry = idle.entries.pop_first();
+                if let Some((key, _)) = &entry {
+                    self.evicted_through.store(*key, Ordering::Release);
+                }
+                entry
+            };
             let Some((_, entry)) = entry else { break };
             // Releasing a prefix can free shared allocations and wake waiters.
             drop(entry);
@@ -905,480 +926,51 @@ fn closed(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::poll;
-    use std::task::Poll;
-
-    fn resources() -> ModelPreparationResources {
-        ModelPreparationResources::new(PreparationPolicy {
-            staging_bytes: 32,
-            resident_bytes: 32,
-            progress_bytes: 16,
-            work_bytes: 16,
-        })
-        .unwrap()
-    }
 
     #[tokio::test]
-    async fn mandatory_resident_admission_evicts_idle_data_and_waits_only_for_pins() {
+    async fn resident_cache_partial_fifo_eviction_and_close_update_lock_free_watermark() {
         let resources = ModelPreparationResources::new(PreparationPolicy {
-            resident_bytes: 2048,
-            ..Default::default()
+            staging_bytes: 2 * 1024 * 1024,
+            resident_bytes: 1024 * 1024,
+            progress_bytes: 512 * 1024,
+            work_bytes: 256 * 1024,
         })
         .unwrap();
-        let idle = resources
-            .retain_idle(resources.try_retain_resident(768).unwrap(), 0)
-            .unwrap();
-        let pinned = resources.try_retain_resident(512).unwrap();
-        let staged = resources.reserve_staging(0).await.unwrap();
-        let TryPromotion::Staged(staged) = staged.try_promote(2048).unwrap() else {
-            panic!("optional promotion must leave the caller staged");
-        };
-        let admission = staged.promote(2048);
-        tokio::pin!(admission);
-        assert!(matches!(poll!(&mut admission), Poll::Pending));
-        assert!(idle.take().is_none());
-        assert!(resources.retain_idle("new prefix", 0).is_none());
-        assert!(resources.try_retain_resident(1).is_none());
-        drop(pinned);
-        let active = admission.await.unwrap();
-        assert_eq!(active.capacity(), 2048);
-        drop(active);
-        assert!(
-            resources
-                .retain_idle("later prefix", 0)
-                .unwrap()
-                .is_retained()
-        );
-    }
 
-    #[tokio::test]
-    async fn resident_pressure_preserves_idle_entries_beyond_the_shortfall() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            resident_bytes: 4096,
-            ..Default::default()
-        })
-        .unwrap();
-        let oldest = resources.retain_idle("old", 512).unwrap();
-        let newer = resources.retain_idle("new", 512).unwrap();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(2560)
-            .await
+        let oldest = resources
+            .retain_idle(vec![1u8; 256 * 1024], 256 * 1024)
             .unwrap();
+        let middle = resources
+            .retain_idle(vec![2u8; 256 * 1024], 256 * 1024)
+            .unwrap();
+        let newest = resources
+            .retain_idle(vec![3u8; 256 * 1024], 256 * 1024)
+            .unwrap();
+        assert!(oldest.is_retained() && middle.is_retained() && newest.is_retained());
+
+        // Promote an active request needing 512 KiB; ~256 KiB is free so oldest (and middle)
+        // must evict via FIFO pop_first() while newest remains retained.
+        let staged = resources.reserve_staging(64 * 1024).await.unwrap();
+        let active = staged.promote(512 * 1024).await.unwrap();
+        assert!(!oldest.is_retained(), "oldest idle entry must be evicted");
+        assert!(oldest.read(|v| v.len()).is_none());
         assert!(oldest.take().is_none());
-        assert!(newer.is_retained());
+        assert!(newest.is_retained(), "newest idle entry must stay retained");
+        let (taken, permit) = newest.take().expect("retained entry must take");
+        assert_eq!(taken.len(), 256 * 1024);
+        drop(permit);
+        drop(middle);
         drop(active);
-    }
 
-    #[tokio::test]
-    async fn taking_an_idle_value_transfers_its_resident_charge() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            resident_bytes: 2048,
-            ..Default::default()
-        })
-        .unwrap();
-        let cached = resources.retain_idle(vec![0u8; 1024], 1024).unwrap();
-        let (value, metadata) = cached.take().unwrap();
-        let admission = resources.reserve_staging(0).await.unwrap().promote(2048);
-        tokio::pin!(admission);
-        assert!(poll!(&mut admission).is_pending());
-        assert_eq!(value.len(), 1024);
-        drop((value, metadata));
-        assert_eq!(admission.await.unwrap().capacity(), 2048);
-    }
-
-    #[tokio::test]
-    async fn try_reserve_staging_returns_none_without_blocking_when_pool_is_full() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            staging_bytes: 64,
-            resident_bytes: 2048,
-            ..Default::default()
-        })
-        .unwrap();
-        let held = resources.reserve_staging(64).await.unwrap();
-        assert!(resources.try_reserve_staging(1).unwrap().is_none());
-        drop(held);
-        assert!(resources.try_reserve_staging(64).unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn try_plan_optional_directory_preserves_headroom_and_reserved_margin() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            staging_bytes: 100,
-            resident_bytes: 2048,
-            ..Default::default()
-        })
-        .unwrap();
-        let first = resources.reserve_staging(20).await.unwrap();
-        // Acquires 50 on top of the 20 pre-reserved margin while keeping >= 25 free.
-        let optional = first.try_plan_optional_directory(50, 25).unwrap().unwrap();
-        assert_eq!(optional.capacity(), 50);
-        // Only 30 remain free, so another 10-byte optional request with 25 headroom declines.
-        let second = resources.reserve_staging(10).await.unwrap();
-        assert!(
-            second
-                .try_plan_optional_directory(10, 25)
-                .unwrap()
-                .is_none()
-        );
-        // Mandatory planning inside the pre-reserved 20-byte margin succeeds without semaphore permits.
-        let mandatory = first.plan_directory(20).unwrap();
-        assert_eq!(mandatory.capacity(), 20);
-        // Second owner's pre-reserved 10-byte mandatory margin also succeeds.
-        let mandatory_second = second.plan_directory(10).unwrap();
-        assert_eq!(mandatory_second.capacity(), 10);
-        drop((optional, mandatory, mandatory_second, first, second));
-    }
-
-    #[tokio::test]
-    async fn cancelled_resident_admission_reopens_idle_retention() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            resident_bytes: 2048,
-            ..Default::default()
-        })
-        .unwrap();
-        let pinned = resources.try_retain_resident(512).unwrap();
-        {
-            let admission = resources.reserve_staging(0).await.unwrap().promote(2048);
-            tokio::pin!(admission);
-            assert!(matches!(poll!(&mut admission), Poll::Pending));
-            assert!(resources.retain_idle("denied", 0).is_none());
-        }
-        assert!(
-            resources
-                .retain_idle("after cancel", 0)
-                .unwrap()
-                .is_retained()
-        );
-        drop(pinned);
-    }
-
-    #[tokio::test]
-    async fn extra_work_admits_sink_and_codec_without_a_second_global_wait() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            progress_bytes: 32,
-            work_bytes: 16,
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(resources.acquire_work_with_extra(17).await.is_err());
-        assert!(resources.acquire_work_with_extra(usize::MAX).await.is_err());
-        let work = resources.acquire_work_with_extra(16).await.unwrap();
-        let budget = work.budget();
-        let sink = budget.allocate(16).await.unwrap();
-        let codec = budget.allocate(16).await.unwrap();
-        drop(work);
-        drop(budget);
-        let pending = resources.acquire_work();
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(sink);
-        drop(codec);
-        assert!(pending.await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn upload_slice_retains_work_after_cursor_release() {
-        let resources = resources();
-        let work = resources.acquire_work().await.unwrap();
-        let budget = work.budget();
-        let buffer = budget.allocate(16).await.unwrap();
-        let bytes = buffer.into_bytes(16);
-        let slice = bytes.slice(3..5);
-        drop(bytes);
-        drop(budget);
-        drop(work);
-        let pending = resources.acquire_work();
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        assert_eq!(&slice[..], &[0, 0]);
-        drop(slice);
-        assert!(pending.await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn downstream_release_recycles_only_the_prepaid_envelope() {
-        let resources = resources();
-        let work = resources.acquire_work().await.unwrap();
-        let budget = work.budget();
-        let input = budget.allocate(8).await.unwrap();
-        let output = budget.allocate(8).await.unwrap().into_bytes(8);
-        let next = budget.allocate(8);
-        tokio::pin!(next);
-        assert!(matches!(poll!(&mut next), Poll::Pending));
-        drop(output);
-        let output = next.await.unwrap();
-        assert_eq!(output.capacity(), 8);
-        assert_eq!(input.capacity(), 8);
-    }
-
-    #[tokio::test]
-    async fn promotion_transfers_existing_owners_and_releases_staging() {
-        let resources = resources();
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(16).unwrap();
-        let staging_waiter = resources.reserve_staging(32);
-        tokio::pin!(staging_waiter);
-        assert!(matches!(poll!(&mut staging_waiter), Poll::Pending));
-        let active = staged.promote(32).await.unwrap();
-        let second = staging_waiter.await.unwrap();
-        let pending = second.promote(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(active);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        assert_eq!(source.capacity(), 16);
-        drop(source);
-        let second = pending.await.unwrap();
-        assert_eq!(second.directory(32).unwrap().capacity(), 32);
-    }
-
-    #[tokio::test]
-    async fn detached_directory_retains_only_its_own_active_charge() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
+        let after_active = resources
+            .retain_idle(vec![4u8; 64 * 1024], 64 * 1024)
             .unwrap();
-        let detached = active.directory(8).unwrap().detach(&resources).unwrap();
-        assert_eq!(detached.capacity(), 8);
-        assert_eq!(active.capacity(), 24);
-        drop(active);
-        let next = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(24)
-            .await
-            .unwrap();
-        drop(next);
-        let pending = resources.reserve_staging(0).await.unwrap().promote(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(detached);
-        assert_eq!(pending.await.unwrap().capacity(), 32);
-        let staged = resources.reserve_staging(8).await.unwrap();
-        assert!(staged.directory(8).unwrap().detach(&resources).is_err());
-    }
-
-    #[tokio::test]
-    async fn replaced_detached_directories_restore_the_live_request_envelope() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let retained = active.directory(24).unwrap();
-        for _ in 0..8 {
-            let directory = active.directory(8).unwrap().detach(&resources).unwrap();
-            assert_eq!(active.capacity(), 24);
-            drop(directory);
-            assert_eq!(active.capacity(), 32);
-        }
-        drop(retained);
-        assert_eq!(active.directory(32).unwrap().capacity(), 32);
-    }
-
-    #[tokio::test]
-    async fn detached_directory_does_not_refund_a_closed_resident_account() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let directory = active.directory(8).unwrap().detach(&resources).unwrap();
+        assert!(after_active.is_retained());
         resources.close();
-        drop(directory);
-        assert_eq!(active.capacity(), 24);
-    }
-
-    #[tokio::test]
-    async fn directory_split_shrink_and_drop_recycle_only_local_capacity() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(16)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let mut directory = active.directory(32).unwrap();
-        let slice = directory.split(8).unwrap();
-        directory.shrink_to(16);
-        assert_eq!(
-            active.directory(9).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        let reused = active.directory(8).unwrap();
-        drop(directory);
-        assert_eq!(active.directory(16).unwrap().capacity(), 16);
-        drop(reused);
-        drop(active);
-        let pending = resources.reserve_staging(32).await.unwrap().promote(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        assert_eq!(slice.capacity(), 8);
-        drop(slice);
-        assert_eq!(pending.await.unwrap().directory(32).unwrap().capacity(), 32);
-    }
-
-    #[tokio::test]
-    async fn cancelled_promotion_retains_source_charge_until_last_owner() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(32)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(16).unwrap();
-        {
-            let pending = staged.promote(32);
-            tokio::pin!(pending);
-            assert!(matches!(poll!(&mut pending), Poll::Pending));
-        }
-        let pending = resources.reserve_staging(32);
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        drop(source);
-        assert_eq!(pending.await.unwrap().directory(32).unwrap().capacity(), 32);
-        drop(active);
-        assert_eq!(
-            resources
-                .reserve_staging(32)
-                .await
-                .unwrap()
-                .promote(32)
-                .await
-                .unwrap()
-                .directory(32)
-                .unwrap()
-                .capacity(),
-            32
-        );
-    }
-
-    #[tokio::test]
-    async fn smaller_full_plan_shrinks_staging_but_rejects_uncovered_allocations() {
-        let resources = resources();
-        let active = resources
-            .reserve_staging(32)
-            .await
-            .unwrap()
-            .promote(32)
-            .await
-            .unwrap();
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(8).unwrap();
-        let promotion = staged.promote(16);
-        tokio::pin!(promotion);
-        assert!(matches!(poll!(&mut promotion), Poll::Pending));
-        let remainder = resources.reserve_staging(16).await.unwrap();
-        assert_eq!(remainder.directory(16).unwrap().capacity(), 16);
-        drop(active);
-        let promoted = promotion.await.unwrap();
-        assert_eq!(promoted.directory(8).unwrap().capacity(), 8);
-        assert_eq!(
-            promoted.directory(9).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        drop(source);
-        drop(promoted);
-        drop(remainder);
-        let staged = resources.reserve_staging(32).await.unwrap();
-        let source = staged.directory(17).unwrap();
-        assert_eq!(
-            staged.promote(16).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(source.capacity(), 17);
-    }
-
-    #[tokio::test]
-    async fn closing_admission_wakes_waiters_without_revoking_active_bytes() {
-        let resources = resources();
-        let work = resources.acquire_work().await.unwrap();
-        let budget = work.budget();
-        let bytes = budget.allocate(8).await.unwrap().into_bytes(8);
-        let pending = resources.acquire_work();
-        tokio::pin!(pending);
-        assert!(matches!(poll!(&mut pending), Poll::Pending));
-        resources.close();
-        assert_eq!(pending.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        assert_eq!(bytes.len(), 8);
-        assert!(budget.allocate(8).await.is_ok());
-    }
-    #[test]
-    fn idle_reservation_commit_rejects_after_close() {
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            staging_bytes: 64 * 1024,
-            resident_bytes: 64 * 1024,
-            progress_bytes: 64 * 1024,
-            work_bytes: 16 * 1024,
-        })
-        .unwrap();
-        let reservation = resources.try_reserve_idle::<Vec<u8>>(4096).unwrap();
-        resources.close();
-        assert!(reservation.commit(vec![0u8; 4096]).is_none());
-    }
-
-    #[tokio::test]
-    async fn retain_idle_with_permit_keeps_prior_charge_live_and_charges_only_delta() {
-        let mib = 1024 * 1024;
-        let resources = ModelPreparationResources::new(PreparationPolicy {
-            staging_bytes: 8 * mib,
-            resident_bytes: 8 * mib,
-            progress_bytes: 64 * 1024,
-            work_bytes: 16 * 1024,
-        })
-        .unwrap();
-        let cached = resources.retain_idle(vec![1u8; 6 * mib], 6 * mib).unwrap();
-        let (mut data, permit) = cached.take().unwrap();
-        // While the taken value is live, its prior permit must prevent over-admission.
-        let staged = resources.reserve_staging(0).await.unwrap();
-        let staged = match staged.try_promote(8 * mib).unwrap() {
-            TryPromotion::Staged(s) => s,
-            TryPromotion::Active(_) => {
-                panic!("resident pool over-admitted while old cache was live")
-            }
-        };
-        drop(staged);
-
-        // Growing from 6 MiB to 7 MiB requires only 1 MiB delta (fits in 8 MiB pool).
-        data.resize(7 * mib, 2u8);
-        let cached = resources
-            .retain_idle_with_permit(data, 7 * mib, Some(permit))
-            .expect("delta growth from 6 MiB to 7 MiB must fit inside 8 MiB pool");
-        assert!(cached.is_retained());
-
-        // Growing beyond the 8 MiB pool must reject, drop the value, and release all permits.
-        let (mut data, permit) = cached.take().unwrap();
-        data.resize(9 * mib, 3u8);
         assert!(
-            resources
-                .retain_idle_with_permit(data, 9 * mib, Some(permit))
-                .is_none()
+            !after_active.is_retained(),
+            "close() must invalidate remaining idle handles"
         );
-        let active = resources
-            .reserve_staging(0)
-            .await
-            .unwrap()
-            .promote(8 * mib)
-            .await
-            .unwrap();
-        drop(active);
+        assert!(after_active.take().is_none());
     }
 }

@@ -88,7 +88,7 @@ fn formatting() -> impl IntoElement {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | 项目排列的方向：沿它移动的方向键（左右，或上下），以及它排列子元素的方向（一行或一列）。在工具栏创建时读取。 |
+| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | 项目排列的方向：沿它移动的方向键（左右，或上下）、它排列子元素的方向（一行或一列），以及屏幕阅读器报告的方向。在工具栏创建时读取。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 工具栏的每个项目都被禁用，不论它自己的 `disabled`：不响应按压，不是键盘焦点的一站，屏幕阅读器读作变暗。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对工具栏的称呼（“Formatting”），页面上有多个工具栏时使用。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 项目、它们的分组和分隔线，以及应用放在其间的其他内容（标题、占位、输入框）。 |
@@ -157,9 +157,11 @@ fn formatting() -> impl IntoElement {
 </Toolbar>
 ```
 
+键盘所在的项目变成禁用时（例如已经没有可重做内容的“重做”），焦点交给后面下一个可用的项目，没有就交给前一个，键盘仍然留在工具栏里。
+
 ## 无障碍
 
-- `Toolbar` 的角色是 `"toolbar"`，名字来自 `accessibilityLabel`；它的项目仍然各自是一个元素。在 iOS 上工具栏是 VoiceOver 进入的语义分组。
+- `Toolbar` 的角色是 `"toolbar"`，名字来自 `accessibilityLabel`，并把 `axis` 报告为它的方向；它的项目仍然各自是一个元素。在 iOS 上工具栏是 VoiceOver 进入的语义分组。
 - `ToolbarGroup` 的角色是 `"group"`，名字来自它的 `accessibilityLabel`，一段项目因此读作一个整体。放在工具栏里的 `ToggleGroup` 也是一个分组。
 - `ToolbarSeparator` 对屏幕阅读器不是元素。
 - `disabled` 按平台的方式播报（VoiceOver、TalkBack、UI Automation、浏览器的无障碍树）。

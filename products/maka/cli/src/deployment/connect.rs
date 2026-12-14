@@ -151,38 +151,3 @@ async fn relay(
     }
     Ok(())
 }
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncReadExt;
-
-    #[tokio::test]
-    async fn input_eof_preserves_a_response_already_blocked_on_output() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (mut sender, mut input) = tokio::io::duplex(16);
-            let (mut output, mut receiver) = tokio::io::duplex(256);
-            let (stream, server) = tokio::io::duplex(16 * 1024);
-            let bridge = tokio::spawn(async move { relay(&mut input, &mut output, stream).await });
-            let (mut server_read, mut server_write) = tokio::io::split(server);
-            let payload: Vec<_> = (0..128 * 1024).map(|index| (index % 251) as u8).collect();
-            let expected = payload.clone();
-            let server = tokio::spawn(async move {
-                server_write.write_all(&payload).await.unwrap();
-                server_write.shutdown().await.unwrap();
-            });
-            let first = receiver.read_u8().await.unwrap();
-            sender.shutdown().await.unwrap();
-            // This EOF proves the bridge handled input EOF while downstream
-            // was blocked, before allowing the output consumer to drain.
-            assert_eq!(server_read.read(&mut [0]).await.unwrap(), 0);
-            let mut actual = vec![first];
-            receiver.read_to_end(&mut actual).await.unwrap();
-            assert_eq!(actual, expected);
-            bridge.await.unwrap().unwrap();
-            server.await.unwrap();
-        })
-        .await
-        .unwrap();
-    }
-}

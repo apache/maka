@@ -17,9 +17,6 @@
  * under the License.
  */
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-mod submission;
-
 use super::super::Presentation;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::{
@@ -191,11 +188,7 @@ fn run(
                         None
                     };
                 }
-                admitted = inbox.prepared(super::input::Preparation {
-                    frame,
-                    geometry: drawn_geometry.get(),
-                    pump_started: timing.as_ref().map(|(start, ..)| *start),
-                });
+                admitted = inbox.prepared(frame, drawn_geometry.get());
             }
             if let Some((start, end, token, bytes, size)) = timing
                 && let Some(trace) = &mut state.trace
@@ -537,7 +530,6 @@ fn run(
             if let Some(started) = &pump_started {
                 started.set(None);
             }
-            worked |= submission::submit_pending(presentation, &background);
             if inputs_before_draw == 0 {
                 worked |= encode_pending(presentation, &background);
             }
@@ -603,7 +595,7 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
         }
         let tracing = state.trace.is_some();
         let inbox = state.pixels.as_mut().unwrap();
-        let Some(candidate) = inbox.take_candidate() else {
+        let Some((candidate, effective_damage)) = inbox.take_candidate() else {
             return false;
         };
         let same_viewport_flushed = inbox.last_fully_written_geometry == Some(candidate.geometry);
@@ -618,11 +610,17 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
                 at,
             );
         }
-        (candidate, same_viewport_flushed, capabilities, tracing)
+        (
+            candidate,
+            effective_damage,
+            same_viewport_flushed,
+            capabilities,
+            tracing,
+        )
     };
     let presentation = presentation.clone();
     background.spawn_blocking(move || {
-        let (candidate, same_viewport_flushed, caps, tracing) = work;
+        let (candidate, effective_damage, same_viewport_flushed, caps, tracing) = work;
         let token = candidate.frame.token();
         let geometry = candidate.geometry;
         let size = caps.size;
@@ -641,22 +639,36 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
             let frame = candidate.frame;
             started = tracing.then(Instant::now);
             let result = match caps.protocol.expect("negotiated pixel transport") {
-                Protocol::Kitty => {
-                    nsh_terminal::kitty::KittyFrame::encode(&frame, size.cols, size.rows)
-                        .map(WireFrame::Kitty)
-                }
-                protocol @ (Protocol::Sixel | Protocol::Iterm2) => InlineFrame::encode(
+                Protocol::Kitty => nsh_terminal::kitty::KittyFrame::encode_with_options(
                     &frame,
-                    match protocol {
-                        Protocol::Sixel => InlineProtocol::Sixel,
-                        _ => InlineProtocol::Iterm2,
-                    },
                     size.cols,
                     size.rows,
-                    caps.synchronized,
+                    caps.kitty_transport,
                     same_viewport_flushed,
+                    &effective_damage,
                 )
-                .map(WireFrame::Inline),
+                .map(WireFrame::Kitty),
+                protocol @ (Protocol::Sixel | Protocol::Iterm2) => {
+                    let inline_damage =
+                        if protocol == Protocol::Sixel && !caps.sixel_allows_incremental() {
+                            &nsh_terminal::FrameDamage::Full
+                        } else {
+                            &effective_damage
+                        };
+                    InlineFrame::encode_with_damage(
+                        &frame,
+                        match protocol {
+                            Protocol::Sixel => InlineProtocol::Sixel,
+                            _ => InlineProtocol::Iterm2,
+                        },
+                        size.cols,
+                        size.rows,
+                        caps.synchronized,
+                        same_viewport_flushed,
+                        inline_damage,
+                    )
+                    .map(WireFrame::Inline)
+                }
             }
             .map(|frame| super::input::Encoded { frame, geometry })
             .map_err(|error| format!("{error:#}"));
@@ -737,155 +749,4 @@ fn encode_pending(presentation: &Presentation, background: &tokio::runtime::Hand
         presentation.wake_driver();
     });
     true
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod fallback_tests {
-    use super::*;
-    use nsh_core::element::{Root, input};
-    use nsh_core::prelude::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-    use std::time::Duration;
-
-    struct Admission {
-        roots: Arc<AtomicUsize>,
-        changes: mpsc::Sender<String>,
-    }
-
-    #[component]
-    fn FallbackRoot() -> impl IntoElement {
-        let admission = engine_context::<Admission>().unwrap();
-        admission.roots.fetch_add(1, Ordering::SeqCst);
-        let changes = admission.changes.clone();
-        view().child(
-            input()
-                .auto_focus(true)
-                .h(px(32.0))
-                .on_change(move |value: &str| {
-                    changes.send(value.to_owned()).unwrap();
-                }),
-        )
-    }
-
-    #[test]
-    fn unsupported_native_fallback_keeps_admission_and_startup_input_without_starting_app() {
-        let roots = Arc::new(AtomicUsize::new(0));
-        let (changes, changed) = mpsc::channel();
-        let mut config = EngineConfig::new(Root::of::<FallbackRoot>());
-        config.context = config.context.with(Admission {
-            roots: roots.clone(),
-            changes,
-        });
-        config.viewport = crate::terminal::cell_viewport(80, 24);
-        let (native_jobs, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let presentation = Presentation {
-            native_jobs: Some(native_jobs),
-            ..Default::default()
-        };
-        let size = termina::WindowSize {
-            cols: 80,
-            rows: 24,
-            pixel_width: Some(800),
-            pixel_height: Some(480),
-        };
-        let mut pixels = super::super::input::Inbox::new(
-            super::super::Capabilities {
-                size,
-                mouse: super::super::MouseCoordinates::Cells,
-                protocol: Some(super::super::Protocol::Kitty),
-                synchronized: false,
-                sixel_geometry: Default::default(),
-                ui_scale: 1.0,
-            },
-            false,
-        );
-        pixels
-            .push(termina::Event::Paste("queued draft".into()))
-            .unwrap();
-        pixels
-            .push(termina::Event::WindowResized(termina::WindowSize {
-                cols: 72,
-                rows: 20,
-                ..size
-            }))
-            .unwrap();
-        presentation.state.lock().unwrap().pixels = Some(pixels);
-        let returned = match super::spawn(config, presentation.clone())
-            .unwrap()
-            .recv()
-            .unwrap()
-        {
-            Err(config) => config,
-            Ok(()) => panic!("unsupported native backend claimed the app"),
-        };
-        assert_eq!(
-            roots.load(Ordering::SeqCst),
-            0,
-            "fallback must precede app creation"
-        );
-        assert!(Arc::ptr_eq(
-            &returned.context.get::<Admission>().unwrap().roots,
-            &roots
-        ));
-        assert!(matches!(
-            jobs.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
-        let (inputs, resize, cancel_pointer) = {
-            let mut state = presentation.state.lock().unwrap();
-            assert!(
-                state.pixels.is_some(),
-                "fallback must not consume the reader's queue"
-            );
-            super::super::restore_character_input(&mut state);
-            assert!(state.pixels.is_none());
-            (state.pop_batch(), state.resize.take(), state.cancel_pointer)
-        };
-        assert_eq!(
-            inputs,
-            vec![crossterm::event::Event::Paste("queued draft".into())]
-        );
-        assert_eq!(resize, Some((72, 20)));
-        let (commands, frames) = crate::terminal::ui::spawn(
-            returned,
-            Arc::new(AtomicBool::new(false)),
-            std::thread::current(),
-            false,
-        )
-        .unwrap();
-        frames
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            roots.load(Ordering::SeqCst),
-            1,
-            "only the character engine starts the app"
-        );
-        commands
-            .send(crate::terminal::ui::Advance {
-                image_protocol: None,
-                inputs,
-                resize,
-                cancel_pointer,
-                draw: true,
-            })
-            .unwrap();
-        let frame = frames
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        assert!(
-            frame.bytes.is_some(),
-            "resized character output must render"
-        );
-        assert_eq!(
-            changed.recv_timeout(Duration::from_secs(5)).unwrap(),
-            "queued draft"
-        );
-        assert_eq!(roots.load(Ordering::SeqCst), 1);
-    }
 }

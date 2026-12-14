@@ -22,8 +22,11 @@ import {
   hasAgentEndpoint,
   hostMutate,
   hostQuery,
+  MutationNotSubmitted,
   MutationRejected,
   watchHost,
+  onWatchAvailability,
+  type HostWatch,
   type AgentBackendPreference,
   type AgentProject,
   type AgentSession,
@@ -35,6 +38,7 @@ import {
   activeHostInfo,
   connectedHosts,
   hostById,
+  retryDisconnectedHosts,
   savedHosts,
   scopedHosts,
   selectedScopeRootId,
@@ -122,9 +126,9 @@ const showArchived = signal(false);
 
 interface SessionSubscription {
   connectionGeneration: number;
-  stopCatalog?: () => void;
+  stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
-  stopBot: () => void;
+  stopBot: HostWatch;
   headRequest?: { watchRevision?: string };
   botRequest?: object;
 }
@@ -218,42 +222,36 @@ const scopedCatalog = computed(() => {
 
 export const scopedCatalogPartial = () => scopedCatalog().partial;
 
-export const filteredSessions = computed<ScopedSession[]>(() => {
-  const q = searchQuery().trim().toLowerCase();
+export const catalogSessions = computed(() => {
   const archived = showArchived();
   const bots = botsByHost();
-  return scopedCatalog().rows.filter((item) => {
-    if (bots[item.rootId]?.sessionId === item.session.id) return false;
-    if (Boolean(item.session.archived) !== archived) return false;
-    if (!q) return true;
-    const hay = [item.session.title, item.session.workspace?.path ?? '', item.hostName]
+  return scopedCatalog().rows.filter(
+    ({ rootId, session }) =>
+      bots[rootId]?.sessionId !== session.id && Boolean(session.archived) === archived,
+  );
+});
+
+export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
+  const q = searchQuery().trim().toLowerCase();
+  if (!q) return catalogSessions();
+  return catalogSessions().filter((item) => {
+    const hay = [
+      item.session.title,
+      item.session.workspace?.path ?? '',
+      item.hostName,
+      projectName(item),
+    ]
       .join(' ')
       .toLowerCase();
     return hay.includes(q);
   });
-});
-
-function chatSection({ session }: ScopedSession) {
-  if (session.activity === 'waiting') return 'attention';
-  if (session.activity === 'working' || session.hasActiveChildren) return 'working';
-  return session.pinned ? 'pinned' : 'recent';
 }
 
-export const needsAttentionSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'attention'),
-);
-
-export const workingSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'working'),
-);
-
-export const pinnedSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'pinned'),
-);
-
-export const recentSessions = computed(() =>
-  filteredSessions().filter((item) => chatSection(item) === 'recent'),
-);
+export function chatSection({ session }: ScopedSession) {
+  if (session.activity === 'waiting') return 'attention';
+  if (session.activity === 'working' || session.hasActiveChildren) return 'working';
+  return session.pinned && !session.archived ? 'pinned' : 'recent';
+}
 
 export function hostSessions(rootId: string): readonly ScopedSession[] {
   return sessionsByHost()[rootId]?.snapshot?.items ?? [];
@@ -312,12 +310,12 @@ async function extendSessionWindow(rootId: string, hostName: string, snapshot: S
   }
 }
 
-export function isBotSession(rootId: string, sessionId: string) {
-  return botsByHost()[rootId]?.sessionId === sessionId;
-}
-
-export function watchSideQuestions(item: ScopedSession, enabled: () => boolean) {
-  return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions');
+export function watchSideQuestions(
+  item: ScopedSession,
+  enabled: () => boolean,
+  active: () => boolean,
+) {
+  return watchRelatedSessions(item.rootId, item.session.id, enabled, 'side_questions', active);
 }
 
 export function watchRelatedSessions(
@@ -325,6 +323,7 @@ export function watchRelatedSessions(
   sessionId: string,
   enabled: () => boolean,
   kind: 'children' | 'side_questions',
+  active = enabled,
 ) {
   const sessions = signal<AgentSession[] | null>(null);
   const error = signal<string | null>(null);
@@ -378,9 +377,11 @@ export function watchRelatedSessions(
       },
       (cause) => {
         epoch++;
+        revision = undefined;
         report(cause);
       },
     );
+    onWatchAvailability(stop.setAvailable, active);
     cleanup(() => {
       epoch++;
       stop();
@@ -500,7 +501,7 @@ export function retryHostSessions(rootId: string) {
   const window = sessionsByHost()[rootId];
   if (window?.kind === 'failed' || window?.kind === 'interrupted')
     void refreshHostSessions(rootId, host.hostName, 'retry');
-  else if (sub.catalogWatchError() !== null) watchSessionCatalog(rootId, host.hostName, sub);
+  else sub.stopCatalog?.retry();
 }
 
 function holdsCatalog(rootId: string) {
@@ -534,7 +535,6 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
-  if (sub.stopCatalog) return;
   sub.stopCatalog = watchHost<AgentSessionPage>(
     rootId,
     sub.connectionGeneration,
@@ -557,10 +557,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       sub.headRequest = undefined;
       void receiveCatalogHead(rootId, hostName, page);
     },
-    (cause) => {
-      sub.stopCatalog = undefined;
-      sub.catalogWatchError.set(errorMessage(cause));
-    },
+    (cause) => sub.catalogWatchError.set(errorMessage(cause)),
     () => sub.catalogWatchError.set(null),
   );
 }
@@ -573,7 +570,7 @@ export async function refreshHostSessions(
   const sub = activeSubscriptions.get(rootId);
   if (!sub) return;
   const retry = reason === 'retry';
-  watchSessionCatalog(rootId, hostName, sub);
+  if (retry) sub.stopCatalog?.retry();
   const request: NonNullable<SessionSubscription['headRequest']> = {};
   sub.headRequest = request;
   sub.botRequest = request;
@@ -638,11 +635,62 @@ export async function refreshHostSessions(
   ]);
 }
 
-export async function refreshAllSessions() {
-  const hosts = connectedHosts().filter((entry) => hasAgentEndpoint(entry.connection));
-  await Promise.all(
-    hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName)),
+export async function refreshAllSessions(
+  reason: 'background' | 'mutation' | 'retry' = 'background',
+  rootId?: string | null,
+) {
+  if (reason === 'retry') retryDisconnectedHosts(rootId);
+  const hosts = connectedHosts().filter(
+    (entry) => hasAgentEndpoint(entry.connection) && (!rootId || entry.host.rootId === rootId),
   );
+  await Promise.all(
+    hosts.map((entry) => refreshHostSessions(entry.host.rootId, entry.host.hostName, reason)),
+  );
+}
+
+export async function changeSessionArchive(
+  { rootId, hostName, session }: ScopedSession,
+  generation: number | undefined,
+) {
+  if (generation == null) {
+    showToast(tr('Computer is offline'));
+    return;
+  }
+  const pending = pendingHeads.get(rootId)?.sessions.find((s) => s.id === session.id);
+  if (pending && session.revision !== pending.revision) {
+    showToast(tr('Refresh and try again.'));
+    await refreshHostSessions(rootId, hostName, 'mutation');
+    return;
+  }
+
+  type Change = ServiceMethods['agent']['changeSession'];
+  try {
+    const result = await hostMutate<Change['output']>(
+      'agent',
+      'changeSession',
+      {
+        sessionId: session.id,
+        expectedRevision: session.revision,
+        action: session.archived ? 'restore' : 'archive',
+      } satisfies Change['input'],
+      { rootId, generation },
+    );
+    if (result.kind === 'changed') hapticNotification('success');
+    else {
+      hapticNotification('error');
+      showToast(
+        result.kind === 'revision_conflict'
+          ? tr('Refresh and try again.')
+          : tr('Could not update the conversation.'),
+      );
+      if (result.kind === 'rejected' && result.reason !== 'session_unavailable') return;
+    }
+  } catch (cause) {
+    hapticNotification('error');
+    showToast(cause instanceof Error ? cause.message : String(cause));
+    if (cause instanceof MutationNotSubmitted) return;
+  }
+  await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
 export async function togglePinSession(item: ScopedSession): Promise<boolean> {
@@ -707,34 +755,65 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
   }
 }
 
-export async function deleteSession(item: ScopedSession): Promise<boolean> {
+type SessionChange = ServiceMethods['agent']['changeSession'];
+
+function deleteRejection(reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason']) {
+  switch (reason) {
+    case 'busy':
+      return tr('This conversation is busy. Check pending requests and queued messages.');
+    case 'closed':
+      return tr('Maka is shutting down. Try again after it restarts.');
+    case 'session_unavailable':
+      return tr('This conversation is no longer available.');
+    default:
+      return tr('The computer rejected deletion: {reason}', { reason });
+  }
+}
+
+export async function deleteSession(
+  item: ScopedSession,
+  confirm: (title: string, computer: string) => Promise<boolean>,
+) {
+  const { rootId, hostName } = item;
+  const generation = activeHostInfo(rootId)?.generation;
+  if (generation == null) {
+    showToast(tr('Computer is offline'));
+    return;
+  }
+  const { id, title, revision } =
+    pendingHeads.get(rootId)?.sessions.find((s) => s.id === item.session.id) ?? item.session;
+  if (!(await confirm(title, hostName))) return;
+
+  let res: SessionChange['output'] | undefined;
   try {
-    const res = await hostMutate<ServiceMethods['agent']['changeSession']['output']>(
+    res = await hostMutate<SessionChange['output']>(
       'agent',
       'changeSession',
       {
-        sessionId: item.session.id,
-        expectedRevision: item.session.revision,
+        sessionId: id,
+        expectedRevision: revision,
         action: 'remove',
-      },
-      { rootId: item.rootId },
+      } satisfies SessionChange['input'],
+      { rootId, generation },
     );
-    if (res.kind === 'revision_conflict') {
-      await refreshHostSessions(item.rootId, item.hostName, 'mutation');
-      throw new Error(tr('Refresh and try again.'));
-    }
-    if (res.kind !== 'removed')
-      throw new Error(tr('Could not update the conversation.'), {
-        cause: res.kind === 'rejected' ? res.reason : res.kind,
-      });
-    hapticNotification('warning');
-    await refreshHostSessions(item.rootId, item.hostName, 'mutation');
-    return true;
   } catch (cause) {
-    hapticNotification('error');
-    showToast(cause instanceof Error ? cause.message : String(cause));
-    return false;
+    if (cause instanceof MutationNotSubmitted) {
+      hapticNotification('error');
+      showToast(cause.message);
+      return;
+    }
+    console.warn('Could not confirm conversation deletion', cause);
   }
+  hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
+  if (res?.kind === 'rejected') {
+    showToast(deleteRejection(res.reason));
+    if (res.reason !== 'session_unavailable') return;
+  } else if (res?.kind === 'revision_conflict') {
+    showToast(tr('The conversation changed. Review it before deleting.'));
+  } else if (res?.kind !== 'removed') {
+    showToast(tr('Deletion not confirmed. Refresh the conversation list to check.'));
+  }
+  await refreshHostSessions(rootId, hostName, 'mutation');
 }
 
 export async function listHostProjects(rootId: string, current: () => boolean) {
@@ -814,7 +893,8 @@ export async function createHostSession(params: {
   kind: 'agent' | 'room';
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
-  presetId?: string;
+  role?: string | null;
+  roleLocation?: ServiceMethods['agent']['create']['input']['roleLocation'];
   backend?: AgentBackendPreference | null;
 }): Promise<ScopedSession> {
   const res = await hostMutate<ServiceMethods['agent']['create']['output']>(
@@ -823,7 +903,8 @@ export async function createHostSession(params: {
     {
       incognito: false,
       kind: params.kind,
-      presetId: params.presetId ?? null,
+      role: params.role ?? null,
+      roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),
       automaticTitle: params.kind === 'room' ? false : params.automaticTitle,
       tools: null,
@@ -862,6 +943,13 @@ function pruneForgottenHosts<T>(
 export function startSessionsStore() {
   if (initialized) return;
   initialized = true;
+
+  onWatchAvailability((available) => {
+    for (const sub of activeSubscriptions.values()) {
+      sub.stopCatalog?.setAvailable(available);
+      sub.stopBot.setAvailable(available);
+    }
+  });
 
   effect(() => {
     const current = connectedHosts().filter(({ connection }) => hasAgentEndpoint(connection));
@@ -910,6 +998,7 @@ export function startSessionsStore() {
         ),
       };
       activeSubscriptions.set(rootId, sub);
+      watchSessionCatalog(rootId, hostName, sub);
       untracked(() => void refreshHostSessions(rootId, hostName));
     }
   });

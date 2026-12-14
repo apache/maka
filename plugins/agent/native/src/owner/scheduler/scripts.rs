@@ -17,16 +17,21 @@
  * under the License.
  */
 
+use super::automation_tools::AutomationTools;
 use super::*;
 use maka_agent_facts::tools::ToolError;
-use maka_process::{PipeResult, ProcessOutcome, ShellExecutor, Termination};
+use maka_code_runtime::{
+    CellAbort, CellContext, CellDiagnosticKind, CellLimits, CellOutput, CellResult, CellStore,
+};
 use maka_sandbox::Sandbox;
-use maka_scheduler::plan::{ScriptOutcome, StateUpdate};
-use std::time::Instant;
+use maka_scheduler::plan::{ScriptOutcome, StateUpdate, compact_script_state};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-// A protocol result can contain multiple bounded JSON fields with escaped
-// strings. Retain it independently of the ordinary shell diagnostic tail.
-const SCRIPT_STDOUT_LIMIT: usize = 1024 * 1024;
+const SCRIPT_CPU_TIMEOUT: Duration = Duration::from_secs(15);
+const SCRIPT_WALL_TIMEOUT: Duration = Duration::from_secs(30);
+const SCRIPT_HEAP_BYTES: usize = 64 * 1024 * 1024;
+const STATE_KEY: &str = "state";
 
 pub(super) struct Check {
     pub id: String,
@@ -36,7 +41,7 @@ pub(super) struct Check {
 
 impl Owner {
     pub(super) async fn check_scheduled_script(
-        &self,
+        self: &Arc<Self>,
         approval: BackgroundGrant,
         source: String,
         prev_state: Option<&str>,
@@ -53,6 +58,7 @@ impl Owner {
             return Err("Conversation access changed. Update this automation to continue.".into());
         }
         self.check_automation(
+            &target.session_id,
             &config,
             approval.sandbox_ceiling().unwrap_or(&Sandbox::Disabled),
             source,
@@ -65,65 +71,98 @@ impl Owner {
     }
 
     async fn check_automation(
-        &self,
+        self: &Arc<Self>,
+        session_id: &str,
         config: &ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
         prev_state: Option<&str>,
         cancellation: CancellationToken,
     ) -> Result<ScriptExecution, ToolError> {
-        let sandbox = self
-            .capture_sandbox(config, ceiling)
-            .await
-            .map_err(failed)?;
-        let (path, directory, _) = workspace::open_workspace_observation(
-            &self.workspace_roots,
-            &config.workspace,
-            &self.managed_worktrees,
-        )
-        .await
-        .map_err(failed)?;
-        let executor = tokio::task::spawn_blocking(move || {
-            ShellExecutor::from_directory(path, directory.into_std_file(), sandbox)
-        })
-        .await
-        .map_err(failed)??;
-        let executor = if executor.sandbox().uses_network_route() {
-            let network = self
-                .configuration
-                .network_configuration()
+        let run_cancel = cancellation.child_token();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timer_cancel = run_cancel.clone();
+        let timer_flag = timed_out.clone();
+        let watchdog = tokio::spawn(async move {
+            tokio::time::sleep(SCRIPT_WALL_TIMEOUT).await;
+            timer_flag.store(true, Ordering::Release);
+            timer_cancel.cancel();
+        });
+        let built = AutomationTools::build(self, session_id, config, ceiling, &run_cancel).await;
+        let result = match built {
+            Ok((tools, metadata)) => {
+                run_script_with_watchdog(
+                    tools,
+                    metadata,
+                    source,
+                    prev_state,
+                    run_cancel,
+                    timed_out.clone(),
+                )
                 .await
-                .map_err(failed)?;
-            let route = maka_network::Policy::from_host_settings(
-                &network.proxy,
-                network.password.as_deref(),
-            )
-            .await
-            .map_err(failed)?;
-            executor.with_network_route(route)
-        } else {
-            executor
+            }
+            Err(
+                error @ (ToolError::CleanupUnconfirmed(_)
+                | ToolError::OutcomeUnknown(_)
+                | ToolError::Persistence(_)),
+            ) => Err(error),
+            Err(_) if timed_out.load(Ordering::Acquire) => Ok(ScriptExecution {
+                result: Err("Script check timed out".into()),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            Err(error) => Err(error),
         };
-        #[cfg(target_os = "linux")]
-        let executor = executor.with_network_helper(self.helper.clone());
-        #[cfg(windows)]
-        let executor =
-            executor.with_backend(Arc::new(maka_host_runtime::sandbox::windows::Backend::new(
-                self.store.owned_root().map_err(failed)?.canonical_path(),
-                &self.helper,
-            )));
-        run_script(
-            executor,
-            self.helper.clone(),
-            source,
-            prev_state,
-            cancellation,
-        )
-        .await
+        watchdog.abort();
+        result
+    }
+
+    pub(super) async fn test_script_preview(
+        self: &Arc<Self>,
+        session_id: &str,
+        config: &ResolvedConfiguration,
+        ceiling: &Sandbox,
+        source: String,
+        cancellation: CancellationToken,
+    ) -> Result<ScheduleScriptTestResult, String> {
+        TaskSchedule::Script {
+            source: source.clone(),
+            every_seconds: 60,
+            start_at: 0,
+        }
+        .validate()
+        .map_err(reason)?;
+        let start = Instant::now();
+        let execution = self
+            .check_automation(session_id, config, ceiling, source, None, cancellation)
+            .await
+            .map_err(reason)?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let stdout = diagnostic(&execution.stdout).to_owned();
+        let stderr = diagnostic(&execution.stderr).to_owned();
+        Ok(match execution.result {
+            Ok(outcome) => ScheduleScriptTestResult {
+                ok: true,
+                triggered: Some(outcome.triggered),
+                stdout,
+                stderr,
+                error: None,
+                duration_ms,
+            },
+            Err(error) => ScheduleScriptTestResult {
+                ok: false,
+                triggered: None,
+                stdout,
+                stderr,
+                error: Some(error),
+                duration_ms,
+            },
+        })
     }
 
     pub(super) async fn test_script(
-        &self,
+        self: &Arc<Self>,
+        session_id: &str,
         config: &ResolvedConfiguration,
         ceiling: &Sandbox,
         source: String,
@@ -131,11 +170,7 @@ impl Owner {
         cancellation: CancellationToken,
     ) -> Result<Value, ToolError> {
         let start = Instant::now();
-        let state = match state
-            .as_ref()
-            .map(maka_scheduler::plan::compact_script_state)
-            .transpose()
-        {
+        let state = match state.as_ref().map(compact_script_state).transpose() {
             Ok(state) => state,
             Err(error) => {
                 return ScriptExecution {
@@ -148,7 +183,14 @@ impl Owner {
             }
         };
         let execution = self
-            .check_automation(config, ceiling, source, state.as_deref(), cancellation)
+            .check_automation(
+                session_id,
+                config,
+                ceiling,
+                source,
+                state.as_deref(),
+                cancellation,
+            )
             .await?;
         execution.report(start.elapsed()).map_err(failed)
     }
@@ -195,235 +237,111 @@ fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
 }
 
-async fn run_script(
-    executor: ShellExecutor,
-    executable: std::path::PathBuf,
+async fn run_script_with_watchdog(
+    tools: Arc<dyn maka_agent_facts::tools::ToolExecutor>,
+    metadata: Vec<maka_code_runtime::ToolMetadata>,
     source: String,
     prev_state: Option<&str>,
-    cancellation: CancellationToken,
+    run_cancel: CancellationToken,
+    timed_out: Arc<AtomicBool>,
 ) -> Result<ScriptExecution, ToolError> {
-    let args = [maka_js_runtime::automation::WORKER.to_owned()];
-    let mut env = BTreeMap::new();
-    if let Some(state) = prev_state {
-        env.insert("MAKA_AUTOMATION_STATE".into(), state.to_owned());
-    }
-    let command = executor.command_program(executable, &args, &env)?;
-    let output = command
-        .run_with_input(
-            source.into_bytes(),
-            SCRIPT_STDOUT_LIMIT,
-            30_000,
-            cancellation,
-        )
-        .await?;
-    interpret_output(output)
-}
-
-fn interpret_output(output: PipeResult) -> Result<ScriptExecution, ToolError> {
-    let result = match output.outcome {
-        ProcessOutcome::Exited(status) if status.success() => {
-            parse_captured_stdout(&output.stdout, output.stdout_eof, output.stdout_truncated)
+    let executor = maka_js_runtime::CodeExecutor::new(CellLimits {
+        timeout: SCRIPT_CPU_TIMEOUT,
+        heap_bytes: SCRIPT_HEAP_BYTES,
+    })
+    .map_err(failed)?;
+    let store = CellStore::temporary().map_err(|error| failed(error.message))?;
+    let context = CellContext::new(store, metadata).map_err(|error| failed(error.message))?;
+    let initial_state = match prev_state {
+        Some(raw) => {
+            let parsed: Value = serde_json::from_str(raw).map_err(failed)?;
+            context
+                .store(STATE_KEY.into(), parsed.clone())
+                .map_err(|error| failed(error.message))?;
+            Some(parsed)
         }
-        ProcessOutcome::Exited(status) => {
-            let stderr = diagnostic(output.stderr.trim());
-            Err(if stderr.is_empty() {
-                format!("Script failed ({status})")
-            } else {
-                format!("Script failed ({status}): {stderr}")
+        None => None,
+    };
+
+    // Enforce wall-clock timeout by cancelling the child token and awaiting full
+    // VM + tool settlement rather than dropping the future mid-flight.
+    let cell = executor
+        .execute_with_context(source, tools, run_cancel, context.clone())
+        .await;
+
+    let stdout = collect_text_output(&context);
+    match cell {
+        Ok(CellResult::Success { value, .. }) => {
+            let result = parse_outcome(value, &context, initial_state.as_ref());
+            Ok(ScriptExecution {
+                result,
+                stdout,
+                stderr: String::new(),
             })
         }
-        ProcessOutcome::Interrupted {
-            reason: Termination::Timeout,
-            ..
-        } => Err("Script check timed out".into()),
-        ProcessOutcome::Interrupted {
-            reason: Termination::Cancelled,
-            ..
-        } => return Err(failed("Script check cancelled")),
-    };
-    Ok(ScriptExecution {
-        result,
-        stdout: output.stdout,
-        stderr: output.stderr,
-    })
-}
-
-fn parse_captured_stdout(
-    stdout: &str,
-    reached_eof: bool,
-    truncated: bool,
-) -> Result<ScriptOutcome, String> {
-    if !reached_eof {
-        return Err("Script stdout did not reach EOF".into());
-    }
-    // A truncated first line might end in what looks like a valid result.
-    let complete = if truncated {
-        stdout.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        stdout
-    };
-    parse_stdout(complete)
-}
-
-fn parse_stdout(stdout: &str) -> Result<ScriptOutcome, String> {
-    const EXPECTED: &str = r#"Print true, false, or a JSON object such as {"trigger":true} on the last non-empty stdout line"#;
-    match stdout
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-    {
-        Some("true") => Ok(true.into()),
-        Some("false") => Ok(false.into()),
-        Some(line) if line.starts_with('{') => serde_json::from_str(line)
-            .map_err(|error| format!("{EXPECTED}: {}", diagnostic(&error.to_string()))),
-        _ => Err(EXPECTED.into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_scheduler::plan::ScriptPayload;
-    use serde_json::json;
-
-    #[test]
-    fn failed_dry_run_keeps_the_utf8_tail_of_both_streams() {
-        let text = format!("{}x", "é".repeat(5000));
-        let report = ScriptExecution {
-            result: Err("invalid result".into()),
-            stdout: text.clone(),
-            stderr: text.clone(),
+        Ok(CellResult::Failure { error, .. }) => {
+            let message = match error.kind {
+                CellDiagnosticKind::LimitExceeded
+                    if error.message.to_ascii_lowercase().contains("timeout") =>
+                {
+                    "Script check timed out".into()
+                }
+                _ => format!("Script failed: {}", diagnostic(&error.message)),
+            };
+            Ok(ScriptExecution {
+                result: Err(message),
+                stdout,
+                stderr: error.message,
+            })
         }
-        .report(Duration::from_millis(12))
-        .unwrap();
-        let tail = format!("{}x", "é".repeat(4095));
-        assert_eq!(
-            report,
-            json!({"ok":false,"error":"invalid result","stdout":tail,"stderr":tail,"durationMs":12})
-        );
-    }
-
-    #[test]
-    fn last_nonempty_line_selects_a_boolean_or_a_structured_outcome() {
-        for value in [false, true] {
-            assert_eq!(
-                parse_stdout(&format!("log\n {value} \r\n \n")).unwrap(),
-                value.into()
-            );
-        }
-        let parsed = parse_stdout(r#"{"trigger":true,"summary":"  已完成  ","data":{"n":2},"state": [1, 2],"dedupeKey":" e2 "}"#).unwrap();
-        assert_eq!(
-            parsed,
-            ScriptOutcome {
-                triggered: true,
-                payload: Some(ScriptPayload {
-                    summary: Some("已完成".into()),
-                    data: Some(json!({"n":2})),
-                    dedupe_key: Some("e2".into())
-                }),
-                state_update: StateUpdate::Set("[1,2]".into()),
-            }
-        );
-        assert_eq!(
-            parse_stdout(r#"{"trigger":false,"summary":"  "}"#).unwrap(),
-            false.into()
-        );
-        let clear = parse_stdout(r#"{"trigger":false,"state":null,"data":null}"#).unwrap();
-        assert_eq!(clear.state_update, StateUpdate::Clear);
-        assert_eq!(clear.payload.unwrap().data, Some(Value::Null));
-    }
-
-    #[test]
-    fn stdout_limits_count_trimmed_utf8_and_compact_json_bytes() {
-        for (field, at_limit) in [
-            ("summary", "é".repeat(2048)),
-            ("dedupeKey", "é".repeat(128)),
-            ("data", "é".repeat(8191)),
-            ("state", "é".repeat(32767)),
-        ] {
-            let line = |value| json!({"trigger":true,field:value}).to_string();
-            assert!(parse_stdout(&line(at_limit.clone())).is_ok(), "{field}");
-            assert!(
-                parse_stdout(&line(at_limit + "!"))
-                    .unwrap_err()
-                    .contains(field)
-            );
-        }
-        assert!(
-            parse_stdout(r#"{"trigger":true,"dedupeKey":" "}"#)
-                .unwrap_err()
-                .contains("dedupeKey")
-        );
-    }
-
-    #[test]
-    fn invalid_stdout_explains_the_protocol_and_rejects_unknown_or_mistyped_fields() {
-        for line in [
-            "",
-            "true\nlater log",
-            "[]",
-            "1",
-            r#""true""#,
-            "{",
-            "{}",
-            r#"{"trigger":"true"}"#,
-            r#"{"trigger":true,"extra":1}"#,
-            r#"{"trigger":true,"dedupeKey":42}"#,
-            r#"{"trigger":true,"summary":null}"#,
-            r#"{"trigger":true,"dedupeKey":null}"#,
-            r#"{"trigger":true,"trigger":false}"#,
-        ] {
-            let error = parse_stdout(line).unwrap_err();
-            assert!(
-                error.contains("true, false") && error.contains(r#"{"trigger":"#),
-                "{line}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn captured_stdout_requires_eof_and_skips_truncated_first_line() {
-        let incomplete = parse_captured_stdout("checking\ntrue\n", false, true).unwrap_err();
-        assert!(incomplete.contains("EOF"), "{incomplete}");
-
-        let truncated_only_line = parse_captured_stdout("true\n", true, true).unwrap_err();
-        assert!(
-            truncated_only_line.contains("true, false"),
-            "{truncated_only_line}"
-        );
-
-        let complete_tail = parse_captured_stdout(
-            "partial-prefix\n{\"trigger\":true,\"summary\":\"ok\"}\n",
-            true,
-            true,
-        )
-        .unwrap();
-        assert!(complete_tail.triggered);
-        assert_eq!(
-            complete_tail.payload.and_then(|p| p.summary),
-            Some("ok".into())
-        );
-    }
-
-    #[test]
-    fn cancelled_script_returns_tool_error_instead_of_dry_run_report() {
-        let error = interpret_output(PipeResult {
-            outcome: ProcessOutcome::Interrupted {
-                reason: Termination::Cancelled,
-                signal_applied: true,
-            },
-            stdout: "checking\n".into(),
+        Err(CellAbort::Cancelled) if timed_out.load(Ordering::Acquire) => Ok(ScriptExecution {
+            result: Err("Script check timed out".into()),
+            stdout,
             stderr: String::new(),
-            stdout_truncated: false,
-            stdout_eof: true,
-            stderr_truncated: false,
-        })
-        .err()
-        .expect("cancelled script must fail as a tool error");
-        assert!(
-            matches!(error, ToolError::Failed(ref msg) if msg == "Script check cancelled"),
-            "{error:?}"
-        );
+        }),
+        Err(CellAbort::Cancelled) => Err(failed("Script check cancelled")),
+        Err(CellAbort::Tool(error)) => Err(error),
+        Err(error @ (CellAbort::Internal(_) | CellAbort::VmCleanupUnconfirmed(_))) => {
+            Err(failed(error))
+        }
     }
+}
+
+fn collect_text_output(context: &CellContext) -> String {
+    let mut lines = Vec::new();
+    for item in context.take_output() {
+        if let CellOutput::Text { text } = item {
+            lines.push(text);
+        }
+    }
+    lines.join("\n")
+}
+
+fn parse_outcome(
+    value: Value,
+    context: &CellContext,
+    initial_state: Option<&Value>,
+) -> Result<ScriptOutcome, String> {
+    const EXPECTED: &str =
+        r#"Return true, false, or an object such as { trigger: true } from the script"#;
+    let mut outcome = match value {
+        Value::Bool(triggered) => ScriptOutcome::from(triggered),
+        Value::Object(_) => serde_json::from_value::<ScriptOutcome>(value)
+            .map_err(|error| format!("{EXPECTED}: {}", diagnostic(&error.to_string())))?,
+        _ => return Err(EXPECTED.into()),
+    };
+    // Explicit `state` in the returned object takes precedence; otherwise reflect
+    // mutations made through Code Mode's `store("state", value)`.
+    if matches!(outcome.state_update, StateUpdate::Unchanged) {
+        let current = context.load(STATE_KEY).map_err(|error| error.message)?;
+        if current.as_ref() != initial_state {
+            outcome.state_update = match current {
+                None | Some(Value::Null) => StateUpdate::Clear,
+                Some(updated) => StateUpdate::Set(
+                    compact_script_state(&updated).map_err(|error| error.to_owned())?,
+                ),
+            };
+        }
+    }
+    Ok(outcome)
 }

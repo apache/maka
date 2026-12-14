@@ -185,7 +185,7 @@ impl<'a> Equality<'a> {
     }
 
     /// The entries of maps (`[key, value]` pairs) or sets `a` and `b`: as
-    /// many, each of `a`'s equal to one of `b`'s, in any order.
+    /// many, matched one-to-one in any order.
     fn eq_entries(&mut self, a: JsIn<'a>, b: JsIn<'a>) -> Result<bool, PropError> {
         let (Some(xs), Some(ys)) = (a.iterate()?, b.iterate()?) else {
             return Ok(false);
@@ -193,19 +193,52 @@ impl<'a> Equality<'a> {
         if xs.len() != ys.len() {
             return Ok(false);
         }
-        'entries: for (i, x) in xs.iter().enumerate() {
-            // Entries in the same order match at once.
-            if self.eq(x.get(), ys[i].get())? {
-                continue;
+        let n = xs.len();
+        let mut matched_by: Vec<Option<usize>> = vec![None; n];
+        let mut seen = vec![false; n];
+        for i in 0..n {
+            seen.fill(false);
+            if !self.pair_entry(i, &xs, &ys, &mut matched_by, &mut seen)? {
+                return Ok(false);
             }
-            for y in &ys {
-                if self.eq(x.get(), y.get())? {
-                    continue 'entries;
-                }
-            }
-            return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Finds an augmenting path in the bipartite match graph so `xs[i]` pairs
+    /// with an entry in `ys` without unpairing any earlier `xs[..i]`.
+    fn pair_entry(
+        &mut self,
+        i: usize,
+        xs: &[JsOwned<'a>],
+        ys: &[JsOwned<'a>],
+        matched_by: &mut [Option<usize>],
+        seen: &mut [bool],
+    ) -> Result<bool, PropError> {
+        let n = ys.len();
+        // Try unmatched entries first (starting at `i` so same-order entries
+        // match in O(n)), then try reassigning an already-matched entry when
+        // subset matching is non-transitive.
+        for reassign in [false, true] {
+            for step in 0..n {
+                let j = (i + step) % n;
+                if seen[j] || matched_by[j].is_some() != reassign {
+                    continue;
+                }
+                if !self.eq(xs[i].get(), ys[j].get())? {
+                    continue;
+                }
+                seen[j] = true;
+                if let Some(prev) = matched_by[j]
+                    && !self.pair_entry(prev, xs, ys, matched_by, seen)?
+                {
+                    continue;
+                }
+                matched_by[j] = Some(i);
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `value` has every property of object `subset`, each
@@ -498,4 +531,64 @@ impl<'a> Shower<'a> {
 /// `s` quoted as JSON writes a string.
 fn quoted(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    fn run(checks: &str) {
+        let host = nsh_js::Host::with_options(nsh_js::HostOptions {
+            ui_sets: vec![crate::module::registry()],
+            ..Default::default()
+        })
+        .unwrap();
+        let source = format!(
+            r#"import {{ expect }} from "nsh/test";
+{checks}"#
+        );
+        if let Err(e) = host.eval_source(&source) {
+            panic!("{}", e.message);
+        }
+    }
+
+    #[test]
+    fn set_and_map_entries_match_one_to_one() {
+        run(r#"
+            expect(new Set([{ x: 1 }, { x: 1 }])).not.toEqual(new Set([{ x: 1 }, { x: 2 }]));
+            expect(new Set([{ x: 1 }, { x: 2 }])).not.toEqual(new Set([{ x: 1 }, { x: 1 }]));
+            expect(new Set([{ x: 1 }, { x: 2 }, { x: 1 }])).toEqual(new Set([{ x: 2 }, { x: 1 }, { x: 1 }]));
+
+            expect(new Map([[{ k: 1 }, 1], [{ k: 1 }, 1]])).not.toEqual(new Map([[{ k: 1 }, 1], [{ k: 2 }, 2]]));
+            expect(new Map([[{ k: 1 }, 1], [{ k: 2 }, 2]])).not.toEqual(new Map([[{ k: 1 }, 1], [{ k: 1 }, 1]]));
+            expect(new Map([[{ k: 1 }, 1], [{ k: 2 }, 2], [{ k: 1 }, 1]])).toEqual(
+                new Map([[{ k: 1 }, 1], [{ k: 1 }, 1], [{ k: 2 }, 2]])
+            );
+
+            // Self-referential sets still compare equal.
+            const s1 = new Set();
+            s1.add(s1);
+            const s2 = new Set();
+            s2.add(s2);
+            expect(s1).toEqual(s2);
+        "#);
+    }
+
+    #[test]
+    fn subset_matching_finds_one_to_one_pairing_for_sets_and_maps() {
+        run(r#"
+            expect({ s: new Set([{ a: 1, b: 1 }, { a: 1, b: 2 }]) }).not.toMatchObject({
+                s: new Set([{ a: 1 }, { a: 1, b: 3 }]),
+            });
+            expect({ s: new Set([{ a: 1 }, { a: 1 }]) }).not.toMatchObject({
+                s: new Set([{ a: 1 }, { a: 1, b: 2 }]),
+            });
+            // Non-greedy pairing: { a: 1, b: 2 } matches both { a: 1 } and { a: 1, b: 2 },
+            // while { a: 1 } matches only { a: 1 }.
+            expect({ s: new Set([{ a: 1, b: 2 }, { a: 1 }]) }).toMatchObject({
+                s: new Set([{ a: 1 }, { a: 1, b: 2 }]),
+            });
+            expect({ m: new Map([[{ a: 1, b: 2 }, 1], [{ a: 1 }, 1]]) }).toMatchObject({
+                m: new Map([[{ a: 1 }, 1], [{ a: 1, b: 2 }, 1]]),
+            });
+        "#);
+    }
 }

@@ -14,11 +14,15 @@ import android.os.Looper;
 import android.util.Log;
 import android.util.SparseArray;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashSet;
 
 /**
  * {@code Sound} and {@code AudioPlayer} of {@code nsh} ({@code docs/dev/audio-design.md}), one {@code Audio} per
@@ -47,6 +51,10 @@ final class Audio {
     /** Sounds by their {@code SoundPool} id, while they load and after. */
     private final SparseArray<Sound> byPool = new SparseArray<>();
     private final SparseArray<Player> players = new SparseArray<>();
+    /** Sounds whose bytes are being read from a MediaStore item; an unload meanwhile drops the read. */
+    private final HashSet<Integer> reading = new HashSet<>();
+    /** The only URLs a sound loads from here ({@code LoadUrl}): MediaStore items, as the core grants them. */
+    private static final String MEDIA_STORE = "content://media/";
 
     Audio(Mounter mounter) {
         this.mounter = mounter;
@@ -66,8 +74,10 @@ final class Audio {
             }
             case 1: {
                 int id = b.getInt();
-                // The core reads the bytes here: URLs are the web's.
-                failed(id, "not-supported", "sounds are loaded from their bytes here");
+                String url = (String) objects[b.getInt()];
+                int maxBytes = b.getInt();
+                int maxMs = b.getInt();
+                loadUrl(id, url, maxBytes, maxMs);
                 return;
             }
             case 2: {
@@ -142,6 +152,7 @@ final class Audio {
     void release() {
         for (int i = 0; i < players.size(); i++) players.valueAt(i).close();
         players.clear();
+        reading.clear();
         for (int i = 0; i < byPool.size(); i++) deleteFile(byPool.valueAt(i));
         sounds.clear();
         byPool.clear();
@@ -280,6 +291,68 @@ final class Audio {
         }
     }
 
+    /**
+     * Loads a sound from a MediaStore item ({@code content://media/…}, #4075): its bytes, at most {@code maxBytes},
+     * are read through the provider off the UI thread, then loaded as bytes the core read would be. The provider
+     * checks the app's own {@code READ_MEDIA_*} permission or ownership of the item. Other URLs are the web's.
+     */
+    private void loadUrl(int id, String url, int maxBytes, int maxMs) {
+        unload(id);
+        if (!url.regionMatches(true, 0, MEDIA_STORE, 0, MEDIA_STORE.length())) {
+            failed(id, "not-supported", "sounds are loaded from their bytes or a MediaStore item here");
+            return;
+        }
+        // The core matches the prefix in any case; the resolver needs it as Android writes it.
+        android.net.Uri item = android.net.Uri.parse(url).buildUpon().scheme("content").authority("media").build();
+        android.content.ContentResolver resolver = mounter.context.getContentResolver();
+        reading.add(id);
+        Thread thread = new Thread(() -> {
+            byte[] bytes = null;
+            String error = null;
+            String message = null;
+            try (InputStream in = resolver.openInputStream(item)) {
+                if (in == null) throw new FileNotFoundException(url);
+                bytes = readAtMost(in, maxBytes);
+                if (bytes == null) {
+                    error = "quota-exceeded";
+                    message = "`" + url + "` is more than " + maxBytes + " bytes: a sound is at most " + maxBytes;
+                }
+            } catch (SecurityException e) {
+                error = "not-allowed";
+                message = e.getMessage();
+            } catch (IOException | RuntimeException e) {
+                error = "failed";
+                message = e.getMessage();
+            }
+            byte[] read = bytes;
+            String kind = error;
+            String why = message;
+            handler.post(() -> {
+                // Unloaded (or released) meanwhile: nothing is reported of it.
+                if (!reading.remove(id)) return;
+                if (kind != null) {
+                    failed(id, kind, why);
+                } else {
+                    load(id, read, url, maxMs);
+                }
+            });
+        }, "nsh-audio");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** All of {@code in}, or null when it has more than {@code max} bytes. */
+    private static byte[] readAtMost(InputStream in, int max) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[16 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            if (out.size() + n > max) return null;
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
     /** {@code SoundPool}'s answer to a load. */
     private void loaded(SoundPool soundPool, int poolId, int status) {
         Sound sound = byPool.get(poolId);
@@ -317,6 +390,7 @@ final class Audio {
     }
 
     private void unload(int id) {
+        reading.remove(id);
         Sound sound = sounds.get(id);
         if (sound == null) return;
         stop(id);

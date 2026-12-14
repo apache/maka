@@ -63,6 +63,7 @@ Every command takes `[ENTRY]`: the app's directory (default `.`) or a TSX entry 
 
 - **`nsh build` does not type check.** Only `nsh check` does. `nsh check` does not see what only the bundler knows: text in a `View`, a capabilities typo, a missing asset. Run both on TSX; see [tsx.md](tsx.md#who-reports-what).
 - `nsh check` downloads TypeScript's native compiler once. Offline, pass `--tsc <path>` or set `NSH_TSC`.
+- `nsh check --format json` prints one JSON document on stdout: read the `code`, `file`, `line` and `column` fields instead of parsing terminal lines.
 - `nsh test PATH` with a directory runs `cargo test` for each crate. With a test file, it runs only that file.
 - `.nsh/` is generated and git-ignored: `types/`, `rust/` (runner sources), `out/` (default output). Cargo keeps `target/` and respects `CARGO_TARGET_DIR`; huacnlee/cargo builds under `~/.cargo/targets/` and still puts the binaries in `target/`.
 - Every command refreshes `.nsh/types` to the `nsh` you run.
@@ -83,6 +84,7 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 - **TSX edits:** a patch of changed modules, about 120 ms. Edited components render again; the others keep their state. Top-level `signal(..)` and `createNavStack(..)` keep their values while the initializer is unchanged.
 - **Full reload instead:** first import of a new NSH module, a `capabilities` change, a host on an older build, or a patch that cannot apply.
 - **`--release`:** minified, no hot updates. Hardening stays off for anything loaded from a dev server. On `nsh run` and `nsh test`, an app with Rust crates also builds its development hosts (and `nsh test`'s headless runner and `cargo test`) in release mode (`--release`).
+- **The host is the app:** on iOS and Android `nsh run` installs the development host under `nsh.json` `id`, with its `name` and `icon`, so its keychain items and data are the app's own. Without an `id` it is the shared `com.longbridge.nsh.host` (NshDev); `nsh test` always uses that one.
 - **Devices:** the server prints LAN URLs. A device needs the port reachable. Android uses `adb reverse`, which `nsh run` sets up.
 - **Keychain on macOS:** the host is signed ad hoc, a signature every build changes, so macOS asks for the keychain password before a rebuilt app reads its items. `nsh run --sign "Apple Development: …"` signs it with the identity `nsh package --sign` takes, a signature that stays the same across builds.
 
@@ -221,6 +223,8 @@ nsh package --target linux            # <Name>/ and <Name>.tar.gz
 nsh package --target windows          # <Name>\ and <Name>.zip
 nsh package --target ios-simulator --run
 nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" --profile AppStore.mobileprovision
+nsh package --target macos --format pkg --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile MacAppStore.provisionprofile --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
 nsh package --target android --keystore release.jks --key-alias upload
 nsh package --target web              # static site
 ```
@@ -228,6 +232,7 @@ nsh package --target web              # static site
 - Output goes to `.nsh/out/`, or `-o`.
 - `nsh.json` gives `name`, `id` (required), `version`, `build`, `icon`. Flags override them: `--name`, `--id`, `--app-version`, `--build`, `--icon`. What NSH cannot read (unknown keys, values of an unknown form) is warned of and left out. A `com.example.` id warns.
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
+- A Mac App Store package (`--format pkg`) needs `"com.apple.security.app-sandbox": true` in `macos.entitlements`, `macos.infoPlist.LSApplicationCategoryType` and an `icon`; it leaves out `updater`.
 - Android defaults to the debug key and to `arm64-v8a` and `armeabi-v7a`. `--abi` changes them. `NSH_KEYSTORE_PASSWORD` holds the password.
 - A TSX entry adds its name: `nsh package App.tsx --target ...`. A mixed app is run from its directory the same way, with Cargo building its runner.
 
@@ -247,7 +252,11 @@ nsh package --target web              # static site
 
 With your own host, `"updater": { "url": "https://dl.example.com/app/latest.json", "publicKey": "<keys/update.pub>" }`; the key is required there. A beta for users who opt in: add `"channels": { "beta": "<its latest.json URL>" }` (needs `publicKey`) and call `checkForUpdate({ channel: "beta" })`; the code can pass only a declared name.
 
-OTA packages from a server the user picks at run time: `"packages": { "roots": [...], "source": "runtime" }` (needs `publicKey`; `github`/`url` become optional), then `checkForPackage({ url })`. Add `"allowHttp": true` only for a plain-HTTP feed on a private network; its files and redirects must stay on its origin. See `website/docs/ota-updates.md`.
+For app and OTA feeds chosen at run time, set `updater.source` to `"runtime"` and supply `publicKey`.
+Pass `url` to `checkForUpdate` or `checkForPackage`. Add `updater.allowHttp: true` for a plain-HTTP runtime feed
+on its own origin. See `website/docs/app-updates.md`.
+
+OTA packages from a server the user picks at run time: `"packages": { "roots": [...], "source": "runtime" }` (needs `publicKey`; `github`/`url` become optional), then `checkForPackage({ url })`. Add `"allowHttp": true` only for a plain-HTTP feed on a private network; its plain-HTTP files must stay on its origin. See `website/docs/ota-updates.md` for redirect rules.
 
 ```tsx
 import { openUrl } from "nsh";

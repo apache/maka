@@ -17,23 +17,29 @@
  * under the License.
  */
 
-import { batch, cleanup, signal } from 'nsh';
+import { host as nativeHost } from 'maka/host';
+import { batch, cleanup, platform, signal } from 'nsh';
 import type { Host } from './host';
-import { applyLanguagePreference, currentLocale, tr } from './locale';
-import { errorText, message, UiError } from './text';
+import { applyLanguagePreference, currentLocale, localeAuthorityRoot, tr } from './locale';
+import { errorText, isObservationCancelled, message, UiError } from './text';
 import { SUPPORTED_LOCALES } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   AgentGlobalInstructionsView,
   LanguagePreference,
   MessagePredictionSettings,
+  ModelSelection,
   ProfileAvatar,
+  PromptTemplate,
   SettingsAssistantPreferences,
+  SettingsModelChoice,
   SettingsPreferencesMutation,
   SettingsPreferencesUpdated,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { SettingsOperations } from './settingsOperations';
 import { sameValue } from '../../../../plugins/shared/value';
 import { invalidatePredictionPreferences, observePredictionPreferences } from './messagePrediction';
+import { promptTemplates } from './promptTemplates';
+import { readSettingsModels } from './settingsModels';
 import { createSettingsDiscard } from './settingsDiscard';
 
 type PreferencesEditor =
@@ -69,20 +75,25 @@ type PreferencesEditor =
       catchUpSamplePercent: string;
       prompt: string;
       useDefault: boolean;
+      fallbackModel: ModelSelection | null;
     };
 export type PredictionEditor = Extract<PreferencesEditor, { kind: 'predictions' }>;
 export type PredictionEdit =
   | { field: 'enabled' | 'ordinarySessionsOnly'; value: boolean }
-  | { field: 'liveSamplePercent' | 'catchUpSamplePercent' | 'prompt'; value: string };
+  | { field: 'liveSamplePercent' | 'catchUpSamplePercent' | 'prompt'; value: string }
+  | { field: 'fallbackModel'; value: ModelSelection | null };
 type GlobalInstructions = Extract<AgentGlobalInstructionsView, { kind: 'available' }>;
 type GlobalEditor = {
   kind: 'globalInstructions';
   id: number;
   document: { basis: GlobalInstructions; content: string; conflict: boolean } | null;
 };
-// The look is the window's own and saved as it changes: its page has no form.
-type AppearanceEditor = { kind: 'theme'; id: number } | { kind: 'appIcon'; id: number };
-type Editor = PreferencesEditor | GlobalEditor | AppearanceEditor;
+type LocalEditor =
+  | { kind: 'theme'; id: number }
+  | { kind: 'appIcon'; id: number }
+  | { kind: 'trayMenu'; id: number }
+  | { kind: 'promptTemplates'; id: number };
+type Editor = PreferencesEditor | GlobalEditor | LocalEditor;
 export type GeneralSettingsSnapshot = {
   facts: SettingsAssistantPreferences | null;
   editor: Editor | null;
@@ -91,7 +102,7 @@ export type GeneralSettingsSnapshot = {
 type PreferencesAction = {
   view: number;
   policyRevision: number | null;
-  kind: 'root' | PreferencesEditor['kind'] | AppearanceEditor['kind'];
+  kind: 'root' | PreferencesEditor['kind'] | LocalEditor['kind'];
 };
 export type GeneralAction =
   | PreferencesAction
@@ -108,20 +119,64 @@ export const assistantLanguages = (): { value: LanguagePreference; label: string
   })),
 ];
 
+const WATCH_INITIAL_DELAY_MS = 250;
+const WATCH_MAX_DELAY_MS = 10_000;
+const WATCH_STABLE_MS = 5_000;
+const WATCH_MAX_RECONNECTS = 5;
+
+function ownsWindowLocale(host: Host): boolean {
+  const localRootId = (nativeHost as { rootId?: unknown }).rootId;
+  if (localRootId === '__web__') {
+    const authority =
+      localeAuthorityRoot() ??
+      (nativeHost as { preferredRootId?: () => string | null }).preferredRootId?.() ??
+      null;
+    return !authority || host.rootId === authority;
+  }
+  if (typeof localRootId === 'string' && localRootId.length > 0) {
+    return host.rootId === localRootId;
+  }
+  return true;
+}
+
 export function createGeneralSettings(
   host: Host,
   operations: SettingsOperations,
   active: () => boolean,
   restored?: GeneralSettingsSnapshot,
   languageChanged?: (locale: string) => void,
+  preferencesObserved?: (preferences: SettingsAssistantPreferences) => void,
 ) {
   const facts = signal<SettingsAssistantPreferences | null>(restored?.facts ?? null);
   const editor = signal<Editor | null>(restored?.editor ?? null);
+  const predictionModels = signal<SettingsModelChoice[]>([]);
+  const predictionModelsLoading = signal(restored?.editor?.kind === 'predictions');
   const loading = signal(false);
+  const loadError = signal<unknown>(null);
   const view = signal(restored?.view ?? 0);
   let alive = true;
   let enabled = false;
   let read = 0;
+  let modelsRead = 0;
+  const loadPredictionModels = async () => {
+    const generation = ++modelsRead;
+    predictionModelsLoading.set(true);
+    try {
+      const result = await readSettingsModels(host, () => alive && generation === modelsRead);
+      if (alive && generation === modelsRead && result) predictionModels.set(result.choices);
+    } catch {
+      // Optional model catalog refresh should not block editing prediction preferences.
+    } finally {
+      if (alive && generation === modelsRead) predictionModelsLoading.set(false);
+    }
+  };
+  let watchStarted = false;
+  let watchStream:
+    | { next(): Promise<SettingsAssistantPreferences | null>; close(): Promise<void> }
+    | undefined;
+  let watchTimer: ReturnType<typeof setTimeout> | undefined;
+  let watchDelay = WATCH_INITIAL_DELAY_MS;
+  let watchReconnects = 0;
   const visible = () => alive && enabled && active();
   const action = (): GeneralAction => {
     const form = editor();
@@ -133,7 +188,12 @@ export function createGeneralSettings(
           ? { source: form.document.basis.source, revision: form.document.basis.revision }
           : null,
       };
-    if (form?.kind === 'theme' || form?.kind === 'appIcon')
+    if (
+      form?.kind === 'theme' ||
+      form?.kind === 'appIcon' ||
+      form?.kind === 'trayMenu' ||
+      form?.kind === 'promptTemplates'
+    )
       return { view: view(), policyRevision: facts()?.revision ?? null, kind: form.kind };
     return {
       view: view(),
@@ -167,16 +227,28 @@ export function createGeneralSettings(
     (editor()?.kind === 'globalInstructions' ? globalDocument() === null : facts() === null);
   const cancelRead = () => {
     read += 1;
+    modelsRead += 1;
     view.set(view() + 1);
     loading.set(false);
+    predictionModelsLoading.set(false);
   };
   const load = async () => {
-    if (!visible() || editor()) return;
+    const form = editor();
+    if (!visible() || (form && form.kind !== 'promptTemplates')) return;
     const generation = ++read;
     const capturedView = view();
-    const owns = () => visible() && generation === read && capturedView === view() && !editor();
+    const owns = () => {
+      const currentForm = editor();
+      return (
+        visible() &&
+        generation === read &&
+        capturedView === view() &&
+        (!currentForm || currentForm.kind === 'promptTemplates')
+      );
+    };
     batch(() => {
       facts.set(null);
+      loadError.set(null);
       loading.set(true);
     });
     try {
@@ -185,12 +257,26 @@ export function createGeneralSettings(
         'assistantPreferences',
         {},
       );
-      observePredictionPreferences(result);
-      applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
-      languageChanged?.(currentLocale());
-      if (owns()) facts.set(result);
+      observePredictionPreferences(result, host.rootId);
+      promptTemplates.observe(result, host.rootId);
+      if (ownsWindowLocale(host)) {
+        applyLanguagePreference(
+          result.language ?? 'auto',
+          result.revision,
+          result.resolvedLanguage,
+          host.rootId,
+        );
+        languageChanged?.(currentLocale());
+      }
+      const currentFacts = facts();
+      if (owns() && (currentFacts === null || result.revision >= currentFacts.revision)) {
+        facts.set(result);
+      }
     } catch (reason) {
-      if (owns()) operations.report(reason);
+      if (owns()) {
+        loadError.set(reason);
+        operations.report(reason);
+      }
     } finally {
       if (owns()) loading.set(false);
     }
@@ -212,9 +298,9 @@ export function createGeneralSettings(
       if (!alive) return;
       switch (result.kind) {
         case 'committed':
-          invalidatePredictionPreferences(result.revision);
-          if (mutation.kind === 'language') {
-            applyLanguagePreference(mutation.preference, result.revision);
+          invalidatePredictionPreferences(result.revision, host.rootId);
+          if (mutation.kind === 'language' && ownsWindowLocale(host)) {
+            applyLanguagePreference(mutation.preference, result.revision, undefined, host.rootId);
             languageChanged?.(currentLocale());
           }
           // Retire the submitted editor before reading new facts. A failed read
@@ -368,6 +454,7 @@ export function createGeneralSettings(
     catchUpSamplePercent: String(basis.predictions.catchUpSamplePercent),
     prompt: basis.predictions.prompt ?? basis.defaultPredictionPrompt,
     useDefault: basis.predictions.prompt === null,
+    fallbackModel: basis.predictions.fallbackModel ?? null,
   });
   const samplePercent = (text: string) => {
     const trimmed = text.trim();
@@ -383,6 +470,7 @@ export function createGeneralSettings(
       liveSamplePercent: samplePercent(form.liveSamplePercent),
       catchUpSamplePercent: samplePercent(form.catchUpSamplePercent),
       prompt: form.useDefault || !form.prompt.trim() ? null : form.prompt,
+      fallbackModel: form.fallbackModel ?? null,
     };
   };
   const open = (request: GeneralAction, kind: PreferencesEditor['kind']) => {
@@ -412,6 +500,7 @@ export function createGeneralSettings(
               ? { kind, id: view(), basis, prompt: basis.compactionPrompt, useDefault: false }
               : { kind, id: view(), basis, ...predictionDraft(basis) },
     );
+    if (kind === 'predictions') void loadPredictionModels();
   };
   const dirty = () => {
     const form = editor();
@@ -430,11 +519,15 @@ export function createGeneralSettings(
                   liveSamplePercent: form.liveSamplePercent,
                   catchUpSamplePercent: form.catchUpSamplePercent,
                   prompt: form.useDefault ? null : form.prompt,
+                  fallbackModel: form.fallbackModel ?? null,
                 },
                 {
-                  ...form.basis.predictions,
+                  enabled: form.basis.predictions.enabled,
+                  ordinarySessionsOnly: form.basis.predictions.ordinarySessionsOnly,
                   liveSamplePercent: String(form.basis.predictions.liveSamplePercent),
                   catchUpSamplePercent: String(form.basis.predictions.catchUpSamplePercent),
+                  prompt: form.basis.predictions.prompt ?? null,
+                  fallbackModel: form.basis.predictions.fallbackModel ?? null,
                 },
               )
             : form?.kind === 'globalInstructions' &&
@@ -461,18 +554,133 @@ export function createGeneralSettings(
     closeEditor();
     return false;
   };
+  const applyObservedPreferences = (result: SettingsAssistantPreferences) => {
+    if (!alive) return;
+    observePredictionPreferences(result, host.rootId);
+    promptTemplates.observe(result, host.rootId);
+    if (ownsWindowLocale(host)) {
+      applyLanguagePreference(
+        result.language ?? 'auto',
+        result.revision,
+        result.resolvedLanguage,
+        host.rootId,
+      );
+      languageChanged?.(currentLocale());
+    }
+    preferencesObserved?.(result);
+    const previous = facts();
+    if (
+      !editor() &&
+      (visible() || previous !== null) &&
+      (previous === null || result.revision >= previous.revision)
+    ) {
+      batch(() => {
+        facts.set(result);
+        if (visible() && loading()) loading.set(false);
+      });
+    }
+  };
   cleanup(() => {
     alive = false;
     enabled = false;
+    clearTimeout(watchTimer);
+    watchTimer = undefined;
+    const opened = watchStream;
+    watchStream = undefined;
+    if (opened) void opened.close().catch(() => {});
     cancelRead();
   });
   return {
+    rootId: host.rootId,
     async initializeLanguage() {
-      const result = await host.query('settings', 'assistantPreferences', {});
-      if (!alive) return;
-      observePredictionPreferences(result);
-      applyLanguagePreference(result.language ?? 'auto', result.revision, result.resolvedLanguage);
-      languageChanged?.(currentLocale());
+      if (!alive || watchStarted) return;
+      if (typeof host.subscribe !== 'function') {
+        const result = await host.query('settings', 'assistantPreferences', {});
+        applyObservedPreferences(result);
+        return;
+      }
+      watchStarted = true;
+      let initialSettled = false;
+      let resolveInitial!: () => void;
+      let rejectInitial!: (reason: unknown) => void;
+      const initialReady = new Promise<void>((resolve, reject) => {
+        resolveInitial = resolve;
+        rejectInitial = reject;
+      });
+      const settleInitial = () => {
+        if (initialSettled) return;
+        initialSettled = true;
+        resolveInitial();
+      };
+      const connect = async () => {
+        let openedAt: number | null = null;
+        let receivedFrames = 0;
+        let shouldRetry = false;
+        try {
+          try {
+            const opened = await host.subscribe('settings', 'watchAssistantPreferences', {});
+            if (!alive) return void (await opened.close().catch(() => {}));
+            openedAt = Date.now();
+            watchStream = opened;
+            for (;;) {
+              const next = await opened.next();
+              if (!alive) break;
+              if (!next) {
+                shouldRetry = true;
+                break;
+              }
+              receivedFrames += 1;
+              if (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS) {
+                watchDelay = WATCH_INITIAL_DELAY_MS;
+                watchReconnects = 0;
+              }
+              applyObservedPreferences(next);
+              settleInitial();
+            }
+          } catch (reason) {
+            shouldRetry = isObservationCancelled(reason);
+            if (initialSettled && alive && !shouldRetry) {
+              console.warn('Could not observe assistant preferences:', reason);
+            }
+          }
+          if (!initialSettled && alive) {
+            try {
+              const fallback = await host.query('settings', 'assistantPreferences', {});
+              applyObservedPreferences(fallback);
+              settleInitial();
+            } catch (fallbackError) {
+              initialSettled = true;
+              shouldRetry = false;
+              rejectInitial(fallbackError);
+            }
+          }
+        } finally {
+          const opened = watchStream;
+          watchStream = undefined;
+          if (opened) await opened.close().catch(() => {});
+          if (
+            openedAt !== null &&
+            (receivedFrames > 1 || Date.now() - openedAt >= WATCH_STABLE_MS)
+          ) {
+            watchDelay = WATCH_INITIAL_DELAY_MS;
+            watchReconnects = 0;
+          }
+          if (!initialSettled) {
+            settleInitial();
+          }
+          if (alive && shouldRetry && watchReconnects < WATCH_MAX_RECONNECTS) {
+            watchReconnects += 1;
+            const delay = watchDelay;
+            watchDelay = Math.min(watchDelay * 2, WATCH_MAX_DELAY_MS);
+            watchTimer = setTimeout(() => {
+              watchTimer = undefined;
+              void connect();
+            }, delay);
+          }
+        }
+      };
+      void connect();
+      return initialReady;
     },
     snapshot: (): GeneralSettingsSnapshot => ({
       facts: facts(),
@@ -482,6 +690,7 @@ export function createGeneralSettings(
     facts,
     editor,
     loading,
+    loadError,
     busy: operations.busy,
     action,
     navigation: () => JSON.stringify(action()),
@@ -492,6 +701,9 @@ export function createGeneralSettings(
       const form = editor();
       return form?.kind === 'predictions' ? form : null;
     },
+    predictionModels,
+    predictionModelsLoading,
+    loadPredictionModels,
     saveDisabled: () => disabled() || !dirty() || !!globalDocument()?.conflict,
     dirty,
     discarding,
@@ -502,7 +714,8 @@ export function createGeneralSettings(
       cancelRead();
       const form = editor();
       if (form?.kind === 'globalInstructions' && !form.document) void loadGlobal(form.id);
-      else if (!form) void load();
+      else if (form?.kind === 'predictions') void loadPredictionModels();
+      else if (!form || (form.kind === 'promptTemplates' && !facts())) void load();
     },
     deactivate() {
       const preserveDraft = dirty();
@@ -522,27 +735,103 @@ export function createGeneralSettings(
     title: () =>
       editor()?.kind === 'appIcon'
         ? tr('appIcon.title')
-        : editor()?.kind === 'theme'
-          ? tr('Theme')
-          : editor()?.kind === 'dictation'
-            ? tr('Dictation')
-            : editor()?.kind === 'personalization'
-              ? tr('Personalization')
-              : editor()?.kind === 'shell'
-                ? tr('Bash tool shell')
-                : editor()?.kind === 'globalInstructions'
-                  ? tr('Global instructions')
-                  : editor()?.kind === 'compaction'
-                    ? tr('Compaction prompt')
-                    : editor()?.kind === 'predictions'
-                      ? tr('Message predictions')
-                      : tr('General'),
+        : editor()?.kind === 'trayMenu'
+          ? platform.os === 'macos'
+            ? tr('Menu bar menu')
+            : tr('System tray menu')
+          : editor()?.kind === 'theme'
+            ? tr('Theme')
+            : editor()?.kind === 'promptTemplates'
+              ? tr('Prompt templates')
+              : editor()?.kind === 'dictation'
+                ? tr('Dictation')
+                : editor()?.kind === 'personalization'
+                  ? tr('Personalization')
+                  : editor()?.kind === 'shell'
+                    ? tr('Bash tool shell')
+                    : editor()?.kind === 'globalInstructions'
+                      ? tr('Global instructions')
+                      : editor()?.kind === 'compaction'
+                        ? tr('Compaction prompt')
+                        : editor()?.kind === 'predictions'
+                          ? tr('Message predictions')
+                          : tr('General'),
     open: ({ request, kind }: { request: GeneralAction; kind: PreferencesEditor['kind'] }) =>
       open(request, kind),
-    openAppearance({ request, kind }: { request: GeneralAction; kind: AppearanceEditor['kind'] }) {
+    openLocalEditor({ request, kind }: { request: GeneralAction; kind: LocalEditor['kind'] }) {
       if (request.kind !== 'root' || !current(request)) return;
       cancelRead();
       editor.set({ kind, id: view() });
+      if (kind === 'promptTemplates' && facts() === null && visible()) void load();
+    },
+    reloadPromptTemplates() {
+      if (!visible() || operations.busy() || loading()) return;
+      operations.error.set('');
+      void load();
+    },
+    async savePromptTemplates(
+      nextTemplates: PromptTemplate[],
+    ): Promise<{ ok: true } | { ok: false; reason: unknown }> {
+      const currentFacts = facts();
+      if (!currentFacts || blocked()) {
+        return {
+          ok: false,
+          reason: new UiError('Could not load or save prompt templates.'),
+        };
+      }
+      const expectedRevision = currentFacts.revision;
+      let outcome: { ok: true } | { ok: false; reason: unknown } = {
+        ok: false,
+        reason: new UiError('Could not load or save prompt templates.'),
+      };
+      await operations.run(async () => {
+        try {
+          const result: SettingsPreferencesUpdated = await operations.mutate(
+            'settings',
+            'updateAssistantPreferences',
+            {
+              expectedRevision,
+              mutation: { kind: 'prompt_templates', templates: nextTemplates },
+            },
+          );
+          if (!alive) return;
+          switch (result.kind) {
+            case 'committed': {
+              invalidatePredictionPreferences(result.revision, host.rootId);
+              const updated: SettingsAssistantPreferences = {
+                ...currentFacts,
+                revision: result.revision,
+                promptTemplates: nextTemplates,
+              };
+              promptTemplates.observe(updated, host.rootId);
+              facts.set(updated);
+              operations.notice.set(message('Preferences saved.'));
+              outcome = { ok: true };
+              break;
+            }
+            case 'revision_conflict':
+              outcome = {
+                ok: false,
+                reason: new UiError(
+                  'These settings changed elsewhere. Reload before saving again.',
+                ),
+              };
+              void load();
+              break;
+            case 'rejected':
+              outcome = {
+                ok: false,
+                reason: new UiError(
+                  'The Host rejected these preferences. Check the values before saving.',
+                ),
+              };
+              break;
+          }
+        } catch (reason) {
+          outcome = { ok: false, reason };
+        }
+      });
+      return outcome;
     },
     openGlobal(request: GeneralAction) {
       if (request.kind !== 'root' || !current(request) || blocked()) return;
@@ -677,6 +966,7 @@ export function createGeneralSettings(
         catchUpSamplePercent: '50',
         prompt: form.basis.defaultPredictionPrompt,
         useDefault: true,
+        fallbackModel: null,
       });
     },
     save(request: GeneralAction) {
@@ -699,7 +989,9 @@ export function createGeneralSettings(
         form.kind === 'globalInstructions' ||
         form.kind === 'dictation' ||
         form.kind === 'theme' ||
-        form.kind === 'appIcon'
+        form.kind === 'appIcon' ||
+        form.kind === 'trayMenu' ||
+        form.kind === 'promptTemplates'
       )
         return;
       if (form.kind === 'shell') {

@@ -38,8 +38,8 @@ fn main() {
     }
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
     let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        embed_app_icons(&crate_dir, &output);
+    if let Ok(os @ ("macos" | "windows")) = std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        embed_app_icons(&crate_dir, &output, os);
     }
     let repo = crate_dir
         .parent()
@@ -69,8 +69,6 @@ fn main() {
         !locale_tags.is_empty(),
         "expected non-default locales in locales.manifest.json"
     );
-    let mut generated_locales =
-        String::from("#[cfg(test)]\npub(crate) const NON_ENGLISH_TAGS: &[&str] = &[\n");
     for &tag in &locale_tags {
         let source = format!("locales/{tag}.json");
         println!("cargo:rerun-if-changed={source}");
@@ -79,10 +77,9 @@ fn main() {
             &zstd::stream::compress_file(&source, 9).expect("compress workbench locale"),
         )
         .expect("write workbench locale");
-        generated_locales.push_str(&format!("    {tag:?},\n"));
     }
-    generated_locales.push_str(
-        "];\n\npub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
+    let mut generated_locales = String::from(
+        "pub(crate) fn frame(locale: &str) -> Option<&'static [u8]> {\n    match locale {\n",
     );
     for &tag in &locale_tags {
         generated_locales.push_str(&format!(
@@ -99,6 +96,7 @@ fn main() {
             "computer-permission-setup",
             true,
         ),
+        ("app/StartupProgressEntry.tsx", "startup-progress", true),
         ("app/mermaid.ts", "mermaid", false),
     ] {
         println!("cargo:rerun-if-changed={entry}");
@@ -123,9 +121,50 @@ fn main() {
         )
         .expect("write shared UI surface");
     }
+    if std::env::var_os("CARGO_FEATURE_PDF_VIEWER_ASSETS").is_some() {
+        build_pdf_viewer_assets(&crate_dir, &output);
+    }
 }
 
-fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path) {
+fn build_pdf_viewer_assets(crate_dir: &std::path::Path, output: &std::path::Path) {
+    println!("cargo:rerun-if-env-changed=MAKA_JS_DEPS");
+    let script = crate_dir.join("scripts/build-pdf-viewer.mjs");
+    println!("cargo:rerun-if-changed={}", script.display());
+    let raw_dir = output.join("pdf-viewer-raw");
+    let inputs_path = output.join("pdf-viewer-inputs.json");
+    let status = std::process::Command::new("node")
+        .stdin(std::process::Stdio::null())
+        .arg(&script)
+        .arg("--outDir")
+        .arg(&raw_dir)
+        .arg("--includeHtml")
+        .arg("--includeModuleWorker")
+        .arg("--inputsOut")
+        .arg(&inputs_path)
+        .status()
+        .expect("run build-pdf-viewer.mjs");
+    assert!(
+        status.success(),
+        "build-pdf-viewer.mjs failed with status {status}"
+    );
+    let inputs: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(&inputs_path).expect("read pdf-viewer-inputs.json"),
+    )
+    .expect("parse pdf-viewer-inputs.json");
+    for input in inputs {
+        println!("cargo:rerun-if-changed={input}");
+    }
+    let out_zst_dir = output.join("pdf-viewer");
+    std::fs::create_dir_all(&out_zst_dir).expect("create pdf-viewer zst dir");
+    for name in ["index.html", "viewer.js", "pdf.worker.mjs", "viewer.css"] {
+        let compressed =
+            zstd::stream::compress_file(raw_dir.join(name), 9).expect("compress pdf viewer asset");
+        maka_ui_build::write_if_changed(&out_zst_dir.join(format!("{name}.zst")), &compressed)
+            .expect("write compressed pdf viewer asset");
+    }
+}
+
+fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &str) {
     let directory = crate_dir.join("assets/app-icons");
     println!("cargo:rerun-if-changed={}", directory.display());
     let mut icons: Vec<_> = std::fs::read_dir(directory)
@@ -146,8 +185,10 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path) {
                 .save(&thumb)
                 .expect("write app icon preview");
         }
+        // Win32 needs window-sized images, not the full 1024px Dock artwork.
+        let native = if os == "windows" { &thumb } else { &path };
         catalog.push_str(&format!(
-            "({id:?}, include_bytes!({path:?}), include_bytes!({thumb:?})),\n"
+            "({id:?}, include_bytes!({native:?}), include_bytes!({thumb:?})),\n"
         ));
     }
     catalog.push(']');

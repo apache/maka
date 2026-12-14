@@ -17,8 +17,57 @@
  * under the License.
  */
 
+import { sessionInvocation } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 import type { tr as translate } from './locale';
 import type { ActiveWorker } from './botTranscriptCore';
+
+export const DEFAULT_VISIBLE_WORKER_PILLS = 6;
+
+export type WorkerPillTitle = {
+  readonly shortLabel: string;
+  readonly detail: string;
+  readonly hasPrefix: boolean;
+};
+
+function findTitleSeparator(text: string): number {
+  for (let i = 1; i < text.length - 1; i++) {
+    const ch = text[i];
+    if (ch !== ':' && ch !== '：') continue;
+    if (ch === ':' && (text[i - 1] === ':' || !/\s/.test(text[i + 1]))) continue;
+    const prefix = text.slice(0, i).trim();
+    if (
+      prefix.length === 0 ||
+      prefix.includes('://') ||
+      /^\d+$/.test(prefix) ||
+      /^[A-Za-z]$/.test(prefix)
+    ) {
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
+export function parseWorkerPillTitle(title: string): WorkerPillTitle {
+  const normalized = title.replace(/\s+/g, ' ').trim();
+  if (!normalized) return { shortLabel: '', detail: '', hasPrefix: false };
+  const separator = findTitleSeparator(normalized);
+  if (separator > 0) {
+    const prefix = normalized.slice(0, separator).trim();
+    if (prefix.length > 0) {
+      return {
+        shortLabel: prefix,
+        detail: normalized,
+        hasPrefix: true,
+      };
+    }
+  }
+  return {
+    shortLabel: normalized,
+    detail: normalized,
+    hasPrefix: false,
+  };
+}
 
 export function workerStatus(worker: ActiveWorker, tr: typeof translate) {
   const { activity, progress } = worker;
@@ -89,6 +138,36 @@ export function workerLabel(worker: ActiveWorker, tr: typeof translate) {
     : status;
 }
 
-export function shownWorkers(workers: readonly ActiveWorker[], expanded: boolean) {
-  return expanded ? workers : workers.slice(0, 2);
+export function shownWorkers(
+  workers: readonly ActiveWorker[],
+  expanded: boolean,
+  cap = DEFAULT_VISIBLE_WORKER_PILLS,
+) {
+  return expanded ? workers : workers.slice(0, cap);
+}
+
+export function hasWorkerReferenceInDraft(draft: string, workerId: string): boolean {
+  return draft.includes(`](maka://session/${workerId})`);
+}
+
+export function workerReferenceToken(worker: Pick<ActiveWorker, 'id' | 'title'>): string {
+  const parsed = parseWorkerPillTitle(worker.title);
+  return sessionInvocation({
+    id: worker.id,
+    title: parsed.shortLabel || worker.title,
+    kind: 'agent',
+  });
+}
+
+export function insertWorkerReferenceDraft(
+  draft: string,
+  worker: Pick<ActiveWorker, 'id' | 'title'>,
+): { next: string; inserted: boolean } {
+  if (hasWorkerReferenceInDraft(draft, worker.id)) {
+    return { next: draft, inserted: false };
+  }
+  const token = workerReferenceToken(worker);
+  const next =
+    draft === '' ? `${token} ` : /\s$/.test(draft) ? `${draft}${token} ` : `${draft} ${token} `;
+  return { next, inserted: true };
 }

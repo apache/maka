@@ -30,3 +30,6 @@ tokio = { workspace = true, features = ["io-util", "sync"] }
 tokio-util = { workspace = true, features = ["compat"] }
 uuid.workspace = true
 yamux = "0.14.1"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true, features = ["process", "rt", "time"] }

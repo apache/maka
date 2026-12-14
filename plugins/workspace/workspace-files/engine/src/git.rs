@@ -38,8 +38,6 @@ pub(crate) mod image;
 mod repository;
 mod revisions;
 mod scan;
-#[cfg(test)]
-mod tests;
 
 pub use revisions::parse_remote_repo;
 

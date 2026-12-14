@@ -37,8 +37,6 @@ import type {
   SettingsConnectionSummary,
   SettingsDefaultModel,
   SettingsModelChoice,
-  SettingsModelsPage,
-  SettingsModelsRead,
   SettingsProvider,
   SettingsProvidersPage,
   SettingsProviderSummary,
@@ -58,6 +56,7 @@ import {
   parseModelLimitStates,
   type ModelLimitKey,
 } from './modelLimitInput';
+import { readSettingsModels, settingsModelKey } from './settingsModels';
 
 type Detail = Extract<SettingsConnectionDetail, { kind: 'ready' }>;
 export type ConnectionOrigin = 'connections' | 'providers';
@@ -167,6 +166,7 @@ export type ModelSettingsSnapshot = {
   credential: CredentialStatus | null;
   discovery: 'idle' | 'ready' | 'failed';
   confirmation: 'connection' | 'key' | 'model' | null;
+  selectedExternal?: string | null;
   initialModel: ModelSelection | null;
 };
 export const thinkingLevels: ThinkingLevel[] = [
@@ -218,29 +218,7 @@ function overlay(text: string): Record<string, unknown> | null {
   return value as Record<string, unknown> | null;
 }
 
-export const settingsModelKey = (selection: Pick<ModelSelection, 'connectionId' | 'modelId'>) =>
-  JSON.stringify([selection.connectionId, selection.modelId]);
-
-export async function readSettingsModels(host: Host, current: () => boolean) {
-  let choices: SettingsModelChoice[] = [];
-  let request: SettingsModelsRead = { kind: 'start' };
-  for (let restarts = 0; ; ) {
-    const result: SettingsModelsPage = await host.query('settings', 'models', request);
-    if (!current()) return;
-    if (result.kind === 'changed') {
-      if (++restarts > 2)
-        throw new UiError('The model catalog keeps changing. Retry to read the current choices.');
-      choices = [];
-      request = { kind: 'start' };
-      continue;
-    }
-    choices = [...choices, ...result.choices];
-    if (!result.next) {
-      return { choices, defaultModel: result.defaultModel };
-    }
-    request = { kind: 'continue', revision: result.revision, cursor: result.next };
-  }
-}
+export { readSettingsModels, settingsModelKey };
 
 export function createModelSettings(
   host: Host,
@@ -263,7 +241,7 @@ export function createModelSettings(
   const modelQuery = signal(restored?.modelQuery ?? '');
   const openingProvider = signal<SettingsProviderSummary['identity'] | null>(null);
   const selectedProvider = signal<SettingsProviderSummary['identity'] | null>(null);
-  const selectedExternal = signal<string | null>(null);
+  const selectedExternal = signal<string | null>(restored?.selectedExternal ?? null);
   const failedProvider = signal<SettingsProviderSummary['identity'] | null>(null);
   const revision = signal<number | null>(restored?.revision ?? null);
   const defaultTarget = signal<{
@@ -1707,6 +1685,7 @@ export function createModelSettings(
         credential: credential(),
         discovery: currentDiscovery === 'fetching' ? 'idle' : currentDiscovery,
         confirmation: confirmation(),
+        selectedExternal: selectedExternal(),
         initialModel: pendingInitialModel,
       };
     },

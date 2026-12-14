@@ -59,10 +59,18 @@ const groupLabel = (index: number) => {
     if (!sidebar) return;
     var toggle = sidebar.querySelector('.docs-sidebar__toggle');
     sidebar.setAttribute('data-nav-ready', '');
-    toggle.addEventListener('click', function () {
-      var open = sidebar.getAttribute('data-mobile-open') !== 'true';
+    function setOpen(open) {
       sidebar.setAttribute('data-mobile-open', String(open));
       toggle.setAttribute('aria-expanded', String(open));
+    }
+    toggle.addEventListener('click', function () {
+      setOpen(sidebar.getAttribute('data-mobile-open') !== 'true');
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape' || sidebar.getAttribute('data-mobile-open') !== 'true') return;
+      var hadFocus = sidebar.contains(document.activeElement);
+      setOpen(false);
+      if (hadFocus) toggle.focus();
     });
     var active = sidebar.querySelector('.sidebar-item.active');
     if (active && window.matchMedia('(min-width: 960px)').matches) {

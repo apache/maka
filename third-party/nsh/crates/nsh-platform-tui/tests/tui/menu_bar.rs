@@ -462,3 +462,44 @@ fn app_quit_ends_the_app_as_a_quit_role_does() {
     draw_until(&mut view, &mut terminal, &rx, "ready");
     assert!(view.exit_requested(), "{}", screen(&terminal));
 }
+
+#[test]
+fn a_menu_s_line_over_the_second_half_of_a_wide_character_shows() {
+    // Rows of wide characters under the bar, one starting on the Cell
+    // before the Edit menu's left line (column 7): the menu cuts it, so
+    // its first half is blanked and the line shows, as a terminal draws
+    // a wide character whole or not at all.
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { mount, View, Text } from "nsh";
+        import { Menu } from "nsh/desktop";
+        Menu.setApplicationMenu([
+            { label: "File", submenu: [{ label: "Open" }] },
+            { label: "Edit", submenu: [{ label: "Find" }, { label: "Replace" }] },
+        ]);
+        mount(() => <View>
+            <Text>财报要点说明财报要点</Text>
+            <Text>财报要点说明财报要点</Text>
+            <Text>财报要点说明财报要点</Text>
+        </View>);
+    "#,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Edit");
+    view.handle(key("F10"));
+    view.handle(key("ArrowRight"));
+    view.handle(key("ArrowDown"));
+    draw_until(&mut view, &mut terminal, &rx, "Replace");
+    let buffer = terminal.backend().buffer();
+    for (y, line) in [(1, "╭"), (2, "│"), (3, "│")] {
+        assert_eq!(buffer[(7, y)].symbol(), line, "{}", screen(&terminal));
+        assert_eq!(buffer[(6, y)].symbol(), " ", "{}", screen(&terminal));
+        // The wide character before the cut one stays whole.
+        assert_eq!(buffer[(4, y)].symbol(), "要", "{}", screen(&terminal));
+    }
+}

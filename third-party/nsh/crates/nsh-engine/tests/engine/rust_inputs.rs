@@ -1,7 +1,7 @@
 //! A Rust component's input on the engine: its bar over the keyboard is an
 //! input accessory holding its content, and the selection, keys and text
 //! the platform reports reach the listeners decoded. A rich editor's bar is
-//! its typing input's.
+//! its typing input's, and so is what its keyboard corrects and capitalizes.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -62,13 +62,39 @@ fn Notes() -> impl IntoElement {
         .child(input_accessory_view("format").child(text("Bold")))
 }
 
-/// The views made, their parents, the texts and the inputs' accessories.
+/// A rich editor of prose, whose keyboard corrects and capitalizes once the
+/// editor first takes the focus, and one that says nothing of either.
+#[component]
+fn Prose() -> impl IntoElement {
+    let prose = signal(false);
+    view()
+        .flex_1()
+        .child(
+            rich_editor()
+                .h(px(120.0))
+                .accessibility_label("Prose")
+                .auto_correct(Prop::bind(move || prose.get()))
+                .auto_capitalize(Prop::bind(move || {
+                    if prose.get() {
+                        AutoCapitalize::Sentences
+                    } else {
+                        AutoCapitalize::None
+                    }
+                }))
+                .on_focus(move || prose.set(true)),
+        )
+        .child(rich_editor().h(px(120.0)).accessibility_label("Plain"))
+}
+
+/// The views made, their parents, the texts, the inputs' accessories and
+/// what their keyboards correct and capitalize.
 #[derive(Default)]
 struct Seen {
     created: Vec<(NodeId, ViewKind)>,
     parents: HashMap<NodeId, NodeId>,
     texts: Vec<(NodeId, String)>,
     accessories: HashMap<NodeId, Option<NodeId>>,
+    corrections: HashMap<NodeId, (bool, AutoCapitalize)>,
     labels: HashMap<NodeId, String>,
 }
 
@@ -87,6 +113,8 @@ impl Seen {
                     }
                     MountItem::Input { id, config } => {
                         self.accessories.insert(id, config.accessory);
+                        self.corrections
+                            .insert(id, (config.auto_correct, config.auto_capitalize));
                     }
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = &props.accessibility.label {
@@ -234,6 +262,31 @@ fn a_rich_editors_accessory_is_its_typing_inputs() {
     seen.drain(&rx);
     assert_eq!(seen.accessories.get(&notes), Some(&Some(accessory)));
     assert_eq!(seen.accessories.get(&plain), Some(&None));
+}
+
+#[test]
+fn a_rich_editors_corrections_are_its_typing_inputs() {
+    for os in [nsh_core::platform::Os::Ios, nsh_core::platform::Os::Android] {
+        let (engine, rx, mut seen) = start_root(Root::of::<Prose>(), os);
+        let prose = seen.input("Prose");
+        let plain = seen.input("Plain");
+        // Unset, the keyboard leaves what is typed alone, as it did before
+        // the props.
+        let off = (false, AutoCapitalize::None);
+        assert_eq!(seen.corrections.get(&prose), Some(&off), "{os:?}");
+        assert_eq!(seen.corrections.get(&plain), Some(&off), "{os:?}");
+        // Turned on later, the typing input follows.
+        engine
+            .control()
+            .dispatch_event(prose, EventKind::Focus, EventPayload::None);
+        seen.drain(&rx);
+        assert_eq!(
+            seen.corrections.get(&prose),
+            Some(&(true, AutoCapitalize::Sentences)),
+            "{os:?}"
+        );
+        assert_eq!(seen.corrections.get(&plain), Some(&off), "{os:?}");
+    }
 }
 
 #[test]

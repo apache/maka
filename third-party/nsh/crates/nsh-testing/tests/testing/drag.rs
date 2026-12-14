@@ -46,3 +46,31 @@ fn custom_holds_keep_pointer_scroll_and_selection_behavior() {
         assert_eq!(result.failure, None, "{:?}", result);
     }
 }
+
+#[test]
+fn several_fingers_reach_the_responder_tick_by_tick() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/touch/App.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 4);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}
+
+#[test]
+fn a_drag_releases_at_its_frames_speed_on_either_clock() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag/Speed.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}

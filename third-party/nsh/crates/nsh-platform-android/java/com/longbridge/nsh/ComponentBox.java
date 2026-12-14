@@ -21,6 +21,28 @@ final class ComponentBox extends Box {
         handed.clear();
         // Its own child, at the box's size (the core places no children here).
         addView(component.view());
+        filled();
+    }
+
+    /**
+     * The element's background color (its {@code class} / {@code style}) changed, or the component came: a
+     * component whose view covers the box with a color of its own takes it ({@code TabBar}'s bar).
+     */
+    void filled() {
+        if (component instanceof TabBarComponent) ((TabBarComponent) component).setElementBackground(decor.fill);
+    }
+
+    /**
+     * A component that takes the box's fill as its own color ({@link #filled}) is that look: out of sight, the box
+     * draws nothing either. {@code TabBar}'s bar keeps its element's frame while it is hidden ({@code hidden}, or a
+     * pushed page's {@code hidesBottomBarWhenPushed}), and the element's background, borders and shadows would
+     * otherwise stay over the strip it leaves to the page below. The box draws them until the bar is gone (through
+     * its slide out) and again from the moment it comes back.
+     */
+    @Override
+    public void draw(android.graphics.Canvas canvas) {
+        if (component instanceof TabBarComponent && component.view().getVisibility() == GONE) return;
+        super.draw(canvas);
     }
 
     /** Hands animated slot {@code slot} to the component when it changed (outputs come on every frame). */

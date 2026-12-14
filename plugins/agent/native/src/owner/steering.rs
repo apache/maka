@@ -39,7 +39,7 @@ impl Owner {
             && control.execution.run_id == view.run
             && let Some(executor) = &control.basis.executor
         {
-            return Ok(self.executors.active_delivery(executor));
+            return Ok(self.executors.active_delivery(executor, view.run));
         }
         let executor: crate::executor::Accepted = self
             .run_content(view.run, descriptor)
@@ -48,7 +48,7 @@ impl Owner {
         if &executor.selection != selection {
             return Err("agent_executor_descriptor_changed".into());
         }
-        Ok(self.executors.active_delivery(&executor))
+        Ok(self.executors.active_delivery(&executor, view.run))
     }
 
     #[expect(
@@ -58,7 +58,9 @@ impl Owner {
     pub(super) async fn steer_message(
         self: &Arc<Self>,
         unprepared: MessageInput,
+        preprepared: Option<(MessageInput, std::collections::BTreeSet<String>)>,
         origin: Option<MessageOrigin>,
+        from_channel: bool,
         key: &str,
         target: &RunView,
         basis: &CapturedRun,
@@ -87,31 +89,36 @@ impl Owner {
                 skills: None,
             }));
         }
-        let (message, required_tools) = match self
-            .prepare_skills(
-                unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
-                parent,
-                self.skill_tool_names(
-                    session,
-                    basis,
-                    basis.model.as_ref().and_then(|model| model.editing_tools),
-                )?,
-            )
-            .await?
-        {
-            skills::Input::Ready {
-                message,
-                required_tools,
-            } => (message, required_tools),
-            skills::Input::Rejected { reason, skills } => {
-                return Ok(PreparedSend::Returned(SendResult::Rejected {
-                    session_id: session.into(),
-                    reason,
-                    skills,
-                }));
-            }
+        let (message, required_tools) = match preprepared {
+            Some(prepared) => prepared,
+            None => match self
+                .prepare_skills(
+                    unprepared.clone(),
+                    basis.language,
+                    Some(basis.workspace.clone()),
+                    parent,
+                    self.skill_tool_names(
+                        session,
+                        basis,
+                        basis.model.as_ref().and_then(|model| model.editing_tools),
+                    )?,
+                    false,
+                )
+                .await?
+            {
+                skills::Input::Ready {
+                    message,
+                    required_tools,
+                    ..
+                } => (*message, required_tools),
+                skills::Input::Rejected { reason, skills } => {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: session.into(),
+                        reason,
+                        skills,
+                    }));
+                }
+            },
         };
         let source = RootSourceMessage {
             message: DeliveredMessage {
@@ -126,6 +133,7 @@ impl Owner {
             submitted_placement: Placement::CurrentTurn,
             disposition: MessageDisposition::Steering,
             submitted_intent: None,
+            from_channel,
         };
         let (request, contents) = self
             .freeze_request(session, source, basis, required_tools, key, parent)
@@ -166,13 +174,13 @@ impl Owner {
             .map(|_| CompletionRegistration::Registered);
         let statement = PreparedAgentSend {
             independent_append: false,
+            copies: None,
             order: None,
             queue: durable_queue::PreparedEnqueue {
                 session: session.into(),
                 command,
                 contents,
                 followup: None,
-                work_fence: None,
             },
             completion: completion_request
                 .map(|request| self.completion_statement(session, &source_message_id, request))

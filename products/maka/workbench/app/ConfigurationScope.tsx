@@ -104,7 +104,6 @@ export function ConfigurationScope(props: { owner: ConfigurationWorkspace }) {
             current={() => owner.picker() === instance()}
             close={owner.close}
             create={owner.choose}
-            changed={() => {}}
           />
         )}
       </Each>

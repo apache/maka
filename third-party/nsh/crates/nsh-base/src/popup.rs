@@ -13,7 +13,7 @@
 //! a popup at its trigger or the pointer, with cascading submenus, and a
 //! press outside closes a popup and goes on to what is under it; on phones
 //! and tablets a menu is a sheet at the bottom of the screen whose
-//! submenus replace its items (an iPad in a regular width shows the
+//! submenus replace its items (a tablet in a regular width shows the
 //! desktops' popup: `menu.rs`'s `as_sheet`), and a press outside a popup
 //! only closes it (a transparent backdrop takes it). A popover stays anchored to its
 //! trigger everywhere: what it shows belongs next to it.
@@ -152,6 +152,14 @@ impl OpenState {
     pub(crate) fn take_closed_by(self) -> Option<OpenChangeReason> {
         self.closed_by.replace(None)
     }
+
+    /// Clears its own open state when the app does not control it (so a
+    /// control disabled while open does not reopen when enabled again).
+    pub(crate) fn reset_own(self) {
+        if self.controlled.get_untracked().is_none() && self.own.get_untracked() {
+            self.own.set(false);
+        }
+    }
 }
 
 /// A popup's lifecycle, the same for every one (as `Dialog`'s): `open` once
@@ -217,7 +225,8 @@ fn flips(
 /// past it without one (a surface not on screen), as a toast does.
 const FIRST_FRAME_MS: u64 = 50;
 /// The longest a popup stays mounted through its exit, whatever its
-/// transitions say.
+/// transitions say, and the longest a sheet's motion counts as running
+/// when the platform reports no end for it ([`SheetMotion`]).
 const EXIT_CAP: Duration = Duration::from_secs(2);
 
 /// `class` with every utility important (`opacity-0` is `opacity-0!`): a
@@ -302,11 +311,12 @@ pub(crate) fn note_focus_origin(open: impl Fn() -> bool + 'static, trigger: Elem
 /// `data-starting-style` / `data-ending-style`: opened, it is mounted with
 /// its starting look until its first display frame, so the app's
 /// `transition-*` classes run its entrance; closed, it stays mounted with
-/// its ending look (taking no presses, nor keys once its component gave
-/// the focus back: [`Self::focus_back_on_close`]) for as long as its
-/// transitions then run (the core says, [`ElementRef::transition_time`];
-/// two seconds at most), then goes. Opened again on its way out, it is taken back (its
-/// transitions run back). Without a look for a state, or when the user
+/// its ending look (taking no presses, nor Escape or back, nor keys once
+/// its component gave the focus back: [`Self::focus_back_on_close`]) for
+/// as long as its transitions then run (the core says,
+/// [`ElementRef::transition_time`]; two seconds at most), then goes.
+/// Opened again on its way out, it is taken back (its transitions run
+/// back). Without a look for a state, or when the user
 /// asked for less motion, it skips that state: a popup with no ending look
 /// goes at once, as one with no motion did.
 #[derive(Clone, Copy)]
@@ -319,18 +329,33 @@ pub(crate) struct PopupPresence {
     popup: ElementRef,
     /// A stale frame, timer or exit cannot finish a newer change.
     generation: Stored<u64>,
+    /// The next opening skips the starting look ([`Self::with_at_once`]).
+    at_once: Stored<bool>,
 }
 
 impl PopupPresence {
     /// The presence of a popup that is open while `open` says so, its
     /// part carrying `popup` ([`Self::popup`]).
     pub(crate) fn new(open: impl Fn() -> bool + 'static, looks: StateLooks) -> Self {
+        Self::with_at_once(open, looks, stored(false))
+    }
+
+    /// [`Self::new`], its next opening mounting it in its look at once,
+    /// skipping its starting look, while `at_once` says so (a tooltip the
+    /// pointer shows within the grace period of another:
+    /// [`nsh_core::element::HintReason::Instant`]); the opening clears it.
+    pub(crate) fn with_at_once(
+        open: impl Fn() -> bool + 'static,
+        looks: StateLooks,
+        at_once: Stored<bool>,
+    ) -> Self {
         let presence = Self {
             mounted: signal(false),
             status: signal(Status::Open),
             looks,
             popup: element_ref(),
             generation: stored(0),
+            at_once,
         };
         // Runs again only when it opens or closes (not when what `open`
         // reads changes and it stays as it was): each run is a change, and
@@ -356,7 +381,8 @@ impl PopupPresence {
                 return;
             }
             let generation = self.next_change();
-            let starting = !reduce_motion() && self.looks.has_starting();
+            let at_once = self.at_once.replace(false);
+            let starting = !reduce_motion() && !at_once && self.looks.has_starting();
             self.status.set(if starting {
                 Status::Starting
             } else {
@@ -437,11 +463,13 @@ impl PopupPresence {
     /// trigger) at once, not once the popup is gone: on its way out the
     /// popup takes no keys, as it takes no presses, so a key pressed
     /// during its exit cannot act in it again. `open` is tracked; `back`
-    /// runs as it turns false while the focus is inside.
+    /// runs as it turns false, told whether the focus is inside: a close
+    /// that says where the focus goes next (a menu's Tab) moves it from
+    /// outside as well.
     pub(crate) fn focus_back_on_close(
         self,
         open: impl Fn() -> bool + 'static,
-        back: impl Fn() + 'static,
+        back: impl Fn(bool) + 'static,
     ) {
         let inside = stored(false);
         self.popup.on_focus_in(move || {
@@ -455,15 +483,27 @@ impl PopupPresence {
             let now = open();
             // Not cleared here: the focus watch says when the focus leaves,
             // the popup part's removal on close included.
-            if was.replace(now) && !now && inside.get() {
-                untracked(&back);
+            if was.replace(now) && !now {
+                let inside = inside.get();
+                untracked(|| back(inside));
             }
         });
     }
 
+    /// Makes `overlay` its popup part: the ref its exit waits for, its
+    /// state's classes and style, and on its way out no presses, nor
+    /// Escape or back, which go to what is under it.
+    pub(crate) fn part(self, overlay: Overlay) -> Overlay {
+        overlay
+            .element_ref(&self.popup)
+            .app_class(move || self.class())
+            .state_inline_style(move || self.style())
+            .closing(move || self.status.get() == Status::Ending)
+    }
+
     /// The part's classes now: its own with its state's over them
     /// (important), and none of its presses while it goes.
-    pub(crate) fn class(self) -> Option<SharedString> {
+    fn class(self) -> Option<SharedString> {
         let own = self.looks.class.and_then(|c| c.get());
         let state = match self.status.get() {
             Status::Open => return own,
@@ -483,7 +523,7 @@ impl PopupPresence {
     }
 
     /// The part's inline style now: its own with its state's over it.
-    pub(crate) fn style(self) -> Style {
+    fn style(self) -> Style {
         let own = self.looks.style.map(|s| s.get()).unwrap_or_default();
         match self.status.get() {
             Status::Open => own,
@@ -548,8 +588,11 @@ pub(crate) struct SheetMotion {
     entering: Stored<bool>,
     /// The panel's size as last laid out, where it goes back to.
     panel: Stored<Option<Size<Points>>>,
-    /// Going: it leaves the view once its motion's time is over.
+    /// Going: it leaves the view once its motion ends.
     closing: Stored<bool>,
+    /// Tracked: it started to go and is not yet gone or settled again, so
+    /// a sheet closed during its rise is there for its lifecycle too.
+    leaving: Signal<bool>,
     /// The panel stays mounted while closed ([`Self::keeping_panel`]).
     kept: Stored<bool>,
     /// Stale animation ends and fallback timers cannot finish a newer motion.
@@ -583,6 +626,7 @@ impl SheetMotion {
             entering: stored(false),
             panel: stored(None),
             closing: stored(false),
+            leaving: signal(false),
             kept: stored(false),
             generation: stored(0),
         };
@@ -643,41 +687,44 @@ impl SheetMotion {
             if reduce_motion() {
                 self.settled.set(false);
                 self.shown.set(false);
+                self.leaving.set(false);
                 return;
             }
-            // Going before it stops being settled: it is there until gone.
+            // Going before it stops being settled: it is there until gone,
+            // also when it had not settled yet (still rising).
             self.closing.replace(true);
+            self.leaving.set(true);
             self.settled.set(false);
             if !self.hold_drag.get() {
                 self.drag_y.timing(0.0, SHEET_OUT_MS, Easing::EaseIn);
             }
             let end = self.fade.timing(0.0, SHEET_OUT_MS, Easing::EaseIn);
-            let (shown, closing) = (self.shown, self.closing);
-            // Gone when the motion ends: the platform runs it and reports
-            // its end, whatever clock the app's timers follow (a test's
-            // manual one moves only as the test says).
-            spawn(async move {
-                if end.await && self.generation.get() == generation && closing.replace(false) {
+            let (shown, closing, leaving) = (self.shown, self.closing, self.leaving);
+            let gone = move || {
+                if self.generation.get() == generation && closing.replace(false) {
                     shown.set(false);
+                    leaving.set(false);
                 }
+            };
+            // Gone when the motion ends, or is stopped: the platform runs it
+            // and reports that, whatever clock the app's timers follow (a
+            // test's manual one moves only as the test says).
+            spawn(async move {
+                end.await;
+                gone();
             });
-            // Or after the motion's time, whether or not its end is
-            // reported (a platform that stops it, one that runs none).
-            set_timeout(
-                std::time::Duration::from_millis(SHEET_OUT_MS as u64),
-                move || {
-                    if self.generation.get() == generation && closing.replace(false) {
-                        shown.set(false);
-                    }
-                },
-            );
+            // Or at the latest after the cap, for a platform that reports no
+            // end. Not after the motion's own time: the platform starts it
+            // from a display frame after the batch that asks for it, so a
+            // timer started here would cut its last frames.
+            set_timeout(EXIT_CAP, gone);
         }
     }
 
     /// Whether it is there for its lifecycle (tracked): from when it came
-    /// in until it is gone.
+    /// in, or started to go before it did, until it is gone.
     pub(crate) fn there(self) -> bool {
-        self.settled.get() || (self.shown.get() && self.closing.with(|c| *c))
+        self.settled.get() || (self.shown.get() && self.leaving.get())
     }
 
     fn set_away(self, size: Size<Points>) {
@@ -713,25 +760,26 @@ impl SheetMotion {
             self.drag_y.set(rest);
             self.fade.set(1.0);
             self.settled.set(true);
+            self.leaving.set(false);
             return;
         }
         self.drag_y.timing(rest, SHEET_IN_MS, Easing::EaseOut);
         let end = self.fade.timing(1.0, SHEET_IN_MS, Easing::EaseOut);
-        let (settled, closing) = (self.settled, self.closing);
-        // There when the motion ends, or after its time (as it goes).
-        spawn(async move {
-            if end.await && self.generation.get() == generation && !closing.with(|c| *c) {
+        let (settled, closing, leaving) = (self.settled, self.closing, self.leaving);
+        let settle = move || {
+            if self.generation.get() == generation && !closing.with(|c| *c) {
+                // Back in after it went part way: there throughout.
                 settled.set(true);
+                leaving.set(false);
             }
+        };
+        // There when the motion ends or is stopped, or at the latest after
+        // the cap, as it goes.
+        spawn(async move {
+            end.await;
+            settle();
         });
-        set_timeout(
-            std::time::Duration::from_millis(SHEET_IN_MS as u64),
-            move || {
-                if self.generation.get() == generation && !closing.with(|c| *c) {
-                    settled.set(true);
-                }
-            },
-        );
+        set_timeout(EXIT_CAP, settle);
     }
 
     fn next_motion(self) -> u64 {
@@ -966,7 +1014,8 @@ pub(crate) fn dropdown(
                 Points::ZERO
             }
         };
-        let popup = overlay()
+        let popup = popup
+            .part(overlay())
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
@@ -993,9 +1042,6 @@ pub(crate) fn dropdown(
             // virtualize against (unbounded, a list of thousands would
             // make every row).
             .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .element_ref(&popup.popup())
-            .app_class(move || popup.class())
-            .state_inline_style(move || popup.style())
             .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)

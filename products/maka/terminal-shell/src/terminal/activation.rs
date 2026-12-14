@@ -60,11 +60,6 @@ impl Activation {
         self.observe(&Event::FocusOut);
     }
 
-    #[cfg(test)]
-    pub(crate) fn foreground(&self) -> bool {
-        *self.0.borrow()
-    }
-
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
         self.0.subscribe()
     }

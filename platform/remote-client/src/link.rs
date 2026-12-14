@@ -34,17 +34,24 @@ pub(crate) enum Link {
 
 pub(crate) struct PeerLink {
     // The endpoint must remain alive for the lifetime of its connection.
-    endpoint: PeerEndpoint,
+    endpoint: Arc<PeerEndpoint>,
     connection: PeerConnection,
 }
 
 impl PeerLink {
     pub(crate) async fn wait_for_disconnect(&self) -> RemoteClientError {
         let cause = self.connection.closed().await;
-        if self.connection.access_revoked() {
-            RemoteClientError::PeerAccessRevoked
+        self.access_denial()
+            .unwrap_or_else(|| RemoteClientError::Transport(Box::new(cause)))
+    }
+
+    fn access_denial(&self) -> Option<RemoteClientError> {
+        if self.connection.local_access_blocked() {
+            Some(RemoteClientError::LocalAccessBlocked)
+        } else if self.connection.access_revoked() {
+            Some(RemoteClientError::PeerAccessRevoked)
         } else {
-            RemoteClientError::Transport(Box::new(cause))
+            None
         }
     }
 }
@@ -61,9 +68,9 @@ pub(crate) struct WebSocketLink {
 }
 
 impl Link {
-    pub(crate) fn peer(endpoint: PeerEndpoint, connection: PeerConnection) -> Self {
+    pub(crate) fn peer(endpoint: impl Into<Arc<PeerEndpoint>>, connection: PeerConnection) -> Self {
         Self::Peer(Arc::new(PeerLink {
-            endpoint,
+            endpoint: endpoint.into(),
             connection,
         }))
     }
@@ -87,8 +94,11 @@ impl Link {
         })
     }
 
-    pub(crate) fn access_revoked(&self) -> bool {
-        matches!(self, Self::Peer(peer) if peer.connection.access_revoked())
+    pub(crate) fn access_denial(&self) -> Option<RemoteClientError> {
+        match self {
+            Self::Peer(peer) => peer.access_denial(),
+            Self::WebSocket(_) => None,
+        }
     }
 
     pub(crate) async fn network_change(&self) {

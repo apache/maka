@@ -414,7 +414,7 @@ pub(crate) fn Photos() -> impl IntoElement {
     let phone = {
         let header = header.clone();
         move || {
-            virtual_list(count, move |at| row(photo_at(at)))
+            list(count, move |at| row(photo_at(at)))
                 .estimated_item_size(px(76.0))
                 .flex_1()
                 .content_padding_bottom(px(24.0))
@@ -430,7 +430,7 @@ pub(crate) fn Photos() -> impl IntoElement {
     // window in place.
     let grid = move || {
         let columns = computed(|| columns_for(200.0, 8, pane_width(), 16.0));
-        virtual_list(count, move |at| tile(photo_at(at)))
+        list(count, move |at| tile(photo_at(at)))
             .columns(columns)
             // A 4:3 picture across the column, its caption under it.
             .estimated_item_size(move || (pane_width() - 48.0) / columns.get() as f32 * 0.75 + 60.0)

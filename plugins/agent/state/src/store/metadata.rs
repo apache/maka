@@ -416,12 +416,12 @@ fn terminal_needs_catalog(
     if any_pending::<Attempt>(
         c,
         run,
-        "SELECT body FROM agent_attempts WHERE run=? AND pending=1",
+        "SELECT maka_content_text(body,body_encoding) FROM agent_attempts WHERE run=? AND pending=1",
         |attempt| attempt.admission.is_some(),
     )? || any_pending::<Tool>(
         c,
         run,
-        "SELECT body FROM agent_tools WHERE run=? AND pending=1",
+        "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND pending=1",
         tool_needs_catalog,
     )? || any_pending::<CellView>(
         c,

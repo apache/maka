@@ -8,13 +8,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     css,
     effects::BoxShadow,
     element::AdaptiveColor,
-    style::{Color, TextShadow},
+    geometry::px,
+    style::{Color, LineHeight, TextShadow},
 };
 
 /// Tailwind's design tokens.
@@ -73,7 +74,13 @@ pub struct Theme {
 /// variable (`bg-(--primary)`, `rounded-(--radius-lg)`,
 /// `text-(length:--font-size)`, `font-(family-name:--font-mono)`). The
 /// fonts `font-sans` and `font-mono` are what `font-sans` and `font-mono`
-/// set, as `--font-sans` and `--font-mono` are in Tailwind.
+/// set, as `--font-sans` and `--font-mono` are in Tailwind, and the numbers
+/// `radius-<step>` and `text-<step>` are the radius of `rounded-<step>` and
+/// the font size of `text-<step>`, as `--radius-*` and `--text-*` are, and
+/// `text-<step>--line-height` its line height, as `--text-*--line-height`
+/// is (a length, or a multiple of the size when written without a unit),
+/// for the steps the Tailwind theme has ([`ClassTokens::step`],
+/// [`ClassTokens::step_line_height`]).
 ///
 /// Classes naming them are parsed with each appearance's values (one rule
 /// per appearance when they differ), so applying them costs what a palette
@@ -83,7 +90,13 @@ pub struct Theme {
 pub(crate) struct ClassTokens {
     colors: FxHashMap<Box<str>, AdaptiveColor>,
     numbers: FxHashMap<Box<str>, f32>,
+    /// The numbers written without a length unit
+    /// ([`crate::element::Tokens::is_unitless`]).
+    unitless: FxHashSet<Box<str>>,
     fonts: FxHashMap<Box<str>, Arc<str>>,
+    /// Whether a number is named `radius-*` or `text-*`, which may give a
+    /// step its value: without one, no step reads the tokens.
+    steps: bool,
 }
 
 static DEFAULT_TOKENS: LazyLock<Arc<ClassTokens>> =
@@ -92,11 +105,63 @@ static DEFAULT_TOKENS: LazyLock<Arc<ClassTokens>> =
 impl ClassTokens {
     /// The names classes give `theme`'s tokens.
     pub(crate) fn new(theme: &crate::element::Tokens) -> Self {
+        let numbers: FxHashMap<Box<str>, f32> =
+            theme.numbers().map(|(k, n)| (k.into(), n)).collect();
         ClassTokens {
             colors: theme.colors().map(|(k, c)| (k.into(), c)).collect(),
-            numbers: theme.numbers().map(|(k, n)| (k.into(), n)).collect(),
+            steps: numbers
+                .keys()
+                .any(|k| k.starts_with("radius-") || k.starts_with("text-")),
+            unitless: numbers
+                .keys()
+                .filter(|k| theme.is_unitless(k))
+                .cloned()
+                .collect(),
+            numbers,
             fonts: theme.fonts().map(|(k, f)| (k.into(), f.clone())).collect(),
         }
+    }
+
+    /// Whether some number may give a step its value ([`Self::step`]).
+    pub(crate) fn has_steps(&self) -> bool {
+        self.steps
+    }
+
+    /// The number `<scale>-<step>` (`radius-md`, `text-sm`): the value of a
+    /// named step of the Tailwind theme's scale, as Tailwind 4's
+    /// `--radius-md` is what `rounded-md` sets. It wins over the step of
+    /// the theme (Tailwind's, or `nsh.json` `"tailwind"`'s).
+    pub(crate) fn step(&self, scale: &str, step: &str) -> Option<f32> {
+        if !self.steps {
+            return None;
+        }
+        let mut name = String::with_capacity(scale.len() + 1 + step.len());
+        name.push_str(scale);
+        name.push('-');
+        name.push_str(step);
+        self.numbers.get(name.as_str()).copied()
+    }
+
+    /// The number `text-<step>--line-height`: the line height of a named
+    /// step of the Tailwind theme's `text` scale, as Tailwind 4's
+    /// `--text-sm--line-height` is `text-sm`'s. Written with a length unit
+    /// (`20px`, `1.25rem`) it is that length; without one (`1.4286`,
+    /// `calc(1.25 / 0.875)`) a multiple of the size, as CSS reads a unitless
+    /// `line-height`. A negative one is none.
+    pub(crate) fn step_line_height(&self, step: &str) -> Option<LineHeight> {
+        if !self.steps {
+            return None;
+        }
+        let name = format!("text-{step}--line-height");
+        let n = self.numbers.get(name.as_str()).copied()?;
+        if n < 0.0 {
+            return None;
+        }
+        Some(if self.unitless.contains(name.as_str()) {
+            LineHeight::Multiple(n)
+        } else {
+            LineHeight::Points(px(n))
+        })
     }
 
     /// The names of the colors, the numbers and the fonts.
@@ -127,7 +192,8 @@ impl ClassTokens {
 
     /// `utility` with its tokens replaced by their values in the light or
     /// dark appearance, as arbitrary values: `bg-primary/50` is
-    /// `bg-[color:#171717ff]/50`, `rounded-(--radius)` is `rounded-[12px]`.
+    /// `bg-[color:#171717ff]/50`, `rounded-(--radius)` and
+    /// `rounded-[var(--radius)]` are `rounded-[12px]`.
     /// `None` when it names none, or one there is not.
     pub(crate) fn substitute(&self, utility: &str, dark: bool) -> Option<String> {
         let hex = |out: &mut String, c: &AdaptiveColor| {
@@ -139,24 +205,45 @@ impl ClassTokens {
         }
         if utility.contains('(') {
             // `(--name)` and `(hint:--name)`, Tailwind 4's shorthand of
-            // `[var(--name)]`. A number is a length in pixels, except to
-            // the utilities that take a factor (`scale-(--press)`).
+            // `[var(--name)]`, and `var(--name)` inside an arbitrary value,
+            // whose other functions (`calc(`, `env(`) stay as written. A
+            // number is a length in pixels, except to the utilities that
+            // take a factor (`scale-(--press)`).
             let factor = takes_factor(utility);
             let mut out = String::with_capacity(utility.len() + 8);
             let mut rest = utility;
+            let mut named = false;
             while let Some(open) = rest.find('(') {
                 out.push_str(&rest[..open]);
+                let value = out.rfind('[').filter(|&at| !out[at..].contains(']'));
+                let is_var = out
+                    .strip_suffix("var")
+                    .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()));
+                if value.is_some() && !is_var {
+                    out.push('(');
+                    rest = &rest[open + 1..];
+                    continue;
+                }
                 let close = open + rest[open..].find(')')?;
                 let inner = &rest[open + 1..close];
-                let (hint, var) = match inner.split_once(':') {
-                    Some((h, v)) => (Some(h), v),
-                    None => (None, inner),
+                // `[hint:var(--name)]`: the hint written before it.
+                let written =
+                    value.and_then(|at| value_hint(&out[at + 1..out.len() - "var".len()]));
+                let (hint, var) = match (value, inner.split_once(':')) {
+                    (Some(_), _) => (written.as_deref(), inner),
+                    (None, Some((h, v))) => (Some(h), v),
+                    (None, None) => (None, inner),
                 };
+                let in_value = value.is_some();
                 let name = var.strip_prefix("--")?;
-                out.push('[');
-                if let Some(h) = hint {
-                    out.push_str(h);
-                    out.push(':');
+                if in_value {
+                    out.truncate(out.len() - "var".len());
+                } else {
+                    out.push('[');
+                    if let Some(h) = hint {
+                        out.push_str(h);
+                        out.push(':');
+                    }
                 }
                 let color = self
                     .colors
@@ -174,11 +261,14 @@ impl ClassTokens {
                     }
                     (None, None) => return None,
                 }
-                out.push(']');
+                if !in_value {
+                    out.push(']');
+                }
+                named = true;
                 rest = &rest[close + 1..];
             }
             out.push_str(rest);
-            return Some(out);
+            return named.then_some(out);
         }
         // A color name after a utility's prefix (`border-t-` `muted`), with
         // an optional opacity modifier.
@@ -197,13 +287,22 @@ impl ClassTokens {
     }
 }
 
+/// The type hint an arbitrary value starts with before its `var()`
+/// (`[color:var(--up)]`), as `(hint:--name)` names it.
+fn value_hint(before: &str) -> Option<String> {
+    before
+        .strip_suffix(':')
+        .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+        .map(str::to_owned)
+}
+
 /// Whether `utility`'s value is a unitless factor, as CSS's `scale`
 /// takes one: `scale-(--press)` with a token of 0.97 is `scale-[0.97]`.
 fn takes_factor(utility: &str) -> bool {
     let prefix = utility
         .strip_prefix('-')
         .unwrap_or(utility)
-        .split('(')
+        .split(['(', '['])
         .next()
         .unwrap_or("");
     matches!(prefix, "scale-" | "scale-x-" | "scale-y-")

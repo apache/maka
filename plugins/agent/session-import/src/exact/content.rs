@@ -401,12 +401,6 @@ pub(crate) async fn media(
             })
             .await?;
         mime = maka_agent_facts::attachment::sniff_binary_mime(&prefix.bytes).map(str::to_owned);
-        if mime.is_none()
-            && prefix.bytes.starts_with(b"RIFF")
-            && prefix.bytes.get(8..12) == Some(b"WAVE")
-        {
-            mime = Some("audio/wav".into());
-        }
     }
     let Some(mime_type) = mime else {
         file.close().await?;

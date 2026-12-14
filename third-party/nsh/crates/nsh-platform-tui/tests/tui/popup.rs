@@ -641,7 +641,7 @@ fn BarePopup() -> impl IntoElement {
                         .min_h(px(0.0))
                         .on_layout(report(1))
                         .child(
-                            virtual_list(4usize, |at| text(format!("row {}", at.index())))
+                            list(4usize, |at| text(format!("row {}", at.index())))
                                 .viewport(ListViewport::Parent)
                                 .on_layout(report(2)),
                         ),

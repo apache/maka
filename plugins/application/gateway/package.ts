@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.gateway',
   displayName: 'Host connection',
+  icon: 'link',
   description: 'Connect the app to the assistant running on the host.',
   application: {
     host: {
@@ -38,6 +39,7 @@ export default localizePackage({
         },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
+        notes: { contract: sdk.contracts.notes, cardinality: { kind: 'optional' } },
         settings: one(sdk.contracts.settings),
         authentication: one(sdk.contracts.settingsAuthentication),
         setup: one(sdk.contracts.settingsSetup),

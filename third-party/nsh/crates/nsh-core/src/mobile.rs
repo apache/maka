@@ -23,10 +23,114 @@
 
 use crate::{
     JsonValue,
-    element::{NativeEvent, native},
+    element::{
+        JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropEnum as _, PropError, TsTypes,
+        native,
+    },
     platform::TAB_BAR_COMPONENT,
     prelude::*,
 };
+
+/// The icon of a [`TabBarItem`]: a platform symbol by name, or an SVG
+/// document the bar draws as a template image (tinted for the tab's
+/// selection and appearance). TS writes a symbol as a plain string and
+/// either kind as `<Icon symbol="house" />` / `<Icon svg={markup} />`
+/// (`nsh/mobile`'s `Icon`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TabIcon {
+    /// The platform's name for it: an SF Symbol on iOS (`"house"`), a
+    /// drawable of the app on Android (`res/drawable/home.xml` is
+    /// `"home"`, `"android:ic_menu_search"` the system's); TS's
+    /// `platform.select` picks one per platform.
+    Symbol(SharedString),
+    /// An SVG document, fitted into the icon slot at the display scale
+    /// (24 pt on iOS, 24 dp on Android) and tinted through its alpha.
+    Svg(SharedString),
+    /// An SVG with a platform symbol while it loads or if it cannot be drawn.
+    SvgWithFallback {
+        /// The SVG document.
+        markup: SharedString,
+        /// The platform symbol or drawable name.
+        symbol: SharedString,
+    },
+}
+
+impl TabIcon {
+    /// A platform symbol by name ([`TabIcon::Symbol`]).
+    pub fn symbol(name: impl Into<SharedString>) -> Self {
+        Self::Symbol(name.into())
+    }
+
+    /// An SVG document ([`TabIcon::Svg`]), e.g.
+    /// `TabIcon::svg(include_str!("library.svg"))`.
+    pub fn svg(markup: impl Into<SharedString>) -> Self {
+        Self::Svg(markup.into())
+    }
+    /// An SVG with a named fallback shown before or instead of a decoded image.
+    pub fn svg_with_fallback(
+        markup: impl Into<SharedString>,
+        symbol: impl Into<SharedString>,
+    ) -> Self {
+        Self::SvgWithFallback {
+            markup: markup.into(),
+            symbol: symbol.into(),
+        }
+    }
+}
+
+/// A name is a platform symbol, so `.icon("house")` stays a symbol.
+impl<T: Into<SharedString>> From<T> for TabIcon {
+    fn from(name: T) -> Self {
+        Self::Symbol(name.into())
+    }
+}
+
+impl JsValue for TabIcon {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.declare("TabIcon", |_| {
+            "/** A tab's icon as `<Icon symbol=\"house\" />` or `<Icon svg={markup} />` makes it\n \
+             * (a JSX element, so any element type-checks; the bar takes only these). */\n\
+             export type TabIcon = JSX.Element;"
+                .into()
+        });
+        "string | TabIcon".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if let Some(name) = value.as_string() {
+            return Ok(Self::Symbol(name.into()));
+        }
+        if value.kind() == JsKind::Object {
+            let symbol = Option::<SharedString>::from_js(value.field("symbol")?.get())?;
+            if let Some(markup) = Option::<SharedString>::from_js(value.field("svg")?.get())? {
+                return Ok(match symbol {
+                    Some(symbol) => Self::svg_with_fallback(markup, symbol),
+                    None => Self::svg(markup),
+                });
+            }
+            if let Some(name) = symbol {
+                return Ok(Self::Symbol(name));
+            }
+        }
+        Err(value.expected("a symbol name or an <Icon symbol={…} /> / <Icon svg={…} />"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let raw = owned.get().raw();
+        let set = |key, text: &SharedString| host.set_field(raw, key, host.new_string(text)?);
+        match self {
+            Self::Symbol(name) => set("symbol", name)?,
+            Self::Svg(markup) => set("svg", markup)?,
+            Self::SvgWithFallback { markup, symbol } => {
+                set("svg", markup)?;
+                set("symbol", symbol)?;
+            }
+        }
+        Ok(owned)
+    }
+}
 
 /// One tab of a [`TabBar`].
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -34,14 +138,23 @@ use crate::{
 pub struct TabBarItem {
     /// Its title.
     pub title: SharedString,
-    /// Its icon, by the platform's name for it: an SF Symbol on iOS
-    /// (`"house"`), a drawable of the app on Android (`res/drawable/home.xml`
-    /// is `"home"`, `"android:ic_menu_search"` the system's); TS's
-    /// `platform.select` picks one per platform.
+    /// Its icon ([`TabIcon`]): a platform symbol by name, or an SVG
+    /// document.
     #[prop(skip_none)]
-    pub icon: Option<SharedString>,
+    pub icon: Option<TabIcon>,
+    /// Its icon while it is the selected tab ([`TabIcon`], any kind `icon`
+    /// takes), e.g. a filled form of an outlined `icon`: iOS's
+    /// `selectedImage`, an Android drawable for the selected state. The bar
+    /// swaps the two as the selection moves, with no new `items`. `None`
+    /// (the default) keeps `icon` for both states; while its SVG is being
+    /// drawn, or if it cannot be drawn and has no named fallback, the
+    /// selected tab shows `icon`. Without an `icon` the tab shows no icon
+    /// while it is not selected.
+    #[prop(skip_none)]
+    pub selected_icon: Option<TabIcon>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
-    /// text (Material 3's small dot on Android, UIKit's empty badge on iOS).
+    /// text, a small dot by the icon on both platforms (Material 3's small
+    /// badge on Android).
     /// `None` (the default) shows none. The badge is the system's
     /// (`badgeValue` on iOS, Material 3's on Android), and screen readers
     /// say its text with the title.
@@ -58,9 +171,17 @@ impl TabBarItem {
         }
     }
 
-    /// Its icon, by the platform's name for it ([`TabBarItem::icon`]).
-    pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
-        self.icon = Some(name.into());
+    /// Its icon ([`TabBarItem::icon`]): a name is a platform symbol
+    /// (`.icon("house")`), [`TabIcon::svg`] an SVG document.
+    pub fn icon(mut self, icon: impl Into<TabIcon>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// Its icon while selected ([`TabBarItem::selected_icon`]), taking what
+    /// [`TabBarItem::icon`] takes: `.icon("house").selected_icon("house.fill")`.
+    pub fn selected_icon(mut self, icon: impl Into<TabIcon>) -> Self {
+        self.selected_icon = Some(icon.into());
         self
     }
 
@@ -70,6 +191,21 @@ impl TabBarItem {
         self.badge = Some(text.into());
         self
     }
+}
+
+/// Whether a [`TabBar`]'s tabs show their labels, each tab's title under its
+/// icon (`labelVisibility`, Material's label visibility mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabLabelVisibility {
+    /// Each tab's label, its title, under its icon (default), as the
+    /// systems' bars show them.
+    #[default]
+    Visible,
+    /// The icons alone, each centered in its tab, for a bar whose icons say
+    /// enough on their own. A tab's title is still what VoiceOver and
+    /// TalkBack say for it.
+    Hidden,
 }
 
 /// The props of [`TabBar`].
@@ -87,6 +223,12 @@ pub struct TabBarProps {
     /// it switches tabs, whose pages are kept and shown again as they were.
     #[prop(default)]
     pub hidden: Prop<bool>,
+    /// Whether the tabs show their labels, their titles, under their icons
+    /// (default [`TabLabelVisibility::Visible`]). Hidden, iOS gives each
+    /// title to VoiceOver alone and Android to TalkBack alone, and the bar
+    /// keeps its height.
+    #[prop(default)]
+    pub label_visibility: Prop<TabLabelVisibility>,
 }
 
 /// The events of a [`TabBar`].
@@ -100,21 +242,25 @@ pub enum TabBarEvent {
 }
 
 /// The system's tab bar: `UITabBar` on iOS (Liquid Glass on iOS 26), a
-/// Material 3 navigation bar on Android, each in the system's look. The app
-/// gives the tabs (`items`), says which is selected (`selectedIndex`), hears
-/// the user's choice (`onChange`), places the bar with its `class` and
-/// `style` and shows the selected tab's content; the bar's height is the
-/// system's where the style leaves it open. The selected tab takes the
-/// theme's `primary` (the other tabs keep the system's). The desktops and
-/// the web have no system tab bar: there it takes no room and shows
-/// nothing, and the app shows its tabs with `nsh/base`'s `Tabs`.
+/// Material 3 Expressive navigation bar on Android, each in the system's
+/// look. The app gives the tabs (`items`), says which is selected
+/// (`selectedIndex`), hears the user's choice (`onChange`), places the bar
+/// with its `class` and `style` and shows the selected tab's content; the
+/// bar's height is the system's where the style leaves it open. The
+/// selected tab takes the theme's `primary` (the other tabs keep the
+/// system's). On Android the bar's color is the element's background color
+/// (`class`, `style`, which an app sets to the page shown), else the theme's
+/// `background`; iOS keeps the system's material, with the element's
+/// background behind it as any element's. The desktops and the web have no
+/// system tab bar: there it takes no room and shows nothing, and the app
+/// shows its tabs with `nsh/base`'s `Tabs`.
 #[component]
 pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     if !crate::element::has_tab_bar() {
         return view().hidden().into_element();
     }
     let items = props.items;
-    native(TAB_BAR_COMPONENT)
+    let bar = native(TAB_BAR_COMPONENT)
         // The bar's own view fills the element and takes every press it
         // wants; the element must not take the strip it leaves once it is
         // out of sight (`hidden`, or the navigation stack's
@@ -126,6 +272,9 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
             JsonValue::from(props.selected_index.get())
         })
         .prop("hidden", move || JsonValue::Bool(props.hidden.get()))
+        .prop("labelVisibility", move || {
+            JsonValue::from(props.label_visibility.get().js_name())
+        })
         // One color, for the appearance shown: sent again when either changes.
         .prop("tint", || {
             tokens()
@@ -138,20 +287,61 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
             {
                 cx.emit(TabBarEvent::Change(index as u32));
             }
+        });
+    // Android draws the bar's own background: the element's background
+    // color, which the platform reads from the element's style, else the
+    // theme's `background`, the pages' own (one color, for the appearance
+    // shown, as `tint`). iOS keeps the system's material.
+    if os() == crate::platform::Os::Android {
+        bar.prop("background", || {
+            tokens()
+                .color("background")
+                .map_or(JsonValue::Null, |background| {
+                    color(background).to_hex().into()
+                })
         })
         .into_element()
+    } else {
+        bar.into_element()
+    }
 }
 
-/// The tabs as the platforms read them: `[{ title, icon?, badge? }]`.
+/// The tabs as the platforms read them:
+/// `[{ title, icon?, svg?, selectedIcon?, selectedSvg?, badge? }]` (`icon` a
+/// symbol's name, `svg` an SVG document with an optional named fallback;
+/// `selectedIcon` / `selectedSvg` the same for the selected state).
 fn tabs_json(items: &[TabBarItem]) -> JsonValue {
+    fn insert_icon(
+        tab: &mut serde_json::Map<String, JsonValue>,
+        icon: Option<&TabIcon>,
+        (symbol_key, svg_key): (&str, &str),
+    ) {
+        match icon {
+            Some(TabIcon::Symbol(name)) => {
+                tab.insert(symbol_key.into(), name.as_ref().into());
+            }
+            Some(TabIcon::Svg(markup)) => {
+                tab.insert(svg_key.into(), markup.as_ref().into());
+            }
+            Some(TabIcon::SvgWithFallback { markup, symbol }) => {
+                tab.insert(svg_key.into(), markup.as_ref().into());
+                tab.insert(symbol_key.into(), symbol.as_ref().into());
+            }
+            None => {}
+        }
+    }
+
     items
         .iter()
         .map(|item| {
             let mut tab = serde_json::Map::new();
             tab.insert("title".into(), item.title.as_ref().into());
-            if let Some(icon) = &item.icon {
-                tab.insert("icon".into(), icon.as_ref().into());
-            }
+            insert_icon(&mut tab, item.icon.as_ref(), ("icon", "svg"));
+            insert_icon(
+                &mut tab,
+                item.selected_icon.as_ref(),
+                ("selectedIcon", "selectedSvg"),
+            );
             if let Some(badge) = &item.badge {
                 tab.insert("badge".into(), badge.as_ref().into());
             }
@@ -234,7 +424,7 @@ pub fn app_settings_available() -> crate::element::Answer<bool> {
 mod tests {
     use serde_json::json;
 
-    use super::{AppSettingsError, TabBarItem, tabs_json};
+    use super::{AppSettingsError, TabBarItem, TabIcon, tabs_json};
 
     #[test]
     fn app_settings_errors_carry_their_codes() {
@@ -264,6 +454,50 @@ mod tests {
         assert_eq!(
             tabs_json(&tabs),
             json!([{ "title": "Records", "icon": "list.bullet" }, { "title": "Stats" }])
+        );
+    }
+
+    #[test]
+    fn tab_icons_reach_the_platform_as_symbols_or_svgs() {
+        let svg = "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>";
+        let tabs = [
+            TabBarItem::new("Records").icon("list.bullet"),
+            TabBarItem::new("Stats").icon(TabIcon::svg(svg)),
+            TabBarItem::new("Brain").icon(TabIcon::symbol("brain")),
+            TabBarItem::new("Search").icon(TabIcon::svg_with_fallback(svg, "magnifyingglass")),
+        ];
+        assert_eq!(
+            tabs_json(&tabs),
+            json!([
+                { "title": "Records", "icon": "list.bullet" },
+                { "title": "Stats", "svg": svg },
+                { "title": "Brain", "icon": "brain" },
+                { "title": "Search", "icon": "magnifyingglass", "svg": svg },
+            ])
+        );
+    }
+
+    #[test]
+    fn selected_icons_reach_the_platform_beside_the_icons() {
+        let svg = "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>";
+        let tabs = [
+            TabBarItem::new("Home")
+                .icon("house")
+                .selected_icon("house.fill"),
+            TabBarItem::new("Stats")
+                .icon(TabIcon::svg(svg))
+                .selected_icon(TabIcon::svg_with_fallback(svg, "chart.bar.fill")),
+            TabBarItem::new("Search").selected_icon(TabIcon::svg(svg)),
+            TabBarItem::new("Brain").icon("brain"),
+        ];
+        assert_eq!(
+            tabs_json(&tabs),
+            json!([
+                { "title": "Home", "icon": "house", "selectedIcon": "house.fill" },
+                { "title": "Stats", "svg": svg, "selectedSvg": svg, "selectedIcon": "chart.bar.fill" },
+                { "title": "Search", "selectedSvg": svg },
+                { "title": "Brain", "icon": "brain" },
+            ])
         );
     }
 

@@ -48,6 +48,26 @@ group: delivery
 }
 ```
 
+### 运行时指定的更新源
+
+应用在运行时才知道服务器地址时，可以在打包时配置签名公钥，并允许应用代码指定清单。
+
+```json
+{
+  "updater": {
+    "source": "runtime",
+    "publicKey": "<keys/update.pub 的内容>"
+  }
+}
+```
+
+调用 `checkForUpdate({ url })` 时传入清单地址。配置 `packages.roots` 后，OTA 也可以通过
+`checkForPackage({ url })` 使用这项授权。两种检查可以使用同一份签名清单，也可以使用各自的清单。
+每次检查时都传入地址的应用可以省略 `nsh.json` 里的 `github` 和 `url`。
+
+明文 HTTP 更新源需要在 `updater` 下显式配置 `"allowHttp": true`。签名与清单放在同一目录。
+通过明文 HTTP 获取的压缩包、增量补丁、更新说明和 OTA 包必须与清单同源。NSH 内置的下载客户端允许重定向到 HTTPS，或从 HTTP 跳转到同源 HTTP，也允许跳转到本机的 HTTP 地址以便本地测试。应用仍使用打包时配置的公钥验签。
+
 ## 使用
 
 ```tsx
@@ -79,10 +99,13 @@ nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
 nsh update-manifest *.tar.gz *.zip \
   --notes CHANGES.md \
   --key keys/update.secret \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/<tag>" \
   --link ios=https://apps.apple.com/app/id000000000
 ```
 
 把压缩包、`latest.json` 和 `latest.json.sig`（使用 `--key` 时）上传为 GitHub Release 的附件，或放到自己服务器的同一目录。GitHub 上标记为 draft 或 prerelease 的版本不会被推送。
+
+在 GitHub 上，把 `<tag>` 换成这个 Release 的 tag。应用从 `releases/latest/download/latest.json` 读取清单，这个地址总是指向最新的 Release。压缩包的相对地址也会跟着移动。如果检查到更新后、下载前正好发布了下一个版本，应用就会去新版本里找旧的压缩包，导致下载失败。设置了 `updater.github` 却没传 `--base-url` 时，`nsh update-manifest` 会给出警告。
 
 更新说明有多种语言时，每种语言加一个 `--notes <标签>=<文件>`，标签用 BCP 47，例如 `--notes zh-TW=CHANGES.zh-TW.md`。每种语言写成 `latest.json` 旁边的 `notes.<标签>.md`，清单里记录它的 SHA-256；和清单一起上传。用 `checkForUpdate({ locale })` 检查时，`update.notes` 就是该语言的说明，只下载这一个文件；没有该语言时用不带标签的说明。旧版运行时的应用照旧显示不带标签的说明。
 
@@ -92,7 +115,8 @@ nsh update-manifest *.tar.gz *.zip \
 
 ```sh
 gh release download v1.2.0 -p 'My-App-1.2.0-*' -D previous
-nsh update-manifest *.tar.gz *.zip --previous previous/* --notes CHANGES.md --key keys/update.secret
+nsh update-manifest *.tar.gz *.zip --previous previous/* --notes CHANGES.md --key keys/update.secret \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/<tag>"
 ```
 
 在 NSH 自己的发布包上，相邻版本的补丁是压缩包的 24–37%。每个平台生成约需一分钟、最多 0.7 GB 内存，适合放在发布 CI 里；还原不到一秒。

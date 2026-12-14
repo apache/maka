@@ -19,6 +19,16 @@ use nsh_core::{
 
 use super::values::{Value, invoke};
 
+/// Converts a JS timer delay in milliseconds into a `Duration`; returns
+/// `None` when a finite positive value overflows `Duration` so callers can
+/// skip scheduling an unreachable deadline without panicking.
+fn timer_delay(ms: f64) -> Option<Duration> {
+    if !ms.is_finite() || ms <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from_secs_f64(ms / 1000.0).ok()
+}
+
 struct Timer {
     callback: Value,
     interval: Option<Duration>,
@@ -59,25 +69,21 @@ impl Timers {
             }
             1003 => {
                 let callback = args.index(0)?;
-                let ms = args.index(1)?.as_number().unwrap_or(0.0);
-                let delay = Duration::from_secs_f64(if ms.is_finite() && ms > 0.0 {
-                    ms / 1000.0
-                } else {
-                    0.0
-                });
                 let repeat = args.index(2)?.truthy();
                 let id = self.next.get().wrapping_add(1).max(1);
                 self.next.set(id);
-                self.timers.borrow_mut().insert(
-                    id,
-                    Timer {
-                        callback,
-                        interval: repeat.then_some(delay),
-                    },
-                );
-                self.heap
-                    .borrow_mut()
-                    .push(Reverse((clock.now() + delay, id)));
+                if let Some((delay, at)) = timer_delay(args.index(1)?.as_number().unwrap_or(0.0))
+                    .and_then(|d| clock.now().checked_add(d).map(|at| (d, at)))
+                {
+                    self.timers.borrow_mut().insert(
+                        id,
+                        Timer {
+                            callback,
+                            interval: repeat.then_some(delay),
+                        },
+                    );
+                    self.heap.borrow_mut().push(Reverse((at, id)));
+                }
                 Ok(Value::number(id.into()))
             }
             1004 => {
@@ -131,9 +137,20 @@ impl Timers {
             };
             let callback = timer.callback.clone();
             match timer.interval {
-                // From `now`, so a slow callback cannot cause a burst.
+                // An interval after the run was due, as nsh-js' timers;
+                // from `now` when that has passed, so a slow callback
+                // cannot cause a burst.
                 Some(interval) => {
-                    heap.push(Reverse((now + interval.max(Duration::from_millis(1)), id)))
+                    let interval = interval.max(Duration::from_millis(1));
+                    let next = at
+                        .checked_add(interval)
+                        .filter(|&t| t > now)
+                        .or_else(|| now.checked_add(interval));
+                    if let Some(next) = next {
+                        heap.push(Reverse((next, id)));
+                    } else {
+                        timers.remove(&id);
+                    }
                 }
                 None => {
                     timers.remove(&id);

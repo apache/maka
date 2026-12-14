@@ -85,7 +85,7 @@ async fn configure(client: &Client, connection: &str) {
 }
 
 async fn configure_model(client: &Client, connection: &str, model: &str) {
-    host_load_stress::save_credential(client, connection).await;
+    chaos_soak::save_credential(client, connection).await;
     let catalog = call(
         client,
         "settings",
@@ -178,14 +178,9 @@ async fn mixed_tool_burst(code_mode: bool) {
         })
         .start().await.unwrap();
     let connection = if code_mode {
-        host_nightmare_stress::seed_codemode_connection(
-            &sandbox.root,
-            &server.base_url(),
-            "javascript",
-        )
-        .await
+        chaos_soak::seed_codemode_connection(&sandbox.root, &server.base_url(), "javascript").await
     } else {
-        host_load_stress::seed_connections(&sandbox.root, &server.base_url())
+        chaos_soak::seed_connections(&sandbox.root, &server.base_url())
             .await
             .2
     };
@@ -302,7 +297,7 @@ async fn acp_v1_delivers_final_text_before_end_turn_across_32_sessions() {
         let mut server = MockAiBuilder::new().interactive(SESSIONS)
             .control(ControlPlaneConfig { models: vec![ModelEntry::simple("gpt-4.1-mini")], ..Default::default() })
             .start().await.unwrap();
-        let (_, _, connection) = host_load_stress::seed_connections(&sandbox.root, &server.base_url()).await;
+        let (_, _, connection) = chaos_soak::seed_connections(&sandbox.root, &server.base_url()).await;
         let mut host = Host::spawn(&sandbox).unwrap();
         let (mut client, _) = host.ready().await.unwrap();
         configure(&client, &connection).await;
@@ -418,7 +413,7 @@ async fn acp_prompt_key_survives_host_and_connection_restart() {
                 TurnPlan::new().push_text("Recorded.").with_usage(Usage::new(10, 2)).finish(FinishReason::Stop)
             })
             .start().await.unwrap();
-        let (_, _, connection) = host_load_stress::seed_connections(&sandbox.root, &server.base_url()).await;
+        let (_, _, connection) = chaos_soak::seed_connections(&sandbox.root, &server.base_url()).await;
         let mut original = None;
         let mut session = Value::Null;
         for replay in [false, true] {
@@ -527,7 +522,7 @@ async fn acp_prompt_key_cancel_before_insertion_allows_a_fresh_retry() {
         let mut server = MockAiBuilder::new().interactive(2)
             .control(ControlPlaneConfig { models: vec![ModelEntry::simple("gpt-4.1-mini")], ..Default::default() })
             .start().await.unwrap();
-        let (_, _, connection) = host_load_stress::seed_connections(&sandbox.root, &server.base_url()).await;
+        let (_, _, connection) = chaos_soak::seed_connections(&sandbox.root, &server.base_url()).await;
         let mut host = Host::spawn(&sandbox).unwrap();
         let (mut client, address) = host.ready().await.unwrap();
         configure(&client, &connection).await;
@@ -616,7 +611,7 @@ async fn reconnect_during_host_work(cancel_replay: bool) {
         let mut server = MockAiBuilder::new().interactive(2)
             .control(ControlPlaneConfig { models: vec![ModelEntry::simple("gpt-4.1-mini")], ..Default::default() })
             .start().await.unwrap();
-        let (_, _, connection) = host_load_stress::seed_connections(&sandbox.root, &server.base_url()).await;
+        let (_, _, connection) = chaos_soak::seed_connections(&sandbox.root, &server.base_url()).await;
         let mut host = Host::spawn(&sandbox).unwrap();
         let (mut client, address) = host.ready().await.unwrap();
         configure(&client, &connection).await;

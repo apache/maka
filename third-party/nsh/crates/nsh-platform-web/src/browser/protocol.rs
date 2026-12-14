@@ -152,6 +152,7 @@ pub(crate) fn decode_command<'js>(name: &str, arg: Value<'js>) -> compat::Result
         "injectJavaScript" => Command::InjectJavaScript(string(&arg)?),
         "postMessage" => Command::PostMessage(string(&arg)?),
         "insertText" => Command::InsertText(string(&arg)?),
+        "commitComposition" => Command::CommitComposition,
         "sendInput" => match web_input(&arg) {
             Some(input) => Command::SendInput(input),
             None => return Ok(None),
@@ -160,6 +161,18 @@ pub(crate) fn decode_command<'js>(name: &str, arg: Value<'js>) -> compat::Result
         // nothing here rather than load the page without them.
         "load" => return Ok(None),
         "seek" => Command::Seek(arg.as_number().unwrap_or(0.0)),
+        "captureFrame" => {
+            let o = arg.as_object();
+            let request = o
+                .as_ref()
+                .and_then(|o| o.get::<_, Option<String>>("request").ok().flatten())
+                .unwrap_or_default();
+            let time = o
+                .as_ref()
+                .and_then(|o| o.get::<_, Option<f64>>("time").ok().flatten())
+                .filter(|t| t.is_finite() && *t >= 0.0);
+            Command::CaptureFrame { request, time }
+        }
         "native" => {
             let o = arg.as_object();
             let name = o
@@ -916,6 +929,11 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> compat::Result<AnimationOp> {
         ANIMATION_READ => AnimationOp::Read {
             node,
             request: r.int()? as nsh_core::animation::AnimationId,
+        },
+        ANIMATION_ADJUST => AnimationOp::Adjust {
+            node,
+            factor: r.number()?,
+            offset: r.number()?,
         },
         other => {
             return Err(Exception::throw_type(

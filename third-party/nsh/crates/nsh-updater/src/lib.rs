@@ -91,6 +91,12 @@ pub struct Config {
     /// The manifest's URL on a host of the app's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Lets the app name a manifest at each update check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<UpdateSource>,
+    /// Runtime feeds may use plain HTTP on their own origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_http: bool,
     /// Other manifests the app may check instead, by name (`"beta"`): the
     /// app's code picks one by its name ([`Config::channel`]), never by its
     /// URL. Each needs HTTPS and `public_key`, as `url` does.
@@ -108,6 +114,29 @@ pub struct Config {
     /// Signed packages the app takes over the air; `None`: it takes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packages: Option<Packages>,
+    /// Extension packages the app runs on top of its own code; `None`: it
+    /// runs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Extensions>,
+    /// HTTP permission for the manifest selected by this check only.
+    #[serde(skip)]
+    runtime_http: Option<RuntimeHttp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeHttp {
+    App,
+    Package,
+}
+
+/// `nsh.json`'s `"updater": { "source" }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum UpdateSource {
+    /// The app supplies the manifest URL to `checkForUpdate` or
+    /// `checkForPackage`, using the signing keys it shipped with.
+    Runtime,
 }
 
 /// `nsh.json`'s `"updater": { "packages": … }`: the app runs newer builds
@@ -131,6 +160,24 @@ pub struct Packages {
     /// see them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_http: bool,
+}
+
+/// `nsh.json`'s `"extensions"`: the extension API the app offers, and the
+/// roots whose certified release keys may sign its extensions (which need
+/// not be the roots of its own packages).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Extensions {
+    /// The API the app offers: an extension built for the same major and a
+    /// minor up to this one runs.
+    pub api: nsh_package::ApiVersion,
+    /// The root public keys (base64, as [`Packages::roots`]). At least one.
+    pub roots: Vec<String>,
+    /// Where newer extension builds are checked for; `None`: each
+    /// extension's own feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PackageSource>,
 }
 
 /// `nsh.json`'s `"updater": { "packages": { "source" } }`.
@@ -161,10 +208,22 @@ impl Config {
     pub fn validate(&self) -> Result<(), Error> {
         semver::Version::parse(&self.version)
             .map_err(|e| Error::Config(format!("version {:?}: {e}", self.version)))?;
-        let runtime = self.runtime_packages();
+        let runtime = self.source == Some(UpdateSource::Runtime);
+        if runtime && self.public_key.is_none() {
+            return Err(Error::Config(
+                "source: a runtime feed needs publicKey (`nsh keygen`'s .pub), as url does".into(),
+            ));
+        }
+        if self.allow_http && !runtime {
+            return Err(Error::Config(
+                "allowHttp: only feeds the app names at run time (\"source\": \"runtime\") may be plain HTTP"
+                    .into(),
+            ));
+        }
         match (&self.github, &self.url) {
-            // Packages only, from feeds the app's code names.
-            (None, None) if runtime => {}
+            // A host app whose extensions have feeds of their own (or ship in
+            // its resources) needs none of its own.
+            (None, None) if runtime || self.runtime_packages() || self.extensions.is_some() => {}
             (Some(repo), None) => {
                 let mut parts = repo.split('/');
                 let valid = |part: Option<&str>| {
@@ -215,14 +274,14 @@ impl Config {
             public_key(key)?;
         }
         if let Some(packages) = &self.packages {
-            if runtime && self.public_key.is_none() {
+            if self.runtime_packages() && self.public_key.is_none() {
                 return Err(Error::Config(
                     "packages.source: a runtime feed needs publicKey (`nsh keygen`'s .pub), as \
                      url does"
                         .into(),
                 ));
             }
-            if packages.allow_http && !runtime {
+            if packages.allow_http && !self.runtime_packages() {
                 return Err(Error::Config(
                     "packages.allowHttp: only feeds the app names at run time \
                      (\"source\": \"runtime\") may be plain HTTP"
@@ -238,7 +297,29 @@ impl Config {
                 decode32(root, "packages.roots")?;
             }
         }
+        if let Some(extensions) = &self.extensions {
+            if extensions.source == Some(PackageSource::Runtime) && self.public_key.is_none() {
+                return Err(Error::Config(
+                    "extensions.source: a runtime feed needs publicKey (`nsh keygen`'s .pub), as                      url does"
+                        .into(),
+                ));
+            }
+            if extensions.roots.is_empty() {
+                return Err(Error::Config(
+                    "extensions.roots: name at least one root key (`nsh keygen`'s root.pub)".into(),
+                ));
+            }
+            for root in &extensions.roots {
+                decode32(root, "extensions.roots")?;
+            }
+        }
         Ok(())
+    }
+
+    /// The roots extensions are verified against; empty when the app runs
+    /// no extensions.
+    pub fn extension_roots(&self) -> &[String] {
+        self.extensions.as_ref().map_or(&[], |e| &e.roots)
     }
 
     /// The roots packages are verified against; empty when the app takes
@@ -247,43 +328,82 @@ impl Config {
         self.packages.as_ref().map_or(&[], |p| &p.roots)
     }
 
-    /// Whether packages come from feeds the app's code names
-    /// ([`PackageSource::Runtime`]).
+    /// Whether the package-only source setting is [`PackageSource::Runtime`].
     pub fn runtime_packages(&self) -> bool {
         self.packages
             .as_ref()
             .is_some_and(|p| p.source == Some(PackageSource::Runtime))
     }
 
-    /// Whether the configuration names a manifest of its own (`github` or
-    /// `url`): an app taking packages only from runtime feeds has none, and
-    /// checks for no new app.
+    /// Whether extensions' feeds are [`PackageSource::Runtime`].
+    pub fn runtime_extensions(&self) -> bool {
+        self.extensions
+            .as_ref()
+            .is_some_and(|e| e.source == Some(PackageSource::Runtime))
+    }
+
+    /// Whether the configuration names a default or selected manifest.
     pub fn has_source(&self) -> bool {
         self.github.is_some() || self.url.is_some()
     }
 
-    /// This configuration with the manifest at `url` as its source, for
-    /// [`Config::check_package`]: what an app with
-    /// [`PackageSource::Runtime`] checks when its code names a feed. Fails
-    /// when the app does not take runtime feeds, and for a URL that is not
-    /// HTTPS (or plain HTTP with [`Packages::allow_http`]) or carries a user
-    /// name or password: update requests carry no credentials.
-    pub fn package_feed(&self, url: &str) -> Result<Config, Error> {
-        if !self.runtime_packages() {
+    /// Selects the manifest at `url` for [`Config::check`] when the app
+    /// opts in with [`UpdateSource::Runtime`]. The packaged key still
+    /// verifies the manifest, and plain HTTP needs [`Config::allow_http`]
+    /// except on loopback. Update requests carry no credentials.
+    pub fn app_feed(&self, url: &str) -> Result<Config, Error> {
+        if self.source != Some(UpdateSource::Runtime) {
             return Err(Error::Config(
-                "url: the app names its package source in nsh.json; set \
-                 `\"updater\": { \"packages\": { \"source\": \"runtime\" } }` to choose it at run time"
+                "url: set `updater.source` to \"runtime\" to choose the app's update source at run time"
                     .into(),
             ));
         }
-        let allow_http = self.packages.as_ref().is_some_and(|p| p.allow_http);
+        self.select_feed(
+            url,
+            self.allow_http.then_some(RuntimeHttp::App),
+            "updater.allowHttp",
+        )
+    }
+
+    /// This configuration with the manifest at `url` as its source, for
+    /// [`Config::check_package`]: what an app with [`UpdateSource::Runtime`]
+    /// or [`PackageSource::Runtime`] checks when its code names a feed. Fails
+    /// when the app does not take runtime feeds, and for a URL that is not
+    /// HTTPS (or plain HTTP with [`Config::allow_http`] or
+    /// [`Packages::allow_http`]) or carries a user
+    /// name or password: update requests carry no credentials.
+    pub fn package_feed(&self, url: &str) -> Result<Config, Error> {
+        if self.source != Some(UpdateSource::Runtime) && !self.runtime_packages() {
+            return Err(Error::Config(
+                "url: set `updater.source` or `updater.packages.source` to \"runtime\" \
+                 to choose the package source at run time"
+                    .into(),
+            ));
+        }
+        let allow_http = self.allow_http || self.packages.as_ref().is_some_and(|p| p.allow_http);
+        self.select_feed(
+            url,
+            allow_http.then_some(RuntimeHttp::Package),
+            "updater.allowHttp or updater.packages.allowHttp",
+        )
+    }
+
+    fn select_feed(
+        &self,
+        url: &str,
+        runtime_http: Option<RuntimeHttp>,
+        http_option: &str,
+    ) -> Result<Config, Error> {
+        if self.public_key.is_none() {
+            return Err(Error::Config("a runtime feed needs publicKey".into()));
+        }
         let plain = http_origin(url).is_some();
-        if !(plain && allow_http) {
+        if !(plain && runtime_http.is_some()) {
             check_url(url).map_err(|e| {
                 let hint = if plain {
-                    ": set `\"updater\": { \"packages\": { \"allowHttp\": true } }` to allow plain HTTP"
+                    format!(": set {http_option} to true to allow plain HTTP")
                 } else {
-                    ""
+                    String::new()
                 };
                 Error::Config(format!("url: {e}{hint}"))
             })?;
@@ -298,6 +418,7 @@ impl Config {
             github: None,
             url: Some(url.to_owned()),
             channels: BTreeMap::new(),
+            runtime_http,
             ..self.clone()
         })
     }
@@ -317,6 +438,7 @@ impl Config {
             github: None,
             url: Some(url.clone()),
             channels: BTreeMap::new(),
+            runtime_http: None,
             ..self.clone()
         })
     }
@@ -329,7 +451,6 @@ impl Config {
                 format!("https://github.com/{repo}/releases/latest/download/{MANIFEST}")
             }
             (_, Some(url)) => url.clone(),
-            // Packages only from runtime feeds ([`Config::package_feed`]).
             _ => String::new(),
         }
     }
@@ -351,10 +472,14 @@ impl Config {
     ) -> Result<Option<Available>, Error> {
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
-        let version = semver::Version::parse(&parsed.version)
+        let mut version = semver::Version::parse(&parsed.version)
             .map_err(|e| Error::Manifest(format!("version {:?}: {e}", parsed.version)))?;
-        let current =
+        let mut current =
             semver::Version::parse(&self.version).map_err(|e| Error::Config(e.to_string()))?;
+        // Build metadata does not take part in precedence (semver 2.0.0 §10),
+        // but `semver::Version`'s ordering compares it.
+        version.build = semver::BuildMetadata::EMPTY;
+        current.build = semver::BuildMetadata::EMPTY;
         if version <= current {
             return Ok(None);
         }
@@ -362,8 +487,10 @@ impl Config {
             return Ok(None);
         };
         let url = resolve(&self.manifest_url(), &asset.url);
-        check_url(&url).map_err(Error::Manifest)?;
-        let localized_notes = self.localized_notes(parsed.localized_notes, check_url)?;
+        let allow_http = self.runtime_http == Some(RuntimeHttp::App);
+        let check = |url: &str| self.check_feed_url(url, allow_http);
+        check(&url).map_err(Error::Manifest)?;
+        let localized_notes = self.localized_notes(parsed.localized_notes, check)?;
         Ok(Some(Available {
             version: parsed.version,
             notes: parsed.notes,
@@ -393,6 +520,69 @@ impl Config {
         }
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
+        let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
+            || self.packages.as_ref().is_some_and(|p| p.allow_http);
+        self.offered_package(parsed, running_build, runtime, allow_http)
+    }
+
+    /// This configuration with `url` as the feed of an extension's newer
+    /// builds (`checkForExtension`), when the app lets its code name it
+    /// (`"extensions": { "source": "runtime" }`). Plain HTTP as
+    /// [`Config::app_feed`] allows it (`updater.allowHttp`).
+    pub fn extension_feed(&self, url: &str) -> Result<Config, Error> {
+        if !self.runtime_extensions() {
+            return Err(Error::Config(
+                "url: set `extensions.source` to \"runtime\" to choose an extension's feed at \
+                 run time"
+                    .into(),
+            ));
+        }
+        self.select_feed(
+            url,
+            self.allow_http.then_some(RuntimeHttp::Package),
+            "updater.allowHttp",
+        )
+    }
+
+    /// The build of extension `id` the manifest offers (its `package`), if
+    /// the app runs extensions, the manifest is that extension's, its build
+    /// is newer than `installed_build` and `runtime` runs it. Fails as
+    /// [`Config::check_package`] does, and on a manifest of another id. The
+    /// package itself is not trusted from this: whoever downloads it
+    /// verifies its signature against [`Extensions::roots`], and its host and
+    /// API against the app's.
+    pub fn check_extension(
+        &self,
+        id: &str,
+        manifest: &[u8],
+        signature: Option<&[u8]>,
+        installed_build: u64,
+        runtime: &str,
+    ) -> Result<Option<AvailablePackage>, Error> {
+        if self.extension_roots().is_empty() {
+            return Ok(None);
+        }
+        self.need_source()?;
+        let parsed = self.open(manifest, signature)?;
+        if parsed.id != id {
+            return Err(Error::Manifest(format!(
+                "the manifest is {:?}'s, not the extension {id:?}'s",
+                parsed.id
+            )));
+        }
+        let allow_http = self.runtime_http == Some(RuntimeHttp::Package);
+        self.offered_package(parsed, installed_build, runtime, allow_http)
+    }
+
+    /// The package `parsed` offers, if it is newer than `running_build` and
+    /// `runtime` runs it, its URLs checked.
+    fn offered_package(
+        &self,
+        parsed: Manifest,
+        running_build: u64,
+        runtime: &str,
+        allow_http: bool,
+    ) -> Result<Option<AvailablePackage>, Error> {
         let Some(package) = parsed.package else {
             return Ok(None);
         };
@@ -403,9 +593,9 @@ impl Config {
             return Err(Error::Manifest("the package has no sha256".into()));
         }
         let url = resolve(&self.manifest_url(), &package.url);
-        self.check_package_url(&url).map_err(Error::Manifest)?;
-        let localized_notes =
-            self.localized_notes(parsed.localized_notes, |url| self.check_package_url(url))?;
+        let check = |url: &str| self.check_feed_url(url, allow_http);
+        check(&url).map_err(Error::Manifest)?;
+        let localized_notes = self.localized_notes(parsed.localized_notes, check)?;
         Ok(Some(AvailablePackage {
             version: package.version,
             build: package.build,
@@ -417,7 +607,6 @@ impl Config {
         }))
     }
 
-    /// The manifest's notes files, their URLs absolute and HTTPS.
     /// The patch of `deltas` from the running version, its URL absolute.
     fn delta(&self, deltas: &[Delta]) -> Result<Option<Delta>, Error> {
         let Some(delta) = deltas.iter().find(|delta| delta.from == self.version) else {
@@ -425,7 +614,8 @@ impl Config {
         };
         let mut delta = delta.clone();
         delta.url = resolve(&self.manifest_url(), &delta.url);
-        check_url(&delta.url).map_err(Error::Manifest)?;
+        self.check_feed_url(&delta.url, self.runtime_http == Some(RuntimeHttp::App))
+            .map_err(Error::Manifest)?;
         Ok(Some(delta))
     }
 
@@ -441,24 +631,20 @@ impl Config {
         Ok(notes)
     }
 
-    /// Fails for a configuration without a manifest of its own: its app
-    /// checks packages from runtime feeds only ([`Config::package_feed`]).
+    /// Fails for a configuration without a default or selected manifest.
     fn need_source(&self) -> Result<(), Error> {
         if self.has_source() {
             return Ok(());
         }
         Err(Error::Config(
-            "no update source: the app takes packages from feeds it names at run time \
-             (`checkForPackage({ url })`) and has no github or url"
+            "no update source: pass a manifest URL for a runtime feed, or set github or url in nsh.json"
                 .into(),
         ))
     }
 
-    /// What a package check downloads: HTTPS, or with
-    /// [`Packages::allow_http`] plain HTTP on the plain-HTTP manifest's own
-    /// origin, so one opt-in covers one server.
-    fn check_package_url(&self, url: &str) -> Result<(), String> {
-        let allow_http = self.packages.as_ref().is_some_and(|p| p.allow_http);
+    /// HTTPS, or plain HTTP on a plain-HTTP manifest's own origin
+    /// when allowed, so one opt-in covers one server.
+    fn check_feed_url(&self, url: &str, allow_http: bool) -> Result<(), String> {
         match http_origin(url) {
             Some(origin) if allow_http => {
                 if http_origin(&self.manifest_url()).as_deref() == Some(origin.as_str()) {
@@ -492,16 +678,9 @@ impl Config {
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`, as packages
 /// compare their minimum runtime: missing parts count as 0, pre-release
 /// and build suffixes are ignored.
+/// Returns `false` if either version cannot be read as one to three `u64` parts.
 pub fn version_at_least(have: &str, needs: &str) -> bool {
-    let parse = |v: &str| -> [u64; 3] {
-        let mut parts = [0; 3];
-        let core = v.split(['-', '+']).next().unwrap_or_default();
-        for (part, text) in parts.iter_mut().zip(core.split('.')) {
-            *part = text.parse().unwrap_or(0);
-        }
-        parts
-    };
-    parse(have) >= parse(needs)
+    nsh_package::version_at_least(have, needs)
 }
 
 /// `latest.json`.
@@ -736,8 +915,16 @@ fn check_url(url: &str) -> Result<(), String> {
     let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
         .iter()
         .any(|prefix| {
-            url.strip_prefix(prefix)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+            url.strip_prefix(prefix).is_some_and(|rest| {
+                // A `:` is a port only when digits end the authority: in
+                // `http://localhost:80@evil.dev` it starts the user info.
+                rest.is_empty()
+                    || rest.starts_with('/')
+                    || rest.strip_prefix(':').is_some_and(|port| {
+                        let end = port.find(['/', '?', '#']).unwrap_or(port.len());
+                        port[..end].bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
         });
     if url.starts_with("https://") || loopback {
         Ok(())
@@ -770,13 +957,33 @@ fn http_origin(url: &str) -> Option<String> {
     }
 }
 
-/// `url` as an absolute URL, relative ones next to `base`.
+/// `url` as an absolute URL, relative ones next to `base` (an absolute path
+/// on `base`'s origin).
 fn resolve(base: &str, url: &str) -> String {
-    if url.contains("://") {
+    // Only a scheme before `://` makes a URL absolute, not one in its query.
+    if url.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    }) {
         return url.to_owned();
     }
     let path_end = base.find(['?', '#']).unwrap_or(base.len());
-    match base[..path_end].rfind('/') {
+    let base = &base[..path_end];
+    if let Some((_, rest)) = base.split_once("://")
+        && !rest.contains('/')
+    {
+        return format!("{base}/{}", url.trim_start_matches('/'));
+    }
+    if url.starts_with('/')
+        && !url.starts_with("//")
+        && let Some((scheme, rest)) = base.split_once("://")
+    {
+        let origin_end = rest.find('/').unwrap_or(rest.len());
+        return format!("{scheme}://{}{url}", &rest[..origin_end]);
+    }
+    match base.rfind('/') {
         Some(slash) => format!("{}{url}", &base[..=slash]),
         None => url.to_owned(),
     }
@@ -851,6 +1058,17 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    const UNREADABLE_VERSIONS: [&str; 9] = [
+        "abc",
+        "",
+        "v2.0.0",
+        "99999999999999999999.0.0",
+        "0.5.0.1",
+        "-1.0.0",
+        "0.5.",
+        ".5.0",
+        "+1.0.0",
+    ];
 
     fn public() -> String {
         let seed = decode32(SECRET, "").unwrap();
@@ -988,6 +1206,27 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn plain_http_is_for_this_machine_not_its_user_info() {
+        // The host of these is evil.dev: "localhost:80" is a user name and
+        // password.
+        for url in [
+            "http://localhost:80@evil.dev/latest.json",
+            "http://127.0.0.1:x@evil.dev/a.tar.gz",
+            "http://[::1]:80@evil.dev/",
+        ] {
+            assert!(check_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "http://localhost",
+            "http://localhost:8080/latest.json",
+            "http://127.0.0.1/a",
+            "http://[::1]:3000/a",
+        ] {
+            assert!(check_url(url).is_ok(), "{url}");
+        }
     }
 
     fn with_channels(channels: &[(&str, &str)]) -> Config {
@@ -1128,6 +1367,25 @@ mod tests {
     }
 
     #[test]
+    fn build_metadata_does_not_make_a_version_newer() {
+        let check = |running: &str, offered: &str| {
+            let config = Config {
+                version: running.into(),
+                ..config()
+            };
+            config
+                .check(&manifest(offered, "app.tar.gz"), None, "linux-x86_64")
+                .unwrap()
+        };
+        assert!(check("1.2.0", "1.2.0+20241231").is_none());
+        assert!(check("1.2.0+b2", "1.2.0+b10").is_none());
+        assert!(check("1.2.0+build.1", "1.2.0").is_none());
+        // Only the version core and the pre-release take part.
+        assert!(check("1.2.0-rc.1+a", "1.2.0+a").is_some());
+        assert!(check("1.2.0+a", "1.2.1+a").is_some());
+    }
+
+    #[test]
     fn signatures_are_checked_when_a_key_is_set() {
         let signed = Config {
             public_key: Some(public()),
@@ -1198,6 +1456,52 @@ mod tests {
     }
 
     #[test]
+    fn extensions_are_read_from_the_packaged_file() {
+        let mut json = serde_json::to_value(config()).unwrap();
+        json["extensions"] = serde_json::json!({ "api": "1.4", "roots": [public()] });
+        let parsed = Config::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let extensions = parsed.extensions.as_ref().unwrap();
+        assert_eq!(extensions.api, nsh_package::ApiVersion::new(1, 4));
+        assert_eq!(parsed.extension_roots(), [public()]);
+        assert!(!parsed.runtime_extensions());
+        // It round-trips.
+        let bytes = serde_json::to_vec(&parsed).unwrap();
+        assert_eq!(Config::parse(&bytes).unwrap(), parsed);
+        // A runtime source needs the manifest key; no roots, a root that is
+        // not a key, an API that is not MAJOR.MINOR or an unknown field are
+        // refused.
+        json["extensions"]["source"] = "runtime".into();
+        assert!(Config::parse(&serde_json::to_vec(&json).unwrap()).is_err());
+        json["publicKey"] = public().into();
+        let parsed = Config::parse(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(parsed.runtime_extensions());
+        for bad in [
+            serde_json::json!({ "api": "1.4", "roots": [] }),
+            serde_json::json!({ "api": "1.4", "roots": ["not a key"] }),
+            serde_json::json!({ "api": "1", "roots": [public()] }),
+            serde_json::json!({ "api": "1.4", "roots": [public()], "x": 1 }),
+            serde_json::json!({ "roots": [public()] }),
+        ] {
+            json["extensions"] = bad.clone();
+            assert!(
+                Config::parse(&serde_json::to_vec(&json).unwrap()).is_err(),
+                "{bad}"
+            );
+        }
+        // No extensions: none.
+        assert!(config().extension_roots().is_empty());
+        // A host with extensions needs no feed of its own; without them it
+        // still does.
+        let mut host = serde_json::json!({
+            "id": "com.example.app", "version": "1.2.0",
+            "extensions": { "api": "1.0", "roots": [public()] },
+        });
+        assert!(Config::parse(&serde_json::to_vec(&host).unwrap()).is_ok());
+        host.as_object_mut().unwrap().remove("extensions");
+        assert!(Config::parse(&serde_json::to_vec(&host).unwrap()).is_err());
+    }
+
+    #[test]
     fn package_roots_are_keys() {
         assert!(takes_packages().validate().is_ok());
         let none = Config {
@@ -1255,6 +1559,62 @@ mod tests {
     }
 
     #[test]
+    fn versions_compare_by_their_numbers_or_are_not_met() {
+        assert!(version_at_least("0.2.0", "0.2.0"));
+        assert!(version_at_least("0.10.0", "0.9.9"));
+        assert!(!version_at_least("0.1.9", "0.2.0"));
+        assert!(version_at_least("1", "0.9.9"));
+        assert!(version_at_least("1.2", "1.2.0"));
+        assert!(version_at_least("0.2.0-beta.1", "0.2.0"));
+        assert!(version_at_least("0.2.0", "0.2.0+abc"));
+        assert!(version_at_least("0.2.0-beta.1+abc", "0.2.0"));
+        for needs in UNREADABLE_VERSIONS {
+            assert!(!version_at_least("999.0.0", needs), "needs {needs:?}");
+        }
+        for have in UNREADABLE_VERSIONS {
+            assert!(!version_at_least(have, "0.0.0"), "have {have:?}");
+        }
+    }
+
+    #[test]
+    fn a_minimum_runtime_the_runtime_cannot_read_is_not_offered() {
+        for min in UNREADABLE_VERSIONS {
+            assert!(
+                takes_packages()
+                    .check_package(&package_manifest(5, min), None, 3, "0.5.0")
+                    .unwrap()
+                    .is_none(),
+                "{min:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_minimum_runtime_forms_compare_as_before() {
+        for (base, offered) in [
+            ("0", true),
+            ("0.4", true),
+            ("0.5", true),
+            ("0.5.0", true),
+            ("0.5.1", false),
+            ("0.6", false),
+            ("1", false),
+        ] {
+            for suffix in ["", "-beta.1", "+build.1", "-beta.1+build.1"] {
+                let min = format!("{base}{suffix}");
+                assert_eq!(
+                    takes_packages()
+                        .check_package(&package_manifest(5, &min), None, 3, "0.5.0")
+                        .unwrap()
+                        .is_some(),
+                    offered,
+                    "{min:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn package_manifests_are_checked_as_others() {
         let signed = Config {
             public_key: Some(public()),
@@ -1299,6 +1659,124 @@ mod tests {
 
     fn signed(manifest: &[u8]) -> String {
         sign(SECRET, manifest).unwrap()
+    }
+
+    fn takes_extensions(source: Option<PackageSource>) -> Config {
+        Config {
+            github: None,
+            url: None,
+            public_key: Some(public()),
+            extensions: Some(Extensions {
+                api: nsh_package::ApiVersion::new(1, 4),
+                roots: vec![public()],
+                source,
+            }),
+            ..config()
+        }
+    }
+
+    fn extension_at(id: &str, build: u64, url: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "version": "2.0.0",
+            "package": {
+                "version": "2.0.1", "build": build, "url": url,
+                "sha256": "ab", "size": 2, "minRuntime": "0.1.0",
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_extensions_newer_build_comes_from_its_feed() {
+        // Only an app that lets its code name the feed takes one.
+        assert!(
+            takes_extensions(None)
+                .extension_feed("https://x.dev/tools/latest.json")
+                .is_err()
+        );
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        let check = |manifest: Vec<u8>, installed| {
+            let signature = signed(&manifest);
+            feed.check_extension(
+                "com.example.tools",
+                &manifest,
+                Some(signature.as_bytes()),
+                installed,
+                "0.5.0",
+            )
+        };
+        let found = check(extension_at("com.example.tools", 5, "tools-5.nshpkg"), 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.build, found.url.as_str()),
+            (5, "https://x.dev/tools/tools-5.nshpkg")
+        );
+        // Not newer, another extension's manifest, unsigned, plain HTTP.
+        assert!(
+            check(extension_at("com.example.tools", 3, "t.nshpkg"), 3)
+                .unwrap()
+                .is_none()
+        );
+        assert!(check(extension_at("com.example.other", 5, "t.nshpkg"), 3).is_err());
+        let manifest = extension_at("com.example.tools", 5, "t.nshpkg");
+        assert!(
+            feed.check_extension("com.example.tools", &manifest, None, 3, "0.5.0")
+                .is_err()
+        );
+        assert!(
+            check(
+                extension_at("com.example.tools", 5, "http://x.dev/t.nshpkg"),
+                3
+            )
+            .is_err()
+        );
+        // An app without extensions is offered none.
+        let none = runtime_feeds(false)
+            .package_feed("https://x.dev/latest.json")
+            .unwrap();
+        let signature = signed(&manifest);
+        assert!(
+            none.check_extension(
+                "com.example.tools",
+                &manifest,
+                Some(signature.as_bytes()),
+                3,
+                "0.5.0"
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn an_extension_minimum_runtime_the_runtime_cannot_read_is_not_offered() {
+        let feed = takes_extensions(Some(PackageSource::Runtime))
+            .extension_feed("https://x.dev/tools/latest.json")
+            .unwrap();
+        for min in UNREADABLE_VERSIONS {
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&extension_at("com.example.tools", 5, "tools-5.nshpkg"))
+                    .unwrap();
+            manifest["package"]["minRuntime"] = min.into();
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            let signature = signed(&bytes);
+            assert!(
+                feed.check_extension(
+                    "com.example.tools",
+                    &bytes,
+                    Some(signature.as_bytes()),
+                    3,
+                    "0.5.0",
+                )
+                .unwrap()
+                .is_none(),
+                "{min:?}"
+            );
+        }
     }
 
     #[test]
@@ -1389,6 +1867,79 @@ mod tests {
             only.check_package(&package_manifest(5, "0.1.0"), None, 3, "0.5.0")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_shared_runtime_source_keeps_app_and_package_checks_separate() {
+        let mut config = runtime_feeds(false);
+        config.packages.as_mut().unwrap().source = None;
+        config.source = Some(UpdateSource::Runtime);
+        let url = "http://10.0.0.2:8080/updates/latest.json";
+        assert!(config.validate().is_ok());
+        assert!(config.app_feed(url).is_err());
+        assert!(config.package_feed(url).is_err());
+        config.allow_http = true;
+        let app = config.app_feed(url).unwrap();
+        let package = config.package_feed(url).unwrap();
+        let mut bytes =
+            serde_json::from_slice::<serde_json::Value>(&manifest("1.3.0", "a.tar.gz")).unwrap();
+        bytes["package"] = serde_json::json!({
+            "version": "1.3.0", "build": 5, "minRuntime": "0.1.0", "url": "app.nshpkg", "sha256": "ab",
+        });
+        bytes["localizedNotes"] =
+            serde_json::json!({ "ja": { "url": "notes.ja.md", "sha256": "ab" } });
+        bytes["platforms"]["linux-x86_64"]["deltas"] = serde_json::json!([
+            { "from": "1.2.0", "base": "aa", "url": "app.patch", "sha256": "bb", "size": 3, "result": "cc" },
+        ]);
+        let check = |doc: &serde_json::Value, feed: &Config| {
+            let bytes = serde_json::to_vec(doc).unwrap();
+            let signature = signed(&bytes);
+            feed.check(&bytes, Some(signature.as_bytes()), "linux-x86_64")
+        };
+        let available = check(&bytes, &app).unwrap().unwrap();
+        assert_eq!(available.url, "http://10.0.0.2:8080/updates/a.tar.gz");
+        assert_eq!(
+            available.delta.unwrap().url,
+            "http://10.0.0.2:8080/updates/app.patch"
+        );
+        assert_eq!(
+            available.localized_notes["ja"].url,
+            "http://10.0.0.2:8080/updates/notes.ja.md"
+        );
+        assert!(check(&bytes, &package).is_err());
+        let manifest = serde_json::to_vec(&bytes).unwrap();
+        let signature = signed(&manifest);
+        let available = package
+            .check_package(&manifest, Some(signature.as_bytes()), 3, "0.5.0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(available.url, "http://10.0.0.2:8080/updates/app.nshpkg");
+        assert!(app.check(&manifest, None, "linux-x86_64").is_err());
+        for path in [
+            "/platforms/linux-x86_64/url",
+            "/localizedNotes/ja/url",
+            "/platforms/linux-x86_64/deltas/0/url",
+        ] {
+            let mut off_origin = bytes.clone();
+            *off_origin.pointer_mut(path).unwrap() = "http://10.0.0.3/file".into();
+            assert!(check(&off_origin, &app).is_err(), "{path}");
+        }
+        assert!(runtime_feeds(true).app_feed(url).is_err());
+        for url in [
+            "http://updates.example:8080",
+            "http://updates.example:8080?feed=stable",
+        ] {
+            let feed = config.app_feed(url).unwrap();
+            assert_eq!(feed.manifest_url(), url);
+            assert_eq!(
+                feed.signature_url().as_deref(),
+                Some("http://updates.example:8080/latest.json.sig")
+            );
+            assert_eq!(
+                check(&bytes, &feed).unwrap().unwrap().url,
+                "http://updates.example:8080/a.tar.gz"
+            );
+        }
     }
 
     fn package_at(build: u64, url: &str, notes: Option<&str>) -> Vec<u8> {
@@ -1483,6 +2034,30 @@ mod tests {
             feed.check_package(&newer, Some(signature.as_bytes()), 5, "0.5.0")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn relative_urls_resolve_against_the_manifest() {
+        let base = "https://example.com/app/latest.json?x=1";
+        assert_eq!(resolve(base, "app.tar"), "https://example.com/app/app.tar");
+        assert_eq!(
+            resolve(base, "https://cdn.example.com/a.tar"),
+            "https://cdn.example.com/a.tar"
+        );
+        // An absolute path keeps the manifest's origin only.
+        assert_eq!(
+            resolve(base, "/dl/app.tar"),
+            "https://example.com/dl/app.tar"
+        );
+        assert_eq!(
+            resolve("https://example.com", "/dl/app.tar"),
+            "https://example.com/dl/app.tar"
+        );
+        // A `://` in the query does not make a relative URL absolute.
+        assert_eq!(
+            resolve(base, "app.tar?from=https://mirror.example.com/a"),
+            "https://example.com/app/app.tar?from=https://mirror.example.com/a"
         );
     }
 

@@ -20,7 +20,6 @@
 use super::*;
 use maka_agent_api::contract::cross_root::{ENDPOINT, READ, ReadOutput};
 use maka_agent_facts::{
-    artifact::ArtifactSource,
     durable::RunOwner,
     read::{ReadInput, ReadRequest, ResourceAddress},
 };
@@ -47,7 +46,7 @@ pub(super) async fn routed_read(
     let reply = tokio::select! {
         biased;
         () = stop.cancelled() => return Err(failed("Workspace file operation cancelled")),
-        result = router.call(target_root, ENDPOINT, READ, input, None) => result.map_err(failed)?,
+        result = router.call(target_root, ENDPOINT, READ, input, Default::default(), None) => result.map_err(failed)?,
     };
     Ok(match serde_json::from_value(reply).map_err(failed)? {
         ReadOutput::Page { value } => Output::Json(value),
@@ -55,6 +54,13 @@ pub(super) async fn routed_read(
             bytes: STANDARD.decode(data).map_err(failed)?,
             mime_type,
         },
+        ReadOutput::Audio { mime_type, data } => {
+            let bytes = STANDARD.decode(data).map_err(failed)?;
+            if bytes.len() > maka_workspace_api::files::MAX_CROSS_SESSION_AUDIO_READ_BYTES {
+                return Err(failed("Cross-session audio exceeds the 20 MiB Read limit"));
+            }
+            Output::Audio { bytes, mime_type }
+        }
     })
 }
 
@@ -65,6 +71,7 @@ pub async fn read_attachment(
     session_id: String,
     mut attachment_id: String,
     mut request: ReadRequest,
+    allow_direct_ref: bool,
     stop: &CancellationToken,
 ) -> Result<Output, ToolError> {
     let scope = SessionScope {
@@ -77,7 +84,6 @@ pub async fn read_attachment(
             .resolve(scope.clone(), attachment_id)
             .await
             .map_err(failed)?
-            .filter(|record| record.source == ArtifactSource::UserUpload)
             .ok_or_else(|| failed("Attachment was not found in the target Session"))?;
         attachment_id = record.id;
         request
@@ -87,7 +93,15 @@ pub async fn read_attachment(
             })
             .map_err(failed)?;
     }
-    attachments::read(&artifacts, scope, attachment_id, request, stop).await
+    attachments::read(
+        &artifacts,
+        scope,
+        attachment_id,
+        request,
+        allow_direct_ref,
+        stop,
+    )
+    .await
 }
 
 /// Read a tool result after the calling endpoint has authorized the Session.

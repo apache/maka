@@ -22,7 +22,7 @@
 /// Public wire types and generated contracts. 公开协议类型与生成契约。
 use maka_agent_api::contract;
 pub mod checkpoints;
-pub use service::history::snapshot_page as checkpoint_history_page;
+pub use service::history::stream_snapshot_text_chunks as stream_checkpoint_history;
 mod diagnostics;
 pub mod executor;
 pub use executor::external::agy_front::{FRONT_HELPER, serve_front};
@@ -30,7 +30,7 @@ mod mcp;
 mod model;
 mod model_time;
 mod owner;
-pub use owner::{preset_model_availability, restore_shared_preset};
+pub use owner::role_model_availability;
 mod service;
 mod source_path;
 mod tools;
@@ -39,13 +39,16 @@ use maka_host_runtime::application::{NativeActivation, NativeContext, NativeRegi
 use maka_workspace_support as workspace;
 use std::sync::Arc;
 
+static AGENT_CONTRACT: std::sync::LazyLock<maka_plugin_core::contract::Contract> =
+    std::sync::LazyLock::new(contract);
+
 pub fn provide(
     registry: &mut NativeRegistry,
     catalog: Arc<maka_providers::catalog::Catalog>,
     state: maka_agent_state::Store,
     helper: std::path::PathBuf,
 ) -> Result<(), String> {
-    provide_inner(registry, catalog, state, helper, None)
+    provide_inner(registry, catalog, state, helper, Resources::default())
 }
 
 /// Supply the live embedding-side rate reader, sampled at the original request boundary.
@@ -56,7 +59,38 @@ pub fn provide_with_pricing(
     helper: std::path::PathBuf,
     pricing: Arc<dyn maka_agent_engine::pricing::Pricing>,
 ) -> Result<(), String> {
-    provide_inner(registry, catalog, state, helper, Some(pricing))
+    provide_inner(
+        registry,
+        catalog,
+        state,
+        helper,
+        Resources {
+            pricing: Some(pricing),
+            ..Resources::default()
+        },
+    )
+}
+
+/// Trusted product assembly. Neither these stores nor execution budgets come from
+/// imported Session state or model arguments.
+#[derive(Clone, Default)]
+pub struct Resources {
+    pub configuration_root: Option<Arc<maka_event_log::root::RootOwner>>,
+    /// Host-owned directories that managed tools must never read or write.
+    pub private_paths: Vec<std::path::PathBuf>,
+    pub budget: Option<maka_agent_facts::durable::Budget>,
+    pub initial_permissions: Option<maka_agent_api::contract::WorkspacePermissions>,
+    pub pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
+}
+
+pub fn provide_with_resources(
+    registry: &mut NativeRegistry,
+    catalog: Arc<maka_providers::catalog::Catalog>,
+    state: maka_agent_state::Store,
+    helper: std::path::PathBuf,
+    resources: Resources,
+) -> Result<(), String> {
+    provide_inner(registry, catalog, state, helper, resources)
 }
 
 fn provide_inner(
@@ -64,7 +98,7 @@ fn provide_inner(
     catalog: Arc<maka_providers::catalog::Catalog>,
     state: maka_agent_state::Store,
     helper: std::path::PathBuf,
-    pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
+    resources: Resources,
 ) -> Result<(), String> {
     registry.insert(
         maka_agent_api::IMPLEMENTATION.into(),
@@ -72,9 +106,9 @@ fn provide_inner(
             let catalog = catalog.clone();
             let state = state.clone();
             let helper = helper.clone();
-            let pricing = pricing.clone();
+            let resources = resources.clone();
             Box::pin(async move {
-                match owner::Owner::open(context, configuration, catalog, state, helper, pricing)
+                match owner::Owner::open(context, configuration, catalog, state, helper, resources)
                     .await
                 {
                     Ok(owner) => {
@@ -83,7 +117,7 @@ fn provide_inner(
                             exports: Ok(std::collections::BTreeMap::from([(
                                 EXPORT.into(),
                                 maka_plugin_core::runtime::Published {
-                                    contract: contract(),
+                                    contract: AGENT_CONTRACT.clone(),
                                     value: service.clone()
                                         as Arc<dyn maka_host_runtime::application::Handler>,
                                 },

@@ -20,7 +20,7 @@
 
 use std::fmt;
 
-use crate::{NodeId, platform::Os};
+use crate::platform::Os;
 
 /// The modifiers of a keystroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -38,6 +38,21 @@ pub struct Modifiers {
     /// held to type text rather than for a shortcut. Only key events set
     /// it; shortcuts never name or match it.
     pub alt_graph: bool,
+}
+
+impl Modifiers {
+    /// Whether a key pressed with these modifiers is a shortcut rather
+    /// than the keyboard navigating or typing: Command (Super), Control or
+    /// Alt (Option) is held, and the key does not type from the layout's
+    /// AltGr level. Such a key does not report
+    /// [`crate::platform::InputModality::Keyboard`], so a shortcut (Copy, a
+    /// command palette's binding) leaves `focus-visible:` as the last
+    /// pointer or key decided, as CSS's `:focus-visible` does in
+    /// browsers. Shift alone is navigation (Shift+Tab, a selection's
+    /// Shift+arrows).
+    pub fn holds_shortcut(&self) -> bool {
+        (self.cmd || self.ctrl || self.alt) && !self.alt_graph
+    }
 }
 
 /// A key, by what it is on the US layout.
@@ -119,6 +134,12 @@ impl Key {
             0x41..=0x5A => Key::Char(char::from(vk as u8).to_ascii_lowercase()),
             // The keypad's digits.
             0x60..=0x69 => Key::Char(char::from(b'0' + (vk - 0x60) as u8)),
+            // The keypad's operators and decimal point.
+            0x6A => Key::Char('*'),
+            0x6B => Key::Char('+'),
+            0x6D => Key::Char('-'),
+            0x6E => Key::Char('.'),
+            0x6F => Key::Char('/'),
             // F1 to F24.
             0x70..=0x87 => Key::F((vk - 0x6F) as u8),
             _ => {
@@ -159,7 +180,8 @@ impl Key {
 
     /// The key of USB HID keyboard usage `usage` (usage page 7, which
     /// UIKit's `UIKey.keyCode` is): the key's place on the US layout,
-    /// whatever layout types on it; the keypad's digits and Enter too.
+    /// whatever layout types on it; the keypad's digits, operators and
+    /// Enter too.
     pub fn from_hid_usage(usage: u16) -> Option<Key> {
         Some(match usage {
             4..=29 => Key::Char(char::from(b'a' + (usage - 4) as u8)),
@@ -181,8 +203,15 @@ impl Key {
             80 => Key::Left,
             81 => Key::Down,
             82 => Key::Up,
+            // The keypad's operators.
+            84 => Key::Char('/'),
+            85 => Key::Char('*'),
+            86 => Key::Char('-'),
+            87 => Key::Char('+'),
             89..=97 => Key::Char(char::from(b'1' + (usage - 89) as u8)),
             98 => Key::Char('0'),
+            // The keypad's decimal point.
+            99 => Key::Char('.'),
             104..=115 => Key::F((usage - 91) as u8),
             _ => {
                 return HID_KEYS
@@ -223,7 +252,8 @@ impl Key {
     }
 
     /// The key of Android key code `code` (`KeyEvent.KEYCODE_*`); the
-    /// keypad's digits and Enter, and the D-pad's center (Enter), too.
+    /// keypad's digits, operators and Enter, and the D-pad's center
+    /// (Enter), too.
     pub fn from_android_keycode(code: i32) -> Option<Key> {
         Some(match code {
             7..=16 => Key::Char(char::from(b'0' + (code - 7) as u8)),
@@ -245,6 +275,12 @@ impl Key {
             124 => Key::Insert,
             131..=142 => Key::F((code - 130) as u8),
             144..=153 => Key::Char(char::from(b'0' + (code - 144) as u8)),
+            // The keypad's operators and decimal point.
+            154 => Key::Char('/'),
+            155 => Key::Char('*'),
+            156 => Key::Char('-'),
+            157 => Key::Char('+'),
+            158 => Key::Char('.'),
             _ => {
                 return ANDROID_KEYS
                     .iter()
@@ -760,10 +796,6 @@ pub struct KeyBinding {
     /// ([`KeyMatch::Notify`]): Tab still moves the focus, a text input
     /// still types. Else the platform consumes the key.
     pub pass_through: bool,
-    /// Runs after native controls leave the key unhandled.
-    pub fallback: bool,
-    /// Fires while focus is on this node or one of its descendants.
-    pub within: Option<NodeId>,
     /// The window it belongs to, as its root node (a dialog root for a
     /// window of the app's own): it fires only for keys pressed there.
     /// `None`: in any window. [`crate::ROOT_ID`] is the app root, which is
@@ -795,8 +827,6 @@ impl KeyBinding {
             in_text,
             repeat,
             pass_through: false,
-            fallback: false,
-            within: None,
             window: None,
             for_focus: false,
             over_focused: OverFocused::Never,
@@ -901,6 +931,9 @@ impl KeyMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
     bindings: Vec<KeyBinding>,
+    /// The bindings of typed characters ([`Self::find_typed`]); their
+    /// keystroke is not matched.
+    typed: Vec<KeyBinding>,
     pointer_focus: bool,
 }
 
@@ -909,7 +942,60 @@ impl Keymap {
     pub fn new(bindings: Vec<KeyBinding>) -> Keymap {
         Keymap {
             bindings,
+            typed: Vec::new(),
             pointer_focus: false,
+        }
+    }
+
+    /// The table with `typed` as its bindings of typed characters, oldest
+    /// first ([`Self::find_typed`]; each one's keystroke is not matched).
+    #[doc(hidden)]
+    pub fn with_typed(mut self, typed: Vec<KeyBinding>) -> Keymap {
+        self.typed = typed;
+        self
+    }
+
+    /// Whether a binding takes typed characters ([`Self::find_typed`]):
+    /// the platform need not work out a key's text otherwise.
+    #[doc(hidden)]
+    pub fn takes_typed(&self) -> bool {
+        !self.typed.is_empty()
+    }
+
+    /// What a key no binding took ([`Self::find_with`] gave
+    /// [`KeyMatch::None`]) does as typed text: `text` is the characters the
+    /// key types on the layout in use, in their case (the DOM's `key` of a
+    /// printable key, AppKit's `characters`, `WM_CHAR`, the GDK keyval's
+    /// character), with `modifiers` held. The newest binding of typed
+    /// characters of `window` (or of no window) takes it while no text
+    /// input edits, when it is text: printable characters, not Space
+    /// alone (it presses the focused control, and its bindings are keys'),
+    /// typed without Command, and without Control or Alt unless AltGr typed
+    /// it ([`Modifiers::alt_graph`]) or `apple` (Option types characters
+    /// on Apple platforms). Keys an input method composes are never text
+    /// here: the platform does not ask while one composes.
+    #[doc(hidden)]
+    pub fn find_typed(
+        &self,
+        window: crate::NodeId,
+        text: &str,
+        modifiers: Modifiers,
+        focus: KeyFocus,
+        repeat: bool,
+        apple: bool,
+    ) -> KeyMatch {
+        if self.typed.is_empty() || focus.editing || !is_typed_text(text, modifiers, apple) {
+            return KeyMatch::None;
+        }
+        let found = self
+            .typed
+            .iter()
+            .rev()
+            .find(|b| b.window.is_none_or(|w| w == window));
+        match found {
+            None => KeyMatch::None,
+            Some(b) if repeat && !b.repeat => KeyMatch::Held,
+            Some(b) => KeyMatch::Fire(b.id),
         }
     }
 
@@ -969,7 +1055,7 @@ impl Keymap {
 
     /// No bindings: the platform need not look at keys.
     pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
+        self.bindings.is_empty() && self.typed.is_empty()
     }
 
     /// The bindings, oldest first.
@@ -977,8 +1063,7 @@ impl Keymap {
         &self.bindings
     }
 
-    /// What a key does before native controls: the newest ordinary binding of
-    /// `keystroke` that fires while
+    /// What a key does: the newest binding of `keystroke` that fires while
     /// `editing` (a text input or hosted native view has the keyboard
     /// focus) takes it; `repeat` is an auto-repeat of a held key, which only
     /// fires bindings that ask for it. A binding that passes the key
@@ -1015,62 +1100,18 @@ impl Keymap {
     /// (`Keymap::pointer_focus`).
     pub fn find_at(
         &self,
-        window: NodeId,
+        window: crate::NodeId,
         keystroke: Keystroke,
         editing: bool,
         control: bool,
         repeat: bool,
-    ) -> KeyMatch {
-        self.find_at_with(window, keystroke, editing, control, repeat, |_| false)
-    }
-
-    /// Matches ordinary bindings against the window and native focus path,
-    /// giving Return and Space to a focused control as [`Self::find_at`] does.
-    pub fn find_at_with(
-        &self,
-        window: NodeId,
-        keystroke: Keystroke,
-        editing: bool,
-        control: bool,
-        repeat: bool,
-        within: impl Fn(NodeId) -> bool,
-    ) -> KeyMatch {
-        self.find_matching(window, keystroke, editing, control, repeat, |binding| {
-            !binding.fallback && binding.within.is_none_or(&within)
-        })
-    }
-
-    /// Matches fallback bindings after native controls leave the key unhandled,
-    /// respecting the same focused-control priority as [`Self::find_at`].
-    pub fn find_fallback_at_with(
-        &self,
-        window: NodeId,
-        keystroke: Keystroke,
-        editing: bool,
-        control: bool,
-        repeat: bool,
-        within: impl Fn(NodeId) -> bool,
-    ) -> KeyMatch {
-        self.find_matching(window, keystroke, editing, control, repeat, |binding| {
-            binding.fallback && binding.within.is_none_or(&within)
-        })
-    }
-
-    fn find_matching(
-        &self,
-        window: NodeId,
-        keystroke: Keystroke,
-        editing: bool,
-        control: bool,
-        repeat: bool,
-        eligible: impl Fn(&KeyBinding) -> bool,
     ) -> KeyMatch {
         let focus = KeyFocus {
             editing,
             control,
             ..KeyFocus::default()
         };
-        self.find_eligible(window, keystroke, focus, repeat, eligible)
+        self.find_with(window, keystroke, focus, repeat)
     }
 
     /// [`Self::find_at`] with where the keyboard focus is as one value. A
@@ -1084,20 +1125,6 @@ impl Keymap {
         keystroke: Keystroke,
         focus: KeyFocus,
         repeat: bool,
-    ) -> KeyMatch {
-        self.find_eligible(window, keystroke, focus, repeat, |b| {
-            !b.fallback && b.within.is_none()
-        })
-    }
-
-    /// Matches a binding in the focused window and the caller’s active scope.
-    pub fn find_eligible(
-        &self,
-        window: NodeId,
-        keystroke: Keystroke,
-        focus: KeyFocus,
-        repeat: bool,
-        eligible: impl Fn(&KeyBinding) -> bool,
     ) -> KeyMatch {
         let KeyFocus {
             editing,
@@ -1113,7 +1140,6 @@ impl Keymap {
                 || (editing && !binding.in_text)
                 || binding.window.is_some_and(|w| w != window)
                 || (binding.for_focus && covered)
-                || !eligible(binding)
             {
                 continue;
             }
@@ -1139,64 +1165,130 @@ impl Keymap {
     }
 }
 
+/// Whether `text`, typed with `modifiers`, is text a binding of typed
+/// characters takes ([`Keymap::find_typed`]).
+fn is_typed_text(text: &str, modifiers: Modifiers, apple: bool) -> bool {
+    if text.is_empty() || text == " " || text.chars().any(char::is_control) {
+        return false;
+    }
+    if modifiers.cmd {
+        return false;
+    }
+    if modifiers.alt_graph {
+        return true;
+    }
+    !modifiers.ctrl && (!modifiers.alt || apple)
+}
+
+/// The root's [`crate::EventKind::KeyCommand`] payload for typed text
+/// binding `id` took ([`Keymap::find_typed`]): its id and the text.
+#[doc(hidden)]
+pub fn typed_payload(id: u32, text: &str) -> crate::EventPayload {
+    crate::EventPayload::Map(vec![
+        ("id", crate::PayloadValue::Number(id as f64)),
+        ("text", crate::PayloadValue::Str(text.to_owned())),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn scoped_bindings_respect_focused_controls_in_both_phases() {
-        for fallback in [false, true] {
-            for name in ["enter", "space", "shift+enter"] {
-                let stroke = Keystroke::parse_with(name, true).unwrap();
-                let mut binding = KeyBinding::new(1, stroke, When::Always, false).in_window(7);
-                binding.fallback = fallback;
-                binding.within = Some(9);
-                let find = |table: &Keymap, window, control, within| {
-                    if fallback {
-                        table.find_fallback_at_with(window, stroke, false, control, false, |id| {
-                            within && id == 9
-                        })
-                    } else {
-                        table.find_at_with(window, stroke, false, control, false, |id| {
-                            within && id == 9
-                        })
-                    }
-                };
-                let table = Keymap::new(vec![binding]);
-                assert_eq!(find(&table, 7, false, true), KeyMatch::Fire(1));
-                assert_eq!(find(&table, 7, true, true), KeyMatch::None);
-                let table = Keymap::new(vec![binding.focus_keys(true)]);
-                assert_eq!(find(&table, 7, true, true), KeyMatch::Fire(1));
-                assert_eq!(find(&table, 7, true, false), KeyMatch::None);
-                assert_eq!(find(&table, 8, true, true), KeyMatch::None);
-            }
-        }
+    fn typed_table() -> Keymap {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(1, any, When::NotEditing, false),
+            KeyBinding::new(2, any, When::NotEditing, true).in_window(7),
+        ])
     }
 
     #[test]
-    fn scoped_fallback_bindings_stay_in_their_window_and_phase() {
-        let escape = Keystroke::parse_with("escape", true).unwrap();
-        let ordinary = KeyBinding::new(1, escape, When::Always, false).in_window(7);
-        let mut fallback = KeyBinding::new(2, escape, When::Always, false).in_window(7);
-        fallback.fallback = true;
-        fallback.within = Some(9);
-        let table = Keymap::new(vec![ordinary, fallback]);
+    fn typed_text_goes_to_the_newest_binding_of_its_window() {
+        let table = typed_table();
+        let none = Modifiers::default();
+        let focus = KeyFocus::default();
         assert_eq!(
-            table.find_at_with(7, escape, false, false, false, |id| id == 9),
-            KeyMatch::Fire(1)
-        );
-        assert_eq!(
-            table.find_fallback_at_with(7, escape, false, false, false, |id| id == 9),
+            table.find_typed(7, "A", none, focus, false, false),
             KeyMatch::Fire(2)
         );
         assert_eq!(
-            table.find_fallback_at_with(7, escape, false, false, false, |_| false),
+            table.find_typed(9, "é", none, focus, false, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_typed(9, "ж", none, focus, true, false),
+            KeyMatch::Held
+        );
+        assert_eq!(
+            table.find_typed(7, "ж", none, focus, true, false),
+            KeyMatch::Fire(2)
+        );
+        let editing = KeyFocus {
+            editing: true,
+            ..KeyFocus::default()
+        };
+        assert_eq!(
+            table.find_typed(7, "a", none, editing, false, false),
             KeyMatch::None
         );
         assert_eq!(
-            table.find_fallback_at_with(8, escape, false, false, false, |_| true),
+            Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
         );
+    }
+
+    #[test]
+    fn is_empty_includes_typed_bindings() {
+        let key = Keystroke::parse_with("a", false).unwrap();
+        let binding = KeyBinding::new(1, key, When::NotEditing, false);
+        let typed = KeyBinding::new(2, key, When::NotEditing, false);
+
+        let empty = Keymap::new(vec![]);
+        assert!(empty.is_empty());
+        assert!(!empty.takes_typed());
+        assert!(Keymap::default().is_empty());
+        assert!(Keymap::new(vec![]).with_typed(vec![]).is_empty());
+
+        let typed_only = Keymap::new(vec![]).with_typed(vec![typed]);
+        assert!(!typed_only.is_empty());
+        assert!(typed_only.takes_typed());
+
+        let keystroke_only = Keymap::new(vec![binding]);
+        assert!(!keystroke_only.is_empty());
+        assert!(!keystroke_only.takes_typed());
+
+        let both = Keymap::new(vec![binding]).with_typed(vec![typed]);
+        assert!(!both.is_empty());
+        assert!(both.takes_typed());
+    }
+
+    #[test]
+    fn only_text_without_shortcut_modifiers_is_typed() {
+        let m = |ctrl, alt, cmd, alt_graph| Modifiers {
+            ctrl,
+            alt,
+            cmd,
+            alt_graph,
+            shift: false,
+        };
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_typed_text("A", shift, false));
+        assert!(is_typed_text("é", none, false));
+        assert!(is_typed_text("日", none, false));
+        assert!(!is_typed_text("", none, false));
+        assert!(!is_typed_text(" ", none, false));
+        assert!(!is_typed_text("\u{1}", none, false));
+        assert!(!is_typed_text("\r", none, false));
+        assert!(!is_typed_text("a", m(false, false, true, false), true));
+        assert!(!is_typed_text("a", m(true, false, false, false), false));
+        assert!(!is_typed_text("a", m(false, true, false, false), false));
+        // Option types characters on Apple platforms; AltGr everywhere.
+        assert!(is_typed_text("ø", m(false, true, false, false), true));
+        assert!(is_typed_text("€", m(true, true, false, true), false));
     }
 
     #[test]
@@ -1318,25 +1410,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pointer_override_must_be_in_the_active_scope_and_phase() {
-        let space = Keystroke::parse_with("space", false).unwrap();
-        let focus = KeyBinding::new(1, space, When::Always, false).focus_keys(true);
-        let mut pointer =
-            KeyBinding::new(2, space, When::Always, false).over_focused(OverFocused::Pointer);
-        pointer.within = Some(9);
-        let table = |pointer| Keymap::new(vec![pointer, focus]).with_pointer_focus(true);
-        let press = |map: Keymap, inside| {
-            map.find_at_with(crate::ROOT_ID, space, false, true, false, |id| {
-                inside && id == 9
-            })
-        };
-        assert_eq!(press(table(pointer), false), KeyMatch::Fire(1));
-        assert_eq!(press(table(pointer), true), KeyMatch::Fire(2));
-        pointer.fallback = true;
-        assert_eq!(press(table(pointer), true), KeyMatch::Fire(1));
-    }
-
-    #[test]
     fn a_covered_focus_leaves_return_to_the_other_bindings() {
         let enter = Keystroke::parse_with("enter", true).unwrap();
         // A dialog's Return, then a menu button's under it, bound while
@@ -1373,7 +1446,13 @@ mod tests {
         assert_eq!(Key::from_virtual_key(0xBF), Some(Key::Char('/')));
         assert_eq!(Key::from_virtual_key(0x62), Some(Key::Char('2')));
         assert_eq!(Key::from_virtual_key(0x10), None);
-        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x69).contains(vk)) {
+        assert_eq!(Key::from_virtual_key(0x6B), Some(Key::Char('+')));
+        assert_eq!(Key::from_virtual_key(0x6D), Some(Key::Char('-')));
+        assert_eq!(Key::from_virtual_key(0x6A), Some(Key::Char('*')));
+        assert_eq!(Key::from_virtual_key(0x6F), Some(Key::Char('/')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for vk in (0..=0xFF).filter(|vk| !(0x60..=0x6F).contains(vk)) {
             if let Some(key) = Key::from_virtual_key(vk) {
                 assert_eq!(key.virtual_key(), Some(vk), "{key:?}");
             }
@@ -1391,8 +1470,14 @@ mod tests {
         assert_eq!(Key::from_hid_usage(88), Some(Key::Enter));
         assert_eq!(Key::from_hid_usage(104), Some(Key::F(13)));
         assert_eq!(Key::from_hid_usage(225), None);
-        // The keypad's keys have the main keyboard's usages back.
-        for usage in (0..=0xFF).filter(|u| !(88..=98).contains(u)) {
+        assert_eq!(Key::from_hid_usage(84), Some(Key::Char('/')));
+        assert_eq!(Key::from_hid_usage(85), Some(Key::Char('*')));
+        assert_eq!(Key::from_hid_usage(86), Some(Key::Char('-')));
+        assert_eq!(Key::from_hid_usage(87), Some(Key::Char('+')));
+        assert_eq!(Key::from_hid_usage(99), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's usage.
+        for usage in (0..=0xFF).filter(|u| !(84..=99).contains(u)) {
             if let Some(key) = Key::from_hid_usage(usage) {
                 assert_eq!(key.hid_usage(), Some(usage), "{key:?}");
             }
@@ -1404,7 +1489,14 @@ mod tests {
         assert_eq!(Key::from_android_keycode(160), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(23), Some(Key::Enter));
         assert_eq!(Key::from_android_keycode(59), None);
-        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=153).contains(c)) {
+        assert_eq!(Key::from_android_keycode(154), Some(Key::Char('/')));
+        assert_eq!(Key::from_android_keycode(155), Some(Key::Char('*')));
+        assert_eq!(Key::from_android_keycode(156), Some(Key::Char('-')));
+        assert_eq!(Key::from_android_keycode(157), Some(Key::Char('+')));
+        assert_eq!(Key::from_android_keycode(158), Some(Key::Char('.')));
+        // The keypad's keys share the main keyboard's characters; a key
+        // turns back into the main keyboard's code.
+        for code in (0..=300).filter(|c| *c != 23 && *c != 160 && !(144..=158).contains(c)) {
             if let Some(key) = Key::from_android_keycode(code) {
                 assert_eq!(key.android_keycode(), Some(code), "{key:?}");
             }
@@ -1620,47 +1712,6 @@ mod tests {
         assert_eq!(map.find(e, false, true), KeyMatch::Fire(2));
         let always = Keymap::new(vec![KeyBinding::new(4, e, When::Always, false)]);
         assert_eq!(always.find(e, true, false), KeyMatch::Fire(4));
-
-        let mut scoped = KeyBinding::new(6, e, When::Always, false);
-        scoped.within = Some(10);
-        let map = Keymap::new(vec![KeyBinding::new(5, e, When::Always, true), scoped]);
-        assert_eq!(
-            map.find_at_with(crate::ROOT_ID, e, true, false, false, |id| id == 10),
-            KeyMatch::Fire(6)
-        );
-        assert_eq!(
-            map.find_at_with(crate::ROOT_ID, e, true, false, true, |id| id == 10),
-            KeyMatch::Held
-        );
-        assert_eq!(
-            map.find_at_with(crate::ROOT_ID, e, true, false, true, |_| false),
-            KeyMatch::Fire(5)
-        );
-        assert_eq!(map.find(e, true, false), KeyMatch::Fire(5));
-        assert_eq!(
-            Keymap::new(vec![scoped]).find(e, false, false),
-            KeyMatch::None
-        );
-
-        // A newer fallback cannot steal the ordinary binding's earlier phase.
-        scoped.fallback = true;
-        let map = Keymap::new(vec![KeyBinding::new(5, e, When::Always, true), scoped]);
-        assert_eq!(
-            map.find_at_with(crate::ROOT_ID, e, true, false, false, |_| true),
-            KeyMatch::Fire(5)
-        );
-        assert_eq!(
-            map.find_fallback_at_with(crate::ROOT_ID, e, true, false, false, |id| id == 10),
-            KeyMatch::Fire(6)
-        );
-        assert_eq!(
-            map.find_fallback_at_with(crate::ROOT_ID, e, true, false, true, |id| id == 10),
-            KeyMatch::Held
-        );
-        assert_eq!(
-            map.find_fallback_at_with(crate::ROOT_ID, e, true, false, false, |_| false),
-            KeyMatch::None
-        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ import type {
   AgentToolImageRead,
   QuoteRef,
 } from './generated/runtime.js';
+import type { StageActiveContext } from './stage.js';
 import { defineUiViewContract } from './workbench.js';
 
 export interface WorkspaceFocusTarget {
@@ -35,6 +36,13 @@ export interface WorkspaceImagePreview {
   readonly uri: string;
   readonly width: number;
   readonly height: number;
+  restoreFocus?(): boolean;
+}
+
+export interface WorkspaceAttachmentPreview {
+  readonly sessionId: string;
+  readonly source: AgentAttachmentImageRead['source'];
+  readonly name: string;
   restoreFocus?(): boolean;
 }
 
@@ -68,6 +76,7 @@ export interface WorkspaceActions {
     restoreFocus: () => boolean,
   ): Promise<void>;
   openImage(image: WorkspaceImagePreview): void;
+  openAttachment?(attachment: WorkspaceAttachmentPreview): void;
   openLink(
     sessionId: string,
     target: string,
@@ -85,6 +94,7 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   close(): void;
   focused(): boolean;
   modalSuppressed(): boolean;
+  activeContext?(sessionId?: string): StageActiveContext | null;
 }
 
 export interface WorkspaceViewInput {

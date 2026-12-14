@@ -28,7 +28,7 @@ import {
   token,
   windowSize,
 } from 'nsh';
-import { Button, NavPage } from 'nsh/base';
+import { NavPage } from 'nsh/base';
 import { AppSettings } from 'nsh/mobile';
 import { CodeScanner } from '../../CodeScanner';
 import {
@@ -46,7 +46,7 @@ import {
 } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Icon, ScreenHeader } from '../../ui';
+import { Button, ActionButton, Icon, ScreenHeader } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
 type ScannerState = 'initializing' | 'ready' | 'denied' | 'restricted' | 'unavailable' | 'error';
@@ -166,6 +166,7 @@ export function ScanScreen(props: {
     <NavPage
       style={{ flex: 1 }}
       title={tr('Scan QR Code')}
+      hidesBottomBarWhenPushed
       headerVisible={!showCamera()}
       headerShadowVisible={false}
       statusBar={showCamera() ? { foreground: 'light' } : undefined}
@@ -458,8 +459,11 @@ export function ScanScreen(props: {
   );
 }
 
-function scannerGlassStyle(radius: number) {
-  return { ...glassSurfaceStyle(radius), backgroundColor: token('scanner-glass-bg') };
+function scannerGlassStyle(radius: number, interactive = false) {
+  return {
+    ...glassSurfaceStyle(radius, { interactive }),
+    backgroundColor: token('scanner-glass-bg'),
+  };
 }
 
 function ScannerButton(props: {
@@ -477,7 +481,7 @@ function ScannerButton(props: {
       onPress={props.onPress}
       activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
       style={{
-        ...scannerGlassStyle(22),
+        ...scannerGlassStyle(22, true),
         backgroundColor: token(props.selected ? 'glass-action-bg' : 'scanner-glass-bg'),
         minHeight: spacing.rowMinHeight,
         minWidth: spacing.rowMinHeight,

@@ -87,6 +87,8 @@ struct Area {
     reported: String,
     /// The ends last reported with it (`SelectionModel::ends`).
     reported_ends: Option<[(u64, u32); 2]>,
+    /// Whether the last report was emitted during an active drag.
+    reported_dragging: bool,
 }
 
 /// The mouse pressed in an area.
@@ -291,6 +293,19 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView) {
             }
         }
         (true, false) => {
+            if state.drag.borrow().as_ref().is_some_and(|d| d.area == id)
+                && let Some(mut drag) = state.drag.take()
+                && let Some(timer) = drag.autoscroll.take()
+            {
+                timer.remove();
+            }
+            let had_report = state.areas.borrow_mut().get_mut(&id).is_some_and(|a| {
+                a.model.clear();
+                !a.reported.is_empty() || a.reported_dragging
+            });
+            if had_report {
+                apply(surface, id, view, &Texts::default());
+            }
             let old = state.areas.borrow_mut().remove(&id);
             if let Some(old) = old {
                 old.uninstall();
@@ -422,6 +437,7 @@ impl Area {
             controllers: [keys.upcast(), focus.upcast()],
             reported: String::new(),
             reported_ends: None,
+            reported_dragging: false,
         }
     }
 
@@ -512,6 +528,8 @@ pub(crate) fn begin(
         .is_some_and(|a| a.model.press(&texts, point, count, extend));
     if changed {
         apply(surface, id, area, &texts);
+    } else if count > 1 || extend {
+        report(surface, id, area, &texts);
     }
 }
 
@@ -608,6 +626,10 @@ pub(crate) fn released(surface: &Surface) {
     // X11 / Wayland: what is selected is the primary selection.
     if let Some((area, text)) = selected_text(surface, drag.area) {
         area.primary_clipboard().set_text(&text);
+    }
+    if let Some(area) = view_of(surface, drag.area) {
+        let texts = collect(&area);
+        report(surface, drag.area, &area, &texts);
     }
 }
 
@@ -901,28 +923,39 @@ fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
     if !area.state().events.contains(EventKind::SelectionChange) {
         return;
     }
-    let (text, start, ends) = {
+    let active_drag = surface
+        .selection
+        .drag
+        .borrow()
+        .as_ref()
+        .is_some_and(|d| d.area == id && d.selecting);
+    let (text, start, ends, dragging) = {
         let mut areas = surface.selection.areas.borrow_mut();
         let Some(a) = areas.get_mut(&id) else { return };
-        let (text, start, ends) = if a.model.is_empty() {
-            (String::new(), 0, None)
+        let (text, start, ends, dragging) = if a.model.is_empty() {
+            (String::new(), 0, None, false)
         } else {
+            let text = a.model.text(texts);
+            let dragging = !text.is_empty() && active_drag;
             (
-                a.model.text(texts),
+                text,
                 a.model.start_offset(texts),
                 a.model.ends(texts),
+                dragging,
             )
         };
-        if text == a.reported && ends == a.reported_ends {
+        if text == a.reported && ends == a.reported_ends && dragging == a.reported_dragging {
             return;
         }
         a.reported.clone_from(&text);
         a.reported_ends = ends;
-        (text, start, ends)
+        a.reported_dragging = dragging;
+        (text, start, ends, dragging)
     };
     let mut fields = vec![
         ("text", PayloadValue::Str(text)),
         ("start", PayloadValue::Number(f64::from(start))),
+        ("dragging", PayloadValue::Bool(dragging)),
     ];
     // The core places them in list items.
     if let Some(ends) = ends {

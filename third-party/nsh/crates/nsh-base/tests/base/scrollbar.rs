@@ -31,6 +31,9 @@ struct HarnessProps {
     motion: ScrollbarMotion,
     /// How tall the content is (the viewport is 200).
     content: f32,
+    /// Once scrolled past this offset, the content grows to 2000, as a
+    /// list measuring rows taller than it guessed.
+    grow_past: Option<f32>,
 }
 
 /// A scroll view 300 by 200 of `content` points with its own indicator
@@ -56,7 +59,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                         .test_id("content")
                         .size_full()
                         .scrollbar(false)
-                        .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.y.0))
+                        .on_scroll(move |e: &ScrollEvent| {
+                            offset.set(e.offset.y.0);
+                            if props.grow_past.is_some_and(|past| e.offset.y.0 > past)
+                                && height.get_untracked() < 2000.0
+                            {
+                                height.set(2000.0);
+                            }
+                        })
                         .child(
                             view().w_full().h(move || px(height.get())).child(
                                 view()
@@ -160,11 +170,37 @@ fn start_with(mode: ScrollbarMode, motion: ScrollbarMotion, content: f32) -> (He
     start_env(mode, motion, content, Os::MacOs, Idiom::Desktop)
 }
 
+/// [`start`] with content that grows to 2000 once scrolled past `past`.
+fn start_growing(past: f32) -> (Headless, Seen) {
+    let mut motion = ScrollbarMotion::default();
+    motion.idle = 500.0;
+    start_full(
+        ScrollbarMode::Always,
+        motion,
+        1000.0,
+        Some(past),
+        Os::MacOs,
+        Idiom::Desktop,
+    )
+}
+
 /// [`start_with`] on `os` and `idiom`.
 fn start_env(
     mode: ScrollbarMode,
     motion: ScrollbarMotion,
     content: f32,
+    os: Os,
+    idiom: Idiom,
+) -> (Headless, Seen) {
+    start_full(mode, motion, content, None, os, idiom)
+}
+
+/// [`start_env`] with content that grows past an offset.
+fn start_full(
+    mode: ScrollbarMode,
+    motion: ScrollbarMotion,
+    content: f32,
+    grow_past: Option<f32>,
     os: Os,
     idiom: Idiom,
 ) -> (Headless, Seen) {
@@ -177,6 +213,7 @@ fn start_env(
                 mode,
                 motion,
                 content,
+                grow_past,
             }
         }))
     };
@@ -328,6 +365,38 @@ fn the_thumb_follows_the_target_scrolled_elsewhere() {
     app.wait_for("text:Offset 480").unwrap();
 }
 
+#[test]
+fn the_thumb_stays_under_the_pointer_when_the_content_grows_mid_drag() {
+    // A list measures the rows the drag scrolls to taller than it guessed:
+    // its content grows from 1000 to 2000 once past 300. The press on the
+    // middle of the track puts the thumb's start at 80 (offset 400), the
+    // content grows (the thumb is 24 long now, its minimum, and travels
+    // 176), and 40 points down put its start at 120: 120 / 176 of 1800,
+    // 1227. Keeping the offset the press started at and scaling the 40
+    // points by the new ratio would have gone to 809 and left the thumb at
+    // 79, 40 points above the pointer.
+    let (mut app, _) = start_growing(300.0);
+    app.drag(
+        "label:Bar",
+        point(px(0.0), px(40.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:Offset 1227").unwrap();
+}
+
+#[test]
+fn a_press_holds_the_thumb_where_it_landed_when_the_content_grows() {
+    // Without moving: the press puts the thumb's start at 80 (offset 400),
+    // the content grows to 2000, and the thumb stays at 80 of its 176 of
+    // travel: 818, not 400 (which would put it at 39, off the pointer).
+    let (mut app, _) = start_growing(300.0);
+    app.drag_and_hold("label:Bar", point(px(0.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("text:Offset 818").unwrap();
+    app.drop_held().unwrap();
+}
+
 /// A hidden bar takes no touches anywhere in it: the bar is `none`, not
 /// `box-none` over views of its own inside that would take them (its
 /// thumb); shown, it takes them.
@@ -449,6 +518,8 @@ fn it_never_shows_while_the_content_fits() {
 struct BuiltInProps {
     /// A list rather than a scroll view.
     list: bool,
+    /// A scroll view that starts zoomable.
+    zoom: bool,
 }
 
 /// A scroll view (or a list of 20 rows of 50) 300 by 200 of 1000 points,
@@ -468,7 +539,7 @@ fn BuiltIn(props: BuiltInProps) -> impl IntoElement {
     let offset = signal(0.0_f32);
     let on_scroll = move |e: &ScrollEvent| offset.set(e.offset.y.0);
     let view_of = if props.list {
-        virtual_list(20, |_| view().h(px(50.0)))
+        list(20, |_| view().h(px(50.0)))
             .test_id("content")
             .w(px(300.0))
             .h(px(200.0))
@@ -477,6 +548,7 @@ fn BuiltIn(props: BuiltInProps) -> impl IntoElement {
     } else {
         scroll()
             .test_id("content")
+            .zoom_range(1.0, if props.zoom { 3.0 } else { 1.0 })
             .w(px(300.0))
             .h(px(200.0))
             .on_scroll(on_scroll)
@@ -494,7 +566,7 @@ fn start_built_in(list: bool) -> (Headless, Arc<Mutex<HashMap<NodeId, bool>>>) {
     let mut config = EngineConfig {
         viewport: Size::new(px(400.0), px(844.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<BuiltIn>(move || {
-            BuiltInProps { list }
+            BuiltInProps { list, zoom: false }
         }))
     };
     config.environment.os = Os::MacOs;
@@ -515,6 +587,75 @@ fn start_built_in(list: bool) -> (Headless, Arc<Mutex<HashMap<NodeId, bool>>>) {
     });
     app.wait_for("text:Offset 0").unwrap();
     (app, indicators)
+}
+
+/// [`start_built_in`] with a scroll view that starts zoomable.
+fn start_zoomable_built_in() -> (Headless, Arc<Mutex<HashMap<NodeId, bool>>>) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<BuiltIn>(move || {
+            BuiltInProps {
+                list: false,
+                zoom: true,
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let indicators = Arc::new(Mutex::new(HashMap::new()));
+    let record = indicators.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ScrollConfig {
+                id,
+                scrollbar_visible,
+                ..
+            } = item
+            {
+                record.lock().unwrap().insert(*id, *scrollbar_visible);
+            }
+        }
+    });
+    app.wait_for("text:Offset 0").unwrap();
+    (app, indicators)
+}
+
+#[test]
+fn a_built_in_bar_stays_over_the_viewport_after_scrolling_past_it() {
+    let (mut app, _) = start_built_in(false);
+    app.scroll("id:content", px(450.0)).unwrap();
+    app.wait_for("text:Offset 450").unwrap();
+    let bar = app
+        .screen()
+        .layout("label:Bar")
+        .unwrap()
+        .expect("the bar is still mounted");
+    assert_eq!(bar.bounds.origin, point(px(290.0), px(0.0)));
+    assert!(!bar.hidden && !bar.clipped);
+    // The pinned bar is still where the pointer finds it: a drag up moves
+    // the content back to the top.
+    app.drag(
+        "label:Bar",
+        point(px(0.0), px(-200.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("text:Offset 0").unwrap();
+}
+
+#[test]
+fn a_zoomable_view_has_no_built_in_bar() {
+    let (app, indicators) = start_zoomable_built_in();
+    assert!(app.screen().layout("label:Bar").unwrap().is_none());
+    assert_eq!(
+        indicators
+            .lock()
+            .unwrap()
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        [true]
+    );
 }
 
 #[test]
@@ -627,4 +768,23 @@ fn a_rust_multiline_input_draws_its_bar_with_a_theme_of_its_own() {
     let (mut app, indicators) = start_own_theme(true);
     app.wait_for("label:Own bar").unwrap();
     assert_eq!(indicators.lock().unwrap().last(), Some(&false));
+}
+
+#[test]
+fn unrepresentable_idle_delays_keep_the_bar_visible_without_panicking() {
+    for idle in [f64::INFINITY, f64::MAX, 1e308] {
+        let mut motion = ScrollbarMotion::default();
+        motion.idle = idle;
+        let (mut app, seen) = start_env(
+            ScrollbarMode::Scrolling,
+            motion,
+            1000.0,
+            Os::MacOs,
+            Idiom::Desktop,
+        );
+        app.scroll("id:content", px(120.0)).unwrap();
+        app.wait_for("text:Offset 120").unwrap();
+        app.idle(Duration::from_millis(50)).unwrap();
+        assert!(seen.shown(), "bar should stay visible for idle={idle}");
+    }
 }

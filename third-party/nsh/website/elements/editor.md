@@ -425,8 +425,10 @@ text is in the font a decoration's `fontFamily` / `fontSize` sets around it (a d
 unless `labelClass` sets another. While
 the editor has the focus and a caret or a selection touches the range (inside it or at either end), the range's text
 shows instead, so the caret moves through it and edits it as any text; when the caret leaves, the label comes back.
-The text stays the document's: copying, undo, search and screen readers read it. A label shows on a range on one line
-that is not empty; a range overlapping an earlier labeled one shows its text.
+The text stays the document's: copying, undo, search and screen readers read it. On an empty range (`start == end`),
+the label is inserted inline without hiding any text (parameter hints, end-of-line diagnostics) and stays shown when
+the caret touches it. A non-empty range must lie on one line; one overlapping an earlier replacing label shows its
+text, and an empty-range label inside an active replacing label is skipped while that label hides its text.
 
 ```tsx
 <Editor
@@ -439,6 +441,77 @@ that is not empty; a range overlapping an earlier labeled one shows its text.
   }))}
   class="flex-1"
 />
+```
+
+## Blocks
+
+`blocks` make room between two lines for content of the app's own, which `renderBlock` renders: a Markdown notes app
+shows an image under the line of its `![](…)` source, a review shows a comment under the line it is about, a linter a
+problem under its line. A block names its `line` (from 0), stands `above` or `below` it (`placement`, `below` by
+default; in Rust `EditorBlock::above(id, line, height)` or `EditorBlock::below(id, line, height)`; a soft-wrapped
+line's blocks stand above its first row or below its last) and is `height` points tall. Its
+content fills that room, as wide as the text area; what does not fit is clipped. `id` keeps the content: it is rendered
+when the block comes into view, kept while the block stays in view and unchanged, and released when it leaves, so a
+long document with many images makes only those on screen. Without `renderBlock` a block is blank room.
+
+A block is not text. The caret moves up and down past it, selections and copies leave it out, and the gutter beside it
+is empty. With `renderBlock`, a press, a drag or the pointer over a block is its content's, and the caret stays where it
+is. A blank block (no `renderBlock`) passes them to the text: a press or a drag over it lands on the row beside it, at
+the pointer's x (above a line, on its first row; below, on its last). A wheel or a finger over a block scrolls the
+text. The editor's height, scrolling to a line or to the caret, scrolling while a drag selects, and
+the page Page Up and Page Down move by count its room.
+
+Blocks move with their lines as the text is edited, until the app sets new ones: a line break typed at either end of a
+line leaves its blocks beside its text, lines added above move them down, and the blocks of a deleted line stay where
+it was, beside the line that takes its place. A fold hides the blocks of the lines it hides and those below its first
+line. In a terminal a block takes whole rows.
+
+```tsx
+// The images of a Markdown note, each under its source line.
+const images = computed(() => {
+  const seen = new Map<string, number>();
+  return note()
+    .split("\n")
+    .flatMap((line, i) => {
+      const src = /^!\[[^\]]*\]\((.+)\)$/.exec(line.trim())?.[1];
+      if (!src) return [];
+      const n = seen.get(src) ?? 0;
+      seen.set(src, n + 1);
+      // Keyed by the image, not its line: typing above it keeps its content.
+      return [{ id: `${src}#${n}`, line: i, src }];
+    });
+});
+
+<Editor
+  value={note()}
+  onChange={({ value }) => note.set(value)}
+  softWrap
+  blocks={images().map((image) => ({ id: image.id, line: image.line, height: 180 }))}
+  renderBlock={(block) => (
+    <Image src={images().find((image) => image.id === block.id)?.src ?? ""} class="flex-1 my-2 object-contain" />
+  )}
+  class="flex-1"
+/>
+```
+
+In Rust:
+
+```rust
+use nsh_base::{editor, editor::EditorBlock};
+use nsh_core::prelude::*;
+
+// A card above line 0 and an image's room below line 4.
+fn note() -> impl IntoElement {
+    editor()
+        .default_value("# Trip\n\nDay one\n\n![](beach.jpg)\n")
+        .soft_wrap(true)
+        .blocks(vec![
+            EditorBlock::above("summary", 0, px(48.0)),
+            EditorBlock::below("beach.jpg#0", 4, px(180.0)),
+        ])
+        .render_block(|block: &EditorBlock| view().flex_1().child(text(block.id.clone())))
+        .flex_1()
+}
 ```
 
 ## Folding
@@ -531,6 +604,12 @@ it near the bottom of the window):
 - Accepting replaces the item's `range` (else the query) with its `insertText` (else its label), as one step undo
   takes back, at the caret and at every other caret with the same text before it, and reports
   `onCompletionAccept({ item })`.
+- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
+  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
+  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
+  default text. The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
+  number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
+  placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
 - The list closes as the caret leaves the word, on a space or other punctuation, when the editor loses the focus and
   when the caret scrolls out of view.
 
@@ -693,7 +772,9 @@ const scrolled = signal(false);
 `ref={editor}` gives the editor's methods (`EditorRef`), for the app's buttons, menus and keys. Methods that return a
 value (`value()`, `selections()`, `replaceAll()`, `canUndo()`, `caretBounds()`, `folds()`, ...) return a `Promise` of it in JS, so `await`
 them: `const text = await editor.value()`. A method given a line past the text (`fold`, `scrollToLine`, `goToLine`,
-...) changes nothing and logs a warning naming the method and the line.
+...) changes nothing and logs a warning naming the method and the line. `scrollToLine`, `revealPosition` and `goToLine`
+called before the editor is first laid out (from an effect on the ref as it mounts) scroll once it has a size; the
+last one called wins, and `setScrollOffset` drops a waiting one.
 
 | Method | Description |
 |---|---|
@@ -827,7 +908,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `deprecatedText` | The text of a `deprecated` diagnostic | Struck through |
 | `whitespace` | The marks of spaces and tabs (`showWhitespaces`) | `·` and `→`, `muted-foreground` at 60 % |
 | `ruler` | The lines of `rulers` | A 1 point line of `border` |
-| `selectionHandle` | The knobs of the handles at the ends of a touch selection | A 10pt dot of `primary` |
+| `selectionHandle` | The knobs of the handles at the ends of a touch selection | A 10pt dot of `primary`; on iOS it ends a 2pt stem along the end's line, of the knob's color |
 | `selectionHandleStart`, `selectionHandleEnd` | The start's knob (above its line) and the end's (below), after `selectionHandle` | |
 | `completionMenu` | The completion list's box | `popover`, a 1pt `border`, rounded, a shadow |
 | `completionItem` | Every item of the list | A row's height, 8pt of padding |
@@ -869,6 +950,8 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `diagnostics` | `.diagnostics(..)` | `EditorDiagnostic[]` | `[]` | Problems to mark ([Diagnostics](#diagnostics)). |
 | `decorations` | `.decorations(..)` | `EditorDecoration[]` | `[]` | Ranges the app styles or shows as labels ([Decorations](#decorations)). |
 | `gutterDecorationsWidth` | `.gutter_decorations_width(..)` | `number` | `3` | The width of the gutter's strip of decorations' marks, in points. |
+| `blocks` | `.blocks(..)` | `EditorBlock[]` | `[]` | Room between lines for the app's content ([Blocks](#blocks)). |
+| `renderBlock` | `.render_block(..)` | `(block: EditorBlock) => JSX.Element` | | The content of a block in view. |
 | `classes` | `.classes(..)` | `EditorClasses` | `{}` | Tailwind classes by part. |
 | `styles` | `.styles(..)` | `EditorStyles` | `{}` | Inline styles by part, over the classes. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | | What screen readers call the editor. |

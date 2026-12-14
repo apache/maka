@@ -448,6 +448,12 @@ async fn start_browser_mock_ai(state: Arc<Mutex<Peer>>, stop: CancellationToken)
                             assert_eq!(value["kind"], "completed", "Read did not complete: {value}");
                             &value["value"]
                         };
+                        // A page that stops at a line end leaves out that newline; the next
+                        // page then starts on the following line.
+                        let lines = peer.model_pages.matches('\n').count() as u64;
+                        if page["offset"].as_u64() == Some(lines + 1) {
+                            peer.model_pages.push('\n');
+                        }
                         peer.model_pages.push_str(
                             page["content"]
                                 .as_str()

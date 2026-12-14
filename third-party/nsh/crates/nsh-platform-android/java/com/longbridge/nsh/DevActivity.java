@@ -53,11 +53,11 @@ public final class DevActivity extends Activity {
         applyEnv(getIntent().getExtras());
         boolean trace = getIntent().getBooleanExtra("trace", false);
         // A test session's app (`nsh test --target android`) keeps its data
-        // in a directory of its own, empty when it starts.
+        // in a directory of its own, empty when it is launched and kept when
+        // Android restores the activity (`state`) after its process was killed.
         String data = getIntent().getStringExtra("dataDir");
         if (data != null) {
-            java.io.File dir = new java.io.File(new java.io.File(getCacheDir(), "nsh-test"), data);
-            deleteTree(dir);
+            java.io.File dir = TestData.open(new java.io.File(getCacheDir(), "nsh-test"), data, state != null);
             // Its caches too (downloaded images): the app starts with none.
             view = new NshView(new android.content.MutableContextWrapper(this), trace, dir, new java.io.File(dir, "cache"));
         } else {
@@ -107,12 +107,6 @@ public final class DevActivity extends Activity {
         }
     }
 
-    private static void deleteTree(java.io.File file) {
-        java.io.File[] children = file.listFiles();
-        if (children != null) for (java.io.File c : children) deleteTree(c);
-        file.delete();
-    }
-
     /** A notification pressed, or a URL opened, while this activity is in its task. */
     @Override
     protected void onNewIntent(android.content.Intent intent) {
@@ -157,16 +151,7 @@ public final class DevActivity extends Activity {
     /** Draw behind the system bars: the app gets them as `safeArea()`. */
     @SuppressWarnings("deprecation")
     static void edgeToEdge(Activity activity) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            activity.getWindow().setDecorFitsSystemWindows(false);
-        } else {
-            activity.getWindow().getDecorView().setSystemUiVisibility(
-                    android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
-        }
-        activity.getWindow().setStatusBarColor(0);
-        activity.getWindow().setNavigationBarColor(0);
+        WindowSetup.apply(activity);
         systemBars(activity);
     }
 

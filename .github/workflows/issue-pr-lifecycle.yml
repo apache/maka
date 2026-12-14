@@ -27,11 +27,9 @@ on:
         required: false
         default: true
         type: boolean
+  # Reopened issues reset their lifecycle clock immediately; reopened PRs are
+  # unstaled on the scheduled sweep via their ReopenedEvent timeline timestamp.
   issues:
-    types: [reopened]
-  # Reopen handling mutates labels/comments. Use the trusted base workflow so
-  # fork PRs cannot force writes through a read-only pull_request token.
-  pull_request_target:
     types: [reopened]
 
 permissions:
@@ -66,6 +64,7 @@ jobs:
             const {
               LIFECYCLE_LABELS,
               STALE_CLOSE_MARKER,
+              STALE_REOPEN_MARKER,
               planLifecycle,
             } = await import(
               pathToFileURL(
@@ -99,6 +98,9 @@ jobs:
                   nodes { createdAt body author { __typename login } }
                 }
                 commits(last: 1) { nodes { commit { committedDate } } }
+                timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) {
+                  nodes { ... on ReopenedEvent { createdAt } }
+                }
               }
             `
 
@@ -108,6 +110,7 @@ jobs:
               kind: node.__typename === "Issue" ? "issue" : "pull_request",
               createdAt: node.createdAt,
               lastCommitAt: node.commits?.nodes?.[0]?.commit?.committedDate,
+              lastReopenedAt: node.timelineItems?.nodes?.[0]?.createdAt,
               labels: (node.labels?.nodes ?? []).map((label) => label.name),
               assigneeCount: node.assignees?.totalCount ?? 0,
               comments: node.comments?.nodes ?? [],
@@ -292,17 +295,17 @@ jobs:
 
             await ensureLabels()
 
-            if (context.payload.action === "reopened") {
-              const number = context.payload.issue?.number ?? context.payload.pull_request?.number
+            if (context.eventName === "issues" && context.payload.action === "reopened") {
+              const number = context.payload.issue?.number
               if (number !== undefined) {
-                core.info(`${dryRun ? "[dry-run] " : ""}reopened #${number}: remove stale and reset lifecycle clock`)
+                core.info(`${dryRun ? "[dry-run] " : ""}reopened issue #${number}: remove stale and reset lifecycle clock`)
                 if (!dryRun) {
                   await removeStale(number)
                   await github.rest.issues.createComment({
                     owner,
                     repo,
                     issue_number: number,
-                    body: "<!-- maka-lifecycle:reopened -->",
+                    body: STALE_REOPEN_MARKER,
                   })
                 }
                 return

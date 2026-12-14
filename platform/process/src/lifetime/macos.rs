@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Instance, ProcessIdentity, Status, unobservable};
+use super::{Instance, ProcessIdentity, Status, observe_in_origin, unobservable, valid_boot_uuid};
 use std::{ffi::CStr, io, mem::size_of};
 
 pub(super) fn capture(pid: u32) -> io::Result<ProcessIdentity> {
@@ -48,16 +48,16 @@ pub(super) fn observe(identity: &ProcessIdentity) -> io::Result<Status> {
     else {
         return Err(unobservable("process identity belongs to another platform"));
     };
-    if boot_session()? != *boot_session_uuid {
-        return Err(unobservable(
-            "process identity belongs to another boot origin",
-        ));
+    if !valid_boot_uuid(boot_session_uuid) {
+        return Err(unobservable("invalid recorded boot session UUID"));
     }
-    let result = inspect(identity.pid, (*start_seconds, *start_microseconds));
-    if boot_session()? != *boot_session_uuid {
-        return Err(unobservable("boot origin changed during observation"));
-    }
-    result
+    observe_in_origin(
+        boot_session_uuid,
+        boot_session,
+        |current, expected| current.eq_ignore_ascii_case(expected),
+        |_, _| true,
+        || inspect(identity.pid, (*start_seconds, *start_microseconds)),
+    )
 }
 
 fn inspect(pid: u32, expected: (u64, u64)) -> io::Result<Status> {
@@ -126,16 +126,7 @@ fn boot_session() -> io::Result<String> {
         .get(..size)
         .and_then(|bytes| CStr::from_bytes_with_nul(bytes).ok())
         .and_then(|value| value.to_str().ok())
-        .filter(|value| {
-            value.len() == 36
-                && value.bytes().enumerate().all(|(i, b)| {
-                    if [8, 13, 18, 23].contains(&i) {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_hexdigit()
-                    }
-                })
-        })
+        .filter(|value| valid_boot_uuid(value))
         .ok_or_else(|| unobservable("invalid kernel boot session UUID"))?;
     Ok(value.to_owned())
 }

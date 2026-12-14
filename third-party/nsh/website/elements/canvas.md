@@ -197,8 +197,8 @@ Coordinates are in points with the origin at the top left. `measureText` is sync
 `Painter` answers hit tests too (`is_point_in_path`, `is_point_in_stroke`). In both Rust and TSX, these synchronous
 queries use zero for animated coordinates.
 
-The context draws vector operations and images: pixel access (`getImageData` / `putImageData`), `filter` and SVG
-images are outside it.
+The context draws vector operations and images: pixel access (`getImageData` / `putImageData`) and `filter` are
+outside it.
 
 ## Events
 

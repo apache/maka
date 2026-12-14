@@ -35,9 +35,14 @@ pub enum MemoryMode {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum MemorySection {
+    Always,
+    Automatic,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryState {
     Active,
-    Unresolved,
     Suppressed,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +124,7 @@ pub struct MemoryRecord {
     pub created_at: i64,
     pub modified_at: i64,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryVersion {
@@ -145,6 +151,11 @@ pub enum MemoryEdit {
         reference: MemoryEvidenceReference,
     },
     Create {
+        body: String,
+        #[serde(default)]
+        metadata: MemoryMetadata,
+    },
+    CreateAlways {
         body: String,
         #[serde(default)]
         metadata: MemoryMetadata,
@@ -189,10 +200,7 @@ pub enum MemoryResult {
         id: MemoryId,
         revision: MemoryRevision,
     },
-    Unresolved {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
+    SkippedConflict,
     Retryable {
         reason: String,
     },
@@ -276,7 +284,14 @@ pub enum MemoryBatchResult {
 )]
 pub enum MemoryScope {
     Personal,
-    Project { session_id: String },
+    Project {
+        session_id: String,
+    },
+    RegisteredProject {
+        project_id: uuid::Uuid,
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -403,4 +418,35 @@ impl MemoryAdmission {
     pub fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryStatus {
+    pub enabled: bool,
+    pub epoch: u64,
+    pub settled_through: u64,
+    pub pending_through: Option<u64>,
+    pub receipts: Vec<AutomaticMemoryReceipt>,
+    pub next_before_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutomaticMemoryReceipt {
+    pub after_sequence: u64,
+    pub through_sequence: u64,
+    pub outcome: AutomaticMemoryOutcome,
+    pub result: Option<MemoryBatchResult>,
+    pub operation_id: Option<uuid::Uuid>,
+    pub attempts: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AutomaticMemoryOutcome {
+    Saved,
+    Empty,
+    Skipped { reason: String },
+    Failed { reason: String },
 }

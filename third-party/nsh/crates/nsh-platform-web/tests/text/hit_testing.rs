@@ -22,7 +22,7 @@ fn line(start: u32, end: u32, row: f32, chars: u32) -> TextLine {
 fn stops(start: u32, text: &str) -> Vec<Stop> {
     let mut stops = Vec::new();
     let width = text.chars().count() as f32 * 10.0;
-    push_stops(&mut stops, 0.0, width, start, Some(text), |range| {
+    push_stops(&mut stops, 0.0, width, start, false, Some(text), |range| {
         let a = text[..range.start].chars().count() as f32 * 10.0;
         let b = text[..range.end].chars().count() as f32 * 10.0;
         if text == "אב" {
@@ -176,11 +176,11 @@ fn a_caret_inside_a_cluster_stands_before_it() {
 #[test]
 fn attachments_are_one_unit_and_pieces_share_their_join() {
     let mut s = Vec::new();
-    push_stops(&mut s, 0.0, 20.0, 0, Some("ab"), |r| {
+    push_stops(&mut s, 0.0, 20.0, 0, false, Some("ab"), |r| {
         (r.start as f32 * 10.0, r.end as f32 * 10.0)
     });
-    push_stops(&mut s, 20.0, 15.0, 2, None, |_| (0.0, 0.0));
-    push_stops(&mut s, 35.0, 10.0, 3, Some("c"), |_| (0.0, 10.0));
+    push_stops(&mut s, 20.0, 15.0, 2, false, None, |_| (0.0, 0.0));
+    push_stops(&mut s, 35.0, 10.0, 3, false, Some("c"), |_| (0.0, 10.0));
     let got: Vec<_> = s.iter().map(|s| (s.offset, s.x)).collect();
     assert_eq!(got, [(0, 0.0), (1, 10.0), (2, 20.0), (3, 35.0), (4, 45.0)]);
 }
@@ -206,7 +206,7 @@ fn rtl_carets_and_ranges_follow_the_drawn_characters() {
 fn mixed() -> ([TextLine; 1], Vec<Stop>) {
     let text = "abc אבג xyz";
     let mut edges = Vec::new();
-    push_stops(&mut edges, 0.0, 110.0, 0, Some(text), |r| {
+    push_stops(&mut edges, 0.0, 110.0, 0, false, Some(text), |r| {
         let i = text[..r.start].chars().count();
         let left = match i {
             4..=6 => (10 - i) * 10,

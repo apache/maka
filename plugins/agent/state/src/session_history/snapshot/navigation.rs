@@ -34,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 mod produce;
 mod query;
 pub(in crate::session_history) use query::{FindInput, LocalFindPage, LocalFound, LocalLandmark};
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
+const METADATA_ONLY_VERSION: i64 = VERSION << 32;
 const CHUNK_BYTES: usize = 32 * 1024;
 
 pub(crate) enum IndexedRead<T> {
@@ -232,26 +233,57 @@ impl Snapshot {
     /// Cold rebuild only. No canonical doc/payload is created, and cancellation
     /// never exposes an incomplete index as an empty search result.
     pub async fn ensure_navigation(&self, stop: CancellationToken) -> Result<(), StoreError> {
+        self.ensure_indexes(None, stop).await
+    }
+    pub(super) async fn ensure_indexes(
+        &self,
+        live_fork: Option<&HistoryCut>,
+        stop: CancellationToken,
+    ) -> Result<(), StoreError> {
         check(&stop)?;
         let tree = SourceTree::snapshot(self).await?;
+        let required = if live_fork.is_some() {
+            Index::Metadata
+        } else {
+            Index::Navigation
+        };
         for section in tree.sections() {
             check(&stop)?;
             let HistoryDataSource::Snapshot(source) = &section.source else {
                 return Err(invalid("immutable source tree contains a live source"));
             };
-            source.ensure_leaf_navigation(stop.clone()).await?;
+            if source.data.query(Ready(source.clone())).await? >= Some(required) {
+                continue;
+            }
+            let _guard = lock_rebuild(source.id, &stop).await?;
+            let ready = source.data.query(Ready(source.clone())).await?;
+            if ready >= Some(required) {
+                continue;
+            }
+            if ready.is_none() {
+                source.ensure_metrics_metadata(stop.clone()).await?;
+            }
+            if let Some(cut) = live_fork.filter(|_| source.id == self.id)
+                && let Some(catalog) = source
+                    .data
+                    .query(catalog::ForkCatalog(source.clone(), cut.clone()))
+                    .await?
+            {
+                check(&stop)?;
+                source
+                    .data
+                    .write(Write {
+                        snapshot: source.clone(),
+                        edit: Edit::Metadata { catalog },
+                    })
+                    .await?;
+            } else {
+                source.build_navigation(stop.clone()).await?;
+            }
         }
         Ok(())
     }
-    async fn ensure_leaf_navigation(&self, stop: CancellationToken) -> Result<(), StoreError> {
-        if self.data.query(Ready(self.clone())).await? {
-            return Ok(());
-        }
-        let _guard = lock_rebuild(self.id, &stop).await?;
-        if self.data.query(Ready(self.clone())).await? {
-            return Ok(());
-        }
-        self.ensure_metrics_metadata(stop.clone()).await?;
+    async fn build_navigation(&self, stop: CancellationToken) -> Result<(), StoreError> {
         self.data
             .write(Write {
                 snapshot: self.clone(),
@@ -260,6 +292,7 @@ impl Snapshot {
             .await?;
         let mut after = None;
         let mut first = true;
+        let mut batch = Batch::new(self, stop.clone());
         let mut producer = produce::Producer::new(self.clone(), stop.clone()).await?;
         loop {
             check(&stop)?;
@@ -271,7 +304,7 @@ impl Snapshot {
                 if !first && Some((major, minor)) == after {
                     continue;
                 }
-                Box::pin(producer.document(&row)).await?;
+                Box::pin(producer.document(&row, &mut batch)).await?;
                 last = Some((major, minor));
             }
             if !full {
@@ -283,6 +316,7 @@ impl Snapshot {
             after = last;
             first = false;
         }
+        batch.flush().await?;
         check(&stop)?;
         self.data
             .write(Write {
@@ -295,52 +329,67 @@ impl Snapshot {
         Ok(())
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Index {
+    Metadata,
+    Navigation,
+}
 struct Ready(Snapshot);
 impl Query for Ready {
-    type Output = bool;
-    fn execute(self, c: &Connection) -> Result<bool, StoreError> {
-        read::Header(self.0.clone()).execute(c)?;
-        Ok(c.query_row(
-            "SELECT version FROM agent_history_snapshot_nav_heads WHERE snapshot=?",
-            [self.0.id.to_string()],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?
-            == Some(VERSION)
-            && catalog::is_ready(c, &self.0)?)
+    type Output = Option<Index>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        ready(c, &self.0)
     }
+}
+fn ready(c: &Connection, snapshot: &Snapshot) -> Result<Option<Index>, StoreError> {
+    if !catalog::is_ready(c, snapshot)? {
+        return Ok(None);
+    }
+    let version = c
+        .prepare_cached("SELECT version FROM agent_history_snapshot_nav_heads WHERE snapshot=?")?
+        .query_row([snapshot.id.to_string()], |r| r.get::<_, i64>(0))
+        .optional()?;
+    Ok(match version {
+        Some(VERSION) => Some(Index::Navigation),
+        Some(METADATA_ONLY_VERSION) => Some(Index::Metadata),
+        _ => None,
+    })
 }
 pub(super) fn require_ready(
     c: &Connection,
     snapshot: &Snapshot,
-) -> Result<Manifest, IndexedReadError> {
-    let manifest = read::Header(snapshot.clone()).execute(c)?;
-    let ready = c
-        .query_row(
-            "SELECT version FROM agent_history_snapshot_nav_heads WHERE snapshot=?",
-            [snapshot.id.to_string()],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    if ready != Some(VERSION) || !catalog::is_ready(c, snapshot)? {
+    index: Index,
+) -> Result<(), IndexedReadError> {
+    if ready(c, snapshot)? < Some(index) {
         return Err(IndexedReadError::needs_rebuild(snapshot.clone()));
     }
-    Ok(manifest)
+    Ok(())
 }
 enum Edit {
     Reset,
+    Metadata {
+        catalog: CatalogBuilder,
+    },
+    Complete {
+        catalog: CatalogBuilder,
+    },
+    Append {
+        current: Option<i64>,
+        edits: Vec<DocumentEdit>,
+    },
+}
+
+enum DocumentEdit {
     Document {
-        row: SnapshotPosition,
-        metadata: Metadata,
+        key: (&'static str, u64, u64),
+        metadata: Box<Metadata>,
     },
     Field {
-        document: i64,
         ordinal: u64,
         field: Field,
         internal: bool,
     },
     Chunk {
-        document: i64,
         field: u64,
         ordinal: u64,
         start: u64,
@@ -348,16 +397,11 @@ enum Edit {
         grams: String,
     },
     FieldEnd {
-        document: i64,
         ordinal: u64,
         bytes: u64,
     },
     DocumentEnd {
-        document: i64,
         label: String,
-    },
-    Complete {
-        catalog: CatalogBuilder,
     },
 }
 struct Write {
@@ -365,16 +409,31 @@ struct Write {
     edit: Edit,
 }
 impl Statement for Write {
-    type Value = i64;
-    type Output = i64;
-    fn execute(&self, c: &Connection) -> Result<Prepared<i64>, StoreError> {
+    type Value = Option<i64>;
+    type Output = Self::Value;
+    const PREPARE_OFF_THREAD: bool = true;
+    fn needs_prepare(&self) -> bool {
+        matches!(&self.edit, Edit::Append { .. })
+    }
+    fn prepare(mut self) -> Result<Self, StoreError> {
+        if let Edit::Append { edits, .. } = &mut self.edit {
+            for edit in edits {
+                if let DocumentEdit::Chunk { body, grams, .. } = edit {
+                    grams.push_str(body);
+                    *grams = crate::recall::terms::grams(grams);
+                }
+            }
+        }
+        Ok(self)
+    }
+    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         read::Header(self.snapshot.clone()).execute(c)?;
         let value = match &self.edit {
             Edit::Reset => {
                 let snapshot = self.snapshot.id.to_string();
                 c.execute(
-                    "DELETE FROM agent_history_snapshot_nav_heads WHERE snapshot=?",
-                    [&snapshot],
+                    "DELETE FROM agent_history_snapshot_nav_heads WHERE snapshot=? AND version<>?",
+                    params![snapshot, METADATA_ONLY_VERSION],
                 )?;
                 // Delete chunks directly so the AFTER DELETE trigger clears FTS5
                 // `agent_history_snapshot_nav_terms` (recursive_triggers is off).
@@ -392,66 +451,26 @@ impl Statement for Write {
                     "DELETE FROM agent_history_snapshot_nav_documents WHERE snapshot=?",
                     [&snapshot],
                 )?;
-                0
+                None
             }
-            Edit::Document { row, metadata } => {
-                let (kind, major, minor) = key(row);
-                c.execute("INSERT INTO agent_history_snapshot_nav_documents(snapshot,kind,major,minor,turn,turn_ordinal,role,label,complete,origin_json) VALUES(?,?,?,?,?,?,?,'',0,?) ON CONFLICT(snapshot,kind,major,minor) DO NOTHING",params![self.snapshot.id.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,metadata.turn,metadata.imported_turn.map(|v|bind_u64(v.0)).transpose()?,serde_json::to_string(&metadata.role)?,metadata.origin.as_ref().map(serde_json::to_string).transpose()?])?;
-                c.query_row("SELECT id FROM agent_history_snapshot_nav_documents WHERE snapshot=? AND kind=? AND major=? AND minor=?",params![self.snapshot.id.to_string(),kind,bind_u64(major)?,bind_u64(minor)?],|r|r.get(0))?
+            Edit::Append { current, edits } => {
+                append_documents(c, &self.snapshot, *current, edits)?
             }
-            Edit::Field {
-                document,
-                ordinal,
-                field,
-                internal,
-            } => {
-                owned_document(c, &self.snapshot, *document)?;
-                c.execute("INSERT INTO agent_history_snapshot_nav_fields(document,ordinal,field,internal,bytes) VALUES(?,?,?,?,0) ON CONFLICT(document,ordinal) DO NOTHING",params![*document,bind_u64(*ordinal)?,serde_json::to_string(field)?,*internal])?;
-                *document
-            }
-            Edit::Chunk {
-                document,
-                field,
-                ordinal,
-                start,
-                body,
-                grams,
-            } => {
-                owned_document(c, &self.snapshot, *document)?;
-                let id: i64 = c.query_row("INSERT INTO agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,start,body) VALUES(?,?,?,?,?) ON CONFLICT(document,field_ordinal,ordinal) DO UPDATE SET start=excluded.start,body=excluded.body RETURNING id",params![*document,bind_u64(*field)?,bind_u64(*ordinal)?,bind_u64(*start)?,body],|r|r.get(0))?;
-                c.execute(
-                    "INSERT OR REPLACE INTO agent_history_snapshot_nav_terms(rowid,grams) VALUES(?,?)",
-                    params![id, grams],
-                )?;
-                *document
-            }
-            Edit::FieldEnd {
-                document,
-                ordinal,
-                bytes,
-            } => {
-                owned_document(c, &self.snapshot, *document)?;
-                c.execute("UPDATE agent_history_snapshot_nav_fields SET bytes=? WHERE document=? AND ordinal=?",params![bind_u64(*bytes)?,*document,bind_u64(*ordinal)?])?;
-                *document
-            }
-            Edit::DocumentEnd { document, label } => {
-                owned_document(c, &self.snapshot, *document)?;
-                c.execute(
-                    "UPDATE agent_history_snapshot_nav_documents SET label=?,complete=1 WHERE id=?",
-                    params![label, *document],
-                )?;
-                *document
-            }
-            Edit::Complete { catalog } => {
-                let incomplete:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_positions p LEFT JOIN agent_history_snapshot_nav_documents d ON d.snapshot=p.snapshot AND d.kind=p.kind AND d.major=p.major AND d.minor=p.minor WHERE p.snapshot=? AND (d.id IS NULL OR d.complete=0))",[self.snapshot.id.to_string()],|r|r.get(0))?;
-                if incomplete {
-                    return Err(invalid(
-                        "snapshot navigation source documents are incomplete",
-                    ));
-                }
+            Edit::Metadata { catalog } | Edit::Complete { catalog } => {
+                let version = if matches!(self.edit, Edit::Complete { .. }) {
+                    let incomplete:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_positions p LEFT JOIN agent_history_snapshot_nav_documents d ON d.snapshot=p.snapshot AND d.kind=p.kind AND d.major=p.major AND d.minor=p.minor WHERE p.snapshot=? AND (d.id IS NULL OR d.complete=0))",[self.snapshot.id.to_string()],|r|r.get(0))?;
+                    if incomplete {
+                        return Err(invalid(
+                            "snapshot navigation source documents are incomplete",
+                        ));
+                    }
+                    VERSION
+                } else {
+                    METADATA_ONLY_VERSION
+                };
                 catalog.finish(c, &self.snapshot)?;
-                c.execute("INSERT INTO agent_history_snapshot_nav_heads(snapshot,version) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET version=excluded.version",params![self.snapshot.id.to_string(),VERSION])?;
-                0
+                c.execute("INSERT INTO agent_history_snapshot_nav_heads(snapshot,version) VALUES(?,?) ON CONFLICT(snapshot) DO UPDATE SET version=excluded.version",params![self.snapshot.id.to_string(),version])?;
+                None
             }
         };
         Ok(Prepared {
@@ -460,7 +479,7 @@ impl Statement for Write {
             notification: Notification::NONE,
         })
     }
-    fn committed(value: i64) -> i64 {
+    fn committed(value: Self::Value) -> Self::Output {
         value
     }
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -470,53 +489,180 @@ impl Statement for Write {
         )
     }
 }
-fn owned_document(c: &Connection, snapshot: &Snapshot, document: i64) -> Result<(), StoreError> {
-    let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_nav_documents WHERE snapshot=? AND id=?)",params![snapshot.id.to_string(),document],|r|r.get(0))?;
-    if !exists {
-        return Err(invalid("derived document belongs to another snapshot"));
+fn append_documents(
+    c: &Connection,
+    snapshot: &Snapshot,
+    mut current: Option<i64>,
+    edits: &[DocumentEdit],
+) -> Result<Option<i64>, StoreError> {
+    let snapshot = snapshot.id.to_string();
+    if let Some(document) = current {
+        let owned: bool = c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_history_snapshot_nav_documents WHERE snapshot=? AND id=? AND complete=0)"
+        )?
+        .query_row(params![snapshot, document], |r| r.get(0))?;
+        if !owned {
+            return Err(invalid("derived document is not open in this snapshot"));
+        }
     }
-    Ok(())
+    for edit in edits {
+        match (current, edit) {
+            (None, DocumentEdit::Document { key, metadata }) => {
+                let (kind, major, minor) = *key;
+                let mut insert = c.prepare_cached(
+                    "INSERT INTO agent_history_snapshot_nav_documents(snapshot,kind,major,minor,turn,turn_ordinal,role,label,complete,origin_json)
+                     VALUES(?,?,?,?,?,?,?,'',0,?) RETURNING id"
+                )?;
+                current = Some(insert.query_row(
+                    params![
+                        snapshot,
+                        kind,
+                        bind_u64(major)?,
+                        bind_u64(minor)?,
+                        metadata.turn,
+                        metadata.imported_turn.map(|v| bind_u64(v.0)).transpose()?,
+                        serde_json::to_string(&metadata.role)?,
+                        metadata.origin.as_ref().map(serde_json::to_string).transpose()?
+                    ],
+                    |r| r.get(0),
+                )?);
+            }
+            (
+                Some(document),
+                DocumentEdit::Field {
+                    ordinal,
+                    field,
+                    internal,
+                },
+            ) => {
+                c.prepare_cached(
+                    "INSERT INTO agent_history_snapshot_nav_fields(document,ordinal,field,internal,bytes) VALUES(?,?,?,?,0)"
+                )?.execute(params![document,bind_u64(*ordinal)?,serde_json::to_string(field)?,*internal])?;
+            }
+            (
+                Some(document),
+                DocumentEdit::Chunk {
+                    field,
+                    ordinal,
+                    start,
+                    body,
+                    grams,
+                },
+            ) => {
+                let mut insert = c.prepare_cached(
+                    "INSERT INTO agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,start,body) VALUES(?,?,?,?,?) RETURNING id"
+                )?;
+                let id: i64 = insert.query_row(
+                    params![
+                        document,
+                        bind_u64(*field)?,
+                        bind_u64(*ordinal)?,
+                        bind_u64(*start)?,
+                        body
+                    ],
+                    |r| r.get(0),
+                )?;
+                c.prepare_cached(
+                    "INSERT INTO agent_history_snapshot_nav_terms(rowid,grams) VALUES(?,?)",
+                )?
+                .execute(params![id, grams])?;
+            }
+            (Some(document), DocumentEdit::FieldEnd { ordinal, bytes }) => {
+                c.prepare_cached(
+                    "UPDATE agent_history_snapshot_nav_fields SET bytes=? WHERE document=? AND ordinal=?"
+                )?.execute(params![bind_u64(*bytes)?,document,bind_u64(*ordinal)?])?;
+            }
+            (Some(document), DocumentEdit::DocumentEnd { label }) => {
+                c.prepare_cached(
+                    "UPDATE agent_history_snapshot_nav_documents SET label=?,complete=1 WHERE id=?",
+                )?
+                .execute(params![label, document])?;
+                current = None;
+            }
+            _ => return Err(invalid("snapshot edits cross a document boundary")),
+        }
+    }
+    Ok(current)
 }
 
-pub(super) struct Document {
+struct Batch {
     snapshot: Snapshot,
-    id: i64,
+    stop: CancellationToken,
+    current: Option<i64>,
+    edits: Vec<DocumentEdit>,
+    bytes: usize,
+}
+impl Batch {
+    fn new(snapshot: &Snapshot, stop: CancellationToken) -> Self {
+        Self {
+            snapshot: snapshot.clone(),
+            stop,
+            current: None,
+            edits: Vec::new(),
+            bytes: 0,
+        }
+    }
+    async fn push(&mut self, edit: DocumentEdit) -> Result<(), StoreError> {
+        check(&self.stop)?;
+        if let DocumentEdit::Chunk { body, .. } = &edit {
+            self.bytes += body.len();
+        }
+        self.edits.push(edit);
+        if self.edits.len() >= 256 || self.bytes >= 4 * CHUNK_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+    async fn flush(&mut self) -> Result<(), StoreError> {
+        if self.edits.is_empty() {
+            return Ok(());
+        }
+        check(&self.stop)?;
+        self.current = self
+            .snapshot
+            .data
+            .write(Write {
+                snapshot: self.snapshot.clone(),
+                edit: Edit::Append {
+                    current: self.current,
+                    edits: std::mem::take(&mut self.edits),
+                },
+            })
+            .await?;
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+struct Document<'a> {
+    batch: &'a mut Batch,
     next_field: u64,
     label: String,
     body_nonempty: bool,
     label_closed: bool,
     preview_requested: bool,
     preview: Option<String>,
-    stop: CancellationToken,
 }
-impl Document {
-    pub async fn new(
-        snapshot: &Snapshot,
+impl<'a> Document<'a> {
+    async fn new(
+        batch: &'a mut Batch,
         row: &SnapshotPosition,
         metadata: Metadata,
-        stop: &CancellationToken,
     ) -> Result<Self, StoreError> {
-        check(stop)?;
-        let id = snapshot
-            .data
-            .write(Write {
-                snapshot: snapshot.clone(),
-                edit: Edit::Document {
-                    row: row.clone(),
-                    metadata,
-                },
+        batch
+            .push(DocumentEdit::Document {
+                key: key(row),
+                metadata: Box::new(metadata),
             })
             .await?;
         Ok(Self {
-            snapshot: snapshot.clone(),
-            id,
+            batch,
             next_field: 0,
             label: String::new(),
             body_nonempty: false,
             label_closed: false,
             preview_requested: false,
             preview: None,
-            stop: stop.clone(),
         })
     }
     fn label_bytes(&mut self, text: &str) {
@@ -531,8 +677,7 @@ impl Document {
         &mut self,
         field: Field,
         internal: bool,
-    ) -> Result<FieldWriter<'_>, StoreError> {
-        check(&self.stop)?;
+    ) -> Result<FieldWriter<'_, 'a>, StoreError> {
         if !internal && self.body_nonempty {
             self.label_bytes("\n");
         }
@@ -541,16 +686,11 @@ impl Document {
             .next_field
             .checked_add(1)
             .ok_or_else(|| invalid("document field ordinal exhausted"))?;
-        self.snapshot
-            .data
-            .write(Write {
-                snapshot: self.snapshot.clone(),
-                edit: Edit::Field {
-                    document: self.id,
-                    ordinal,
-                    field,
-                    internal,
-                },
+        self.batch
+            .push(DocumentEdit::Field {
+                ordinal,
+                field,
+                internal,
             })
             .await?;
         Ok(FieldWriter {
@@ -565,23 +705,13 @@ impl Document {
         })
     }
     pub async fn finish(self) -> Result<(), StoreError> {
-        check(&self.stop)?;
         let label = crate::recall::landmark_label(&self.label);
-        self.snapshot
-            .data
-            .write(Write {
-                snapshot: self.snapshot.clone(),
-                edit: Edit::DocumentEnd {
-                    document: self.id,
-                    label,
-                },
-            })
-            .await?;
+        self.batch.push(DocumentEdit::DocumentEnd { label }).await?;
         Ok(())
     }
 }
-pub(super) struct FieldWriter<'a> {
-    document: &'a mut Document,
+struct FieldWriter<'a, 'b> {
+    document: &'a mut Document<'b>,
     ordinal: u64,
     chunk: u64,
     bytes: u64,
@@ -590,13 +720,13 @@ pub(super) struct FieldWriter<'a> {
     preview: bool,
     internal: bool,
 }
-impl FieldWriter<'_> {
+impl FieldWriter<'_, '_> {
     pub fn bytes(&self) -> u64 {
         self.bytes + self.buffer.len() as u64
     }
     pub async fn push(&mut self, mut bytes: &[u8]) -> Result<(), StoreError> {
         while !bytes.is_empty() {
-            check(&self.document.stop)?;
+            check(&self.document.batch.stop)?;
             let count = (CHUNK_BYTES + 4 - self.buffer.len()).min(bytes.len());
             self.buffer.extend_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
@@ -630,8 +760,7 @@ impl FieldWriter<'_> {
             let left = 160usize.saturating_sub(preview.chars().count());
             preview.extend(text.chars().take(left));
         }
-        let mut indexed = std::mem::take(&mut self.tail);
-        indexed.push_str(text);
+        let grams = std::mem::take(&mut self.tail);
         self.tail = text
             .chars()
             .rev()
@@ -640,20 +769,14 @@ impl FieldWriter<'_> {
             .into_iter()
             .rev()
             .collect();
-        let grams = crate::recall::terms::grams(&indexed);
         self.document
-            .snapshot
-            .data
-            .write(Write {
-                snapshot: self.document.snapshot.clone(),
-                edit: Edit::Chunk {
-                    document: self.document.id,
-                    field: self.ordinal,
-                    ordinal: self.chunk,
-                    start: self.bytes,
-                    body: text.into(),
-                    grams,
-                },
+            .batch
+            .push(DocumentEdit::Chunk {
+                field: self.ordinal,
+                ordinal: self.chunk,
+                start: self.bytes,
+                body: text.into(),
+                grams,
             })
             .await?;
         self.bytes = self
@@ -670,79 +793,12 @@ impl FieldWriter<'_> {
             self.flush(n).await?;
         }
         self.document
-            .snapshot
-            .data
-            .write(Write {
-                snapshot: self.document.snapshot.clone(),
-                edit: Edit::FieldEnd {
-                    document: self.document.id,
-                    ordinal: self.ordinal,
-                    bytes: self.bytes,
-                },
+            .batch
+            .push(DocumentEdit::FieldEnd {
+                ordinal: self.ordinal,
+                bytes: self.bytes,
             })
             .await?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod rebuild_lock_tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn rebuild_lock_serializes_concurrent_waiters_and_prunes_on_drop_and_cancel() {
-        let id = SnapshotId::new();
-        let stop_holder = CancellationToken::new();
-        let guard = lock_rebuild(id, &stop_holder).await.unwrap();
-
-        let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let waiter = tokio::spawn(async move {
-            let stop = CancellationToken::new();
-            let _guard = lock_rebuild(id, &stop).await.unwrap();
-            let _ = acquired_tx.send(());
-            let _ = release_rx.await;
-        });
-
-        let stop_cancelled = CancellationToken::new();
-        let cancel_trigger = stop_cancelled.clone();
-        let cancelled_waiter = tokio::spawn(async move { lock_rebuild(id, &stop_cancelled).await });
-
-        // Dropped waiter simulates an externally aborted caller future.
-        let dropped_waiter = tokio::spawn(async move {
-            let stop = CancellationToken::new();
-            let _ = lock_rebuild(id, &stop).await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            acquired_rx.try_recv().is_err(),
-            "second waiter must stay blocked while first guard is held"
-        );
-
-        cancel_trigger.cancel();
-        let err = cancelled_waiter
-            .await
-            .unwrap()
-            .err()
-            .expect("cancelled waiter must fail");
-        assert!(err.to_string().contains("cancelled"), "{err}");
-
-        dropped_waiter.abort();
-        let _ = dropped_waiter.await;
-
-        drop(guard);
-        tokio::time::timeout(Duration::from_secs(2), &mut acquired_rx)
-            .await
-            .expect("waiter should acquire after holder releases")
-            .unwrap();
-        let _ = release_tx.send(());
-        waiter.await.unwrap();
-
-        assert!(
-            REBUILD_LOCKS.lock().unwrap().get(&id).is_none(),
-            "rebuild lock table must prune released snapshot entry"
-        );
     }
 }

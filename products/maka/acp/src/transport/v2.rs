@@ -138,6 +138,10 @@ pub(crate) fn content(block: acp::ContentBlock) -> Result<crate::content::Input,
             mime: v.mime_type.to_string(),
             uri: v.uri.map(|u| u.to_string()),
         },
+        acp::ContentBlock::Audio(v) => Input::Audio {
+            data: v.data,
+            mime: v.mime_type.to_string(),
+        },
         acp::ContentBlock::Resource(v) => match v.resource {
             acp::EmbeddedResourceResource::TextResourceContents(v) => Input::EmbeddedText {
                 uri: v.uri.to_string(),

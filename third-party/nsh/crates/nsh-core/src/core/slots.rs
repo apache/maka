@@ -388,15 +388,19 @@ impl<M: TextEngine> Core<M> {
             ..Attrs::default()
         };
         let active_group = node.parts.as_ref().and_then(|p| p.active_group());
-        if node.projected != 0 || !node.data.is_empty() || active_group.is_some() {
+        if node.projected != 0 || !node.rare().data.is_empty() || active_group.is_some() {
             let r = js.rare_mut();
             r.projected_states = node.projected;
-            r.projected_data = node.data.to_vec();
+            r.projected_data = node.rare().data.to_vec();
             r.projected_active = active_group;
         }
         if let Some(props) = &node.props {
             let a = &props.accessibility;
-            js.label = a.label.clone().map(SharedString::from);
+            // Its own, not the text of its tooltip.
+            js.label = self
+                .own_label(key)
+                .unwrap_or_else(|| a.label.clone())
+                .map(SharedString::from);
             js.role = a.role;
             js.state = a.state;
             js.pointer_events = props.pointer_events;
@@ -535,6 +539,9 @@ impl<M: TextEngine> Core<M> {
     /// combines them with the component's. `inst` as in
     /// [`Self::apply_slot_attrs`].
     pub(super) fn retarget_slot(&mut self, holder: NodeId, inst: Option<&mut Instance>) {
+        if let Ok(k) = self.key(holder) {
+            self.flush_detached_node(k);
+        }
         let Some(target) = self.components.slot_targets.get(&holder) else {
             return;
         };
@@ -579,6 +586,25 @@ impl<M: TextEngine> Core<M> {
                     *n = new;
                 }
             }
+        }
+    }
+
+    /// Host `host`'s view made its root a component (another one than
+    /// `was`, the one it had): the node is now made under that component's
+    /// id ([`Core::base_of`]). A slot whose props the host took by its old
+    /// id (its view was made after the slot was placed, as a fill's is)
+    /// moves to the new one, so the component's handlers there are found
+    /// by it and its view's attributes combine with the slot's.
+    pub(super) fn follow_base(&mut self, host: NodeId, was: Option<NodeId>) {
+        if self.components.adopted.is_empty() {
+            return;
+        }
+        let holder = [Some(host), was]
+            .into_iter()
+            .flatten()
+            .find_map(|id| self.components.adopted.get(&id).copied());
+        if let Some(holder) = holder {
+            self.retarget_slot(holder, None);
         }
     }
 

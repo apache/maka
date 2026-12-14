@@ -64,7 +64,7 @@ use std::{
 use nsh_core::{
     AccessibilityValue,
     element::{InputPartStyle, Style, TextPartStyle, input},
-    keymap::When,
+    keymap::{OverFocused, When},
     prelude::*,
     time::{Instant, now},
 };
@@ -309,10 +309,12 @@ pub(crate) fn step_among(order: &[(u32, u32)], at: Option<u32>, by: Move) -> Opt
         }
         (Move::Previous, Some(_)) => before.checked_sub(1).unwrap_or(last),
         (Move::PageDown(n), Some(_)) => {
-            let from = if on { before } else { before.saturating_sub(1) };
-            (from + n.max(1)).min(last)
+            // Off an item, the one before its place is one move back, so
+            // one fewer is left to go (none before the first: `before` is 0).
+            let moves = if on { n.max(1) } else { n.max(1) - 1 };
+            (before + moves).min(last)
         }
-        (Move::PageUp(n), Some(_)) => before.min(last).saturating_sub(n.max(1)),
+        (Move::PageUp(n), Some(_)) => before.saturating_sub(n.max(1)),
     };
     Some(order[k].1 as usize)
 }
@@ -374,13 +376,19 @@ pub(crate) struct Typeahead {
 }
 
 impl Typeahead {
-    /// `c` typed at `at`: what was typed since the last pause.
+    /// `c` typed at `at`: what was typed since the last pause. A space
+    /// goes on what is being typed (`new y`), but starts nothing: alone it
+    /// matches no item.
     pub(crate) fn push(&mut self, c: char, at: Instant) -> &str {
         if self
             .at
             .is_none_or(|last| at.duration_since(last) > TYPEAHEAD_RESET)
         {
             self.typed.clear();
+        }
+        if c == ' ' && self.typed.is_empty() {
+            self.at = None;
+            return &self.typed;
         }
         self.at = Some(at);
         self.typed.extend(c.to_lowercase());
@@ -457,14 +465,6 @@ impl ActiveRow {
                 }
             });
         });
-        cleanup(move || {
-            if untracked(|| self.0.try_get())
-                .flatten()
-                .is_some_and(|(_, current)| current == row)
-            {
-                self.0.try_set(None);
-            }
-        });
     }
 }
 
@@ -501,6 +501,9 @@ pub(crate) struct Listbox {
     list: ElementRef,
     /// Where the pointer last was over the rows.
     pointer: Stored<Option<Point<Points>>>,
+    /// The item the pointer highlighted, until a key moves the highlight:
+    /// the pointer leaving its row takes the highlight with it.
+    pointed: Stored<Option<usize>>,
     typeahead: Stored<Typeahead>,
     /// The item whose row takes the screen reader's focus once it shows.
     pub(crate) a11y: Signal<Option<usize>>,
@@ -567,28 +570,40 @@ impl Listbox {
             reveal: stored(None),
             list: element_ref(),
             pointer: stored(None),
+            pointed: stored(None),
             typeahead: stored(Typeahead::default()),
             a11y: signal(None),
             active_row: ActiveRow::new(),
             listbox: element_ref(),
         };
         // Other items (or rows): the highlight follows its value while it
-        // is shown and enabled, else goes to the first enabled item.
+        // is shown and enabled, else goes to the first enabled item. With
+        // no highlight it stays none (a press opened the list, the pointer
+        // left its row), unless no item was enabled before: items that
+        // come to a list with none (a query that matched nothing until the
+        // app's search answered) highlight the first.
+        let was_empty = stored(None::<bool>);
         effect(move || {
             lb.items.with(|_| ());
             lb.shown.with(|_| ());
             untracked(|| {
-                let Some(value) = lb.highlighted.get() else {
+                let empty = lb.shown.with(|shown| shown.enabled.is_empty());
+                let value = lb.highlighted.get();
+                let was = was_empty.replace(Some(empty));
+                if value.is_none() && was != Some(true) {
                     return;
-                };
+                }
                 let next = lb.items.with(|items| {
                     lb.shown.with(|shown| {
+                        let Some(value) = &value else {
+                            return shown.step(None, Move::First);
+                        };
                         let here = lb
                             .highlight
                             .get_untracked()
                             .filter(|&i| shown.is_enabled(i))
-                            .filter(|&i| items[i].value == value);
-                        here.or_else(|| shown.follow(items, &value))
+                            .filter(|&i| items[i].value == *value);
+                        here.or_else(|| shown.follow(items, value))
                     })
                 });
                 if next != lb.highlight.get_untracked() {
@@ -650,6 +665,9 @@ impl Listbox {
     /// Highlights `item`: by a key, it is revealed and screen readers hear
     /// of it.
     pub(crate) fn set_highlight(self, item: Option<usize>, via: Via) {
+        if via == Via::Keyboard {
+            self.pointed.replace(None);
+        }
         self.highlighted
             .replace(item.and_then(|i| self.value_of(i)));
         let was = self.highlight.get_untracked();
@@ -739,6 +757,7 @@ impl Listbox {
     /// again.
     pub(crate) fn closed(self) {
         self.open.replace(false);
+        self.pointed.replace(None);
         if !self.there.get() {
             self.own_query.set(self.default_query());
         }
@@ -865,8 +884,35 @@ impl Listbox {
         let enabled = self
             .items
             .with_untracked(|items| items.get(item).is_some_and(|i| !i.disabled));
-        if enabled && self.highlight.get_untracked() != Some(item) {
-            self.set_highlight(Some(item), Via::Pointer);
+        if enabled {
+            // Only a highlight the pointer moved here is the pointer's:
+            // brushing over the row a key highlighted leaves it the key's.
+            if self.highlight.get_untracked() != Some(item) {
+                self.pointed.replace(Some(item));
+                self.set_highlight(Some(item), Via::Pointer);
+            }
+        } else {
+            self.unpointed();
+        }
+    }
+
+    /// The pointer left the row of item `item`: the highlight it gave that
+    /// row goes with it, as `Menu`'s does (the desktops' lists show no row
+    /// highlighted then, and Return chooses nothing). A highlight a key
+    /// gave stays.
+    fn left(self, item: usize) {
+        self.pointer.replace(None);
+        if self.pointed.get() == Some(item) {
+            self.unpointed();
+        }
+    }
+
+    /// The highlight the pointer gave, if it is still the pointer's, goes.
+    fn unpointed(self) {
+        if let Some(item) = self.pointed.replace(None)
+            && self.highlight.get_untracked() == Some(item)
+        {
+            self.set_highlight(None, Via::Pointer);
         }
     }
 
@@ -883,20 +929,18 @@ impl Listbox {
     /// move the highlight (around the ends), Home and End to the first and
     /// the last, Page Up and Down by a page, Return chooses (`choose`, with
     /// the highlighted item), and without a search field Space chooses too.
-    /// They fire wherever the keyboard focus is (the trigger, its search
-    /// field, or another text input that kept focus when the trigger was
-    /// pressed); with a search field, Home and End stay its own while it
-    /// edits. Typeahead is [`bind_typeahead`]'s.
+    /// With a search field they fire while it edits (Home and End stay its
+    /// own). Typeahead is [`bind_typeahead`]'s.
     pub(crate) fn bind_keys(self, open: impl Fn() -> bool + 'static, choose: Rc<dyn Fn(usize)>) {
         effect(move || {
             if !open() {
                 return;
             }
             let searchable = self.searchable.get();
-            let ends = if searchable {
-                When::NotEditing
-            } else {
+            let when = if searchable {
                 When::Always
+            } else {
+                When::NotEditing
             };
             let bind = |keys: &str, when: When, repeat: bool, f: Rc<dyn Fn()>| {
                 on_key_with(
@@ -913,23 +957,23 @@ impl Listbox {
                 );
             };
             let moves = [
-                ("up", Move::Previous, When::Always),
-                ("down", Move::Next, When::Always),
-                ("home", Move::First, ends),
-                ("end", Move::Last, ends),
+                ("up", Move::Previous, when),
+                ("down", Move::Next, when),
+                ("home", Move::First, When::NotEditing),
+                ("end", Move::Last, When::NotEditing),
             ];
             for (keys, by, when) in moves {
                 bind(keys, when, true, Rc::new(move || self.move_by(by)));
             }
             bind(
                 "pageup",
-                When::Always,
+                when,
                 true,
                 Rc::new(move || self.move_by(Move::PageUp(self.page()))),
             );
             bind(
                 "pagedown",
-                When::Always,
+                when,
                 true,
                 Rc::new(move || self.move_by(Move::PageDown(self.page()))),
             );
@@ -941,49 +985,97 @@ impl Listbox {
                     }
                 })
             };
-            bind("enter", When::Always, false, accept.clone());
+            bind("enter", when, false, accept.clone());
             if !searchable {
-                bind("space", When::Always, false, accept);
+                bind("space", When::NotEditing, false, accept);
             }
         });
     }
 }
 
-/// The keys typeahead takes: letters and digits.
-const TYPEAHEAD_KEYS: [&str; 36] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
-    "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-];
-
-/// Binds typeahead while active. A non-searchable list can take letters
-/// even if its trigger left focus in another field; a menu with its own
-/// text field leaves typing to that field.
-pub(crate) fn bind_typeahead(
-    when: When,
-    active: impl Fn() -> bool + 'static,
-    typed: Rc<dyn Fn(char)>,
-) {
-    let active = computed(active);
-    effect(move || {
-        if !active.get() {
-            return;
+/// Takes typed characters while `active` holds, to `typed` with each
+/// character: what a key types on the layout in use, in its case (Shift's
+/// capitals, a French layout's `é`, a Russian one's `ж`), not while a text
+/// input edits or an input method composes (`on_key_char`). Bound once
+/// for as long as it holds, so a trigger's typeahead and its open list's
+/// (one `active`) bind nothing again as the list opens and closes.
+///
+/// While a string is being typed (a character taken less than typeahead's
+/// pause ago) Space goes on it too, before the focused control's or the
+/// list's own Space, as WAI-ARIA's typeahead has it: `new z` reaches
+/// `New Zealand` rather than choosing at the space. What `active` reads
+/// changing (the list opening or closing, the focus moving) ends the
+/// string, as the components then start typeahead again.
+pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
+    let active = Rc::new(active);
+    let typing = signal(false);
+    let pause = stored(None::<Spawned<()>>);
+    {
+        let active = active.clone();
+        effect(move || {
+            active();
+            untracked(|| {
+                if let Some(task) = pause.replace(None) {
+                    task.cancel();
+                }
+                typing.set(false);
+            });
+        });
+    }
+    let took: Rc<dyn Fn(char)> = Rc::new(move |c| {
+        typed(c);
+        if !typing.get_untracked() {
+            typing.set(true);
         }
-        for key in TYPEAHEAD_KEYS {
-            let typed = typed.clone();
-            on_key_with(
-                key,
+        let task = set_timeout(TYPEAHEAD_RESET, move || {
+            pause.replace(None);
+            typing.set(false);
+        });
+        if let Some(task) = pause.replace(Some(task)) {
+            task.cancel();
+        }
+    });
+    let active = computed(move || active());
+    {
+        let took = took.clone();
+        effect(move || {
+            if !active.get() {
+                return;
+            }
+            let took = took.clone();
+            on_key_char(
                 KeyOptions {
-                    when,
                     repeat: false,
                     ..Default::default()
                 },
-                move |key| {
-                    if let Some(c) = key.chars().next() {
-                        typed(c);
+                move |text| {
+                    for c in text.chars() {
+                        took(c);
                     }
                 },
             );
+        });
+    }
+    effect(move || {
+        if !active.get() || !typing.get() {
+            return;
         }
+        let took = took.clone();
+        on_key_with(
+            "space",
+            KeyOptions {
+                when: When::NotEditing,
+                repeat: false,
+                // Over the focused control's press (a trigger's, an
+                // item's) and over the Space the components bind
+                // themselves (choosing, opening a submenu), however newly
+                // they bound it.
+                for_focus: true,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| took(' '),
+        );
     });
 }
 
@@ -1159,7 +1251,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
     );
     let rows = {
         let hooks = hooks.clone();
-        virtual_list(
+        list(
             move || lb.shown.with(|s| s.rows.len()),
             move |at| row(lb, parts, hooks.clone(), at),
         )
@@ -1236,7 +1328,7 @@ fn row(lb: Listbox, parts: Parts, hooks: Hooks, at: Position) -> AnyElement {
         if header.get() {
             header_row(entry, parts)
         } else {
-            item_row(lb, entry, parts, hooks.clone(), at)
+            item_row(lb, entry, parts, hooks.clone())
         }
     })
 }
@@ -1262,7 +1354,13 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
                 let content = dynamic(move || {
                     let render = parts.render_group.get()?;
                     let (title, first) = group.get()?;
-                    Some(render.render(format!("group:{first}"), SelectGroup { title }))
+                    // In the header's box, as a child of its own: it fills and
+                    // shrinks to the header (a view's default is `shrink-0`).
+                    Some(
+                        render
+                            .render(format!("group:{first}"), SelectGroup { title })
+                            .flex_auto(),
+                    )
                 });
                 return content;
             }
@@ -1279,13 +1377,7 @@ fn header_row(entry: Memo<Option<Row>>, parts: Parts) -> AnyElement {
 }
 
 /// An item's row: the app's `renderItem`, else its title.
-fn item_row(
-    lb: Listbox,
-    entry: Memo<Option<Row>>,
-    parts: Parts,
-    hooks: Hooks,
-    at: Position,
-) -> AnyElement {
+fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -> AnyElement {
     let index = computed(move || match entry.get() {
         Some(Row::Item(i)) => Some(i),
         _ => None,
@@ -1307,13 +1399,12 @@ fn item_row(
     let selected =
         computed(move || item.with(|i| i.as_ref().is_some_and(|i| is_selected(&i.value))));
     let me = element_ref();
-    lb.active_row.follow(me, move || {
-        index.get().filter(|_| at.is_bound() && highlighted.get())
-    });
+    lb.active_row
+        .follow(me, move || index.get().filter(|_| highlighted.get()));
     // A key moved the highlight here: the screen reader's focus follows.
     effect(move || {
         let Some(i) = index.get() else { return };
-        if at.is_bound() && lb.a11y.get() == Some(i) {
+        if lb.a11y.get() == Some(i) {
             untracked(|| {
                 me.set_accessibility_focus();
                 lb.a11y.set(None);
@@ -1362,6 +1453,11 @@ fn item_row(
                 lb.hovered(i, e.page_position);
             }
         })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            if let Some(i) = index.get_untracked() {
+                lb.left(i);
+            }
+        })
         // The desktops choose as the button goes down, so a search field
         // keeps the keyboard focus; the press that ends it chooses nothing
         // more (a screen reader's activation is a press alone).
@@ -1381,7 +1477,13 @@ fn item_row(
                 return dynamic(move || {
                     let render = parts.render_item.get()?;
                     let entry = entry.get()?;
-                    Some(render.render(format!("item:{}", entry.index), entry))
+                    // In the row's content box: it fills the row and shrinks to
+                    // it, so the app's `min-w-0` / `flex-1` / a clamped text hold.
+                    Some(
+                        render
+                            .render(format!("item:{}", entry.index), entry)
+                            .flex_auto(),
+                    )
                 });
             }
             let title = text(move || {
@@ -1438,11 +1540,26 @@ pub(crate) fn selected_titles(
     items: &[SelectItem],
     values: &[SharedString],
 ) -> Option<AccessibilityValue> {
-    let titles = values
-        .iter()
-        .filter_map(|v| items.iter().find(|i| i.value == *v))
-        .map(|i| i.title.as_str())
-        .collect::<Vec<_>>();
+    let titles: Vec<&str> = match values {
+        [] => return None,
+        [single] => items
+            .iter()
+            .find(|i| i.value == *single)
+            .map(|i| vec![i.title.as_str()])
+            .unwrap_or_default(),
+        many => {
+            let mut by_value =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(items.len(), Default::default());
+            for item in items {
+                by_value
+                    .entry(item.value.as_str())
+                    .or_insert(item.title.as_str());
+            }
+            many.iter()
+                .filter_map(|v| by_value.get(v.as_str()).copied())
+                .collect()
+        }
+    };
     if titles.is_empty() {
         return None;
     }
@@ -1581,6 +1698,40 @@ mod tests {
     }
 
     #[test]
+    fn a_page_up_from_a_disabled_last_item_counts_from_its_place() {
+        let items = vec![
+            item("a", "A"),
+            item("b", "B"),
+            item("c", "C"),
+            item("d", "D").disabled(true),
+        ];
+        let shown = Shown::of(&items, "");
+        let go = |from, by| shown.step(from, by);
+        // Enabled: 0, 1, 2. The disabled item stands after all of them, so
+        // a page of one is what Previous is: the item before its place.
+        assert_eq!(go(Some(3), Move::Previous), Some(2));
+        assert_eq!(go(Some(3), Move::PageUp(1)), Some(2));
+        assert_eq!(go(Some(3), Move::PageUp(2)), Some(1));
+        assert_eq!(go(Some(3), Move::PageUp(10)), Some(0));
+    }
+
+    #[test]
+    fn a_page_down_from_before_the_first_enabled_item_counts_from_its_place() {
+        // A disabled first item: the first enabled one is one move on, as
+        // Next goes to it.
+        let items = vec![
+            item("a", "A").disabled(true),
+            item("b", "B"),
+            item("c", "C"),
+            item("d", "D"),
+        ];
+        let shown = Shown::of(&items, "");
+        assert_eq!(shown.step(Some(0), Move::Next), Some(1));
+        assert_eq!(shown.step(Some(0), Move::PageDown(1)), Some(1));
+        assert_eq!(shown.step(Some(0), Move::PageDown(2)), Some(2));
+    }
+
+    #[test]
     fn typeahead_finds_the_next_title_starting_with_what_was_typed() {
         let items = items();
         let (shown, index) = (Shown::of(&items, ""), Index::new(&items));
@@ -1607,6 +1758,19 @@ mod tests {
         assert_eq!(t.push('l', start + Duration::from_millis(2000)), "l");
         t.clear();
         assert_eq!(t.push('x', start + Duration::from_millis(2100)), "x");
+    }
+
+    #[test]
+    fn a_space_goes_on_what_is_typed_but_starts_nothing() {
+        let start = Instant::now();
+        let mut t = Typeahead::default();
+        assert_eq!(t.push(' ', start), "");
+        assert_eq!(t.push('N', start), "n");
+        assert_eq!(t.push(' ', start + Duration::from_millis(300)), "n ");
+        assert_eq!(t.push('z', start + Duration::from_millis(600)), "n z");
+        // After a pause, a space is no start of a new string.
+        assert_eq!(t.push(' ', start + Duration::from_millis(2000)), "");
+        assert_eq!(t.push('y', start + Duration::from_millis(2100)), "y");
     }
 
     #[test]
@@ -1713,5 +1877,58 @@ mod tests {
         assert_eq!(text(&["kiwi", "celery"]).as_deref(), Some("Celery"));
         assert_eq!(text(&[]), None);
         assert_eq!(text(&["kiwi"]), None);
+        // Duplicate item values keep the first matching item's title.
+        let mut dup = items;
+        dup.push(item("apple", "Second Apple"));
+        let values = ["rice", "apple"]
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected_titles(&dup, &values).and_then(|v| v.text.map(|t| t.to_string())),
+            Some("Rice, Apple".to_owned())
+        );
+    }
+
+    /// `cargo test --release -p nsh-base --lib bench_selected_titles --
+    /// --ignored --nocapture`: resolving selected item titles across 1 000 to
+    /// 10 000 items for single- and multi-select.
+    #[test]
+    #[ignore]
+    fn bench_selected_titles() {
+        use std::{hint::black_box, time::Instant};
+
+        for (n_items, n_selected) in [
+            (1_000usize, 1usize),
+            (1_000, 50),
+            (1_000, 200),
+            (5_000, 200),
+            (10_000, 200),
+        ] {
+            let items: Vec<SelectItem> = (0..n_items)
+                .map(|i| SelectItem::new(format!("val-{i:05}"), format!("Item {i:05}")))
+                .collect();
+            let step = (n_items / n_selected).max(1);
+            let values: Vec<_> = (0..n_selected)
+                .map(|k| format!("val-{:05}", (k * step) % n_items).into())
+                .collect();
+
+            for _ in 0..3 {
+                black_box(selected_titles(&items, &values));
+            }
+            let mut times = Vec::new();
+            for _ in 0..31 {
+                let t0 = Instant::now();
+                let out = selected_titles(&items, &values);
+                times.push(t0.elapsed());
+                black_box(out);
+            }
+            times.sort();
+            let med = times[times.len() / 2];
+            println!(
+                "selected_titles ({n_items} items, {n_selected} selected): median {:.4}ms",
+                med.as_secs_f64() * 1000.0,
+            );
+        }
     }
 }

@@ -90,6 +90,23 @@ describe('selectShowcases', () => {
     expect(selectShowcases(apps, { query: 'nothing' }).all).toEqual([]);
   });
 
+  test('matches searches regardless of the browser language', () => {
+    const toLocaleLowerCase = String.prototype.toLocaleLowerCase;
+    String.prototype.toLocaleLowerCase = function (this: string) {
+      return toLocaleLowerCase.call(this, 'tr');
+    };
+    try {
+      const catalogApps = [
+        app('kit', { name: 'UI Kit' }),
+        app('mobile', { platforms: ['iOS'] }),
+      ];
+      expect(selectShowcases(catalogApps, { query: 'ui' }).all.map((a) => a.id)).toEqual(['kit']);
+      expect(selectShowcases(catalogApps, { query: 'IOS' }).all.map((a) => a.id)).toEqual(['mobile']);
+    } finally {
+      String.prototype.toLocaleLowerCase = toLocaleLowerCase;
+    }
+  });
+
   test('pages six Featured apps and nine of all, clamping the page', () => {
     const many = Array.from({ length: 20 }, (_, i) => app(`a${i}`, { featured: i < 8 }));
     expect(paginateFeatured(many, 2)).toMatchObject({ page: 2, totalPages: 2, total: 8 });

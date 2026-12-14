@@ -17,9 +17,14 @@
  * under the License.
  */
 
-use crate::contract::{Workspace, WorkspacePermissions};
+use crate::contract::{Workspace, WorkspaceAccess, WorkspacePermissions};
 use maka_sandbox::workspace::{BindingRef, BindingStamp};
 use serde::{Deserialize, Serialize};
+
+pub fn normalize_system_prompt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,13 +36,15 @@ pub struct StoredSessionConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::contract::BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_preset: Option<crate::preset::AppliedPreset>,
+    pub applied_role: Option<crate::role::AppliedRole>,
     #[serde(default)]
     pub collaboration_mode: maka_agent_facts::execution::CollaborationMode,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub title: String,
     pub title_is_manual: bool,
     #[serde(default)]
@@ -45,6 +52,10 @@ pub struct StoredSessionConfiguration {
     pub labels: Vec<String>,
     pub workspace: BindingRef,
     pub permissions: WorkspacePermissions,
+    /// Native sandbox access captured before auto-promoting an external-agent session
+    /// to full access, restored if the user switches the session back to a native model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_access_before_external: Option<WorkspaceAccess>,
     /// Local permission base. Resolve with the binding epoch before checking authority.
     #[serde(rename = "boundary_revision")]
     pub boundary_revision: u64,
@@ -62,13 +73,15 @@ pub struct ResolvedConfiguration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<crate::contract::BackendPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_preset: Option<crate::preset::AppliedPreset>,
+    pub applied_role: Option<crate::role::AppliedRole>,
     #[serde(default)]
     pub collaboration_mode: maka_agent_facts::execution::CollaborationMode,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     pub title: String,
     pub title_is_manual: bool,
     #[serde(default)]
@@ -77,6 +90,8 @@ pub struct ResolvedConfiguration {
     pub workspace: Workspace,
     pub binding: BindingStamp,
     pub permissions: WorkspacePermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_access_before_external: Option<WorkspaceAccess>,
     #[serde(rename = "boundary_revision")]
     pub boundary_revision: u64,
 }
@@ -94,10 +109,11 @@ impl StoredSessionConfiguration {
             incognito: self.incognito,
             parent_session_id: self.parent_session_id,
             backend: self.backend,
-            applied_preset: self.applied_preset,
+            applied_role: self.applied_role,
             collaboration_mode: self.collaboration_mode,
             tools: self.tools,
             compaction_prompt: self.compaction_prompt,
+            system_prompt: self.system_prompt,
             title: self.title,
             title_is_manual: self.title_is_manual,
             pinned: self.pinned,
@@ -105,6 +121,7 @@ impl StoredSessionConfiguration {
             workspace,
             binding: stamp,
             permissions: self.permissions,
+            native_access_before_external: self.native_access_before_external,
             boundary_revision,
         })
     }
@@ -116,5 +133,69 @@ impl ResolvedConfiguration {
             boundary_revision: self.boundary_revision,
             binding: self.binding,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stored_json(extra: serde_json::Value) -> serde_json::Value {
+        let mut base = serde_json::json!({
+            "title": "Test",
+            "titleIsManual": true,
+            "labels": [],
+            "workspace": { "id": "00000000-0000-4000-8000-000000000001", "permissionEpochAtAttach": 1, "metadataEpochAtAttach": 1 },
+            "permissions": { "access": "workspace_write", "requestPermissions": false },
+            "boundary_revision": 0
+        });
+        if let (Some(target), Some(add)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in add {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    }
+
+    #[test]
+    fn legacy_stored_configuration_without_system_prompt_deserializes() {
+        let legacy = sample_stored_json(serde_json::json!({}));
+        let decoded: StoredSessionConfiguration =
+            serde_json::from_value(legacy).expect("legacy configuration must deserialize");
+        assert_eq!(decoded.system_prompt, None);
+        let reencoded = serde_json::to_value(&decoded).expect("serialize");
+        assert!(
+            reencoded.get("systemPrompt").is_none(),
+            "None system_prompt must be omitted from JSON"
+        );
+    }
+
+    #[test]
+    fn stored_configuration_round_trips_system_prompt() {
+        let json = sample_stored_json(serde_json::json!({
+            "systemPrompt": "Always respond concisely in bullet points."
+        }));
+        let decoded: StoredSessionConfiguration =
+            serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            decoded.system_prompt.as_deref(),
+            Some("Always respond concisely in bullet points.")
+        );
+        let reencoded = serde_json::to_value(&decoded).expect("serialize");
+        assert_eq!(
+            reencoded.get("systemPrompt").and_then(|v| v.as_str()),
+            Some("Always respond concisely in bullet points.")
+        );
+    }
+
+    #[test]
+    fn normalize_system_prompt_trims_and_clears() {
+        assert_eq!(normalize_system_prompt(None), None);
+        assert_eq!(normalize_system_prompt(Some("")), None);
+        assert_eq!(normalize_system_prompt(Some("   \n\t  ")), None);
+        assert_eq!(
+            normalize_system_prompt(Some("  Focus on Rust safety. \n")),
+            Some("Focus on Rust safety.".to_owned())
+        );
     }
 }

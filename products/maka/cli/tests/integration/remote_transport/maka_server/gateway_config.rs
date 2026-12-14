@@ -80,7 +80,7 @@ async fn invite_cli_prints_an_enrollable_link_and_preserves_the_receipt() {
         "server",
         "invite",
         "--server",
-        server.control.server_url(),
+        &server.control.server_url(),
         "--admin-token",
         &server.admin,
         "--role",
@@ -303,7 +303,7 @@ impl Server {
         join.args([
             "host",
             "join",
-            self.control.server_url(),
+            &self.control.server_url(),
             "--cert-sha256",
             &self.pin,
             "--token",
@@ -465,14 +465,35 @@ async fn https_web_ticket_routes_host_rpc_once() {
             .unwrap();
         let (host, ready, mut local) = start_host(&sandbox).await;
 
-        let ticket = server.ready_ticket(&joined.device_token, root).await;
+        let unknown_preflight = server
+            .http
+            .request(reqwest::Method::OPTIONS, server.url("/api/v1/web/ticket"))
+            .header(header::ORIGIN, "https://unknown.example.test")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            unknown_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
         assert_eq!(
             server
-                .websocket(&ticket, "https://unknown.example.test")
+                .websocket(
+                    &format!("/api/v1/web/ws?ticket={}", "0".repeat(64)),
+                    "https://unknown.example.test"
+                )
                 .await
                 .status(),
-            StatusCode::FORBIDDEN
+            StatusCode::UNAUTHORIZED
         );
+        let ticket = server.ready_ticket(&joined.device_token, root).await;
         let response = server.websocket(&ticket, ORIGIN).await;
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(
@@ -966,7 +987,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         });
         let before = call(&local, "skills", "list", search_skills()).await;
         assert_eq!(before["entries"], json!([]));
-        assert_eq!(call(&local, "agent", "presets", json!({})).await, json!([]));
+        assert_eq!(call(&local, "agent", "roles", json!({})).await["roles"], json!([]));
         let bundle = json!({
             "settings":{
                 "displayName":"Shared Operator", "language":"ja",
@@ -1001,7 +1022,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
                 "config",
                 "publish",
                 "--server",
-                server.control.server_url(),
+                &server.control.server_url(),
                 "--token",
                 &server.admin,
                 "--cert-sha256",
@@ -1018,7 +1039,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
             "config",
             "show",
             "--server",
-            server.control.server_url(),
+            &server.control.server_url(),
             "--token",
             &server.admin,
             "--cert-sha256",
@@ -1055,25 +1076,27 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         let preferences = call(&local, "settings", "assistantPreferences", json!({})).await;
         assert_settings(&preferences, "Shared Operator");
 
-        let presets = call(&local, "agent", "presets", json!({})).await;
-        let [preset] = presets.as_array().unwrap().as_slice() else {
-            panic!("expected the shared preset in the live Agent catalog");
+        let roles = call(&local, "agent", "roles", json!({})).await;
+        let [role] = roles["roles"].as_array().unwrap().as_slice() else {
+            panic!("expected the shared role in the live Agent catalog");
         };
-        assert_eq!(preset["name"], "Shared Review");
-        let get_preset = || json!({"id": preset["id"]});
-        let detail = call(&local, "agent", "preset", get_preset()).await;
-        assert_eq!(detail["preset"]["name"], "Shared Review");
-        assert_eq!(detail["preset"]["description"], "Review a change");
-        assert_eq!(detail["preset"]["instruction"], "Check observable behavior.");
-        assert_eq!(detail["preset"]["enabled"], false);
-        assert_eq!(detail["preset"]["model"]["modelId"], "gpt-4.1");
+        assert_eq!(role["name"], "Shared Review");
+        let get_role = || json!({"slug": role["slug"], "location": role["location"]});
+        let detail = call(&local, "agent", "role", get_role()).await;
+        assert_eq!(detail["summary"]["name"], "Shared Review");
+        assert_eq!(detail["summary"]["description"], "Review a change");
+        assert_eq!(detail["instruction"], "Check observable behavior.");
+        assert_eq!(detail["summary"]["enabled"], false);
+        assert_eq!(detail["summary"]["backend"]["modelId"], "gpt-4.1");
 
-        let connection_id = detail["preset"]["model"]["connectionId"].as_str().unwrap();
+        let connection_slug = detail["summary"]["backend"]["connection"].as_str().unwrap();
+        assert_eq!(connection_slug, "portable-api");
         let catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         let row = catalog["connections"].as_array().unwrap().iter()
-            .find(|row| row["basis"]["connectionId"] == connection_id)
+            .find(|row| row["slug"] == connection_slug)
             .expect("shared connection listed in the live catalog");
-        assert_eq!(row["slug"], "portable-api");
+        let connection_id = row["basis"]["connectionId"].as_str().unwrap();
+        assert_eq!(detail["summary"]["backendDisplay"]["backend"]["connectionId"], connection_id);
         let connection = call(
             &local, "settings", "connection",
             json!({"connectionId":connection_id,"includeEditingFacts":true}),
@@ -1115,8 +1138,8 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         assert_eq!(stale["adopted"], adopted["adopted"]);
         assert_eq!(call(&local, "settings", "assistantPreferences", json!({})).await, preferences);
         assert_eq!(call(&local, "settings", "connections", json!({"kind":"start"})).await, catalog);
-        assert_eq!(call(&local, "agent", "presets", json!({})).await, presets);
-        assert_eq!(call(&local, "agent", "preset", get_preset()).await, detail);
+        assert_eq!(call(&local, "agent", "roles", json!({})).await["roles"], roles["roles"]);
+        assert_eq!(call(&local, "agent", "role", get_role()).await, detail);
         assert_eq!(call(&local, "skills", "read", load_skill()).await, loaded);
         assert_eq!(
             stale["lastFailure"]["reason"],
@@ -1127,16 +1150,17 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         assert_eq!(publish_config(&server, 2, &invalid).await, 3);
         let recovered = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 3).await;
         assert_eq!(recovered.get("lastFailure"), None);
-        assert_eq!(call(&local, "agent", "preset", get_preset()).await["preset"]["instruction"], "Review the recovered revision.");
+        assert_eq!(call(&local, "agent", "role", get_role()).await["instruction"], "Review the recovered revision.");
         let catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         let new_connection = catalog["connections"].as_array().unwrap().iter()
             .find(|row| row["slug"] == "new-api").expect("recovered connection in the live catalog");
         assert_eq!(new_connection["name"], "New API");
-        let presets = call(&local, "agent", "presets", json!({})).await;
-        let new_preset = presets.as_array().unwrap().iter()
-            .find(|preset| preset["name"] == "New Review").expect("recovered preset in the live catalog");
-        assert_eq!(new_preset["model"]["connectionId"], new_connection["basis"]["connectionId"]);
-        assert_eq!(new_preset["model"]["modelId"], "gpt-4.1");
+        let roles = call(&local, "agent", "roles", json!({})).await;
+        let new_role = roles["roles"].as_array().unwrap().iter()
+            .find(|role| role["name"] == "New Review").expect("recovered role in the live catalog");
+        assert_eq!(new_role["backend"]["connection"], "new-api");
+        assert_eq!(new_role["backendDisplay"]["backend"]["connectionId"], new_connection["basis"]["connectionId"]);
+        assert_eq!(new_role["backend"]["modelId"], "gpt-4.1");
 
         // Inject the competing local save at the connection commit, after sync has
         // read the policy revision and before it attempts the policy CAS.
@@ -1179,11 +1203,11 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         assert_settings(&call(&local, "settings", "assistantPreferences", json!({})).await, "Local Operator");
         let failed_catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         assert_eq!(failed_catalog["connections"], catalog["connections"]);
-        let failed_presets = call(&local, "agent", "presets", json!({})).await;
-        assert_eq!(failed_presets.as_array().unwrap().len(), 2);
-        let restored = call(&local, "agent", "preset", get_preset()).await;
-        assert_eq!(restored["preset"]["instruction"], "Review the recovered revision.");
-        assert_eq!(restored["preset"]["model"], detail["preset"]["model"]);
+        let failed_roles = call(&local, "agent", "roles", json!({})).await;
+        assert_eq!(failed_roles["roles"].as_array().unwrap().len(), 2);
+        let restored = call(&local, "agent", "role", get_role()).await;
+        assert_eq!(restored["instruction"], "Review the recovered revision.");
+        assert_eq!(restored["summary"]["backend"], detail["summary"]["backend"]);
 
         let retried = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 4).await;
         assert_eq!(retried.get("lastFailure"), None);
@@ -1193,13 +1217,14 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         let retried_catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         let racing_connection = retried_catalog["connections"].as_array().unwrap().iter()
             .find(|row| row["slug"] == "racing-api").expect("retried connection in the live catalog");
-        let retried_presets = call(&local, "agent", "presets", json!({})).await;
-        let racing_preset = retried_presets.as_array().unwrap().iter()
-            .find(|preset| preset["name"] == "Racing Review").expect("retried preset in the live catalog");
-        assert_eq!(racing_preset["model"]["connectionId"], racing_connection["basis"]["connectionId"]);
-        let updated = call(&local, "agent", "preset", get_preset()).await;
-        assert_eq!(updated["preset"]["instruction"], "Review the retried revision.");
-        assert_eq!(updated["preset"]["model"], racing_preset["model"]);
+        let retried_roles = call(&local, "agent", "roles", json!({})).await;
+        let racing_role = retried_roles["roles"].as_array().unwrap().iter()
+            .find(|role| role["name"] == "Racing Review").expect("retried role in the live catalog");
+        assert_eq!(racing_role["backend"]["connection"], "racing-api");
+        assert_eq!(racing_role["backendDisplay"]["backend"]["connectionId"], racing_connection["basis"]["connectionId"]);
+        let updated = call(&local, "agent", "role", get_role()).await;
+        assert_eq!(updated["instruction"], "Review the retried revision.");
+        assert_eq!(updated["summary"]["backend"], racing_role["backend"]);
 
         stop(server.child).await;
         assert!(server.control.health().await.is_err());
@@ -1247,4 +1272,3643 @@ async fn publish_config(server: &Server, expected_revision: u64, config: &Value)
         .await
         .unwrap();
     response["revision"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami() {
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+
+        // Without --web, root path stays closed (404) and ready JSON omits webUrl.
+        let mut plain_cmd = command(&sandbox, "server-no-web");
+        plain_cmd
+            .args([
+                "server",
+                "up",
+                "--http",
+                "127.0.0.1:0",
+                "--api-http",
+                "127.0.0.1:0",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("plain-server"));
+        let (plain_child, plain_ready) = spawn_ready(plain_cmd, Stdio::inherit()).await;
+        assert!(plain_ready.get("webUrl").is_none());
+        let http = reqwest::Client::new();
+        let plain_url = plain_ready["serverUrl"].as_str().unwrap();
+        assert_eq!(
+            http.get(format!("{plain_url}/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        stop(plain_child).await;
+
+        // With --web, embedded assets, SPA fallback, strict headers, and /api/v1/whoami work.
+        let mut web_cmd = command(&sandbox, "server-web");
+        web_cmd
+            .args([
+                "server",
+                "up",
+                "--http",
+                "127.0.0.1:0",
+                "--api-http",
+                "127.0.0.1:0",
+                "--web",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("web-server"));
+        let (web_child, web_ready) = spawn_ready(web_cmd, Stdio::inherit()).await;
+        let web_url = web_ready["webUrl"]
+            .as_str()
+            .expect("webUrl emitted when --web is enabled");
+        let server_url = web_ready["serverUrl"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/');
+        let admin_token = web_ready["adminToken"].as_str().unwrap();
+        assert_eq!(web_url, format!("{server_url}/"));
+
+        let root_resp = http.get(web_url).send().await.unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert!(
+            root_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert_eq!(
+            root_resp
+                .headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            root_resp
+                .headers()
+                .get("referrer-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            root_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-cache"
+        );
+        assert!(
+            root_resp
+                .headers()
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("default-src 'self'")
+        );
+        let html = root_resp.text().await.unwrap();
+        assert!(html.contains("<div id=\"app\">"));
+
+        // Hashed bundle asset is served with immutable cache headers.
+        let asset_marker = "href=\"./";
+        let asset_start = html
+            .find(asset_marker)
+            .expect("index.html references a hashed bundle asset")
+            + asset_marker.len();
+        let asset_rest = &html[asset_start..];
+        let asset_end = asset_rest.find('"').expect("closing quote for asset URL");
+        let asset_path = format!("/{}", &asset_rest[..asset_end]);
+        let asset_resp = http
+            .get(format!("{server_url}{asset_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        // SPA fallback serves HTML for client routes, never for /api/*.
+        let spa_resp = http
+            .get(format!("{server_url}/fleet"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+        assert_eq!(spa_resp.text().await.unwrap(), html);
+        assert_eq!(
+            http.get(format!("{server_url}/api/v1/does-not-exist"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // /api/v1/whoami distinguishes admin, device, host (403), and invalid (401) tokens.
+        let admin_whoami: Value = http
+            .get(format!("{server_url}/api/v1/whoami"))
+            .header(header::ORIGIN, server_url)
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_whoami["role"], "admin");
+
+        assert_eq!(
+            http.get(format!("{server_url}/api/v1/whoami"))
+                .bearer_auth("not-a-valid-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let control = MakaServerClient::new(server_url, TlsTrust::System).unwrap();
+        let dev_invite = control
+            .invite(admin_token, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let dev_joined = control
+            .join_device(&dev_invite.token, &dev_id, "Browser Client".into())
+            .await
+            .unwrap();
+        let dev_whoami: Value = http
+            .get(format!("{server_url}/api/v1/whoami"))
+            .bearer_auth(&dev_joined.device_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dev_whoami["role"], "device");
+        assert_eq!(dev_whoami["displayName"], "Browser Client");
+
+        let host_invite = control
+            .invite(admin_token, &invite_request(InviteRole::Host))
+            .await
+            .unwrap();
+        let host_id = DeviceIdentity::generate().unwrap();
+        let host_joined = control
+            .join_host(
+                &host_invite.token,
+                &host_id,
+                "e".repeat(64).parse::<RegisteredRootId>().unwrap(),
+                "Host Box".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            http.get(format!("{server_url}/api/v1/whoami"))
+                .bearer_auth(&host_joined.host_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Embedded --web accepts direct/proxied Bearer ticket calls without --web-origin while
+        // withholding Access-Control-Allow-Origin from unlisted origins and requiring a valid
+        // single-use ticket on WebSocket upgrades.
+        let parsed_server = reqwest::Url::parse(server_url).unwrap();
+        let localhost_origin = format!("http://localhost:{}", parsed_server.port().unwrap());
+        let ticket_url = format!("{server_url}/api/v1/web/ticket");
+        let ticket_body = serde_json::json!({ "rootId": "e".repeat(64) });
+        let localhost_resp = http
+            .post(&ticket_url)
+            .header("origin", &localhost_origin)
+            .bearer_auth(admin_token)
+            .json(&ticket_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            localhost_resp.status(),
+            StatusCode::OK,
+            "loopback --web must accept same-port localhost origin"
+        );
+        assert!(
+            localhost_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        let evil_preflight = http
+            .request(reqwest::Method::OPTIONS, &ticket_url)
+            .header("origin", "http://evil.example")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            evil_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "unlisted origin must not receive CORS permission"
+        );
+        let evil_ws = http
+            .get(format!(
+                "{server_url}/api/v1/web/ws?ticket={}",
+                "0".repeat(64)
+            ))
+            .header("origin", "http://evil.example")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_ws.status(), StatusCode::UNAUTHORIZED);
+
+        stop(web_child).await;
+
+        // Non-loopback HTTP API is rejected by default and permitted only with --allow-insecure-http.
+        let rejected = command(&sandbox, "server-non-loopback-rejected")
+            .args([
+                "server",
+                "up",
+                "--http",
+                "0.0.0.0:0",
+                "--api-http",
+                "0.0.0.0:0",
+                "--advertise-host",
+                "127.0.0.1",
+                "--web",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("rejected-http"))
+            .output()
+            .await
+            .unwrap();
+        assert!(!rejected.status.success());
+
+        let mut opt_in_cmd = command(&sandbox, "server-non-loopback-opt-in");
+        opt_in_cmd
+            .args([
+                "server",
+                "up",
+                "--http",
+                "0.0.0.0:0",
+                "--api-http",
+                "0.0.0.0:0",
+                "--advertise-host",
+                "127.0.0.1",
+                "--allow-insecure-http",
+                "--web",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("opt-in-http"));
+        let (opt_in_child, opt_in_ready) = spawn_ready(opt_in_cmd, Stdio::inherit()).await;
+        let opt_in_web = opt_in_ready["webUrl"].as_str().unwrap();
+        assert_eq!(
+            http.get(opt_in_web).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        stop(opt_in_child).await;
+    })
+    .await
+    .expect("web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami timed out");
+}
+
+#[tokio::test]
+async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        // Pick two free ephemeral loopback ports.
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        let initial = Client::builtin_server_status(socket, epoch).await.unwrap();
+        assert_eq!(initial.state, BuiltinServerState::Stopped);
+        assert_eq!(initial.config.bind_mode, BuiltinServerBindMode::Network);
+
+        let enabled = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::LocalOnly,
+                advertise_host: None,
+                allow_insecure_http: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(enabled.state, BuiltinServerState::Running);
+        let web_url = enabled.web_url.clone().expect("web_url when running");
+        let server_url = enabled.server_url.clone().expect("server_url when running");
+        let admin_token = enabled.admin_token.clone().expect("admin_token when running");
+
+        let http = reqwest::Client::new();
+        let html = http.get(&web_url).send().await.unwrap();
+        assert_eq!(html.status(), StatusCode::OK);
+        assert!(html.text().await.unwrap().contains(r#"<div id="app">"#));
+
+        // Local Host must automatically enroll and appear online in its own directory.
+        let dir_url = format!("{}/api/v1/directory", server_url.trim_end_matches('/'));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let dir: Value = http
+                .get(&dir_url)
+                .bearer_auth(&admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let online = dir["hosts"]
+                .as_array()
+                .is_some_and(|hosts| hosts.iter().any(|h| h["online"] == true));
+            if online {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "local Host did not come online in built-in Maka Server directory: {dir}"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        // Restart Host -> built-in server must auto-start with the same admin token and re-enroll.
+        drop(client);
+        stop(host_child).await;
+
+        let (host_child_2, ready_2, client_2) = start_host(&sandbox).await;
+        let socket_2 = Path::new(ready_2["socketPath"].as_str().unwrap());
+        let epoch_2 = client_2.epoch();
+        let restored = Client::builtin_server_status(socket_2, epoch_2).await.unwrap();
+        assert_eq!(restored.state, BuiltinServerState::Running);
+        assert_eq!(restored.admin_token.as_deref(), Some(admin_token.as_str()));
+        assert_eq!(restored.web_url.as_deref(), Some(web_url.as_str()));
+        assert_eq!(
+            http.get(&web_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Switching to a busy port fails cleanly and restores the previously running server.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let busy_err = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                api_port: busy_port,
+                ..restored.config.clone()
+            },
+        )
+        .await;
+        assert!(busy_err.is_err(), "binding an occupied port must fail");
+        drop(occupied);
+        let after_rollback = Client::builtin_server_status(socket_2, epoch_2).await.unwrap();
+        assert_eq!(after_rollback.state, BuiltinServerState::Running);
+        assert_eq!(
+            http.get(&web_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Network HTTPS mode persists TLS pin A; a failed update that also changes SANs must keep pin A usable.
+        let net1 = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                allow_insecure_http: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(net1.state, BuiltinServerState::Running);
+        let pin_a_hex = net1.cert_sha256.clone().expect("pin A");
+        let net1_server_url = net1.server_url.clone().expect("net1 server_url");
+
+        let occupied_tls = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let busy_tls_port = occupied_tls.local_addr().unwrap().port();
+        // Use an advertise_host outside the default SAN list ("127.0.0.1", "localhost") so
+        // candidate cert rotation is genuinely triggered, then fail bind on an occupied port.
+        let failed_san_update = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                api_port: busy_tls_port,
+                advertise_host: Some("maka-rotated.local".into()),
+                ..net1.config.clone()
+            },
+        )
+        .await;
+        assert!(
+            failed_san_update.is_err(),
+            "SAN change onto an occupied port must fail"
+        );
+        drop(occupied_tls);
+
+        let after_san_rollback = Client::builtin_server_status(socket_2, epoch_2).await.unwrap();
+        assert_eq!(after_san_rollback.state, BuiltinServerState::Running);
+        assert_eq!(
+            after_san_rollback.cert_sha256.as_deref(),
+            Some(pin_a_hex.as_str()),
+            "failed SAN update must preserve previous TLS pin A"
+        );
+        let mut pin_a = [0u8; 32];
+        hex::decode_to_slice(&pin_a_hex, &mut pin_a).unwrap();
+        let pin_a_client =
+            MakaServerClient::new(&net1_server_url, TlsTrust::LeafSha256(pin_a)).unwrap();
+        if let Err(err) = pin_a_client.directory(&admin_token).await {
+            panic!("paired clients holding old pin A must still connect after failed SAN update: {err}");
+        }
+
+        // Successful Network HTTPS SAN rotation to a new non-default SAN commits a new cert pin.
+        let net2 = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                advertise_host: Some("maka-rotated.local".into()),
+                ..net1.config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(net2.state, BuiltinServerState::Running);
+        let pin_b_hex = net2.cert_sha256.clone().expect("rotated pin B");
+        assert_ne!(
+            pin_b_hex, pin_a_hex,
+            "switching to a non-default SAN must genuinely rotate the self-signed certificate"
+        );
+
+        // Disabling stops the built-in server cleanly and releases the port.
+        let stopped = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                enabled: false,
+                ..net2.config
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.state, BuiltinServerState::Stopped);
+        assert!(http.get(&web_url).send().await.is_err());
+
+        drop(client_2);
+        stop(host_child_2).await;
+
+        // Disarmed config (enabled: false) paired with a persisted candidate TLS file on disk must
+        // stay Stopped across a cold Host restart and never publish Running.
+        assert!(sandbox.root.join("maka-server/server-tls.json").is_file());
+        let (host_child_3, ready_3, client_3) = start_host(&sandbox).await;
+        let socket_3 = Path::new(ready_3["socketPath"].as_str().unwrap());
+        let epoch_3 = client_3.epoch();
+        let after_disarmed_restart = Client::builtin_server_status(socket_3, epoch_3)
+            .await
+            .unwrap();
+        assert_eq!(after_disarmed_restart.state, BuiltinServerState::Stopped);
+        assert!(after_disarmed_restart.cert_sha256.is_none());
+
+        // Desktop settings >= CLI parity: validation rejects invalid combos and supports custom IP + headless/no-mirror.
+        assert!(
+            Client::update_builtin_server(
+                socket_3,
+                epoch_3,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::LocalOnly,
+                    quic_port: Some(relay_port),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "QUIC port must be rejected without HTTPS"
+        );
+        assert!(
+            Client::update_builtin_server(
+                socket_3,
+                epoch_3,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    tls_cert_path: Some("/nonexistent/cert.pem".into()),
+                    tls_key_path: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "custom TLS cert without key must be rejected"
+        );
+        let custom_headless = Client::update_builtin_server(
+            socket_3,
+            epoch_3,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                web_enabled: false,
+                mirror_enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom_headless.state, BuiltinServerState::Running);
+        assert!(custom_headless.web_url.is_none(), "web_enabled=false must omit web_url");
+        assert!(custom_headless.server_url.is_some());
+
+        drop(client_3);
+        stop(host_child_3).await;
+
+        // Cold restart while the saved built-in server port is occupied must immediately report
+        // Error (not stale default Stopped) on the first status query after Host ready.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", api_port)).unwrap();
+        let (host_child_4, ready_4, client_4) = start_host(&sandbox).await;
+        let socket_4 = Path::new(ready_4["socketPath"].as_str().unwrap());
+        let epoch_4 = client_4.epoch();
+        let failed_on_launch = Client::builtin_server_status(socket_4, epoch_4)
+            .await
+            .unwrap();
+        assert_eq!(failed_on_launch.state, BuiltinServerState::Error);
+        assert!(
+            failed_on_launch.error.is_some(),
+            "port conflict on cold launch must report an error message"
+        );
+        drop(occupied);
+        drop(client_4);
+        stop(host_child_4).await;
+    })
+    .await
+    .expect("builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops timed out");
+}
+
+#[tokio::test]
+async fn storage_management_enforces_retention_pause_exclusions_orphans_and_compact() {
+    use maka_remote_transport::maka_server::{
+        ExcludeSessionRequest, HostMirrorPauseRequest, InviteRequest, MakaServer, MakaServerConfig,
+        MirrorActivity, MirrorDelta, MirrorHistory, MirrorMessage, MirrorMessagePart, MirrorPush,
+        MirrorPushed, MirrorSession, MirrorSessionKind, PruneOrphansRequest, RestoreSessionRequest,
+        StorageHostStatus, StoragePolicyPreviewRequest, StoragePolicyUpdateRequest,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let state = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: state.path().to_owned(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: None,
+            quic: None,
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: Some("maka_adm_storage_test_token_0000000001".into()),
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+
+        let admin = "maka_adm_storage_test_token_0000000001";
+        let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+
+        let enroll_host = |name: &str| {
+            let client = client.clone();
+            let name = name.to_owned();
+            async move {
+                let invite = client
+                    .invite(
+                        admin,
+                        &InviteRequest {
+                            role: InviteRole::Host,
+                            label: Some(name.clone()),
+                            ttl_secs: 60,
+                            max_uses: 1,
+                            control: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let id = DeviceIdentity::generate().unwrap();
+                let root_id: RegisteredRootId = format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+                .parse()
+                .unwrap();
+                let joined = client
+                    .join_host(&invite.token, &id, root_id.clone(), name)
+                    .await
+                    .unwrap();
+                (root_id, joined.host_token)
+            }
+        };
+
+        let (root_a, token_a) = enroll_host("Workstation A").await;
+        let (root_b, token_b) = enroll_host("Retired Laptop B").await;
+        let (root_c, token_c) = enroll_host("Temp Host C").await;
+
+        // Non-admin host token must be rejected from /api/v1/storage (403 Forbidden).
+        assert!(client.storage_overview(&token_a).await.is_err());
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let day_ms: u64 = 86_400_000;
+
+        let push_session =
+            |token: &str, prev: Option<uuid::Uuid>, session: MirrorSession, body: String| {
+                let client = client.clone();
+                let token = token.to_owned();
+                async move {
+                    let c1 = uuid::Uuid::new_v4();
+                    let sid = session.session_id.clone();
+                    let r1 = client
+                        .mirror_push(
+                            &token,
+                            &MirrorPush::Update {
+                                previous_cursor: prev,
+                                cursor: c1,
+                                delta: Box::new(MirrorDelta {
+                                    sessions: vec![session],
+                                    history: Some(MirrorHistory {
+                                        session_id: sid,
+                                        messages: vec![MirrorMessagePart {
+                                            message: MirrorMessage {
+                                                message_id: "m-1".into(),
+                                                sequence: 0,
+                                                role: "assistant".into(),
+                                                body_text: body,
+                                                created_at_ms: Some(now_ms),
+                                            },
+                                            offset: 0,
+                                        }],
+                                        truncate_after: Some(0),
+                                        source_digest: None,
+                                    }),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert!(matches!(r1, MirrorPushed::Applied { cursor } if cursor == c1));
+                    c1
+                }
+            };
+
+        let mk_sess =
+            |id: &str, title: &str, activity: MirrorActivity, archived: bool, updated: u64| {
+                MirrorSession {
+                    session_id: id.into(),
+                    project_id: None,
+                    title: title.into(),
+                    kind: MirrorSessionKind::Agent,
+                    activity,
+                    archived,
+                    pending_approvals_count: 0,
+                    updated_at_ms: updated,
+                }
+            };
+
+        // Host A: 4 sessions (giant recent, 60d old idle, recent archived idle, 60d old ACTIVE).
+        let mut cur_a = None;
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-giant",
+                    "Giant Debug Log",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms,
+                ),
+                "x".repeat(64 * 1024),
+            )
+            .await,
+        );
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-old-idle",
+                    "Old Idle Chat",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms - 60 * day_ms,
+                ),
+                "old idle body".repeat(100),
+            )
+            .await,
+        );
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-archived",
+                    "Archived Thread",
+                    MirrorActivity::Idle,
+                    true,
+                    now_ms,
+                ),
+                "archived body".repeat(100),
+            )
+            .await,
+        );
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-old-active",
+                    "Running Long Task",
+                    MirrorActivity::Working,
+                    false,
+                    now_ms - 60 * day_ms,
+                ),
+                "running body".repeat(100),
+            )
+            .await,
+        );
+
+        // Host B: 1 session with a 2-part logical message (must count as 1 logical message, not 2).
+        let cur_b = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &token_b,
+                    &MirrorPush::Update {
+                        previous_cursor: None,
+                        cursor: cur_b,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![mk_sess(
+                                "s-b1",
+                                "Laptop B Notes",
+                                MirrorActivity::Idle,
+                                false,
+                                now_ms,
+                            )],
+                            history: Some(MirrorHistory {
+                                session_id: "s-b1".into(),
+                                messages: vec![
+                                    MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: "m-multi".into(),
+                                            sequence: 0,
+                                            role: "assistant".into(),
+                                            body_text: "b".repeat(4096),
+                                            created_at_ms: Some(now_ms),
+                                        },
+                                        offset: 0,
+                                    },
+                                    MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: "m-multi".into(),
+                                            sequence: 1,
+                                            role: "assistant".into(),
+                                            body_text: "b".repeat(4096),
+                                            created_at_ms: Some(now_ms),
+                                        },
+                                        offset: 4096,
+                                    },
+                                ],
+                                truncate_after: Some(1),
+                                    source_digest: None,
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == cur_b
+        ));
+        let cur_c = push_session(
+            &token_c,
+            None,
+            mk_sess("s-c1", "Temp C Notes", MirrorActivity::Idle, false, now_ms),
+            "c".repeat(4096),
+        )
+        .await;
+
+        // 1. Overview reflects all 3 hosts, logical message count (6), and ranks Giant Debug Log #1.
+        let ov1 = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov1.total_sessions, 6);
+        assert_eq!(ov1.total_messages, 6);
+        assert_eq!(ov1.archived_sessions, 1);
+        assert_eq!(ov1.orphan_host_count, 0);
+        assert_eq!(ov1.largest_sessions[0].session_id, "s-giant");
+        assert_eq!(ov1.largest_sessions[0].host_display_name, "Workstation A");
+
+        // 2. Dry-run preview matches old idle + archived (2), protects old active (1), deletes nothing.
+        let preview = client
+            .storage_policy_preview(
+                admin,
+                &StoragePolicyPreviewRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.matching_sessions, 2);
+        assert_eq!(preview.protected_active_sessions, 1);
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            6
+        );
+
+        // 3. Apply policy: prunes the 2 sessions, keeps active old session, and blocks legacy re-upload!
+        let pol_res = client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(true),
+                    compact: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol_res.removed_sessions, 2);
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            4
+        );
+
+        // Policy update must rotate synced_cursor so online Hosts reconcile cleanly.
+        let sync_after_policy = client.mirror_sync(&token_a, cur_a).await.unwrap();
+        assert!(
+            sync_after_policy.inventory.is_some(),
+            "policy update must rotate synced_cursor to trigger inventory reconciliation"
+        );
+        assert_ne!(sync_after_policy.cursor, cur_a);
+        cur_a = sync_after_policy.cursor;
+
+        // Even if an older Host pushes an expired/archived session, Server filters it silently while advancing cursor!
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-old-reupload",
+                    "Should Be Filtered",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms - 90 * day_ms,
+                ),
+                "ignored".into(),
+            )
+            .await,
+        );
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            4
+        );
+
+        // 4. Exclude giant session -> rotates cursor, records title, blocks re-upload -> then restore rotates cursor!
+        let ex_res = client
+            .storage_exclude_session(
+                admin,
+                &ExcludeSessionRequest {
+                    root_id: root_a.clone(),
+                    session_id: "s-giant".into(),
+                    compact: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ex_res.removed_sessions, 1);
+        let sync_after_ex = client.mirror_sync(&token_a, cur_a).await.unwrap();
+        assert!(
+            sync_after_ex.inventory.is_some(),
+            "exclude must rotate synced_cursor"
+        );
+        cur_a = sync_after_ex.cursor;
+
+        let ov_ex = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_ex.total_sessions, 3);
+        assert_eq!(ov_ex.excluded_sessions.len(), 1);
+        assert_eq!(ov_ex.excluded_sessions[0].title, "Giant Debug Log");
+
+        cur_a = Some(
+            push_session(
+                &token_a,
+                cur_a,
+                mk_sess(
+                    "s-giant",
+                    "Giant Debug Log",
+                    MirrorActivity::Idle,
+                    false,
+                    now_ms,
+                ),
+                "reupload attempt".into(),
+            )
+            .await,
+        );
+        assert_eq!(
+            client.storage_overview(admin).await.unwrap().total_sessions,
+            3,
+            "excluded session must not re-enter mirror on push"
+        );
+
+        let restored = client
+            .storage_restore_session(
+                admin,
+                &RestoreSessionRequest {
+                    root_id: root_a.clone(),
+                    session_id: "s-giant".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(restored.restored);
+        let sync_after_restore = client.mirror_sync(&token_a, cur_a).await.unwrap();
+        assert!(
+            sync_after_restore.inventory.is_some(),
+            "restore must rotate synced_cursor so online Host re-uploads full transcript"
+        );
+        cur_a = sync_after_restore.cursor;
+        let _ = cur_a;
+
+        // 5. Pause with keep_existing blocks additive writes while STILL honoring Host privacy retractions!
+        client
+            .storage_set_host_pause(
+                admin,
+                &root_c,
+                &HostMirrorPauseRequest {
+                    paused: true,
+                    purge_existing: false,
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let c_paused = client.mirror_sync(&token_c, Some(cur_c)).await.unwrap();
+        assert!(c_paused.policy.as_ref().is_some_and(|p| p.paused));
+        // Additive push while paused is dropped, but removed_session_ids retraction succeeds!
+        let c_next = uuid::Uuid::new_v4();
+        let retracted = client
+            .mirror_push(
+                &token_c,
+                &MirrorPush::Update {
+                    previous_cursor: c_paused.cursor,
+                    cursor: c_next,
+                    delta: Box::new(MirrorDelta {
+                        removed_session_ids: vec!["s-c1".into()],
+                        sessions: vec![mk_sess(
+                            "s-c2-blocked",
+                            "Blocked Additive",
+                            MirrorActivity::Idle,
+                            false,
+                            now_ms,
+                        )],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(retracted, MirrorPushed::Applied { cursor } if cursor == c_next));
+        let ov_c_retracted = client.storage_overview(admin).await.unwrap();
+        let host_c_summary = ov_c_retracted
+            .hosts
+            .iter()
+            .find(|h| h.root_id == root_c.as_str())
+            .unwrap();
+        assert_eq!(
+            host_c_summary.session_count, 0,
+            "privacy retraction must delete existing session while paused and drop additive writes"
+        );
+        // Resume Host C and confirm synced_cursor rotates so Host C reconciles cleanly.
+        client
+            .storage_set_host_pause(
+                admin,
+                &root_c,
+                &HostMirrorPauseRequest {
+                    paused: false,
+                    purge_existing: false,
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let c_resumed = client.mirror_sync(&token_c, Some(c_next)).await.unwrap();
+        assert!(
+            c_resumed.inventory.is_some(),
+            "resume must rotate synced_cursor"
+        );
+        let _ = push_session(
+            &token_c,
+            c_resumed.cursor,
+            mk_sess("s-c1", "Temp C Notes", MirrorActivity::Idle, false, now_ms),
+            "c".repeat(4096),
+        )
+        .await;
+
+        // 6. Guard: deleting active unpaused Host A fails with 409; pausing & clearing succeeds and blocks pushes!
+        assert!(
+            client
+                .storage_delete_host(admin, &root_a, true)
+                .await
+                .is_err()
+        );
+        let pause_res = client
+            .storage_set_host_pause(
+                admin,
+                &root_a,
+                &HostMirrorPauseRequest {
+                    paused: true,
+                    purge_existing: true,
+                    compact: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pause_res.removed_roots, 1);
+        let sync_paused = client.mirror_sync(&token_a, None).await.unwrap();
+        assert!(sync_paused.policy.as_ref().is_some_and(|p| p.paused));
+
+        // Legacy push while paused must store zero sessions!
+        let _ = push_session(
+            &token_a,
+            sync_paused.cursor,
+            mk_sess(
+                "s-while-paused",
+                "Blocked",
+                MirrorActivity::Idle,
+                false,
+                now_ms,
+            ),
+            "blocked".into(),
+        )
+        .await;
+        let ov_paused = client.storage_overview(admin).await.unwrap();
+        let host_a_summary = ov_paused
+            .hosts
+            .iter()
+            .find(|h| h.root_id == root_a.as_str())
+            .unwrap();
+        assert!(host_a_summary.mirror_paused);
+        assert_eq!(host_a_summary.session_count, 0);
+
+        // Resume Host A.
+        client
+            .storage_set_host_pause(
+                admin,
+                &root_a,
+                &HostMirrorPauseRequest {
+                    paused: false,
+                    purge_existing: false,
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sync_resumed = client.mirror_sync(&token_a, None).await.unwrap();
+        assert!(sync_resumed.policy.as_ref().is_some_and(|p| !p.paused));
+
+        // 7. Revoke Host B without purge -> shows as orphan -> prune-orphans clears it!
+        client.revoke_host(admin, root_b.clone()).await.unwrap();
+        let ov_orphan = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_orphan.orphan_host_count, 1);
+        let host_b = ov_orphan
+            .hosts
+            .iter()
+            .find(|h| h.root_id == root_b.as_str())
+            .unwrap();
+        assert_eq!(host_b.status, StorageHostStatus::Revoked);
+
+        let prune_res = client
+            .storage_prune_orphans(admin, &PruneOrphansRequest { compact: true })
+            .await
+            .unwrap();
+        assert_eq!(prune_res.removed_roots, 1);
+        assert_eq!(
+            client
+                .storage_overview(admin)
+                .await
+                .unwrap()
+                .orphan_host_count,
+            0
+        );
+
+        // 8. Control device MUST be rejected (403) before revoking when purge_mirror=true!
+        let ctrl_invite = client
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Device,
+                    label: Some("Control Tablet".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                },
+            )
+            .await
+            .unwrap();
+        let ctrl_joined = client
+            .join_device(
+                &ctrl_invite.token,
+                &DeviceIdentity::generate().unwrap(),
+                "Control Tablet".into(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            client
+                .revoke_host_with_options(&ctrl_joined.device_token, root_c.clone(), true)
+                .await
+                .is_err(),
+            "Control device must not be allowed to revoke_host with purge_mirror=true"
+        );
+        let dir_after_denied = client.directory(admin).await.unwrap();
+        assert!(
+            dir_after_denied.hosts.iter().any(|h| h.root_id == root_c),
+            "failed purge_mirror authorization must NOT revoke the host as a side effect"
+        );
+
+        // 9. Admin revoke Host C WITH purge_mirror=true -> immediately clears Host C's mirror!
+        client
+            .revoke_host_with_options(admin, root_c.clone(), true)
+            .await
+            .unwrap();
+        let ov_final = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_final.orphan_host_count, 0);
+        assert_eq!(ov_final.total_sessions, 0);
+
+        // 10. Explicit compact endpoint works cleanly.
+        let compact_res = client.storage_compact(admin).await.unwrap();
+        assert!(compact_res.bytes_after <= compact_res.bytes_before);
+
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("storage_management_enforces_retention_pause_exclusions_orphans_and_compact timed out");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn builtin_server_custom_pem_dns_state_dir_guards_and_relay_token_redaction() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        // 1. Relative state_dir must be rejected.
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    state_dir: Some("relative/server-state".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "relative custom state_dir must be rejected"
+        );
+
+        // 2. Existing CLI server state_dir containing server.sqlite without builtin-admin.token must be rejected.
+        let cli_dir = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(cli_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(cli_dir.path().join("server.sqlite"), b"existing-cli-db").unwrap();
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    state_dir: Some(cli_dir.path().display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "built-in server must refuse to take over a standalone CLI server.sqlite directory"
+        );
+        assert!(
+            !cli_dir.path().join("builtin-admin.token").exists(),
+            "refused takeover must not create builtin-admin.token"
+        );
+
+        // 3. Domain-only custom PEM cert (no 127.0.0.1 SAN) + relay_auth_token redaction & keep/clear!
+        let pem_dir = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["maka.example.com".to_owned()]).unwrap();
+        let cert_path = pem_dir.path().join("cert.pem");
+        let key_path = pem_dir.path().join("key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                advertise_host: Some("maka.example.com".into()),
+                tls_cert_path: Some(cert_path.display().to_string()),
+                tls_key_path: Some(key_path.display().to_string()),
+                relay_auth_token: Some("secret-relay-bearer-1234".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("custom domain PEM cert must enroll local Host cleanly via local_override");
+        assert_eq!(started.state, BuiltinServerState::Running);
+        assert!(started.has_relay_auth_token);
+        assert!(
+            started.config.relay_auth_token.is_none(),
+            "relay_auth_token must be redacted over IPC"
+        );
+
+        // Updating an unrelated field without resending token must preserve has_relay_auth_token.
+        let kept = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                mirror_enabled: false,
+                ..started.config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.state, BuiltinServerState::Running);
+        assert!(kept.has_relay_auth_token);
+        assert!(kept.config.relay_auth_token.is_none());
+
+        // Explicit clear removes the relay auth token.
+        let cleared = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                relay_auth_token_clear: true,
+                ..kept.config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.state, BuiltinServerState::Running);
+        assert!(!cleared.has_relay_auth_token);
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_custom_pem_dns_state_dir_guards_and_relay_token_redaction timed out");
+}
+
+#[tokio::test]
+async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
+    use maka_remote_transport::maka_server::{
+        InviteRequest, MakaServer, MakaServerConfig, MirrorActivity, MirrorDelta, MirrorHistory,
+        MirrorMessage, MirrorMessagePart, MirrorPush, MirrorPushed, MirrorSession,
+        MirrorSessionKind, StoragePolicyUpdateRequest,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let state = tempfile::tempdir().unwrap();
+        let admin = "maka_adm_round3_storage_test_token_001";
+        let bind_server = |dir: &Path| {
+            let dir = dir.to_owned();
+            async move {
+                MakaServer::bind(MakaServerConfig {
+                    state_dir: dir,
+                    relay_http: Some("127.0.0.1:0".parse().unwrap()),
+                    relay_https: None,
+                    quic: None,
+                    api_http: Some("127.0.0.1:0".parse().unwrap()),
+                    api_https: None,
+                    advertise_host: None,
+                    extra_advertise_hosts: Vec::new(),
+                    credentials: None,
+                    publish_pin: false,
+                    relay_auth_token: None,
+                    admin_token: Some(admin.into()),
+                    notify_webhook: None,
+                    limits: Default::default(),
+                    web_origins: Vec::new(),
+                    web_limits: Default::default(),
+                    web_ui: None,
+                    allow_insecure_http: false,
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let (server, ready) = bind_server(state.path()).await;
+        let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+
+        let invite = client
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Archive Host".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        let root_id: RegisteredRootId = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+        .parse()
+        .unwrap();
+        let host_identity = DeviceIdentity::generate().unwrap();
+        let host_token = client
+            .join_host(
+                &invite.token,
+                &host_identity,
+                root_id.clone(),
+                "Archive Host".into(),
+            )
+            .await
+            .unwrap()
+            .host_token;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. Atomic partial policy merge: set retention=30, then patch exclude_archived=true with preserve_retention=true.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: None,
+                    preserve_retention: true,
+                    exclude_archived: Some(true),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let ov_pol = client.storage_overview(admin).await.unwrap();
+        assert_eq!(ov_pol.policy.retention_days, Some(30));
+        assert!(ov_pol.policy.exclude_archived);
+
+        // 1b. Normal 2-step push (metadata-only followed immediately by history) of multiple new
+        //     sessions under an active retention/archive policy MUST NOT rotate synced_cursor or
+        //     cause CursorMismatch!
+        let mut norm_cursor = client.mirror_sync(&host_token, None).await.unwrap().cursor;
+        for sid in ["s-norm-1", "s-norm-2"] {
+            let c_meta = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: norm_cursor,
+                            cursor: c_meta,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: sid.into(),
+                                    project_id: None,
+                                    title: sid.into(),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: false,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms,
+                                }],
+                                history: None,
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == c_meta
+            ));
+            let c_hist = uuid::Uuid::new_v4();
+            assert!(
+                matches!(
+                    client
+                        .mirror_push(
+                            &host_token,
+                            &MirrorPush::Update {
+                                previous_cursor: Some(c_meta),
+                                cursor: c_hist,
+                                delta: Box::new(MirrorDelta {
+                                    history: Some(MirrorHistory {
+                                        session_id: sid.into(),
+                                        messages: vec![MirrorMessagePart {
+                                            message: MirrorMessage {
+                                                message_id: format!("m-{sid}"),
+                                                sequence: 0,
+                                                role: "assistant".into(),
+                                                body_text: format!("hello from {sid}"),
+                                                created_at_ms: Some(now_ms),
+                                            },
+                                            offset: 0,
+                                        }],
+                                        truncate_after: Some(0),
+                                    source_digest: None,
+                                    }),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    MirrorPushed::Applied { cursor } if cursor == c_hist
+                ),
+                "normal 2-step metadata->history push must NOT trigger CursorMismatch under active policy"
+            );
+            norm_cursor = Some(c_hist);
+        }
+        assert!(
+            client
+                .mirror_sync(&host_token, norm_cursor)
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "normal 2-step pushes must keep synced_cursor stable"
+        );
+
+        // 2. Upload normal session with transcript -> archive it -> verify server deletes it AND rotates cursor ->
+        //    reconcile drops it from inventory -> unarchive re-uploads full transcript!
+        let sync0 = client.mirror_sync(&host_token, None).await.unwrap();
+        let c1 = uuid::Uuid::new_v4();
+        let original_body = "Important historical transcript prefix.";
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync0.cursor,
+                        cursor: c1,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                                    source_digest: None,
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c1
+        ));
+
+        // Host sends metadata transition archived=true under exclude_archived=true.
+        let c2 = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: Some(c1),
+                        cursor: c2,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: true,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 1,
+                            }],
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c2
+        ));
+        // Transcript must be gone immediately, and synced_cursor must have rotated away from c2!
+        assert!(
+            client
+                .mirror_transcript(admin, &root_id, "s-arch", None, None)
+                .await
+                .is_err(),
+            "archived session must be removed from mirror immediately"
+        );
+        let sync_after_arch = client.mirror_sync(&host_token, Some(c2)).await.unwrap();
+        let inv = sync_after_arch
+            .inventory
+            .expect("deleting an existing session by policy must rotate synced_cursor");
+        assert!(
+            !inv.session_ids.iter().any(|id| id == "s-arch"),
+            "archived session must be absent from reconciled inventory"
+        );
+
+        // 2b. Legacy Host full cycle: WHILE STILL ARCHIVED, a legacy Host (unaware of server_policy)
+        //     pushes s-arch(archived=true) + history again and caches HistoryState. Server must drop both
+        //     and NOT spin synced_cursor while archived.
+        let c_still_arch = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync_after_arch.cursor,
+                        cursor: c_still_arch,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: true,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 1,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                                    source_digest: None,
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_still_arch
+        ));
+        let sync_still_arch = client
+            .mirror_sync(&host_token, Some(c_still_arch))
+            .await
+            .unwrap();
+        assert!(
+            sync_still_arch.inventory.is_none(),
+            "repeating an archived push must not spin synced_cursor while still archived"
+        );
+
+        // 2c. Now user unarchives s-arch without modifying messages: legacy Host sends metadata ONLY
+        //     (history: None, because its cached HistoryState reported Unchanged).
+        //     Server inserts s-arch and MUST rotate synced_cursor so legacy Host resets KnownSession = None!
+        let c_unarch_meta = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: Some(c_still_arch),
+                        cursor: c_unarch_meta,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 2,
+                            }],
+                            history: None,
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_unarch_meta
+        ));
+        let sync_after_unarch = client
+            .mirror_sync(&host_token, Some(c_unarch_meta))
+            .await
+            .unwrap();
+        let inv_unarch = sync_after_unarch
+            .inventory
+            .expect("re-admitting a previously dropped session without history must rotate synced_cursor");
+        assert!(inv_unarch.session_ids.iter().any(|id| id == "s-arch"));
+
+        // Legacy Host now sees inventory with s-arch -> resets KnownSession=None -> uploads full transcript!
+        let c_full = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync_after_unarch.cursor,
+                        cursor: c_full,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 2,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                                    source_digest: None,
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_full
+        ));
+        assert!(
+            client
+                .mirror_sync(&host_token, Some(c_full))
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "once full history is uploaded, cursor must converge with no extra rotation"
+        );
+        let restored_transcript = client
+            .mirror_transcript(admin, &root_id, "s-arch", None, None)
+            .await
+            .unwrap();
+        assert_eq!(restored_transcript.messages.len(), 1);
+        assert_eq!(restored_transcript.messages[0].body_text, original_body);
+
+        // 2b. Batch recovery after relaxing policy: multiple dropped sessions must NOT cause
+        //     per-session CursorMismatch storms once policy change rotates the root cursor.
+        let mut drop_cursor = c_full;
+        for sid in ["s-batch-a", "s-batch-b", "s-batch-c"] {
+            let next = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: Some(drop_cursor),
+                            cursor: next,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: sid.into(),
+                                    project_id: None,
+                                    title: format!("Batch {sid}"),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: true,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms + 3,
+                                }],
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == next
+            ));
+            drop_cursor = next;
+        }
+        // Admin relaxes exclude_archived -> false; rotate_all_cursors must clear stale dropped
+        // markers in the same transaction so one inventory lets the Host upload all 3 sequentially.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sync_relaxed = client
+            .mirror_sync(&host_token, Some(drop_cursor))
+            .await
+            .unwrap();
+        assert!(
+            sync_relaxed.inventory.is_some(),
+            "relaxing policy must issue one inventory reconciliation"
+        );
+        let mut batch_cursor = sync_relaxed.cursor;
+        for (idx, sid) in ["s-batch-a", "s-batch-b", "s-batch-c"].iter().enumerate() {
+            let meta_c = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: batch_cursor,
+                            cursor: meta_c,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: (*sid).into(),
+                                    project_id: None,
+                                    title: format!("Batch {sid}"),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: true,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms + 4 + idx as u64,
+                                }],
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == meta_c
+            ));
+            let hist_c = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: Some(meta_c),
+                            cursor: hist_c,
+                            delta: Box::new(MirrorDelta {
+                                history: Some(MirrorHistory {
+                                    session_id: (*sid).into(),
+                                    messages: vec![MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: format!("m-{sid}"),
+                                            sequence: 0,
+                                            role: "assistant".into(),
+                                            body_text: format!("restored body for {sid}"),
+                                            created_at_ms: Some(now_ms + 4),
+                                        },
+                                        offset: 0,
+                                    }],
+                                    truncate_after: Some(0),
+                                    source_digest: None,
+                                }),
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == hist_c
+            ));
+            batch_cursor = Some(hist_c);
+        }
+        assert!(
+            client
+                .mirror_sync(&host_token, batch_cursor)
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "batch recovery after policy relaxation must complete in one pass with zero CursorMismatch"
+        );
+        for sid in ["s-batch-a", "s-batch-b", "s-batch-c"] {
+            let tr = client
+                .mirror_transcript(admin, &root_id, sid, None, None)
+                .await
+                .unwrap();
+            assert_eq!(tr.messages.len(), 1);
+            assert_eq!(tr.messages[0].body_text, format!("restored body for {sid}"));
+        }
+
+        // 3. Outbox strictly-once (watermark GC) + paused re-enroll preservation + crash recovery:
+        //    (a) Even while the Host IS paused (so active_unpaused guard would allow purge) AND
+        //        a real subsequent outbox mutation claims op_id > 2000 via the live API path,
+        //        an already-applied pending op_id=1 in mirror_applied_ops MUST survive watermark
+        //        GC and prevent re-deleting the paused root on restart!
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            let mir_db = rusqlite::Connection::open(state.path().join("mirror.sqlite")).unwrap();
+            dir_db
+                .execute(
+                    "INSERT OR REPLACE INTO mirror_host_policy (root_id, mirror_paused, updated_at_ms)
+                     VALUES (?1, 1, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+            dir_db
+                .execute(
+                    "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
+                     VALUES (1, 'delete_root', ?1, NULL, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+            dir_db
+                .execute(
+                    "UPDATE sqlite_sequence SET seq = 2000 WHERE name = 'mirror_pending_ops'",
+                    [],
+                )
+                .unwrap();
+            mir_db
+                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (1)", [])
+                .unwrap();
+        }
+        // Trigger a real high-ID (> 2000) outbox claim + watermark GC through the live API.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+
+        let (reopened_1, ready_1) = bind_server(state.path()).await;
+        let client_1 = MakaServerClient::new(&ready_1.server_url, TlsTrust::System).unwrap();
+        assert_eq!(
+            client_1.storage_overview(admin).await.unwrap().total_sessions,
+            6,
+            "mirror_applied_ops(1) must survive live high-ID outbox claim/GC and prevent re-deleting paused root"
+        );
+        //    (b) Re-enrolling a still-paused Host MUST NOT cancel an unapplied pending DeleteRoot!
+        let rejoin_invite = client_1
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Archive Host Re-enroll".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            dir_db
+                .execute(
+                    "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
+                     VALUES (2005, 'delete_root', ?1, NULL, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+        }
+        client_1
+            .join_host(
+                &rejoin_invite.token,
+                &host_identity,
+                root_id.clone(),
+                "Archive Host Re-enrolled".into(),
+            )
+            .await
+            .unwrap();
+        reopened_1.shutdown().await.unwrap();
+
+        let (reopened_2, ready_2) = bind_server(state.path()).await;
+        let client_2 = MakaServerClient::new(&ready_2.server_url, TlsTrust::System).unwrap();
+        assert_eq!(
+            client_2.storage_overview(admin).await.unwrap().total_sessions,
+            0,
+            "re-enrolling a still-paused Host must preserve its pending DeleteRoot purge across restart"
+        );
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            let remaining: i64 = dir_db
+                .query_row("SELECT COUNT(*) FROM mirror_pending_ops", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(remaining, 0, "replayed pending ops must be cleared");
+        }
+        reopened_2.shutdown().await.unwrap();
+    })
+    .await
+    .expect("storage_archive_unarchive_outbox_replay_and_atomic_partial_policy timed out");
+}
+
+#[tokio::test]
+async fn builtin_server_preserves_ipv4_pin_supports_ipv4_pem_and_clears_stale_shared_skills() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let sandbox = Sandbox::new().await.unwrap();
+
+        let (host_child, ready, client) = start_host(&sandbox).await;
+
+        // 1. Pre-create baseline IPv4 self-signed cert (exact SAN list from pre-PR main: 127.0.0.1 + localhost).
+        let default_state_dir = sandbox.root.join("maka-server");
+        std::fs::create_dir_all(&default_state_dir).unwrap();
+        let baseline_tls = maka_remote_transport::server::RelayTls::persistent_self_signed(
+            default_state_dir.clone(),
+            vec!["127.0.0.1".into(), "localhost".into()],
+        )
+        .await
+        .unwrap();
+        let baseline_pin = hex::encode(baseline_tls.cert_sha256());
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+        assert_eq!(
+            started.cert_sha256.as_deref(),
+            Some(baseline_pin.as_str()),
+            "upgrading an existing IPv4 self-signed built-in server must NOT rotate its TLS cert pin"
+        );
+
+        // 2. Publish a real shared skill on Built-in Server A, wait for the Host to adopt and
+        //    discover it on disk, then switch to a fresh private custom state_dir B (empty server)
+        //    and verify Server A's stale shared skill is cleared on disk!
+        let admin_a = started.admin_token.clone().unwrap();
+        let url_a = started.server_url.clone().unwrap();
+        let mut pin_a = [0u8; 32];
+        hex::decode_to_slice(&baseline_pin, &mut pin_a).unwrap();
+        let api_a = MakaServerClient::new(&url_a, TlsTrust::LeafSha256(pin_a)).unwrap();
+        api_a
+            .publish_config(
+                &admin_a,
+                &maka_remote_transport::maka_server::PublishConfig {
+                    expected_revision: 0,
+                    config: maka_remote_transport::maka_server::SharedConfig {
+                        skills: {
+                            use sha2::Digest as _;
+                            let md = "---
+name: server-a-skill
+description: from server A
+---
+body";
+                            vec![maka_remote_transport::maka_server::SharedSkill {
+                                name: "server-a-skill".into(),
+                                markdown: md.into(),
+                                sha256: hex::encode(sha2::Sha256::digest(md.as_bytes())),
+                            }]
+                        },
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let mut snap = maka_skills::DiscoverySnapshot::default();
+                if snap.include_shared_skills(&sandbox.root, 0).is_ok()
+                    && snap.inventory.iter().any(|s| s.location.id == "server-a-skill")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("Host did not adopt Server A's shared skill");
+        let fresh_state_parent = tempfile::tempdir().unwrap();
+        let fresh_state_dir = fresh_state_parent.path().join("server-b");
+        let switched = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::LocalOnly,
+                state_dir: Some(fresh_state_dir.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(switched.state, BuiltinServerState::Running);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let mut snap = maka_skills::DiscoverySnapshot::default();
+                if snap.include_shared_skills(&sandbox.root, 0).is_ok()
+                    && snap.inventory.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("switching built-in state_dir to an empty server must clear stale shared skills on disk");
+
+        // 3. Custom PEM with a non-127.0.0.1 local IPv4-only SAN on 0.0.0.0 must pass local health probe
+        //    (proves local Host validates against the advertised IP SAN rather than falling back to 127.0.0.1).
+        #[cfg(unix)]
+        {
+            let non_default_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+                .ok()
+                .and_then(|sock| {
+                    sock.connect("8.8.8.8:80").ok()?;
+                    match sock.local_addr().ok()?.ip() {
+                        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                            Some(ip.to_string())
+                        }
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    std::net::TcpListener::bind("127.0.0.2:0")
+                        .ok()
+                        .map(|_| "127.0.0.2".to_owned())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+
+            let pem_dir = tempfile::tempdir().unwrap();
+            let cert = rcgen::generate_simple_self_signed(vec![non_default_ip.clone()]).unwrap();
+            let cert_path = pem_dir.path().join("ip-cert.pem");
+            let key_path = pem_dir.path().join("ip-key.pem");
+            std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+            std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+
+            let ipv4_pem = Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    advertise_host: Some(non_default_ip),
+                    tls_cert_path: Some(cert_path.display().to_string()),
+                    tls_key_path: Some(key_path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("custom PEM with non-127.0.0.1 IPv4-only SAN on 0.0.0.0 must pass local health probe");
+            assert_eq!(ipv4_pem.state, BuiltinServerState::Running);
+        }
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_preserves_ipv4_pin_supports_ipv4_pem_and_clears_stale_shared_skills timed out");
+}
+
+#[tokio::test]
+async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerBlockedReason, BuiltinServerConfig,
+        BuiltinServerInviteRequest, BuiltinServerInviteRole, BuiltinServerState,
+        CompanionDeviceJoin, JoinServer, ServerTrust,
+    };
+    use maka_remote_transport::maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
+        RegisteredRootId, ServerDeviceRole, device_join_request,
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        // 1. Atomic Host + Companion Device enrollment, distinct-key enforcement, idempotent retry,
+        //    and cascade revocation on Host revoke.
+        let state = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: state.path().to_owned(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: None,
+            quic: None,
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: Some("unified-admin-token".into()),
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let admin = "unified-admin-token";
+        let api = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+
+        let host_id = DeviceIdentity::generate().unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let standalone_id = DeviceIdentity::generate().unwrap();
+        let root_id: RegisteredRootId = "c".repeat(64).parse().unwrap();
+
+        // Mint a single-use Host invite with control=true (authorizing companion Desktop client).
+        let invite = api
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("MacBook".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Using the SAME key for Host and companion device must be rejected BEFORE consuming invite.
+        let same_key_dev = device_join_request(&invite.token, &host_id, "Same Key".into()).unwrap();
+        assert!(
+            api.join_host_with_device(
+                &invite.token,
+                &host_id,
+                root_id.clone(),
+                "MacBook".into(),
+                Some(same_key_dev),
+            )
+            .await
+            .is_err(),
+            "companion device sharing the Host Ed25519 key must be rejected"
+        );
+
+        // Distinct companion device key succeeds and consumes the single-use invite once.
+        let comp_req =
+            device_join_request(&invite.token, &dev_id, "MacBook Desktop".into()).unwrap();
+        let joined = api
+            .join_host_with_device(
+                &invite.token,
+                &host_id,
+                root_id.clone(),
+                "MacBook".into(),
+                Some(comp_req.clone()),
+            )
+            .await
+            .unwrap();
+        let comp_token = joined
+            .device
+            .as_ref()
+            .expect("atomic join must return companion DeviceJoined")
+            .device_token
+            .clone();
+        let comp_entry = joined
+            .directory
+            .devices
+            .iter()
+            .find(|d| d.peer_id.as_str() == dev_id.public_key().to_string())
+            .expect("companion device must appear in directory");
+        assert_eq!(comp_entry.role, ServerDeviceRole::Control);
+        assert_eq!(
+            comp_entry.host_root_id.as_ref().map(|r| r.as_str()),
+            Some(root_id.as_str())
+        );
+
+        // Idempotent retry with identical invite & proofs must succeed without consuming a 2nd use.
+        let retried = api
+            .join_host_with_device(
+                &invite.token,
+                &host_id,
+                root_id.clone(),
+                "MacBook".into(),
+                Some(comp_req),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retried.device.unwrap().device_token,
+            comp_token,
+            "idempotent retry must return the exact same companion device token"
+        );
+
+        // Enroll an unrelated standalone device.
+        let dev_invite = api
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Device,
+                    label: Some("iPhone".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        let standalone = api
+            .join_device(&dev_invite.token, &standalone_id, "iPhone".into())
+            .await
+            .unwrap();
+
+        // Revoking the Host must cascade-revoke its linked companion device, while standalone stays valid.
+        assert!(
+            api.revoke_host(admin, root_id.clone())
+                .await
+                .unwrap()
+                .revoked
+        );
+        assert!(
+            api.directory(&comp_token).await.is_err(),
+            "revoking Host must cascade-revoke its companion device token"
+        );
+        let after_revoke = api.directory(&standalone.device_token).await.unwrap();
+        assert!(
+            after_revoke
+                .revoked_peers
+                .iter()
+                .any(|p| p.as_str() == dev_id.public_key().to_string()),
+            "cascade-revoked companion device must appear in revoked_peers"
+        );
+
+        // 2. Host IPC Join (with companion device) -> LeaveServer unblocks Built-in Server ->
+        //    Built-in Server exposes loopback local_web_url + in-place BuiltinServerInvite!
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready_host, host_client) = start_host(&sandbox).await;
+        let socket = Path::new(ready_host["socketPath"].as_str().unwrap());
+        let epoch = host_client.epoch();
+        let host_invite = api
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Live Desktop".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                },
+            )
+            .await
+            .unwrap();
+        let live_dev = DeviceIdentity::generate().unwrap();
+        let live_comp =
+            device_join_request(&host_invite.token, &live_dev, "Live Desktop Client".into())
+                .unwrap();
+        let joined_live = Client::join_server(
+            socket,
+            epoch,
+            JoinServer {
+                server_url: ready.server_url.clone(),
+                server_urls: Vec::new(),
+                invite: host_invite.token.clone(),
+                name: Some("Live Desktop".into()),
+                trust: ServerTrust::System,
+                no_mirror: false,
+                no_config_sync: false,
+                allow_insecure_http: false,
+                companion_device: Some(CompanionDeviceJoin {
+                    peer_id: live_comp.peer_id,
+                    display_name: live_comp.display_name,
+                    proof: live_comp.proof,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            joined_live.device_token.is_some(),
+            "Host IPC JoinServer with companion_device must return companion device_token"
+        );
+        let status_joined = Client::remote_access_status(socket, epoch, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_joined
+                .external_server
+                .as_ref()
+                .map(|s| s.server_url.as_str()),
+            Some(ready.server_url.as_str())
+        );
+        let live_peer = live_dev.public_key().to_string();
+        let standalone_peer = standalone_id.public_key().to_string();
+        loop {
+            let status = Client::remote_access_status(socket, epoch, None).await.unwrap();
+            if let Some(roster) = status.server_devices
+                && roster.devices.iter().any(|device| device.peer_id == standalone_peer)
+            {
+                assert!(roster.devices.iter().all(|device| device.peer_id != live_peer));
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        let blocked = Client::builtin_server_status(socket, epoch).await.unwrap();
+        assert_eq!(
+            blocked.blocked_reason,
+            Some(BuiltinServerBlockedReason::ExternalServer)
+        );
+
+        // Publish a shared skill on the external server and wait for the joined Host to adopt it,
+        // then verify LeaveServer removes both membership AND Server-owned shared-config.json!
+        {
+            use sha2::Digest as _;
+            let md = "---
+name: external-leave-skill
+description: cleared on leave
+---
+body";
+            api.publish_config(
+                admin,
+                &maka_remote_transport::maka_server::PublishConfig {
+                    expected_revision: 0,
+                    config: maka_remote_transport::maka_server::SharedConfig {
+                        skills: vec![maka_remote_transport::maka_server::SharedSkill {
+                            name: "external-leave-skill".into(),
+                            markdown: md.into(),
+                            sha256: hex::encode(sha2::Sha256::digest(md.as_bytes())),
+                        }],
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let mut snap = maka_skills::DiscoverySnapshot::default();
+                    if snap.include_shared_skills(&sandbox.root, 0).is_ok()
+                        && snap
+                            .inventory
+                            .iter()
+                            .any(|s| s.location.id == "external-leave-skill")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("joined Host did not adopt external shared skill before leave");
+        }
+
+        // LeaveServer removes external membership, clears adopted shared skills, and unblocks Built-in Server.
+        Client::leave_server(socket, epoch).await.unwrap();
+        let status_left = Client::remote_access_status(socket, epoch, None)
+            .await
+            .unwrap();
+        assert!(status_left.external_server.is_none());
+        let unblocked = Client::builtin_server_status(socket, epoch).await.unwrap();
+        assert!(unblocked.blocked_reason.is_none());
+        {
+            let mut snap = maka_skills::DiscoverySnapshot::default();
+            snap.include_shared_skills(&sandbox.root, 0).unwrap();
+            assert!(
+                snap.inventory.is_empty(),
+                "LeaveServer must clear Server-owned shared-config.json so external shared skills disappear"
+            );
+        }
+
+        // Start Built-in Server in LAN HTTPS mode: must expose BOTH HTTPS web_url AND loopback local_web_url,
+        // and mint in-place Host + Device invites via BuiltinServerInvite IPC!
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let relay_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let builtin = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                allow_insecure_http: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(builtin.state, BuiltinServerState::Running);
+        assert!(
+            builtin
+                .web_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://"))
+        );
+        let local_web = builtin
+            .local_web_url
+            .clone()
+            .expect("LAN HTTPS built-in server must expose loopback local_web_url");
+        assert!(local_web.starts_with("http://127.0.0.1:"));
+        // Verify loopback HTTP listener serves /api/v1/health cleanly with zero TLS errors
+        // and Built-in Server publishes a runtime instance_id.
+        let local_client = MakaServerClient::new(&local_web, TlsTrust::System).unwrap();
+        assert!(local_client.health().await.unwrap().ok);
+        let builtin_instance_id = builtin
+            .instance_id
+            .clone()
+            .expect("running Built-in Server must publish an instance_id");
+
+        // Passing a mismatched expected_instance_id must be rejected before minting an invite.
+        assert!(
+            Client::builtin_server_invite(
+                socket,
+                epoch,
+                BuiltinServerInviteRequest {
+                    role: BuiltinServerInviteRole::Device,
+                    label: Some("Wrong Instance".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                    expected_instance_id: Some("wrong-instance-id".into()),
+                },
+            )
+            .await
+            .is_err(),
+            "mismatched expected_instance_id must refuse to mint an invite"
+        );
+
+        let inv_host = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("Second Mac".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: true,
+                expected_instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inv_host.invite_uri.starts_with("maka://server/v1?"));
+        assert!(inv_host.invite_uri.contains("role=host"));
+        let cli_cmd = inv_host
+            .cli_command
+            .as_deref()
+            .expect("host invite must include a headless CLI command");
+        // Execute the exact generated CLI arguments against the real maka binary (substituting
+        // only the placeholder ~/.maka/root directory) to prove clap parsing + TLS pin + join work!
+        let second_root = tempfile::tempdir().unwrap();
+        let cli_args: Vec<String> = cli_cmd
+            .split_whitespace()
+            .skip(1) // drop leading "maka"
+            .map(|arg| {
+                let unquoted = arg.trim_matches('\'');
+                if unquoted == "~/.maka/root" {
+                    second_root.path().display().to_string()
+                } else {
+                    unquoted.to_owned()
+                }
+            })
+            .collect();
+        let join_output = Command::new(env!("CARGO_BIN_EXE_maka"))
+            .args(&cli_args)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            join_output.status.success(),
+            "generated CLI command must execute cleanly via real maka binary: cmd={cli_cmd} stderr={}",
+            String::from_utf8_lossy(&join_output.stderr)
+        );
+
+        let inv_dev = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Device,
+                label: Some("Phone".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inv_dev.invite_uri.contains("role=device"));
+        assert!(inv_dev.cli_command.is_none());
+        assert_eq!(inv_dev.instance_id, builtin_instance_id);
+        assert_eq!(inv_dev.local_web_url.as_deref(), builtin.local_web_url.as_deref());
+        // Ephemeral-like device join over loopback local_api_url must succeed cleanly.
+        let phone = DeviceIdentity::generate().unwrap();
+        let phone_joined = local_client
+            .join_device(&inv_dev.token, &phone, "Phone".into())
+            .await
+            .unwrap();
+        assert!(!phone_joined.device_token.is_empty());
+
+        drop(host_client);
+        stop(host_child).await;
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("unified companion enrollment test timed out");
+}
+
+#[tokio::test]
+async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
+    use maka_remote_pairing::RelayEndpoint;
+    use maka_remote_transport::maka_server::{
+        HeartbeatRequest, InviteRequest, InviteRole, MakaServer, MakaServerConfig,
+        MakaServerLimits, WebGatewayLimits,
+    };
+    use maka_remote_transport::server::RelayTls;
+
+    // 1. Boundary validation: unspecified wildcard IPs must be rejected everywhere.
+    assert!(
+        RelayEndpoint {
+            url: "http://0.0.0.0:3340/".into(),
+            quic_port: None,
+            cert_sha256: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RelayEndpoint {
+            url: "http://[::]:3340/".into(),
+            quic_port: None,
+            cert_sha256: None,
+        }
+        .validate()
+        .is_err()
+    );
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let bad = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("bad-server"),
+        relay_http: Some(([0, 0, 0, 0], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([0, 0, 0, 0], 0).into()),
+        api_https: None,
+        advertise_host: Some("0.0.0.0".into()),
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: true,
+    })
+    .await;
+    assert!(bad.is_err(), "0.0.0.0 advertise_host must be rejected");
+
+    // 2. Dual-listener HTTPS + loopback HTTP server with multiple advertised channels.
+    let tls = RelayTls::self_signed(vec![
+        "127.0.0.1".into(),
+        "localhost".into(),
+        "vpn.maka.test".into(),
+        "lan.maka.test".into(),
+    ])
+    .unwrap();
+    let (server, ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("multi-server"),
+        relay_http: Some(([127, 0, 0, 1], 0).into()),
+        relay_https: Some(([127, 0, 0, 1], 0).into()),
+        quic: None,
+        api_http: Some(([127, 0, 0, 1], 0).into()),
+        api_https: Some(([127, 0, 0, 1], 0).into()),
+        advertise_host: Some("lan.maka.test".into()),
+        extra_advertise_hosts: vec!["vpn.maka.test".into()],
+        credentials: Some(tls),
+        publish_pin: true,
+        relay_auth_token: Some("secret-token-multi-channel".into()),
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+
+    let api_http_addr = ready.api_http_addr.expect("loopback HTTP API");
+    let api_https_addr = ready.api_https_addr.expect("HTTPS API");
+    let relay_http_addr = ready.relay_http_addr.expect("loopback HTTP relay");
+    let relay_https_addr = ready.relay_https_addr.expect("HTTPS relay");
+    let expected_local_relay = format!("http://{relay_http_addr}/");
+    let expected_vpn_relay = format!("https://vpn.maka.test:{}/", relay_https_addr.port());
+    let expected_lan_relay = format!("https://lan.maka.test:{}/", relay_https_addr.port());
+
+    assert_eq!(ready.server_urls.len(), 2);
+    assert!(
+        ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("lan.maka.test"))
+    );
+    assert!(
+        ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("vpn.maka.test"))
+    );
+
+    // 3. Local loopback caller gets loopback HTTP relay + full server_urls list.
+    let local_client =
+        MakaServerClient::new(&format!("http://{api_http_addr}/"), TlsTrust::System).unwrap();
+    let local_health = local_client.health().await.unwrap();
+    assert_eq!(local_health.relay_urls.len(), 1);
+    assert_eq!(local_health.relay_urls[0].url, expected_local_relay);
+    assert_eq!(local_health.server_urls, ready.server_urls);
+
+    // 4. Local Host joins via in-process loopback and heartbeats using loopback relay;
+    //    server normalizes loopback relay to canonical public relay in DB.
+    let host_identity = DeviceIdentity::generate().unwrap();
+    let root_id: maka_remote_transport::maka_server::RegisteredRootId =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap();
+    let joined_local = server
+        .join_local_host(&host_identity, root_id.clone(), "Mac".into())
+        .await
+        .unwrap();
+    assert_eq!(joined_local.relay_urls[0].url, expected_local_relay);
+    let hb = local_client
+        .heartbeat(
+            &joined_local.host_token,
+            &HeartbeatRequest {
+                relay_urls: joined_local.relay_urls.clone(),
+                capabilities: vec!["native-peer".into()],
+                since_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hb.relay_urls[0].url, expected_local_relay);
+    assert_eq!(hb.server_urls, ready.server_urls);
+
+    // 5. External callers reaching the same server via Tailscale vs LAN Host headers
+    //    receive their own projected relay URLs on /health and /directory (never 127.0.0.1!).
+    let mut pin = [0u8; 32];
+    hex::decode_to_slice(ready.cert_sha256.as_deref().unwrap(), &mut pin).unwrap();
+    let vpn_client = MakaServerClient::new_with_local_override(
+        &format!("https://vpn.maka.test:{}/", api_https_addr.port()),
+        TlsTrust::LeafSha256(pin),
+        false,
+        Some(api_https_addr),
+    )
+    .unwrap();
+    let lan_client = MakaServerClient::new_with_local_override(
+        &format!("https://lan.maka.test:{}/", api_https_addr.port()),
+        TlsTrust::LeafSha256(pin),
+        false,
+        Some(api_https_addr),
+    )
+    .unwrap();
+
+    let vpn_health = vpn_client.health().await.unwrap();
+    assert_eq!(vpn_health.relay_urls[0].url, expected_vpn_relay);
+    assert_eq!(vpn_health.relay_urls[0].cert_sha256, ready.cert_sha256);
+
+    let lan_health = lan_client.health().await.unwrap();
+    assert_eq!(lan_health.relay_urls[0].url, expected_lan_relay);
+
+    let inv = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("Win".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(inv.server_urls, ready.server_urls);
+    let dev_id = DeviceIdentity::generate().unwrap();
+    let dev_joined = vpn_client
+        .join_device(&inv.token, &dev_id, "Win".into())
+        .await
+        .unwrap();
+
+    // Directory seen by Tailscale caller projects Mac Host to Tailscale relay.
+    let vpn_dir = vpn_client
+        .directory(&dev_joined.device_token)
+        .await
+        .unwrap();
+    assert_eq!(vpn_dir.hosts.len(), 1);
+    assert_eq!(vpn_dir.hosts[0].relay_urls[0].url, expected_vpn_relay);
+
+    // Directory seen by LAN caller projects Mac Host to LAN relay.
+    let lan_dir = lan_client
+        .directory(&dev_joined.device_token)
+        .await
+        .unwrap();
+    assert_eq!(lan_dir.hosts.len(), 1);
+    assert_eq!(lan_dir.hosts[0].relay_urls[0].url, expected_lan_relay);
+
+    // Directory seen by local loopback caller projects Mac Host to loopback HTTP relay.
+    let local_dir = local_client
+        .directory(&dev_joined.device_token)
+        .await
+        .unwrap();
+    assert_eq!(local_dir.hosts.len(), 1);
+    assert_eq!(local_dir.hosts[0].relay_urls[0].url, expected_local_relay);
+
+    server.shutdown().await.unwrap();
+
+    // 6. Dual-stack IPv6 companion listener: binding 0.0.0.0:0 also accepts IPv6 connections
+    //    on the exact same port (when IPv6 loopback is enabled on the host OS).
+    let (v6_server, v6_ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("dual-stack-server"),
+        relay_http: Some(([0, 0, 0, 0], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([0, 0, 0, 0], 0).into()),
+        api_https: None,
+        advertise_host: Some("192.168.124.8".into()),
+        extra_advertise_hosts: vec!["fd7a:115c:a1e0::42".into()],
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: true,
+    })
+    .await
+    .unwrap();
+    let v6_api_port = v6_ready.api_http_addr.unwrap().port();
+    let v6_relay_port = v6_ready.relay_http_addr.unwrap().port();
+    assert!(
+        v6_ready
+            .server_urls
+            .iter()
+            .any(|u| u.contains("[fd7a:115c:a1e0::42]")),
+        "HTTP multi-channel server_urls must advertise bracketed IPv6 origins: {:?}",
+        v6_ready.server_urls
+    );
+    if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        let v6_client =
+            MakaServerClient::new(&format!("http://[::1]:{v6_api_port}/"), TlsTrust::System)
+                .unwrap();
+        let v6_health = v6_client.health().await.unwrap();
+        assert!(v6_health.ok);
+        assert_eq!(
+            v6_health.relay_urls[0].url,
+            format!("http://127.0.0.1:{v6_relay_port}/")
+        );
+        // Verify IPv6 companion relay listener is also accepting connections on the same port.
+        assert!(
+            tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, v6_relay_port))
+                .await
+                .is_ok(),
+            "companion IPv6 relay listener must accept connections on [::1]:{v6_relay_port}"
+        );
+    }
+    v6_server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
+    use maka_remote_client::{ServerConnection, ServerEnrollment};
+    use maka_remote_transport::maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerLimits, WebGatewayLimits,
+    };
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let (server, ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("roam-server"),
+        relay_http: Some(([127, 0, 0, 1], 0).into()),
+        relay_https: None,
+        quic: None,
+        api_http: Some(([127, 0, 0, 1], 0).into()),
+        api_https: None,
+        advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: MakaServerLimits::default(),
+        web_origins: Vec::new(),
+        web_limits: WebGatewayLimits::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+    let live_addr = ready.api_http_addr.unwrap();
+    let live_url = format!("http://{live_addr}/");
+
+    // 1. Happy-Eyeballs enrollment: primary URL is unreachable, fallback URL is live.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}/", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let inv1 = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("Roamer1".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id1 = DeviceIdentity::generate().unwrap();
+    let conn1 = ServerConnection::enroll(
+        &dir.path().join("server1.json"),
+        &id1,
+        ServerEnrollment {
+            server_url: dead_url.clone(),
+            server_urls: vec![dead_url.clone(), live_url.clone()],
+            invite_token: inv1.token,
+            cert_sha256: None,
+            device_name: "Roamer1".into(),
+            allow_insecure_http: false,
+        },
+        None,
+    )
+    .await
+    .expect("Happy-Eyeballs enrollment must select the reachable fallback URL");
+    assert_eq!(conn1.server_url(), live_url);
+    assert!(conn1.directory().await.is_ok());
+
+    // 2. Live roaming failover: start a TCP proxy on port B forwarding to live_addr,
+    //    enroll via port B with fallback live_url, then tear down port B and verify
+    //    directory() seamlessly fails over to live_url and persists the new active URL.
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}/", proxy_listener.local_addr().unwrap());
+    let proxy_stop = tokio_util::sync::CancellationToken::new();
+    let proxy_cancel = proxy_stop.clone();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = proxy_cancel.cancelled() => break,
+                accepted = proxy_listener.accept() => {
+                    let Ok((mut inbound, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        if let Ok(mut outbound) = tokio::net::TcpStream::connect(live_addr).await {
+                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let inv2 = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("Roamer2".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id2 = DeviceIdentity::generate().unwrap();
+    let membership_path = dir.path().join("server2.json");
+    let conn2_token = MakaServerClient::new(&proxy_url, TlsTrust::System)
+        .unwrap()
+        .join_device(&inv2.token, &id2, "Roamer2".into())
+        .await
+        .unwrap()
+        .device_token;
+    let conn2 = ServerConnection::save_membership(
+        &membership_path,
+        &proxy_url,
+        vec![proxy_url.clone(), live_url.clone()],
+        None,
+        conn2_token.clone(),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn2.server_url(), proxy_url);
+    assert!(conn2.directory().await.is_ok());
+
+    // Drop channel B (simulating LAN disconnecting while Tailscale stays reachable).
+    proxy_stop.cancel();
+    let _ = proxy_task.await;
+
+    assert!(
+        conn2.directory().await.is_ok(),
+        "directory() must seamlessly roam to live_url after primary channel drops"
+    );
+    assert_eq!(conn2.server_url(), live_url);
+
+    // Reload from disk and verify the roamed URL was persisted forward in place.
+    let reloaded = ServerConnection::load(&membership_path)
+        .await
+        .unwrap()
+        .expect("persisted membership");
+    assert_eq!(reloaded.server_url(), live_url);
+
+    // 3. Concurrent server switch race: an in-flight reprobe on old connection A
+    //    finishing AFTER connection B commits to the same path must never overwrite B.
+    let dir_b = tempfile::tempdir().unwrap();
+    let (server_b, ready_b) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir_b.path().to_path_buf(),
+        relay_http: Some("127.0.0.1:0".parse().unwrap()),
+        relay_https: None,
+        quic: None,
+        api_http: Some("127.0.0.1:0".parse().unwrap()),
+        api_https: None,
+        advertise_host: None,
+        extra_advertise_hosts: Vec::new(),
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: Default::default(),
+        web_origins: Vec::new(),
+        web_limits: Default::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+    let server_b_url = ready_b.server_url.clone();
+
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_proxy_url = format!("http://{}/", slow_listener.local_addr().unwrap());
+    let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let accepted_tx = accepted.clone();
+    let release_rx = release.clone();
+    let slow_proxy_task = tokio::spawn(async move {
+        let mut released = false;
+        while let Ok((mut inbound, _)) = slow_listener.accept().await {
+            if !released {
+                accepted_tx.notify_one();
+                release_rx.notified().await;
+                released = true;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(live_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let switch_dir = tempfile::tempdir().unwrap();
+    let switch_path = switch_dir.path().join("maka-server.json");
+    let conn_a = ServerConnection::save_membership(
+        &switch_path,
+        &dead_url,
+        vec![dead_url.clone(), slow_proxy_url.clone()],
+        None,
+        conn2_token,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Start a stale read on A (e.g. ios.readMirror or Desktop reprobe) whose primary
+    // fails immediately and enters reprobe_fastest() against slow_proxy_url.
+    let stale_a = conn_a.clone();
+    let stale_task = tokio::spawn(async move { stale_a.directory().await });
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+        .await
+        .expect("stale reprobe must reach slow_proxy_url");
+
+    // While A's reprobe is mid-flight, enroll on server B replacing A on the same file.
+    let inv_b = server_b
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: Some("SwitchedB".into()),
+            ttl_secs: 300,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let id_b = DeviceIdentity::generate().unwrap();
+    let conn_b = ServerConnection::enroll(
+        &switch_path,
+        &id_b,
+        ServerEnrollment {
+            server_url: server_b_url.clone(),
+            server_urls: vec![server_b_url.clone()],
+            invite_token: inv_b.token,
+            cert_sha256: None,
+            device_name: "SwitchedB".into(),
+            allow_insecure_http: false,
+        },
+        Some(&conn_a),
+    )
+    .await
+    .unwrap();
+
+    // Let A's reprobe finish AFTER B has committed.
+    release.notify_one();
+    assert!(
+        stale_task.await.unwrap().is_ok(),
+        "stale A read should still complete over slow_proxy_url"
+    );
+    slow_proxy_task.abort();
+
+    // Disk must still hold B, never reverted to A.
+    let reloaded_b = ServerConnection::load(&switch_path)
+        .await
+        .unwrap()
+        .expect("server B membership must persist");
+    assert_eq!(reloaded_b.server_url(), server_b_url);
+    assert!(reloaded_b.directory().await.is_ok());
+
+    // 4. Failed remove must not retire the live writer; subsequent remove succeeds cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_mode = std::fs::metadata(switch_dir.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(switch_dir.path(), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let failed_remove = ServerConnection::remove(&switch_path, Some(&conn_b)).await;
+        std::fs::set_permissions(
+            switch_dir.path(),
+            std::fs::Permissions::from_mode(orig_mode),
+        )
+        .unwrap();
+        if failed_remove.is_err() {
+            assert!(
+                switch_path.exists(),
+                "failed remove must leave maka-server.json untouched"
+            );
+        }
+    }
+    ServerConnection::remove(&switch_path, Some(&conn_b))
+        .await
+        .unwrap();
+    assert!(!switch_path.exists());
+    ServerConnection::remove(&membership_path, Some(&conn2))
+        .await
+        .unwrap();
+    assert!(!membership_path.exists());
+
+    server_b.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invite() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        // 0.0.0.0 / :: must be rejected on UpdateBuiltinServer.
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    advertise_host: Some("0.0.0.0".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Network,
+                    extra_hosts: vec!["::".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Multi-channel built-in server with an extra userspace VPN IP alongside detected LAN.
+        let started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                extra_hosts: vec!["100.72.168.38".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.state, BuiltinServerState::Running);
+        assert!(
+            started
+                .reachable_addresses
+                .iter()
+                .any(|addr| addr.host == "100.72.168.38"),
+            "reachable_addresses must include configured extra_hosts: {:?}",
+            started.reachable_addresses
+        );
+
+        let inv = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("Windows".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: started.instance_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            inv.server_urls.iter().any(|u| u.contains("100.72.168.38")),
+            "invite must include extra host URL: {:?}",
+            inv.server_urls
+        );
+        if inv.server_urls.len() > 1 {
+            assert!(
+                inv.invite_uri.contains("&alt=") || inv.invite_uri.contains("?alt="),
+                "multi-channel invite URI must bundle alt= parameters: {}",
+                inv.invite_uri
+            );
+        }
+
+        // Custom loopback (127.0.0.1 behind a reverse proxy) + Custom PEM with extra_hosts
+        // (matching Workbench save shape where advertise_host is cleared and moved into extra_hosts):
+        // must validate PEM SAN coverage and advertise the proxy domain instead of 127.0.0.1.
+        let pem_dir = tempfile::tempdir().unwrap();
+        let wrong_cert =
+            rcgen::generate_simple_self_signed(vec!["other.maka.test".to_owned()]).unwrap();
+        let wrong_cert_path = pem_dir.path().join("wrong-cert.pem");
+        let wrong_key_path = pem_dir.path().join("wrong-key.pem");
+        std::fs::write(&wrong_cert_path, wrong_cert.cert.pem()).unwrap();
+        std::fs::write(&wrong_key_path, wrong_cert.signing_key.serialize_pem()).unwrap();
+        assert!(
+            Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Custom,
+                    bind_ip: Some("127.0.0.1".into()),
+                    advertise_host: None,
+                    extra_hosts: vec!["proxy.maka.test".into()],
+                    tls_cert_path: Some(wrong_cert_path.display().to_string()),
+                    tls_key_path: Some(wrong_key_path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err(),
+            "Custom loopback with mismatched PEM SAN must fail instead of falling back to 127.0.0.1"
+        );
+
+        let proxy_cert =
+            rcgen::generate_simple_self_signed(vec!["proxy.maka.test".to_owned()]).unwrap();
+        let proxy_cert_path = pem_dir.path().join("proxy-cert.pem");
+        let proxy_key_path = pem_dir.path().join("proxy-key.pem");
+        std::fs::write(&proxy_cert_path, proxy_cert.cert.pem()).unwrap();
+        std::fs::write(&proxy_key_path, proxy_cert.signing_key.serialize_pem()).unwrap();
+        let proxy_started = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Custom,
+                bind_ip: Some("127.0.0.1".into()),
+                advertise_host: None,
+                extra_hosts: vec!["proxy.maka.test".into()],
+                tls_cert_path: Some(proxy_cert_path.display().to_string()),
+                tls_key_path: Some(proxy_key_path.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy_started.state, BuiltinServerState::Running);
+        let expected_proxy_url = format!("https://proxy.maka.test:{api_port}/");
+        assert_eq!(
+            proxy_started.server_url.as_deref(),
+            Some(expected_proxy_url.as_str())
+        );
+        assert!(
+            proxy_started
+                .local_api_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("http://127.0.0.1:")),
+            "Custom loopback PEM must keep private loopback HTTP API for local host/client"
+        );
+        let proxy_inv = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("ProxyPeer".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: proxy_started.instance_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxy_inv.server_url, expected_proxy_url);
+        assert_eq!(proxy_inv.server_urls, vec![expected_proxy_url]);
+
+        // Plaintext HTTP with Custom non-loopback bind IP + explicit VPN host must NOT
+        // auto-append the LAN bind IP into invites or reachable addresses.
+        if let Some(lan_ip) = maka_remote_transport::network::detect_reachable_addresses()
+            .into_iter()
+            .find_map(|addr| {
+                addr.host
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .filter(|ip| ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
+                    .map(|ip| ip.to_string())
+            })
+        {
+            let plain_vpn = Client::update_builtin_server(
+                socket,
+                epoch,
+                BuiltinServerConfig {
+                    enabled: true,
+                    api_port,
+                    relay_port,
+                    bind_mode: BuiltinServerBindMode::Custom,
+                    bind_ip: Some(lan_ip.clone()),
+                    allow_insecure_http: true,
+                    advertise_host: None,
+                    extra_hosts: vec!["vpn.maka.internal".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(plain_vpn.state, BuiltinServerState::Running);
+            let expected_vpn_url = format!("http://vpn.maka.internal:{api_port}/");
+            assert_eq!(
+                plain_vpn.server_url.as_deref(),
+                Some(expected_vpn_url.as_str())
+            );
+            let vpn_inv = Client::builtin_server_invite(
+                socket,
+                epoch,
+                BuiltinServerInviteRequest {
+                    role: BuiltinServerInviteRole::Host,
+                    label: Some("VpnPeer".into()),
+                    ttl_secs: 3600,
+                    max_uses: 1,
+                    control: false,
+                    expected_instance_id: plain_vpn.instance_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(vpn_inv.server_urls, vec![expected_vpn_url]);
+            assert!(
+                !vpn_inv.server_urls.iter().any(|u| u.contains(&lan_ip)),
+                "plaintext Custom bind must not leak LAN bind IP {lan_ip} alongside explicit VPN host: {:?}",
+                vpn_inv.server_urls
+            );
+        }
+
+        drop(client);
+        stop(host_child).await;
+    })
+    .await
+    .expect("builtin_server_rejects_unspecified_hosts_and_bundles_multi_channel_invite timed out");
+}
+
+#[tokio::test]
+async fn legacy_wildcard_relay_url_in_membership_heals_on_restart() {
+    use maka_remote_pairing::DeviceIdentity;
+    use maka_remote_transport::{
+        TlsTrust,
+        maka_server::{InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig},
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let server_dir = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: server_dir.path().to_path_buf(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: None,
+            quic: None,
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: None,
+            advertise_host: None,
+            extra_advertise_hosts: Vec::new(),
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: None,
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let server_url = ready.server_url.clone();
+        let expected_relay = ready.relay_urls[0].url.clone();
+
+        let host_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: Some("LegacyHost".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let dev_inv = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Device,
+                label: Some("Observer".into()),
+                ttl_secs: 300,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let api_client = MakaServerClient::new(&server_url, TlsTrust::System).unwrap();
+        let dev_token = api_client
+            .join_device(&dev_inv.token, &dev_id, "Observer".into())
+            .await
+            .unwrap()
+            .device_token;
+
+        // Join a real Host, stop it, then inject a legacy 0.0.0.0 relay URL into maka-server.json
+        // matching pre-PR #7809 persisted state.
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready_host, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready_host["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+        Client::join_server(
+            socket,
+            epoch,
+            maka_host_runtime::application::host::remote_access::JoinServer {
+                server_url: server_url.clone(),
+                server_urls: Vec::new(),
+                invite: host_inv.token,
+                name: Some("LegacyHost".into()),
+                trust: maka_host_runtime::application::host::remote_access::ServerTrust::System,
+                no_mirror: true,
+                no_config_sync: true,
+                allow_insecure_http: false,
+                companion_device: None,
+            },
+        )
+        .await
+        .unwrap();
+        drop(client);
+        stop(host_child).await;
+
+        let membership_path = sandbox.root.join("maka-server.json");
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&membership_path).unwrap()).unwrap();
+        persisted["relayUrls"] = serde_json::json!([
+            { "url": "http://0.0.0.0:3340/", "quicPort": null, "certSha256": null }
+        ]);
+        std::fs::write(
+            &membership_path,
+            serde_json::to_vec_pretty(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        // Restart the Host: Membership::load must strip 0.0.0.0 so the first heartbeat succeeds
+        // and repopulates the server's canonical relay URL.
+        let (host_child2, _ready2, client2) = start_host(&sandbox).await;
+        let mut healed = false;
+        for _ in 0..40 {
+            let disk_healed = std::fs::read(&membership_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|doc| doc["relayUrls"][0]["url"] == expected_relay);
+            let dir = api_client.directory(&dev_token).await.unwrap();
+            let dir_healed = dir
+                .hosts
+                .iter()
+                .any(|h| h.online && h.relay_urls.iter().any(|r| r.url == expected_relay));
+            if disk_healed && dir_healed {
+                healed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            healed,
+            "Host with legacy 0.0.0.0 relay URL must self-heal on disk and in directory after restart"
+        );
+
+        drop(client2);
+        stop(host_child2).await;
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("legacy_wildcard_relay_url_in_membership_heals_on_restart timed out");
 }

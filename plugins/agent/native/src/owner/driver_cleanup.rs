@@ -23,7 +23,16 @@ use futures_util::{
     FutureExt, StreamExt,
     stream::{BoxStream, FuturesUnordered, SelectAll},
 };
-use maka_event_log::root_store::{RetainedWorkSettlement, SessionWorkLease, WorkEffects};
+use maka_event_log::root_store::{
+    RetainedWorkSettlement, SessionWorkLease, WorkEffects, WorkSettlementObserver,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopeCleanup {
+    Confirmed,
+    Pending,
+    Unconfirmed,
+}
 
 pub(super) enum OriginalScope {
     Driver {
@@ -35,28 +44,104 @@ pub(super) enum OriginalScope {
     },
     Preparation(Option<Box<driver_model::DriverModel>>),
 }
+enum SettlementOwner {
+    Pending(SessionWorkLease),
+    Unconfirmed(RetainedWorkSettlement),
+}
 struct RetainedMaterial {
     original: Arc<OriginalScope>,
-    settlement: RetainedWorkSettlement,
+    settlement: SettlementOwner,
 }
 pub(super) struct RetainedScope {
     material: std::sync::Mutex<Option<RetainedMaterial>>,
+    client_mcp: Option<crate::mcp::ClientGeneration>,
+    settlement: Option<WorkSettlementObserver>,
     close_requested: CancellationToken,
     close_checked: CancellationToken,
+    observer_exited: std::sync::atomic::AtomicBool,
     observer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl RetainedScope {
-    #[cfg(test)]
-    pub(super) fn close_request(&self) -> CancellationToken {
-        self.close_requested.clone()
-    }
+struct ObserverExitGuard {
+    retained: Arc<RetainedScope>,
+    owner: Arc<Owner>,
+}
 
+impl Drop for ObserverExitGuard {
+    fn drop(&mut self) {
+        if self.retained.mark_unconfirmed_if_present() {
+            self.retained
+                .observer_exited
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.owner.physical_availability_changed();
+        }
+    }
+}
+
+impl RetainedScope {
+    pub(super) fn observer_exited(&self) -> bool {
+        self.observer_exited
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) fn is_pending(&self) -> bool {
+        let guard = self.material.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|material| matches!(material.settlement, SettlementOwner::Pending(_)))
+    }
+    pub(super) fn client_mcp(&self) -> Option<crate::mcp::ClientGeneration> {
+        self.client_mcp
+    }
+    pub(super) fn settlement_observer(&self) -> Option<WorkSettlementObserver> {
+        self.settlement.clone()
+    }
+    /// Escalate a pending teardown lease to unconfirmed retention; returns true when transitioned.
+    fn mark_unconfirmed(&self) -> bool {
+        let mut guard = self.material.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(material) = guard.take() else {
+            return false;
+        };
+        let (transitioned, settlement) = match material.settlement {
+            SettlementOwner::Pending(lease) => (
+                true,
+                SettlementOwner::Unconfirmed(
+                    lease.retain_original_material(material.original.clone()),
+                ),
+            ),
+            unconfirmed @ SettlementOwner::Unconfirmed(_) => (false, unconfirmed),
+        };
+        *guard = Some(RetainedMaterial {
+            original: material.original,
+            settlement,
+        });
+        transitioned
+    }
+    fn mark_unconfirmed_if_present(&self) -> bool {
+        let mut guard = self.material.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(material) = guard.take() else {
+            return false;
+        };
+        let settlement = match material.settlement {
+            SettlementOwner::Pending(lease) => SettlementOwner::Unconfirmed(
+                lease.retain_original_material(material.original.clone()),
+            ),
+            unconfirmed @ SettlementOwner::Unconfirmed(_) => unconfirmed,
+        };
+        *guard = Some(RetainedMaterial {
+            original: material.original,
+            settlement,
+        });
+        true
+    }
     async fn release(self: &Arc<Self>, owner: &Arc<Owner>, session: &str) {
         let mut runs = owner.runs.state().await;
-        if let Some(material) = self.material.lock().unwrap().take() {
+        let released = self.material.lock().unwrap().take();
+        if let Some(material) = released {
             drop(material.original);
-            material.settlement.confirm_cleanup();
+            match material.settlement {
+                SettlementOwner::Pending(lease) => lease.finish(),
+                SettlementOwner::Unconfirmed(settlement) => settlement.confirm_cleanup(),
+            }
         }
         if let Some(scopes) = runs.retained_cleanup.get_mut(session) {
             scopes.retain(|candidate| !Arc::ptr_eq(candidate, self));
@@ -65,6 +150,9 @@ impl RetainedScope {
             }
         }
         drop(runs);
+        if let Err(error) = owner.mcp_projects.prune().await {
+            tracing::warn!(error = %error, "MCP snapshot prune failed after retained Run cleanup");
+        }
         owner.physical_availability_changed();
     }
 }
@@ -117,7 +205,30 @@ impl OriginalScope {
             _ => Vec::new(),
         }
     }
-    async fn confirmed(&self) -> Result<bool, RunError> {
+    fn effects_status(&self) -> Result<(), maka_event_log::StoreError> {
+        match self {
+            Self::Driver { effects, .. } => effects.seal().map(|_| ()),
+            Self::Preparation(_) => Ok(()),
+        }
+    }
+    fn is_unrecoverable(&self) -> bool {
+        match self {
+            Self::Driver {
+                driver: Some(driver),
+                ..
+            } => driver.is_cleanup_unrecoverable(),
+            Self::Driver {
+                driver: None,
+                cells: None,
+                pending: None,
+                ..
+            } => true,
+            Self::Preparation(Some(model)) => model.is_cleanup_unrecoverable(),
+            Self::Preparation(None) => true,
+            _ => false,
+        }
+    }
+    async fn probe_cleanup(&self) -> Result<driver::CleanupProbe, RunError> {
         match self {
             Self::Driver {
                 driver,
@@ -129,22 +240,52 @@ impl OriginalScope {
                 if let Some(pending) = pending {
                     pending.reconcile(state).await?;
                 }
-                let closed = match (driver, cells) {
-                    (Some(driver), _) => driver.original_cleanup_confirmed().await?,
+                let probe = match (driver, cells) {
+                    (Some(driver), _) => driver.probe_original_cleanup().await?,
                     (None, Some(cells)) => {
                         cells.coordinator.cancel();
                         cells.close_original_workers();
-                        cells.coordinator.is_idle()
+                        if cells.coordinator.is_idle()
                             && !cells.has_original_workers()
                             && cells.original_cleanup_confirmed().await?
+                        {
+                            driver::CleanupProbe::Confirmed
+                        } else {
+                            driver::CleanupProbe::Unconfirmed
+                        }
                     }
-                    (None, None) => pending.is_some(),
+                    (None, None) => {
+                        if pending.is_some() {
+                            driver::CleanupProbe::Confirmed
+                        } else {
+                            driver::CleanupProbe::Unconfirmed
+                        }
+                    }
                 };
-                Ok(closed && !effects.has_pending())
+                Ok(match probe {
+                    driver::CleanupProbe::Confirmed if !effects.has_pending() => {
+                        driver::CleanupProbe::Confirmed
+                    }
+                    driver::CleanupProbe::WorkersPending
+                        if pending.is_none()
+                            && driver
+                                .as_ref()
+                                .is_some_and(|driver| driver.is_clean_executor_backend()) =>
+                    {
+                        driver::CleanupProbe::WorkersPending
+                    }
+                    _ => driver::CleanupProbe::Unconfirmed,
+                })
             }
-            Self::Preparation(Some(model)) => model.original_cleanup_confirmed().await,
+            Self::Preparation(Some(model)) => {
+                if model.original_cleanup_confirmed().await? {
+                    Ok(driver::CleanupProbe::Confirmed)
+                } else {
+                    Ok(driver::CleanupProbe::Unconfirmed)
+                }
+            }
             // The original owner was lost before providing a resource observer.
-            Self::Preparation(None) => Ok(false),
+            Self::Preparation(None) => Ok(driver::CleanupProbe::Unconfirmed),
         }
     }
 }
@@ -210,18 +351,37 @@ impl Owner {
         lease: SessionWorkLease,
         original: OriginalScope,
     ) {
-        if let OriginalScope::Driver { effects, .. } = &original {
+        self.retain_scope(session, lease, original, false, None, None)
+            .await;
+    }
+    pub(super) async fn retain_scope(
+        self: &Arc<Self>,
+        session: String,
+        lease: SessionWorkLease,
+        original: OriginalScope,
+        pending_teardown: bool,
+        client_mcp: Option<crate::mcp::ClientGeneration>,
+        settlement_observer: Option<WorkSettlementObserver>,
+    ) {
+        if !pending_teardown && let OriginalScope::Driver { effects, .. } = &original {
             let _historical_failure = effects.seal();
         }
         let original = Arc::new(original);
-        let settlement = lease.retain_original_material(original.clone());
+        let settlement = if pending_teardown {
+            SettlementOwner::Pending(lease)
+        } else {
+            SettlementOwner::Unconfirmed(lease.retain_original_material(original.clone()))
+        };
         let scope = Arc::new(RetainedScope {
             material: std::sync::Mutex::new(Some(RetainedMaterial {
                 original,
                 settlement,
             })),
+            client_mcp,
+            settlement: settlement_observer,
             close_requested: CancellationToken::new(),
             close_checked: CancellationToken::new(),
+            observer_exited: std::sync::atomic::AtomicBool::new(false),
             observer: std::sync::Mutex::new(None),
         });
         let mut runs = self.runs.state().await;
@@ -245,6 +405,10 @@ impl RetainedScope {
         }
         let retained = self.clone();
         let observer = tokio::spawn(async move {
+            let _exit_guard = ObserverExitGuard {
+                retained: retained.clone(),
+                owner: owner.clone(),
+            };
             let mut notices = match owner.store.subscribe_session(&session) {
                 Ok(notices) => Some(notices),
                 Err(error) => {
@@ -321,9 +485,11 @@ impl RetainedScope {
                         None => return,
                     }
                 };
-                let close_round = retained.close_requested.is_cancelled()
-                    && !retained.close_checked.is_cancelled();
-                let confirmed = std::panic::AssertUnwindSafe(async {
+                let shutdown_requested = retained.close_requested.is_cancelled()
+                    || owner.stop.is_cancelled()
+                    || owner.retiring.is_cancelled();
+                let close_round = shutdown_requested && !retained.close_checked.is_cancelled();
+                let probe = std::panic::AssertUnwindSafe(async {
                     if close_round {
                         // Only owned joins are drained. Effect signals remain wakeups,
                         // so an unconfirmed external fence cannot block shutdown.
@@ -336,42 +502,112 @@ impl RetainedScope {
                         std::task::Poll::Ready(())
                     })
                     .await;
-                    let confirmed = original.confirmed().await;
+                    let probed = original.probe_cleanup().await;
                     // A probe may itself retain a newly pending original reader.
-                    if !matches!(&confirmed, Ok(true)) {
+                    if !matches!(&probed, Ok(driver::CleanupProbe::Confirmed)) {
                         physical.extend(original.signals().await);
                     }
-                    confirmed
+                    probed
                 })
                 .catch_unwind()
-                .await
-                .unwrap_or_else(|_| {
-                    Err(RunError::Internal("original cleanup probe panicked".into()))
-                });
+                .await;
+                let (panicked, probed) = match probe {
+                    Ok(probed) => (false, probed),
+                    Err(_) => (
+                        true,
+                        Err(RunError::Internal("original cleanup probe panicked".into())),
+                    ),
+                };
+                let unrecoverable = panicked || original.is_unrecoverable();
+                let effects_status = original.effects_status();
                 drop(original);
-                if matches!(&confirmed, Ok(true)) {
+                if matches!(&probed, Ok(driver::CleanupProbe::Confirmed)) {
+                    if let Err(effect_error) = &effects_status
+                        && retained.mark_unconfirmed()
+                    {
+                        tracing::error!(
+                            session = %session,
+                            error = %effect_error,
+                            "Original executor work effects failed during pending teardown"
+                        );
+                    }
                     physical.clear();
                     cells.clear();
                     retained.release(&owner, &session).await;
                     return;
                 }
-                match confirmed {
-                    Ok(true) => unreachable!("confirmed scope handled"),
-                    Ok(false) => {}
-                    Err(error) => tracing::error!(%error, "original cleanup remains unconfirmed"),
+                match probed {
+                    Ok(driver::CleanupProbe::Confirmed) => unreachable!("confirmed scope handled"),
+                    Ok(driver::CleanupProbe::WorkersPending) => {
+                        if let Err(effect_error) = &effects_status {
+                            if retained.mark_unconfirmed() {
+                                tracing::error!(
+                                    session = %session,
+                                    error = %effect_error,
+                                    "Original executor work effects failed during pending teardown"
+                                );
+                            }
+                        } else if (close_round || unrecoverable)
+                            && retained.mark_unconfirmed()
+                            && !close_round
+                        {
+                            tracing::error!(
+                                session = %session,
+                                "Original executor cleanup remained unconfirmed after teardown"
+                            );
+                        }
+                    }
+                    Ok(driver::CleanupProbe::Unconfirmed) => {
+                        if let Err(effect_error) = &effects_status {
+                            if retained.mark_unconfirmed() {
+                                tracing::error!(
+                                    session = %session,
+                                    error = %effect_error,
+                                    "Original executor work effects failed during pending teardown"
+                                );
+                            }
+                        } else if retained.mark_unconfirmed() && !close_round {
+                            tracing::error!(
+                                session = %session,
+                                "Original executor cleanup remained unconfirmed after teardown"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        retained.mark_unconfirmed();
+                        tracing::error!(%error, "original cleanup remains unconfirmed");
+                    }
+                }
+                if unrecoverable {
+                    retained
+                        .observer_exited
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
                 if close_round {
                     // Report the failed close probe without losing late original ACKs.
                     retained.close_checked.cancel();
                 }
+                if unrecoverable {
+                    return;
+                }
                 tokio::select! {
                     biased;
                     () = retained.close_requested.cancelled(), if !retained.close_checked.is_cancelled() => {},
+                    () = owner.stop.cancelled(), if !retained.close_checked.is_cancelled() => {},
+                    () = owner.retiring.cancelled(), if !retained.close_checked.is_cancelled() => {},
                     changed = async { model_changes.as_mut().expect("original model receiver branch enabled").changed().await }, if model_changes.is_some() => if changed.is_err() { model_changes = None; },
                     changed = async { notices.as_mut().expect("SQL receiver branch enabled").changed().await }, if notices.is_some() => if changed.is_err() { notices = None; },
                     _ = physical.next(), if !physical.is_empty() => {},
                     _ = cells.next(), if !cells.is_empty() => {},
-                    else => return,
+                    else => {
+                        if retained.mark_unconfirmed() {
+                            tracing::error!(
+                                session = %session,
+                                "Original cleanup observer exhausted signals while teardown remained unconfirmed"
+                            );
+                        }
+                        return;
+                    }
                 }
             }
         });

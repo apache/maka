@@ -18,6 +18,8 @@ mod attach;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
+mod range;
+#[cfg(feature = "server")]
 mod server;
 #[cfg(feature = "server")]
 mod site;

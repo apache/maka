@@ -89,6 +89,12 @@ WebKitGTK 6.0 must be installed where the app runs. To show the app in a desktop
 `PATH`, the `.desktop` file in `~/.local/share/applications` and the icon in an icon theme directory. `--run` launches
 the app after packaging it.
 
+A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_64, `nsh package` links nsh's release
+runner again from its prebuilt objects (`runtime/linux/nsh-linux-app.link/`) and leaves out the other parts. This
+needs no Rust, C compiler or `-dev` packages: the linker is the `linux-linker` [component](./installation.md#components),
+which the first package downloads (a system `ld.lld` is used without it). If the link fails, the app gets the prebuilt
+runner, with every part.
+
 AppImage and Flatpak packages are in [Packaging](./packaging.md#appimage-and-flatpak); releases on Flathub in [Publishing](./publish.md#publish-to-flathub).
 
 ## Embedding in a GTK app
@@ -146,6 +152,10 @@ by `run_app` alone, so an embedded app never launches at login; the runner of th
 `AppOptions::cache` (or `AppView::set_cache`, for the apps loaded next) sets where the apps keep their caches, the
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
+
+The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
+window's edges, each in a popup surface of its own that the compositor places against the overlay's anchor, as it
+places the system's menus. Without a compositing manager (an X11 desktop without one) they stay within the view.
 
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
@@ -223,7 +233,7 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 | Return | In an `Input`, what `submitBehavior` says: submit (`onSubmit`), submit and leave the field, or a new line (multiline inputs) |
 | Shift+Return, Alt+Return | A new line in a multiline input whose return submits (Ctrl+Return submits) |
 | Tab, Shift+Tab | The next / previous field in screen order, within the newest dialog |
-| Escape | Leaves the focused field; else clears a text selection, then closes the newest dialog or goes back |
+| Escape | Cancels an active composition; else in a focused field, closes the dialog it is in, or goes back or closes the window when `closeOnEscape` is set, otherwise leaves the field; else clears a text selection, then closes the newest dialog or goes back |
 | Alt+Left, Back key, mouse back button | Go back (also from a field) |
 | Ctrl+arrows, Home / End, with Shift; Ctrl+Backspace / Delete | Move, select and delete by word and line in a field, as in every GTK app |
 | Ctrl+Z, Ctrl+Shift+Z, Ctrl+X / C / V / A | Undo, redo, cut, copy, paste, select all (a `masked` field refuses cut and copy); Ctrl+A / Ctrl+C select and copy selectable text |
@@ -236,7 +246,9 @@ F11 cannot be bound.
 
 Shortcuts work with any keyboard layout (on a Cyrillic or Greek one, Ctrl+C is the key that types C on a US layout).
 A return that commits an input method's composition (Chinese, Japanese, ...) never submits. `onKeyPress` reports
-what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; pasted text is not reported.
+what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escape"`; it is observational and does not
+prevent `closeOnEscape` dismissal (bind `Escape` via [`keymap`](../modules/nsh.md#keymap) to intercept it first), and
+pasted text is not reported.
 
 Web views are WebKitGTK pages, drawn inside NSH's views: sheets, dialogs, toasts and views after them draw over a page,
 and parents clip it and fade it. Their website data (cookies, storage, the cache) is kept per app, under
@@ -250,6 +262,7 @@ Not supported:
 - **Zooming scroll views** (`zoomTo`, the zoom props).
 - **`mixBlendMode` and `backdropFilter`** (the background color still draws). Backdrop blur is not implemented;
   experiments using GTK 4.22's copy and paste nodes are not part of the renderer.
+- **Window `backdrop`**: no system material is drawn; the window keeps its own background.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 - **Accessibility**: `accessible` grouping, custom `accessibilityActions`; live regions are announced instead.
 

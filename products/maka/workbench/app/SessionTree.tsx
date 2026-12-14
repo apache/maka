@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, inputAction, List, Scroll, signal, Text, View, type JSX } from 'nsh';
-import { Button, ContextMenu, Menu } from 'nsh/base';
+import { ContextMenu, Menu } from 'nsh/base';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import type { AgentSession, AgentSessionPage } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
@@ -29,15 +29,17 @@ import { SettingsButton } from './SettingsPage';
 import { Icon } from './Icon';
 import { InlineSkeletonLine } from './Loading';
 import { sessionStatusCaption } from './sessionStatus';
-import type { SessionActionTarget } from './sessionLifecycle';
+import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import {
+  Button,
   C,
   bodyTextStyle,
   captionTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
   controlDisabledStyle,
+  quietFocusStyle,
+  radius,
   textTooltip,
   floatingStyle,
 } from './ui';
@@ -70,7 +72,7 @@ function actionTarget(session: TreeSession): SessionActionTarget {
     archived: session.archived,
     pinned: session.pinned,
     workspace: { path: session.workspace.path },
-    appliedPreset: session.appliedPreset ?? null,
+    appliedRole: session.appliedRole ?? null,
     backend: session.backend ?? null,
   };
 }
@@ -194,6 +196,7 @@ export function SessionTree(props: {
     <ModalDialog
       size="editor"
       height={640}
+      dismissOnBackdrop
       onCancel={close}
       outside={
         // Create menus inside the tree's modal scope.
@@ -254,8 +257,7 @@ export function SessionTree(props: {
                           disabled={!interactive()}
                           onPress={inputAction(() => load(parent().id, true), null)}
                           style={controlStyle()}
-                          hoverStyle={controlHoverStyle()}
-                          focusStyle={controlFocusStyle()}
+                          focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
                           <Text style={{ color: C.text }}>{tr('Refresh')}</Text>
@@ -277,8 +279,7 @@ export function SessionTree(props: {
                             disabled={!interactive()}
                             onPress={inputAction(() => load(parent().id), null)}
                             style={controlStyle()}
-                            hoverStyle={controlHoverStyle()}
-                            focusStyle={controlFocusStyle()}
+                            focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
                             <Text style={{ color: C.text }}>{tr('Load more')}</Text>
@@ -292,15 +293,9 @@ export function SessionTree(props: {
                 const present = () => tree().rowsByKey.has(key());
                 const showActions = (target: SessionActionTarget, action: SessionMenuAction) => {
                   const current = session();
-                  if (
-                    !interactive() ||
-                    !present() ||
-                    current.id !== target.id ||
-                    current.revision !== target.revision
-                  )
-                    return;
+                  if (!interactive() || !present() || current.id !== target.id) return;
                   const menu: TreeActions = {
-                    session: target,
+                    session: sessionActionTarget(current),
                     action,
                     run: async (operation) => {
                       busy.set(true);
@@ -379,11 +374,11 @@ export function SessionTree(props: {
                             style={{
                               ...controlStyle(),
                               width: 32,
+                              paddingHorizontal: 0,
                               alignItems: 'center',
                               justifyContent: 'center',
                             }}
-                            hoverStyle={controlHoverStyle()}
-                            focusStyle={controlFocusStyle()}
+                            focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
                             <Icon
@@ -403,11 +398,11 @@ export function SessionTree(props: {
                             flex: 1,
                             minWidth: 0,
                             height: 48,
+                            borderRadius: radius(8),
                             paddingHorizontal: 8,
                             justifyContent: 'center',
                           }}
-                          hoverStyle={controlHoverStyle()}
-                          focusStyle={controlFocusStyle()}
+                          focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
                           <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
@@ -439,11 +434,11 @@ export function SessionTree(props: {
                               style={{
                                 ...controlStyle(),
                                 width: 32,
+                                paddingHorizontal: 0,
                                 alignItems: 'center',
                                 justifyContent: 'center',
                               }}
-                              hoverStyle={controlHoverStyle()}
-                              focusStyle={controlFocusStyle()}
+                              focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
                               <Icon name="more" color={C.muted} />

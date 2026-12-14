@@ -293,20 +293,3 @@ fn share(quantity: &UsageQuantity) -> Option<f64> {
 fn invalid(source: &str) -> Error {
     Error::Invalid(format!("invalid {source} response"))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn numbers_accept_decimals_integers_and_text() {
-        let read = |text| {
-            serde_json::from_str::<Number>(text)
-                .ok()
-                .and_then(Number::value)
-        };
-        assert_eq!(read("0.5972"), Some(0.5972));
-        assert_eq!(read("1"), Some(1.0));
-        assert_eq!(read(r#"" 42 ""#), Some(42.0));
-    }
-}

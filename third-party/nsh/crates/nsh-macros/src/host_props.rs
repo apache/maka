@@ -5,7 +5,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DeriveInput, Expr, Fields, LitStr, spanned::Spanned};
 
-use crate::ts_doc;
+use crate::{decl, ts_doc};
 
 /// One JS name of a variant.
 struct Name {
@@ -111,7 +111,7 @@ pub(crate) fn host_props(input: DeriveInput) -> syn::Result<TokenStream2> {
     for v in &data.variants {
         let ident = &v.ident;
         let a = variant_attrs(&v.attrs)?;
-        let doc = ts_doc(&v.attrs);
+        let doc = decl(&ts_doc(&v.attrs));
         let pattern = match &v.fields {
             Fields::Unit => quote!(Self::#ident),
             Fields::Unnamed(_) => quote!(Self::#ident(..)),
@@ -299,7 +299,9 @@ pub(crate) fn host_props(input: DeriveInput) -> syn::Result<TokenStream2> {
 
             fn specs(types: &mut ::nsh_core::element::TsTypes, out: &mut ::std::vec::Vec<#host::HostPropSpec>) {
                 let _ = (&types, &out);
-                #(#specs)*
+                if ::nsh_core::element::DECLARATIONS {
+                    #(#specs)*
+                }
             }
         }
     })

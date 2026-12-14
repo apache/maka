@@ -29,7 +29,7 @@ use deno_core::{
     InspectorMsg, InspectorMsgKind, InspectorSessionKind, JsRuntime, JsRuntimeInspector,
     RuntimeOptions, v8,
 };
-use maka_agent_facts::tools::ToolExecutor;
+use maka_agent_facts::tools::{ToolError, ToolExecutor};
 use maka_code_runtime::{ToolScope, complete};
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -432,8 +432,19 @@ async fn serve(
         } else {
             Ok(complete(result, scope.calls()))
         };
-        // An abort during native settlement still requires reset.
-        if result.is_err() {
+        // Settled unknown external effects keep a healthy V8 isolate alive so
+        // follow-up calls can inspect UI state without losing bindings. If the
+        // host closed admission for unconfirmed cleanup, the caller retires it.
+        let keep_alive = !poisoned
+            && !owner_stopped
+            && !request.cancellation.is_cancelled()
+            && matches!(
+                &result,
+                Err(CellAbort::Tool(
+                    ToolError::OutcomeUnknown(_) | ToolError::OperationUnknown { .. }
+                ))
+            );
+        if result.is_err() && !keep_alive {
             stopped.cancel();
         }
         let _ = request.reply.send(result);

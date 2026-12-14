@@ -64,6 +64,9 @@ export function createNavigation(reactive, dom, environment, animation) {
       const entry = untracked(read);
       const rendered = untracked(() => props.children(entry.route, index));
       const screenFor = rendered => {
+        // A context provider or a fragment around the `<NavPage>` renders a
+        // list of it: the page is the screen (as nsh-js's `sole_screen`).
+        if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
         const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
         popped.set(page, () => entries.set(untracked(entries).filter(value => value !== entry)));
         return page;
@@ -98,7 +101,10 @@ export function createNavigation(reactive, dom, environment, animation) {
       if (closedByUser) return null;
       return untracked(() => {
         const node = rt.element("modal");
-        rt.spread(node, except(props, ["children", "style", "class", "backdropStyle", "backdropClass", "backdropTestID", "open", "animation", "onOpen", "onClose", "onCancel", "onOpenChange"]));
+        rt.spread(node, except(props, ["children", "style", "class", "role", "backdropStyle", "backdropClass", "backdropTestID", "open", "animation", "onOpen", "onClose", "onCancel", "onOpenChange"]));
+        // A dialog for assistive technologies unless the app says otherwise
+        // (`"alertdialog"`), as nsh-js's `dialog_role`.
+        rt.bindProp(node, "role", () => props.role ?? "dialog");
         const hasBackdrop = () => props.backdropClass != null || props.backdropStyle != null;
         const slide = hasBackdrop() && (props.animation == null || props.animation === "slide") && props.style?.translate == null && !environment.api.reduceMotion();
         if (slide) rt.prop(node, "animation", "fade"); else rt.bindProp(node, "animation", () => props.animation);
@@ -113,6 +119,11 @@ export function createNavigation(reactive, dom, environment, animation) {
           rt.bindProp(view, "style", () => props.backdropStyle);
           rt.bindProp(view, "testID", () => props.backdropTestID);
           rt.prop(view, "onPress", () => close("backdropPress"));
+          // The pointer's alone, as nsh-js's `backdrop_part`: no stop of Tab
+          // and nothing for assistive technologies, which close the dialog
+          // with Escape or its own controls.
+          rt.prop(view, "focusable", false);
+          rt.prop(view, "accessibilityElementsHidden", true);
           return view;
         });
         const popup = rt.element("view");

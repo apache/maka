@@ -63,11 +63,6 @@ export function sendReceiptFailure(
     };
 
   const value = result.value as AgentSendResult;
-  if (value?.kind === 'not_your_worker')
-    return {
-      detail: message('Send rejected: {reason}', { reason: value.kind }),
-      retryable: true,
-    };
   if (value?.kind !== 'rejected') return null;
 
   switch (value.reason) {

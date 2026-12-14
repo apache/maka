@@ -18,7 +18,6 @@
  */
 
 import { inputAction, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ComposerSendStatus,
   ComposerSession,
@@ -28,12 +27,16 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
+  Button,
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   readingTextStyle,
   textTooltip,
+  radius,
+  PILL,
 } from './ui';
 
 export function PendingMessage(props: {
@@ -99,8 +102,7 @@ export function PendingMessage(props: {
             accessibilityLabel={tr('Edit message in composer')}
             onPress={inputAction(session.editSend, props.message.id)}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit in composer')}</Text>
           </Button>
@@ -111,8 +113,7 @@ export function PendingMessage(props: {
             onPress={inputAction(session.retrySend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
           </Button>
@@ -123,8 +124,7 @@ export function PendingMessage(props: {
             onPress={inputAction(session.checkSend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Check status')}</Text>
           </Button>
@@ -139,10 +139,9 @@ export function PendingMessage(props: {
               height: 32,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: 16,
+              borderRadius: radius(PILL),
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.muted} />
           </Button>

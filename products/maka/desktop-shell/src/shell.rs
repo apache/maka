@@ -35,6 +35,14 @@ pub(crate) struct Requests {
     pub(crate) exits: tokio::sync::mpsc::UnboundedReceiver<()>,
     pub(crate) folders: tokio::sync::mpsc::UnboundedReceiver<HostCall>,
     pub(crate) text_sizes: tokio::sync::mpsc::UnboundedReceiver<f32>,
+    pub(crate) font_weights: tokio::sync::mpsc::UnboundedReceiver<i16>,
+}
+
+pub(crate) fn parse_font_weight_offset(data: &JsonValue) -> Option<i16> {
+    data["offset"]
+        .as_i64()
+        .filter(|offset| (-200..=200).contains(offset))
+        .map(|offset| offset as i16)
 }
 
 /// What the window gives each workbench it loads, beside its Host.
@@ -47,8 +55,11 @@ pub(crate) struct Shell {
     /// Asks for a folder with the system's dialog.
     folder: tokio::sync::mpsc::UnboundedSender<HostCall>,
     text_size: tokio::sync::mpsc::UnboundedSender<f32>,
+    font_weight: tokio::sync::mpsc::UnboundedSender<i16>,
     /// The loaded workbench's host channel for shell events.
     pub(crate) events: Arc<Mutex<Option<HostChannel>>>,
+    #[cfg(windows)]
+    pub(crate) launcher_ctrl: Arc<std::sync::atomic::AtomicBool>,
     updater: Option<Arc<crate::updater::Controller>>,
 }
 
@@ -57,18 +68,23 @@ impl Shell {
         let (exit, exits) = tokio::sync::mpsc::unbounded_channel();
         let (folder, folders) = tokio::sync::mpsc::unbounded_channel();
         let (text_size, text_sizes) = tokio::sync::mpsc::unbounded_channel();
+        let (font_weight, font_weights) = tokio::sync::mpsc::unbounded_channel();
         let shell = Self {
             foreground,
             exit,
             folder,
             text_size,
+            font_weight,
             events: Arc::default(),
+            #[cfg(windows)]
+            launcher_ctrl: Arc::default(),
             updater: None,
         };
         let requests = Requests {
             exits,
             folders,
             text_sizes,
+            font_weights,
         };
         (shell, requests)
     }
@@ -97,10 +113,8 @@ impl Shell {
         config.context = config
             .context
             .with(maka_workbench::Foreground(self.foreground.clone()));
-        // The workbench's exit gesture (Ctrl+C twice) closes the window, as
-        // it ends the terminal.
         let exit = self.exit.clone();
-        config.host.handle("terminal.exit", move |_| {
+        config.host.handle("desktop.quit", move |_| {
             let _ = exit.send(());
         });
         let folder = self.folder.clone();
@@ -123,6 +137,20 @@ impl Shell {
                 _ => call.reject("expected a finite positive text scale"),
             },
         );
+        let font_weight = self.font_weight.clone();
+        config.host.handle(
+            "appearance.fontWeight",
+            move |call| match parse_font_weight_offset(call.data()) {
+                Some(offset) => {
+                    if font_weight.send(offset).is_ok() {
+                        call.resolve(JsonValue::Null);
+                    } else {
+                        call.reject("the window is closing");
+                    }
+                }
+                None => call.reject("expected an integer font weight offset in -200..=200"),
+            },
+        );
         #[cfg(target_os = "macos")]
         config
             .host
@@ -138,6 +166,16 @@ impl Shell {
                 objc2_app_kit::NSEvent::modifierFlags_class(),
             )));
         });
+        #[cfg(windows)]
+        let held = self.launcher_ctrl.clone();
+        #[cfg(windows)]
+        config
+            .host
+            .handle("quickLauncher.commandHeld", move |call| {
+                call.resolve(JsonValue::Bool(
+                    held.load(std::sync::atomic::Ordering::Acquire),
+                ));
+            });
         #[cfg(windows)]
         config
             .host
@@ -183,8 +221,145 @@ impl Shell {
                         }
                     });
                 });
+            let prefs_controller = Arc::clone(&updater);
+            config.host.handle("updater.setPreferences", move |call| {
+                let patch = match serde_json::from_value::<
+                    crate::updater::prefs::UpdaterPreferencesPatch,
+                >(call.data().clone())
+                {
+                    Ok(patch) => patch,
+                    Err(error) => {
+                        call.reject(format!("Invalid updater preferences: {error}"));
+                        return;
+                    }
+                };
+                let controller = Arc::clone(&prefs_controller);
+                prefs_controller.runtime().spawn(async move {
+                    match controller.set_preferences(patch).await {
+                        Ok(snapshot) => {
+                            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                        }
+                        Err(error) => call.reject(error),
+                    }
+                });
+            });
+            let cancel_controller = Arc::clone(&updater);
+            config
+                .host
+                .handle("updater.cancelScheduledRestart", move |call| {
+                    let controller = Arc::clone(&cancel_controller);
+                    cancel_controller.runtime().spawn(async move {
+                        match controller.cancel_scheduled_restart().await {
+                            Ok(snapshot) => call
+                                .resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null)),
+                            Err(error) => call.reject(error),
+                        }
+                    });
+                });
+            let dismiss_controller = Arc::clone(&updater);
+            config.host.handle("updater.dismissWhatsNew", move |call| {
+                let controller = Arc::clone(&dismiss_controller);
+                dismiss_controller.runtime().spawn(async move {
+                    match controller.dismiss_whats_new().await {
+                        Ok(snapshot) => {
+                            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                        }
+                        Err(error) => call.reject(error),
+                    }
+                });
+            });
+            let notes_controller = Arc::clone(&updater);
+            config.host.handle("updater.loadReleaseNotes", move |call| {
+                let controller = Arc::clone(&notes_controller);
+                notes_controller.runtime().spawn(async move {
+                    match controller.load_release_notes().await {
+                        Ok(snapshot) => {
+                            call.resolve(serde_json::to_value(snapshot).unwrap_or(JsonValue::Null))
+                        }
+                        Err(error) => call.reject(error),
+                    }
+                });
+            });
         }
+        let host_runtime = config.runtime.clone().or_else(|| {
+            self.updater
+                .as_ref()
+                .map(|updater| updater.runtime().clone())
+        });
+        crate::leases::register(&config.host);
+        crate::key_mapping::register(&config.host);
+        #[cfg(target_os = "macos")]
+        if let Some(controller) = self.updater.clone()
+            && crate::appkit::relaunch::supported()
+        {
+            config.host.handle("desktopLeases.restart", move |call| {
+                let task_controller = Arc::clone(&controller);
+                controller.runtime().spawn(async move {
+                    let pending = tokio::task::spawn_blocking(
+                        maka_workbench::desktop_permissions::observe_all,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|res| res);
+                    match pending {
+                        Ok(grants)
+                            if matches!(
+                                maka_workbench::desktop_permissions::DesktopGrantState::PendingRestart,
+                                state
+                                    if state == grants.accessibility
+                                        || state == grants.screen_recording
+                                        || state == grants.input_monitoring
+                            ) =>
+                        {
+                            let (send, recv) = tokio::sync::oneshot::channel();
+                            crate::appkit::relaunch::restart(send, task_controller);
+                            match recv.await {
+                                Ok(Ok(())) => call.resolve(JsonValue::Null),
+                                Ok(Err(err)) => call.reject(err),
+                                Err(_) => call.reject("Restart cancelled"),
+                            }
+                        }
+                        Ok(_) => call.reject("No desktop permission is pending restart"),
+                        Err(err) => call.reject(err),
+                    }
+                });
+            });
+        }
+        crate::status_items::register(&config.host, host_runtime.clone());
+        crate::system_metrics::register(&config.host, host_runtime);
         *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.host.clone());
         config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_font_weight_offset;
+    use serde_json::json;
+
+    #[test]
+    fn parse_font_weight_offset_validates_integer_bounds() {
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": -200 })),
+            Some(-200)
+        );
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": -100 })),
+            Some(-100)
+        );
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": 0 })), Some(0));
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": 100 })),
+            Some(100)
+        );
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": 200 })),
+            Some(200)
+        );
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": -201 })), None);
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": 201 })), None);
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": 100.5 })), None);
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": "100" })), None);
+        assert_eq!(parse_font_weight_offset(&json!({})), None);
     }
 }

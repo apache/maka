@@ -36,14 +36,14 @@ import {
   type ConversationPreviewInput,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createConversationUi, type ConversationWindow } from './SessionSurface';
+import { createWindowForeground } from '../../../../products/maka/workbench/app/activation';
 import { invokeFocusedConversation } from '../../../../products/maka/workbench/app/conversationCommands';
 import type { WorkspaceViewHandle } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import { QuickConversations, type QuickConversationsInput } from './QuickConversations';
-import { quickToolView } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { RoomView } from './RoomView';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { initializeComposerToolbar } from '../../../../products/maka/workbench/app/composerToolbar';
 import { initializeSidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
+import { whenSessionScrollIdle } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import {
   createRoomPeople,
   RoomTimeline,
@@ -60,7 +60,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   initializeComposerToolbar();
   initializeSidebarPreferences();
   const sides = signal<ReturnType<typeof createConversationUi>[]>([]);
-  const rooms = signal<{ id: string; flush(): Promise<void> }[]>([]);
+  const rooms = signal<
+    {
+      id: string;
+      flush(): Promise<void>;
+      deliverPrompt(action: Parameters<typeof views.deliverPrompt>[0]): boolean;
+    }[]
+  >([]);
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
     sessions: () => [
@@ -72,9 +78,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     ],
     sideViewing: (id) => sides().some((pane) => pane.viewing(id)),
     command: (id) => invokeFocusedConversation([views, ...sides()], id),
-    prompt: (sessionId, action) =>
-      [views, ...sides()].find((pane) => pane.sessionId() === sessionId)?.deliverPrompt(action) ??
-      false,
+    prompt: (sessionId, action) => {
+      if (sessionId) {
+        const exactPane = [views, ...sides()].find((pane) => pane.sessionId() === sessionId);
+        if (exactPane) return exactPane.deliverPrompt(action);
+        const exactRoom = rooms().find((room) => room.id === sessionId);
+        if (exactRoom) return exactRoom.deliverPrompt(action);
+        return false;
+      }
+      const fallbackPane = [views, ...sides()].find((pane) => pane.sessionId() !== null);
+      if (fallbackPane) return fallbackPane.deliverPrompt(action);
+      return rooms()[0]?.deliverPrompt(action) ?? false;
+    },
   };
   const views = createConversationUi(context, host, window);
   const owner = (sessionId: string | null) =>
@@ -82,7 +97,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const Navigation = (props: { input: ConversationNavigationInput<JSX.Element> }) =>
     views.navigation(props.input);
   const AgentSide = (props: { input: ConversationSessionInput }) => {
-    const side = createConversationUi(context, host, window, { browsing: views.browsing });
+    const side = createConversationUi(context, host, window, {
+      browsing: views.browsing,
+      botSession: views.botSession,
+    });
     sides.set([...sides(), side]);
     cleanup(() => sides.set(sides().filter((pane) => pane !== side)));
     return side.session(props.input);
@@ -104,9 +122,15 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const RoomSide = (props: { room: AgentSession; input: ConversationSessionInput }) => {
     const { shell } = props.input;
     const people = createRoomPeople(host, shell.roomDirectory);
+    const foreground = createWindowForeground();
     const id = props.room.id;
     let composer: RoomComposerHandle | null = null;
-    const pane = { id, flush: () => composer?.flush() ?? Promise.resolve() };
+    const pane = {
+      id,
+      flush: () => composer?.flush() ?? Promise.resolve(),
+      deliverPrompt: (action: Parameters<typeof views.deliverPrompt>[0]) =>
+        composer?.deliverPrompt(action) ?? false,
+    };
     rooms.set([...rooms(), pane]);
     cleanup(() => rooms.set(rooms().filter((room) => room !== pane)));
     const title = () => props.room.title;
@@ -126,6 +150,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           host={host}
           directory={shell.roomDirectory}
           visible={shell.visible}
+          foreground={foreground}
           workspacePath={() => props.room.workspace.path}
           name={people.name}
           resolveNames={people.resolveNames}
@@ -136,6 +161,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             const workspace = window.workspace();
             if (!workspace) throw new Error(tr('Workspace preview is unavailable.'));
             await workspace.openLink(id, target, restoreFocus);
+          }}
+          openAttachment={(attachment) => {
+            window.workspace()?.openAttachment?.(attachment);
           }}
           attach={(handle) => {
             composer = handle;
@@ -232,21 +260,19 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   return {
     exports: {
       ...commands,
-      quickConversations: {
-        kind: 'view',
-        contract: quickToolView.id,
-        render({ input }: UiEmbeddedViewProps<QuickConversationsInput, JSX.Element>) {
-          return <QuickConversations input={input} host={host} />;
-        },
-      },
       rooms: {
         kind: 'view',
         contract: roomWorkspaceView.id,
-        render({ input }: UiEmbeddedViewProps<RoomWorkspaceInput<JSX.Element>, JSX.Element>) {
+        render({
+          input,
+          runtime,
+        }: UiEmbeddedViewProps<RoomWorkspaceInput<JSX.Element>, JSX.Element>) {
           return (
             <RoomView
               host={host}
+              runtime={runtime}
               input={input}
+              deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
               renderAgentSide={(side) => (
                 <AgentSide
                   input={{
@@ -259,7 +285,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       blocked: side.blocked,
                       connectionLost: () => false,
                       openSession: side.openSession,
-                      openSettings: () => side.openSettings(),
+                      openSettings: (model, page) => side.openSettings(model, page),
                       sidebarShown: () => true,
                       sidebarDocked: () => true,
                       previewDocked: () => false,
@@ -319,7 +345,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         ...sides().map((pane) => pane.prepareReload()),
         ...rooms().map((room) => room.flush()),
       ]);
-      return views.prepareReload();
+      const result = await views.prepareReload();
+      await whenSessionScrollIdle();
+      return result;
     },
   };
 };

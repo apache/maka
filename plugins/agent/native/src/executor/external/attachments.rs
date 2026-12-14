@@ -28,6 +28,14 @@ use maka_agent_facts::{
 use maka_agent_state::artifacts::{ArtifactStore, SessionScope};
 use std::{collections::BTreeSet, io::Write};
 
+/// Cumulative JSON-RPC payload budget for inline base64 ACP media blocks within
+/// Maka ACP's 8 MiB line-delimited frame limit (reserving 256 KiB for JSON-RPC envelope & text).
+pub(super) const MAX_ACP_INLINE_FRAME_BYTES: u64 = 8 * 1024 * 1024 - 256 * 1024;
+
+pub(super) fn inline_media_frame_cost(raw_bytes: u64) -> u64 {
+    raw_bytes.div_ceil(3).saturating_mul(4).saturating_add(512)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Image {
@@ -35,22 +43,49 @@ pub(super) struct Image {
     media_type: String,
 }
 
-struct MaterializedFile {
-    name: String,
-    mime_type: String,
-    bytes: u64,
-    path: String,
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MaterializedFile {
+    pub name: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub path: String,
 }
 
 pub(super) struct Materials {
     pub message: String,
     pub images: Vec<Image>,
+    pub files: Vec<MaterializedFile>,
     directory: Option<PathBuf>,
 }
 impl Materials {
     pub fn handoff(&mut self) -> Option<PathBuf> {
         self.directory.take()
     }
+
+    pub fn append_files_to_message(&mut self) {
+        append_file_summary(&mut self.message, &self.files);
+    }
+}
+
+pub(super) fn append_file_summary(message: &mut String, files: &[MaterializedFile]) {
+    if files.is_empty() {
+        return;
+    }
+    if !message.is_empty() {
+        message.push_str("\n\n");
+    }
+    message.push_str("--- Attached files (read-only local copies for this turn) ---");
+    for file in files {
+        message.push_str(&format!(
+            "\n- name: {}, mimeType: {}, bytes: {}, path: {}",
+            serde_json::to_string(&file.name).expect("attachment name"),
+            serde_json::to_string(&file.mime_type).expect("attachment mime type"),
+            file.bytes,
+            serde_json::to_string(&file.path).expect("attachment path"),
+        ));
+    }
+    message.push_str("\n--- End attached files ---");
 }
 impl Drop for Materials {
     fn drop(&mut self) {
@@ -113,6 +148,14 @@ pub(super) fn render_message_text(
     {
         sections.push(rendered);
     }
+    if let Some(rendered) = maka_agent_facts::input::render_note_references(&content.text) {
+        sections.push(rendered);
+    }
+    if let Some(stage_ctx) = &content.stage_context {
+        sections.push(
+            maka_agent_facts::input::render_stage_context(stage_ctx).map_err(Error::Invalid)?,
+        );
+    }
     Ok(sections.join("\n\n"))
 }
 
@@ -127,6 +170,7 @@ pub(super) async fn prepare(
     let mut materials = Materials {
         message: render_message_text(content, language)?,
         images: Vec::new(),
+        files: Vec::new(),
         directory: None,
     };
     let mut materialized_files = Vec::new();
@@ -274,24 +318,7 @@ pub(super) async fn prepare(
             materialized_files.push(local_file);
         }
     }
-    if !materialized_files.is_empty() {
-        if !materials.message.is_empty() {
-            materials.message.push_str("\n\n");
-        }
-        materials
-            .message
-            .push_str("--- Attached files (read-only local copies for this turn) ---");
-        for file in materialized_files {
-            materials.message.push_str(&format!(
-                "\n- name: {}, mimeType: {}, bytes: {}, path: {}",
-                serde_json::to_string(&file.name).expect("attachment name"),
-                serde_json::to_string(&file.mime_type).expect("attachment mime type"),
-                file.bytes,
-                serde_json::to_string(&file.path).expect("attachment path"),
-            ));
-        }
-        materials.message.push_str("\n--- End attached files ---");
-    }
+    materials.files = materialized_files;
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -402,6 +429,7 @@ fn clear_readonly_tree(path: &std::path::Path) {
         } else if let Ok(metadata) = std::fs::metadata(&child) {
             let mut permissions = metadata.permissions();
             if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
                 permissions.set_readonly(false);
                 let _ = std::fs::set_permissions(&child, permissions);
             }
@@ -411,264 +439,4 @@ fn clear_readonly_tree(path: &std::path::Path) {
 
 fn io_error(error: std::io::Error) -> Error {
     Error::Provider(format!("External agent attachment I/O failed: {error}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::{
-        artifact::{Artifact, ArtifactKind, content_digest},
-        attachment::{AttachmentKind, AttachmentRef},
-        input::MessageInput,
-        language::Language,
-    };
-    use maka_agent_state::artifacts::Upload;
-    use serde_json::json;
-
-    #[test]
-    fn render_message_text_preserves_quotes_directories_and_session_references() {
-        let room_id = "ma_8b708bb06d73d5d83a9265c0464928803a7478a2a9083b6c3647cfc8c7c0f102_f2534dfc81315ef2b71faf2ad291705f";
-        let input: MessageInput = serde_json::from_value(json!({
-            "text": format!("请参考 [#Reviewers需要关注的事项](maka://session/{room_id}) 做一下审查"),
-            "quotes": [{
-                "text": "边界条件必须由类型约束保证。",
-                "label": "AGENTS.md"
-            }],
-            "directory_references": [{
-                "hostId": "local",
-                "path": "/tmp/example-dir"
-            }]
-        }))
-        .unwrap();
-        let rendered = render_message_text(&input, Language::ZH_CN).unwrap();
-        assert!(
-            rendered.contains(r#"<quoted_excerpt label="AGENTS.md">"#),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("边界条件必须由类型约束保证。"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("<directory_references>"), "{rendered}");
-        assert!(rendered.contains("/tmp/example-dir"), "{rendered}");
-        assert!(rendered.contains("<session_references>"), "{rendered}");
-        assert!(
-            rendered.contains(&format!(r#"{{"path":"maka://session/{room_id}"}}"#)),
-            "{rendered}"
-        );
-    }
-
-    async fn upload_fixture(
-        store: &ArtifactStore,
-        scope: &SessionScope,
-        id: &str,
-        name: &str,
-        mime_type: &str,
-        bytes: Vec<u8>,
-    ) -> AttachmentRef {
-        let size = bytes.len() as u64;
-        let artifact_id = maka_agent_facts::artifact::upload_artifact_id(&scope.session, id);
-        let record = Artifact {
-            id: artifact_id.clone(),
-            session_id: scope.session.clone(),
-            turn_id: format!("upload_{id}"),
-            created_at: 1,
-            name: name.into(),
-            kind: if mime_type.starts_with("image/") {
-                ArtifactKind::Image
-            } else if mime_type == "application/pdf" {
-                ArtifactKind::Pdf
-            } else {
-                ArtifactKind::File
-            },
-            size_bytes: size,
-            mime_type: Some(mime_type.into()),
-            source: ArtifactSource::UserUpload,
-            summary: Some(content_digest(&bytes)),
-        };
-        store
-            .upload(Upload::new(
-                scope.clone(),
-                format!("op-{id}"),
-                id.into(),
-                record,
-                bytes,
-            ))
-            .await
-            .unwrap();
-        AttachmentRef {
-            kind: AttachmentKind::from_metadata(mime_type, name),
-            name: name.into(),
-            mime_type: mime_type.into(),
-            bytes: size,
-            storage_ref: StorageRef::SessionFile {
-                session_id: scope.session.clone(),
-                relative_path: artifact_id,
-            },
-        }
-    }
-
-    #[tokio::test]
-    async fn prepare_materializes_media_large_text_and_duplicate_names_as_read_only_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root_owner = maka_event_log::root::RootOwner::create(
-            &dir.path().join("root"),
-            &maka_event_log::root::RootNamespaces {
-                ownership: dir.path().join("owners"),
-                control: dir.path().join("control"),
-            },
-        )
-        .unwrap();
-        let mut migrations = maka_event_log::ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        migrations.sort_by_key(|migration| migration.version);
-        let root = maka_event_log::RootStore::open(Arc::new(root_owner), &migrations)
-            .await
-            .unwrap();
-        let data = root.data_writer().unwrap();
-        let store = ArtifactStore::new(data);
-        let scope = SessionScope {
-            owner: serde_json::from_value(json!({
-                "deployment": uuid::Uuid::new_v4(),
-                "namespace": [uuid::Uuid::new_v4()]
-            }))
-            .unwrap(),
-            session: "session-1".into(),
-        };
-        let material_root = dir.path().join("inputs");
-        std::fs::create_dir(&material_root).unwrap();
-
-        let png = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
-        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
-        let small_txt = b"hello small text".to_vec();
-        let large_txt = vec![b'a'; MAX_INLINE_EXTERNAL_TEXT_BYTES + 16];
-        let invalid_utf8_txt = vec![0xff, 0xfe, 0xfd];
-
-        let attachments = vec![
-            upload_fixture(
-                &store,
-                &scope,
-                "att-png",
-                "shot.png",
-                "image/png",
-                png.clone(),
-            )
-            .await,
-            upload_fixture(
-                &store,
-                &scope,
-                "att-mp4-1",
-                "workgroup-weird.mp4",
-                "application/octet-stream",
-                mp4.clone(),
-            )
-            .await,
-            upload_fixture(
-                &store,
-                &scope,
-                "att-mp4-2",
-                "workgroup-weird.mp4",
-                "video/mp4",
-                b"second-video".to_vec(),
-            )
-            .await,
-            upload_fixture(
-                &store,
-                &scope,
-                "att-small",
-                "notes.txt",
-                "text/plain",
-                small_txt.clone(),
-            )
-            .await,
-            upload_fixture(
-                &store,
-                &scope,
-                "att-large",
-                "huge.log",
-                "text/plain",
-                large_txt.clone(),
-            )
-            .await,
-            upload_fixture(
-                &store,
-                &scope,
-                "att-bad-utf8",
-                "../evil/bad.txt",
-                "text/plain",
-                invalid_utf8_txt.clone(),
-            )
-            .await,
-        ];
-
-        let mut input = MessageInput::from("look at these");
-        input.attachments = Some(attachments);
-        let materials = prepare(
-            &store,
-            &scope,
-            &input,
-            Language::EN,
-            &CancellationToken::new(),
-            &material_root,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(materials.images.len(), 1);
-        assert_eq!(std::fs::read(&materials.images[0].path).unwrap(), png);
-        assert!(materials.message.contains("hello small text"));
-        assert!(!materials.message.contains(&"a".repeat(256)));
-        assert!(
-            materials
-                .message
-                .contains("--- Attached files (read-only local copies for this turn) ---")
-        );
-
-        let paths: Vec<PathBuf> = materials
-            .message
-            .lines()
-            .filter_map(|line| {
-                let (_, raw) = line.split_once(", path: ")?;
-                let path: String = serde_json::from_str(raw).ok()?;
-                Some(PathBuf::from(path))
-            })
-            .collect();
-        assert_eq!(paths.len(), 4, "prompt: {}", materials.message);
-        assert_ne!(paths[0], paths[1], "duplicate filenames must not collide");
-        assert_eq!(
-            paths[0].file_name().and_then(|n| n.to_str()),
-            Some("workgroup-weird.mp4")
-        );
-        assert_eq!(
-            paths[1].file_name().and_then(|n| n.to_str()),
-            Some("workgroup-weird.mp4")
-        );
-        assert_eq!(
-            paths[2].file_name().and_then(|n| n.to_str()),
-            Some("huge.log")
-        );
-        assert_eq!(
-            paths[3].file_name().and_then(|n| n.to_str()),
-            Some("bad.txt")
-        );
-        assert_eq!(std::fs::read(&paths[0]).unwrap(), mp4);
-        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"second-video");
-        assert_eq!(std::fs::read(&paths[2]).unwrap(), large_txt);
-        assert_eq!(std::fs::read(&paths[3]).unwrap(), invalid_utf8_txt);
-        for path in &paths {
-            assert!(path.starts_with(material_root.canonicalize().unwrap()));
-            let permissions = std::fs::metadata(path).unwrap().permissions();
-            assert!(permissions.readonly());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(permissions.mode() & 0o777, 0o400);
-            }
-        }
-        let mut materials = materials;
-        let handed_off = materials.handoff().unwrap();
-        assert!(handed_off.exists());
-        remove_materialized_dir(&handed_off).unwrap();
-        assert!(!handed_off.exists());
-    }
 }

@@ -30,6 +30,7 @@ import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { DEFAULT_MAX_HIGHLIGHTS_BYTES, truncateMarkdownBytes } from './release-notes.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -43,6 +44,8 @@ export const UPDATER_ARCHIVE_MAP = {
   'macos-aarch64': 'Maka-nightly-macos-arm64.tar.gz',
   'linux-x86_64': 'Maka-nightly-linux-x64.tar.gz',
   'linux-aarch64': 'Maka-nightly-linux-arm64.tar.gz',
+  'linux-x86_64-headless': 'Maka-nightly-linux-x64-headless.tar.gz',
+  'linux-aarch64-headless': 'Maka-nightly-linux-arm64-headless.tar.gz',
   'windows-x86_64': 'Maka-nightly-windows-x64.zip',
 };
 
@@ -204,7 +207,7 @@ export function renderReleaseNotes({
         baseUrl +
         '/' +
         dmg +
-        ') | Drag `Maka.app` to Applications (self-contained desktop + CLI) |',
+        ') | Drag `Maka.app` to Applications (self-contained desktop + CLI; adds `maka` to PATH on launch) |',
     );
   }
   if (assetSet.has(setupExe)) {
@@ -351,6 +354,13 @@ export async function generateNightlyMetadata({
     sizes.set(name, info.size);
   }
 
+  for (const platform of ['linux-x86_64', 'linux-aarch64']) {
+    const headless = archiveMap[`${platform}-headless`];
+    if (digests.has(archiveMap[platform]) && !digests.has(headless)) {
+      throw new Error(`Missing Linux SSH runtime archive: ${headless}`);
+    }
+  }
+
   const checksumLines = [...digests.entries()].map(([name, hex]) => hex + '  ' + name);
   await writeFile(join(dir, 'SHA256SUMS.txt'), checksumLines.join('\n') + '\n', 'utf8');
 
@@ -364,6 +374,8 @@ export async function generateNightlyMetadata({
     };
   }
 
+  const tag = channel === 'release' ? releaseTag || 'v' + version + '-incubating' : 'nightly';
+  const trimmedHighlights = truncateMarkdownBytes(extraNotes ?? '', DEFAULT_MAX_HIGHLIGHTS_BYTES);
   const manifest = {
     id: 'org.apache.maka.desktop',
     version,
@@ -375,6 +387,8 @@ export async function generateNightlyMetadata({
           ' (' +
           commit.slice(0, 12) +
           '). Not an official Apache Software Foundation release.',
+    releaseUrl: 'https://github.com/' + repo + '/releases/tag/' + tag,
+    ...(trimmedHighlights ? { highlights: trimmedHighlights } : {}),
     platforms,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -457,6 +471,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         channel: { type: 'string' },
         tag: { type: 'string' },
         notes: { type: 'string' },
+        'notes-env': { type: 'string' },
+        'notes-file': { type: 'string' },
         'notes-out': { type: 'string' },
         'previous-meta': { type: 'string' },
         'expected-public-key': { type: 'string' },
@@ -477,6 +493,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         previous = null;
       }
     }
+    let extraNotes = values.notes ?? '';
+    if (!extraNotes && values['notes-env']) {
+      extraNotes = process.env[values['notes-env']] ?? '';
+    }
+    if (values['notes-file']) {
+      try {
+        const fileNotes = await readFile(resolve(values['notes-file']), 'utf8');
+        if (fileNotes.trim()) extraNotes = fileNotes;
+      } catch (error) {
+        console.warn(
+          'Warning: failed to read --notes-file ' +
+            values['notes-file'] +
+            '; falling back to inline/env notes: ' +
+            (error?.message ?? String(error)),
+        );
+      }
+    }
     const result = await generateNightlyMetadata({
       directory: values.dir,
       version: values.version,
@@ -485,7 +518,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       repo: values.repo ?? 'apache/maka',
       channel: values.channel ?? 'nightly',
       releaseTag: values.tag ?? null,
-      extraNotes: values.notes ?? '',
+      extraNotes,
       notesOutput: values['notes-out'] ?? null,
       expectedPublicKey: values['expected-public-key'] ?? process.env.MAKA_UPDATE_PUBLIC_KEY,
       requireSignature: Boolean(values['require-signature']),

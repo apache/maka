@@ -11,6 +11,66 @@ const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-ch
   try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
 });
 
+test('animated commands move through intermediate offsets on a snapping scroll view', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-scroll-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><div id="app" style="width:320px;height:160px"></div>
+      <script type="module">
+        import { Player } from '${module}';
+        const check = (ok, message) => { if (!ok) throw Error(message); };
+        try {
+          const player = new Player(document.querySelector('#app'), { history: false });
+          player.call = () => {};
+          player.op_c(['c', 2, 'scroll']);
+          const track = player.view(2);
+          player.root.append(track);
+          player.op_f(['f', 2, 0, 0, 320, 160]);
+          player.op_sc(['sc', 2, true, false, null, false]);
+          player.op_sbh(['sbh', 2, { paging: false, snapInterval: 320, snapOffsets: [], snapAlignment: 'start',
+            enabled: true, bounces: false, inset: [0, 0, 0, 0], minZoom: 1, maxZoom: 1 }]);
+          player.op_scs(['scs', 2, 1280, 160]);
+          const snaps = () => getComputedStyle(track).scrollSnapType === 'x mandatory';
+          const end = () => player.stepScroll(track, track._smooth, track._smooth.start + 1000);
+          check(snaps(), 'track must start with mandatory snapping');
+          player.scrollCommand(track, 320, 0, true);
+          player.stepScroll(track, track._smooth, track._smooth.start + 80);
+          const middle = track.scrollLeft;
+          check(middle > 0 && middle < 320, 'first frame landed at ' + middle);
+          player.scrollCommand(track, 640, 0, true);
+          check(track.scrollLeft === middle, 'retargeting moved the track');
+          player.stepScroll(track, track._smooth, track._smooth.start + 80);
+          const retargeted = track.scrollLeft;
+          check(retargeted > middle && retargeted < 640 && retargeted % 320 !== 0, 'retargeted frame landed at ' + retargeted);
+          end();
+          check(track.scrollLeft === 640 && snaps(), 'completion did not restore snapping at the target');
+          player.scrollCommand(track, 960, 0, true);
+          player.stepScroll(track, track._smooth, track._smooth.start - 5);
+          check(track.scrollLeft === 640, 'a frame timestamp before the start moved the track backward');
+          track.dispatchEvent(new Event('pointerdown'));
+          check(!track._smooth && snaps(), 'pointer interruption did not restore snapping');
+          player.scrollCommand(track, 960, 0, true);
+          player.scrollCommand(track, 320, 0, false);
+          check(!track._smooth && track.scrollLeft === 320 && snaps(), 'instant command did not restore snapping');
+          document.body.dataset.result = 'passed';
+          document.body.dataset.offsets = [middle, retargeted, track.scrollLeft].join(',');
+        } catch (error) {
+          document.body.dataset.result = 'failed: ' + error.message;
+        }
+      </script>`);
+    const html = execFileSync(chromium, ['--headless', '--disable-gpu', '--disable-dev-shm-usage', '--no-sandbox',
+      '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+    { encoding: 'utf8', timeout: 45000, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024 });
+    assert.equal(html.match(/<body data-result="([^"]+)"/)?.[1], 'passed');
+    const offsets = html.match(/data-offsets="([^"]+)"/)?.[1];
+    assert.ok(offsets);
+    console.log(`Chromium scroll offsets: ${offsets}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a zoomable view hands the touch drag it cannot take to the pager around it', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
   try {
@@ -253,7 +313,8 @@ test('a press on a text field or around it reaches its input after the focus a t
         const pointer = (type, pointerType) => field.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
           pointerId: 1, isPrimary: true, pointerType, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: 50, clientY: 30 }));
         const tap = (pointerType) => { heard.length = 0; pointer('pointerdown', pointerType); pointer('pointerup', pointerType); };
-        const click = () => field.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 50, clientY: 30 }));
+        // The browser's click of a tap or a mouse press counts its clicks (detail 1).
+        const click = () => field.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1, clientX: 50, clientY: 30 }));
 
         // A tap on the unfocused field: the browser focuses it from the mouse events it makes once the finger
         // lifts, and the press comes after that focus, once (not again with the click that follows).
@@ -284,7 +345,7 @@ test('a press on a text field or around it reaches its input after the focus a t
           check(heard.join() === '3 onFocus', 'stale press: ' + heard);
         };
         await unfocused(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' })))();
-        await unfocused(() => p.view(2).dispatchEvent(new MouseEvent('click', { bubbles: true })))();
+        await unfocused(() => p.view(2).dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })))();
         await unfocused(() => new Promise((resolve) => setTimeout(resolve, 1100)))();
 
         // The input's padding around its field is the field's too: a press there focuses the field and is the
@@ -293,7 +354,7 @@ test('a press on a text field or around it reaches its input after the focus a t
         const input = p.view(3);
         const around = (type, pointerType) => input.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
           pointerId: 1, isPrimary: true, pointerType, button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: 12, clientY: 12 }));
-        const mouse = (type) => input.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
+        const mouse = (type) => input.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, detail: 1,
           buttons: type === 'mousedown' ? 1 : 0, clientX: 12, clientY: 12 }));
         check(document.elementFromPoint(12, 12) === input, 'padding: ' + document.elementFromPoint(12, 12)?.className);
         // A click: the focus as it goes down, the press as it ends.
@@ -378,7 +439,7 @@ test('a tap on selectable text keeps the focus its press gave a field', { skip: 
         const pointer = (type) => row.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true,
           pointerId: 1, isPrimary: true, pointerType: 'touch', button: 0, buttons: type === 'pointerup' ? 0 : 1,
           clientX: 40, clientY: 9 }));
-        const mouse = (type) => row.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0,
+        const mouse = (type) => row.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, detail: 1,
           buttons: type === 'mousedown' ? 1 : 0, clientX: 40, clientY: 9 }));
 
         // The finger lifts: the press focuses the input.
@@ -393,6 +454,76 @@ test('a tap on selectable text keeps the focus its press gave a field', { skip: 
         pointer('pointerdown');
         p.lastPointer = 'mouse';
         check(mouse('mousedown'), 'a click on selectable text keeps its default');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=5000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a view takes presses in its hit slop, outside its parent and under the views over it, cut where an ancestor clips', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-touch-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:300px; height:200px; }</style>
+    <div id="app"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [300, 200];
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        const heard = [];
+        p.event = (id, name) => { if (name === 'onPress') heard.push(id); };
+        p.installInput();
+        const view = (id, parent, frame, press) => {
+          p.op_c(['c', id, 'view']);
+          if (parent) p.op_i(['i', parent, id, null]);
+          else p.root.append(p.view(id));
+          p.op_f(['f', id, ...frame]);
+          if (press) p.op_e(['e', id, ['onPress']]);
+        };
+        const slop = (id, edges) => p.op_vp(['vp', id, { pointerEvents: 'auto', hitSlop: edges, role: 'none' }]);
+        const at = (x, y) => p.viewOf(document.elementFromPoint(x, y))?._id ?? null;
+        // Under the row: a key the row's key reaches over with its slop.
+        view(5, null, [100, 0, 30, 40], true);
+        // A row 40 high holding a 20 × 20 key with 15 around it, reaching past the row's bottom.
+        view(2, null, [0, 0, 300, 40], false);
+        view(3, 2, [140, 10, 20, 20], true);
+        slop(3, [15, 15, 15, 15]);
+        // Over the row: a key the slop runs under.
+        view(4, null, [170, 0, 30, 40], true);
+        // A box that clips its overflow, holding the same key.
+        p.op_css(['css', 'clip', 'overflow:hidden']);
+        view(6, null, [0, 100, 300, 40], false);
+        p.op_s(['s', 6, 'clip', null, null, null]);
+        view(7, 6, [140, 10, 20, 20], true);
+        slop(7, [15, 15, 15, 15]);
+
+        check(at(150, 20) === 3 && at(150, 7) === 3, 'in the slop: ' + at(150, 7));
+        check(at(150, 43) === 3, 'outside its parent: ' + at(150, 43));
+        check(at(150, 48) !== 3, 'past the slop: ' + at(150, 48));
+        check(at(127, 20) === 3, 'over the view under it: ' + at(127, 20));
+        check(at(172, 20) === 4, 'under the view over it: ' + at(172, 20));
+        check(at(150, 105) === 7, 'inside the clipping box: ' + at(150, 105));
+        check(at(150, 97) !== 7, 'cut by the clipping box: ' + at(150, 97));
+
+        const target = document.elementFromPoint(150, 43);
+        const pointer = (type) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1,
+          isPrimary: true, pointerType: 'touch', button: 0, buttons: type === 'pointerup' ? 0 : 1, clientX: 150, clientY: 43 }));
+        pointer('pointerdown');
+        pointer('pointerup');
+        check(heard.join() === '3', 'press in the slop: ' + heard);
+
+        slop(3, [0, 0, 0, 0]);
+        check(at(150, 7) !== 3 && at(150, 15) === 3, 'slop removed: ' + at(150, 7));
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

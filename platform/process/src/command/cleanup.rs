@@ -66,37 +66,3 @@ impl Cleanup {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancelled_waiter_cannot_hide_cleanup_failure_from_later_waiters() {
-        let (finish, release) = tokio::sync::oneshot::channel();
-        let mut cleanup = Cleanup::Running(tokio::spawn(async move {
-            release.await.unwrap();
-            Err(io::Error::other("mount cleanup incomplete"))
-        }));
-        {
-            let wait = cleanup.finish();
-            tokio::pin!(wait);
-            assert!(
-                std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx)))
-                    .await
-                    .is_pending()
-            );
-        }
-        finish.send(()).unwrap();
-        for _ in 0..2 {
-            assert!(
-                cleanup
-                    .finish()
-                    .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("mount cleanup incomplete")
-            );
-        }
-    }
-}

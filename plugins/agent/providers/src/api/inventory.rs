@@ -38,10 +38,6 @@ pub(super) fn from_rows<'a>(
 ) -> Result<Vec<ModelInfo>, Failure> {
     let mut models = Vec::new();
     for row in rows {
-        // Magpie includes image generators when asked for per-model search capabilities.
-        if provider == "magpie" && row["kind"] == "image" {
-            continue;
-        }
         let Some(mut model) = model_info(provider, row)? else {
             continue;
         };
@@ -51,7 +47,7 @@ pub(super) fn from_rows<'a>(
             model.service_tiers =
                 serde::Deserialize::deserialize(tiers).map_err(|_| Failure::InvalidResponse)?;
         }
-        if provider == "magpie" {
+        if provider == "magpie" && row["kind"] != "image" {
             model.capabilities.get_or_insert_default().web_search =
                 Some(row["web_search"] == "native");
         }
@@ -166,12 +162,20 @@ fn model_info(provider: &str, row: &Value) -> Result<Option<ModelInfo>, Failure>
     if contains(tags, "reasoning") {
         capabilities.reasoning = Some(true);
     }
-    if let Some(m) = &modalities
-        && !m.output.is_empty()
-        && !m.output.contains(&ModelModality::Text)
-    {
+    let endpoint_types = optional_array(row.get("supported_endpoint_types"))?;
+    let is_image_kind = row.get("kind").and_then(Value::as_str) == Some("image");
+    let has_image_endpoint = contains(endpoint_types, "image-generation");
+    let outputs_image = modalities
+        .as_ref()
+        .is_some_and(|m| m.output.contains(&ModelModality::Image));
+    let outputs_only_non_text = modalities
+        .as_ref()
+        .is_some_and(|m| !m.output.is_empty() && !m.output.contains(&ModelModality::Text));
+    if outputs_only_non_text || is_image_kind {
         capabilities.chat = Some(false);
-        capabilities.image_generation = m.output.contains(&ModelModality::Image).then_some(true);
+    }
+    if outputs_image || is_image_kind || has_image_endpoint {
+        capabilities.image_generation = Some(true);
     }
     let mut model = ModelInfo::new(id);
     model.display_name = match row
@@ -209,148 +213,4 @@ fn model_whitespace(c: char) -> bool {
     matches!(c, '\u{9}'..='\u{d}' | '\u{20}' | '\u{a0}' | '\u{1680}'
         | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}'
         | '\u{205f}' | '\u{3000}' | '\u{feff}')
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn decode(body: &[u8]) -> Result<Vec<Value>, Failure> {
-        let text = String::from_utf8_lossy(body);
-        let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|_| Failure::InvalidResponse)?;
-        if !root.is_object() && !root.is_array() {
-            return Err(Failure::InvalidResponse);
-        }
-        super::from_rows(
-            "fixture",
-            ApiProtocol::OpenaiResponses,
-            object_array(root.get("data"))?,
-        )
-        .map(|models| {
-            models
-                .into_iter()
-                .map(|model| serde_json::to_value(model).unwrap())
-                .collect()
-        })
-    }
-
-    #[test]
-    fn metadata_precedence_and_unknown_fields() {
-        let rows = decode(
-            br#"{"data":[{"id":" x ","display_name":"","name":"fallback",
-            "context_length":0,"context_window":4096.0,"max_tokens":1e3,
-            "input_modalities":["image"],"output_modalities":[null,"Text","image"],
-            "supports_image_in":false,"capabilities":{"reasoning":true},
-            "supports_reasoning":false,"tags":["reasoning","tool-use"],"providers":[],
-            "unknown":true}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            rows,
-            vec![json!({"id":"x","displayName":"","contextWindow":4096,
-            "maxOutputTokens":1000,"modalities":{"input":["image"],"output":["image"]},
-            "capabilities":{"vision":false,"reasoning":true,
-            "functionCalling":false,"chat":false,"imageGeneration":true}})]
-        );
-    }
-
-    #[test]
-    fn generic_inventory_distinguishes_explicit_capabilities_from_inference() {
-        let rows = decode(
-            br#"{"data":[
-            {"id":"text","input_modalities":["text"],"supported_parameters":["tools"],
-             "supported_reasoning_levels":["max",{"effort":"none"},"off","new-level"]},
-            {"id":"vision","modalities":{"input":["text"]},"capabilities":{"vision":true},
-             "tool_call":false,"supported_parameters":["tools"],"reasoning":false},
-            {"id":"tagged","input_modalities":["text"],"tags":["vision"]},
-            {"id":"flagged","input_modalities":["text"],"supports_image_in":true},
-            {"id":"disabled","modalities":{"input":["image"]},"capabilities":{"vision":false}},
-            {"id":"empty","modalities":{"input":[],"output":["text"]}}
-        ]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            rows[0]["capabilities"],
-            json!({"vision":false,"functionCalling":true})
-        );
-        assert_eq!(rows[0]["thinkingLevels"], json!(["off", "max"]));
-        assert_eq!(
-            rows[1]["capabilities"],
-            json!({"vision":true,"functionCalling":false,"reasoning":false})
-        );
-        assert_eq!(rows[2]["capabilities"]["vision"], true);
-        assert_eq!(rows[3]["capabilities"]["vision"], true);
-        assert_eq!(rows[4]["capabilities"]["vision"], false);
-        assert_eq!(
-            rows[5],
-            json!({"id":"empty","modalities":{"input":[],"output":["text"]}})
-        );
-    }
-
-    #[test]
-    fn first_duplicate_wins_and_long_ids_preserve_complete_identity() {
-        let body = json!({"data":[{"id":"\u{feff}x\u{feff}","name":"first"},
-            {"id":"x","name":"second"},{"id":"a\u{7f}"},{"id":"😀".repeat(257)},
-            {"id":"😀".repeat(256)},{"id":"\u{85}y\u{85}"}]})
-        .to_string();
-        let rows = decode(body.as_bytes()).unwrap();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0], json!({"id":"x","displayName":"first"}));
-        assert_eq!(rows[1]["id"], "😀".repeat(257));
-        assert_eq!(rows[3]["id"], "\u{85}y\u{85}");
-    }
-
-    #[test]
-    fn envelope_and_metadata_structure_failures() {
-        for body in [
-            "null",
-            "true",
-            "{",
-            r#"{"data":null}"#,
-            r#"{"data":[1]}"#,
-            r#"{"data":[{"id":"x","providers":[null]}]}"#,
-            r#"{"data":[{"id":"x","tags":null}]}"#,
-            r#"{"data":[{"id":"x","name":42}]}"#,
-            r#"{"data":[{"id":"x"},{"id":"x","input_modalities":null}]}"#,
-        ] {
-            assert_eq!(
-                decode(body.as_bytes()),
-                Err(Failure::InvalidResponse),
-                "{body}"
-            );
-        }
-        for body in [
-            "{}",
-            "[]",
-            r#"{"data":[{"name":"missing id","tags":null}]}"#,
-        ] {
-            assert!(decode(body.as_bytes()).unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn complete_inventory_preserves_additional_models_after_deduplication() {
-        let mut rows: Vec<Value> = (0..2048).map(|i| json!({"id":i.to_string()})).collect();
-        rows.push(json!({"id":"0"}));
-        assert_eq!(
-            decode(json!({"data":rows}).to_string().as_bytes())
-                .unwrap()
-                .len(),
-            2048
-        );
-        rows.push(json!({"id":"extra"}));
-        let models = decode(json!({"data":rows}).to_string().as_bytes()).unwrap();
-        assert_eq!(models.len(), 2049);
-        assert_eq!(models.last().unwrap()["id"], "extra");
-    }
-
-    #[test]
-    fn response_text_uses_lossy_utf8_and_strips_bom() {
-        assert_eq!(
-            decode(b"\xef\xbb\xbf{\"data\":[{\"id\":\"\xff\"}]}").unwrap(),
-            vec![json!({"id":"\u{fffd}"})]
-        );
-    }
 }

@@ -560,3 +560,223 @@ fn nested_hot_components_render_the_stacks_screen() {
     assert!(errors.try_recv().is_err(), "no errors");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const AWAITING_APP: &str = r#"
+import { mount, signal, Text, View } from "nsh";
+import { word } from "./store";
+
+const label = await Promise.resolve("app");
+const n = signal(0);
+
+function App() {
+  return (
+    <View>
+      <Text onPress={() => n.set(n() + 1)}>{label} {n()}</Text>
+      <Text>{word}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+const AWAITING_STORE: &str = r#"
+await new Promise((done) => setTimeout(done, 5));
+export const word = (await Promise.resolve({ word: "store" })).word;
+"#;
+
+/// Modules that await at their top level (as stores reading Rust exports
+/// do) start, and edits of them and of what imports them apply in place.
+#[test]
+fn modules_awaiting_at_the_top_level_start_and_update() {
+    let dir = std::env::temp_dir().join(format!("nsh-hot-await-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("App.tsx"), AWAITING_APP).unwrap();
+    std::fs::write(dir.join("store.ts"), AWAITING_STORE).unwrap();
+    let mut bundle =
+        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+    let (code, map) = bundle.script();
+    // As `nsh dev` compiles it.
+    let bytecode =
+        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
+            .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (failed_tx, failed) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        // SAFETY: compiled just now by this runtime.
+        app: nsh_engine::App::Js(
+            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+        ),
+        viewport: Size::new(px(390.0), px(844.0)),
+        trace: false,
+        content_culling: false,
+        network: None,
+        websocket: None,
+        refuse_connections: None,
+        filesystem: None,
+        assets: None,
+        environment: Default::default(),
+        header_heights: (nsh_core::Points(44.0), nsh_core::Points(96.0)),
+        limits: nsh_engine::Limits::default(),
+        ui_sets: Vec::new(),
+        runtime: None,
+        support_dir: None,
+        cache: nsh_engine::CacheOptions::off(),
+        storage: None,
+        clock: Default::default(),
+        context: Default::default(),
+        pinned: Default::default(),
+        clipboard: None,
+        host: Default::default(),
+        picker: None,
+        chunk_loader: None,
+        audio: None,
+        windows: None,
+        login_item: None,
+        data_dir: None,
+    };
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        ChannelSink(tx, failed_tx, errors_tx),
+    )
+    .unwrap();
+    let control = engine.control();
+    let mut screen = Screen::default();
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app 0", "store"]);
+    control.dispatch_event(
+        screen.find("app").unwrap(),
+        EventKind::Press,
+        EventPayload::None,
+    );
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app 1", "store"]);
+
+    // An edit of the entry, which awaits: the tree and its signal stay.
+    let app = AWAITING_APP.replace("{label} {n()}", "{label}! {n()}");
+    std::fs::write(dir.join("App.tsx"), &app).unwrap();
+    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app! 1", "store"]);
+
+    // An edit of the store, which awaits: it runs again, then the entry.
+    std::fs::write(
+        dir.join("store.ts"),
+        AWAITING_STORE.replace("\"store\"", "\"second\""),
+    )
+    .unwrap();
+    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app! 1", "second"]);
+    assert!(failed.try_recv().is_err(), "no update needed a reload");
+    assert!(errors.try_recv().is_err(), "no errors");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cycle through a module that waits for a top-level `await`: `a` waits
+/// for `store` (which awaits) and `b`, and `b` imports `a` back.
+const CYCLE_FILES: [(&str, &str); 4] = [
+    (
+        "App.tsx",
+        r#"
+import { mount, Text, View } from "nsh";
+import { A } from "./a";
+function App() {
+  return <View><A /></View>;
+}
+mount(App);
+"#,
+    ),
+    (
+        "a.tsx",
+        r#"
+import { Text } from "nsh";
+import { value } from "./store";
+import { B } from "./b";
+export const label = "A";
+export function A() {
+  return <Text>{`${label} ${value} `}<B /></Text>;
+}
+"#,
+    ),
+    (
+        "b.tsx",
+        r#"
+import { Text } from "nsh";
+import { label } from "./a";
+export function B() {
+  return <Text>{`B after ${label}`}</Text>;
+}
+"#,
+    ),
+    (
+        "store.ts",
+        r#"export const value: string = await Promise.resolve("ready");"#,
+    ),
+];
+
+/// The engine running a hot bundle of `files`, as `nsh dev` compiles and
+/// starts it, with what it mounted and the errors it reported.
+fn start_hot(
+    name: &str,
+    files: &[(&str, &str)],
+) -> (Engine, Screen, crossbeam_channel::Receiver<String>) {
+    let dir = std::env::temp_dir().join(format!("nsh-hot-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, source) in files {
+        std::fs::write(dir.join(file), source).unwrap();
+    }
+    let bundle =
+        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+    let (code, map) = bundle.script();
+    let bytecode =
+        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
+            .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (failed_tx, _failed) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        // SAFETY: compiled just now by this runtime.
+        ..EngineConfig::new(nsh_engine::App::Js(
+            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+        ))
+    };
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        ChannelSink(tx, failed_tx, errors_tx),
+    )
+    .unwrap();
+    let mut screen = Screen::default();
+    drain(&rx, &mut screen);
+    let _ = std::fs::remove_dir_all(&dir);
+    (engine, screen, errors)
+}
+
+/// An import cycle through a module that awaits at its top level starts,
+/// as an ES module graph does: the member still evaluating its imports
+/// counts as evaluated for the one importing it back, which waits for
+/// nothing more.
+#[test]
+fn an_import_cycle_through_a_module_that_awaits_starts() {
+    let (_engine, screen, errors) = start_hot("await-cycle", &CYCLE_FILES);
+    assert_eq!(screen.texts(), ["A ready B after A"]);
+    assert!(errors.try_recv().is_err(), "no errors");
+}
+
+/// An import that fails after its `await` fails the cycle's run: the
+/// failure is reported, and nothing waits for it forever.
+#[test]
+fn a_failing_import_in_a_cycle_reports_its_failure() {
+    let mut files = CYCLE_FILES;
+    files[3].1 = "await Promise.resolve();\nthrow new Error(\"store failed\");\nexport const value = \"never\";";
+    let (_engine, screen, errors) = start_hot("await-cycle-failed", &files);
+    assert!(screen.texts().is_empty(), "{:?}", screen.texts());
+    let error = errors.try_recv().expect("the failure is reported");
+    assert!(error.contains("store failed"), "{error}");
+}

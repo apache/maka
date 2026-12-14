@@ -22,7 +22,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
     path::Path,
@@ -30,9 +30,9 @@ use std::{
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL, WRITE_DAC,
 };
 
 /// Exclusive creation with an explicit account owner, including under elevated
@@ -88,25 +88,52 @@ pub fn file_identity(file: &File) -> io::Result<FileIdentity> {
     })
 }
 
-fn reject_reparse(file: &File) -> io::Result<()> {
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+pub(in crate::root) fn reject_reparse(
+    file: &File,
+) -> io::Result<maka_sandbox::windows::ReparsePointKind> {
+    let kind = maka_sandbox::windows::inspect_reparse_point(file)?;
+    if matches!(kind, maka_sandbox::windows::ReparsePointKind::Disallowed(_)) {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "reparse points are not authority objects",
         ))
     } else {
-        Ok(())
+        Ok(kind)
     }
 }
 
-/// Opens the named entry itself, including directories, refusing reparse points.
+/// Reopens a regular file without `FILE_FLAG_OPEN_REPARSE_POINT` so transparent
+/// storage/sync filters attach for data I/O, failing closed if the object changed.
+pub(in crate::root) fn reopen_regular_without_reparse_flag(
+    path: &Path,
+    write: bool,
+    initial: &File,
+) -> io::Result<File> {
+    let reopened = OpenOptions::new().read(true).write(write).open(path)?;
+    if file_identity(&reopened)? != file_identity(initial)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "authority object changed while reopening transparent reparse point",
+        ));
+    }
+    Ok(reopened)
+}
+
+/// Opens the named entry itself, including directories, refusing non-transparent reparse points.
 pub fn open_nofollow(path: &Path, write: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(write)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    reject_reparse(&file)?;
+    let kind = reject_reparse(&file)?;
+    if matches!(
+        kind,
+        maka_sandbox::windows::ReparsePointKind::Transparent(_)
+    ) && !file.metadata()?.is_dir()
+    {
+        return reopen_regular_without_reparse_flag(path, write, &file);
+    }
     Ok(file)
 }
 
@@ -157,4 +184,69 @@ fn open_directory(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn reopen_regular_without_reparse_flag_reads_content_and_rejects_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let payload = "alpha-beta-gamma\n".repeat(512);
+        fs::write(&first, &payload).unwrap();
+        fs::write(&second, "different").unwrap();
+
+        let initial = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&first)
+            .unwrap();
+
+        let mut reopened = reopen_regular_without_reparse_flag(&first, false, &initial).unwrap();
+        let mut actual = String::new();
+        reopened.read_to_string(&mut actual).unwrap();
+        assert_eq!(actual, payload);
+
+        let error = reopen_regular_without_reparse_flag(&second, false, &initial).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn open_nofollow_reads_wof_compressed_file_and_rejects_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("wof.txt");
+        let payload = "wof-compressed-payload-line\n".repeat(512);
+        fs::write(&file_path, &payload).unwrap();
+
+        let compact = std::process::Command::new("compact.exe")
+            .args(["/c", "/f", "/exe:xpress4k"])
+            .arg(&file_path)
+            .output()
+            .unwrap();
+        assert!(compact.status.success(), "{compact:?}");
+
+        let mut opened = open_nofollow(&file_path, false).unwrap();
+        let mut actual = String::new();
+        opened.read_to_string(&mut actual).unwrap();
+        assert_eq!(actual, payload);
+
+        let target = dir.path().join("target");
+        let junction = dir.path().join("junction");
+        fs::create_dir(&target).unwrap();
+        let mklink = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(mklink.status.success(), "{mklink:?}");
+        assert_eq!(
+            open_nofollow(&junction, false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }

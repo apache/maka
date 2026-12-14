@@ -53,8 +53,10 @@ public final class BorderCornersTest extends android.app.Instrumentation {
         int failed = 0;
         failed += run("an open card's rounded top corners are drawn whole", BorderCornersTest::openCard);
         failed += run("a corner's arc splits between its sides' colors", BorderCornersTest::splitColors);
+        failed += run("equal widths keep diagonal joins between different colors", BorderCornersTest::equalWidths);
         failed += run("a side without width leaves its corners' arcs to its neighbours", BorderCornersTest::noWidthSide);
         failed += run("thick and thin sides keep to their own parts", BorderCornersTest::thickAndThin);
+        failed += run("only a standalone gradient is a single decoration", BorderCornersTest::singleGradient);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
         result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
@@ -129,6 +131,13 @@ public final class BorderCornersTest extends android.app.Instrumentation {
                 expect(b, 100, 1, RED), expect(b, 1, 100, BLUE), expect(b, 100, 60, NONE));
     }
 
+    private static String equalWidths() {
+        Bitmap b = draw(200, 120, new float[] {3, 3, 3, 3}, new int[] {RED, BLUE, GREEN, BLUE},
+                new float[] {48, 48, 48, 48});
+        return all(expect(b, 24, 7, RED), expect(b, 7, 24, BLUE), expect(b, 175, 112, GREEN),
+                expect(b, 192, 95, BLUE), expect(b, 100, 60, NONE));
+    }
+
     /** No left border: the top and bottom arcs on the left are the top's and the bottom's, down to the edge. */
     private static String noWidthSide() {
         Bitmap b = draw(200, 120, new float[] {3, 3, 3, 0}, new int[] {RED, BLUE, GREEN, NONE},
@@ -144,5 +153,21 @@ public final class BorderCornersTest extends android.app.Instrumentation {
                 new float[] {16, 16, 16, 16});
         return all(expect(b, 100, 4, RED), expect(b, 100, 35, GREEN), expect(b, 0, 20, BLUE), expect(b, 199, 20, BLUE),
                 expect(b, 100, 20, NONE));
+    }
+
+    private static String singleGradient() {
+        Decor decor = new Decor();
+        Decor.Gradient gradient = new Decor.Gradient();
+        decor.gradients = new Decor.Gradient[] {gradient};
+        if (!decor.hasSingleDecoration()) return "a standalone gradient needs a layer";
+        decor.fill = RED;
+        if (decor.hasSingleDecoration()) return "a gradient over a fill skips the layer";
+        decor.fill = NONE;
+        java.util.Arrays.fill(decor.borderWidths, 3);
+        java.util.Arrays.fill(decor.borderColors, BLUE);
+        if (decor.hasSingleDecoration()) return "a gradient under a border skips the layer";
+        java.util.Arrays.fill(decor.borderWidths, 0);
+        decor.gradients = new Decor.Gradient[] {gradient, gradient};
+        return decor.hasSingleDecoration() ? "two gradients skip the layer" : null;
     }
 }

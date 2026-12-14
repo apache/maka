@@ -207,7 +207,7 @@ function Fixture() {
       {
         f9: () => {
           overrideBlock.set(null);
-          dictationPreferences.enabled.set(true);
+          void dictationPreferences.initialize().then(() => dictationPreferences.enabled.set(true));
         },
         f1: () => {
           clearAttachments();

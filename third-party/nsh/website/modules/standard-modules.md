@@ -1,10 +1,10 @@
 ---
 title: Standard modules
-description: "Eleven Node-shaped standard modules: pinned LLRT utilities and capability-checked files, processes and networking."
+description: "Eleven standard modules for the TSX layer: pinned LLRT utilities and capability-checked files, processes and networking."
 order: 14.5
 ---
 
-Native Shell provides eleven standard modules for TSX, imported by their bare names (Rust code uses Rust's own libraries: [From Rust](#from-rust)): Node-shaped APIs compatible with gpui-shell's, running in the app's VM on NSH's native runtime, with their capabilities checked in Rust. Their TypeScript declarations in `.nsh/types` are generated from the same specs as the modules, so what the types show is what the runtime exports.
+Native Shell provides eleven standard modules for TSX, imported by their bare names (Rust code uses Rust's own libraries: [From Rust](#from-rust)). They give the TSX layer basic capabilities on top of JavaScript, running in the app's VM on NSH's native runtime, with their capabilities checked in Rust. Some names and shapes follow Node.js because they are familiar, but they are not a Node.js compatibility layer: they cover what apps need, and NSH does not add APIs so that Node packages run unchanged. Their TypeScript declarations in `.nsh/types` are generated from the same specs as the modules, so what the types show is what the runtime exports.
 
 | Module | Exports |
 |---|---|
@@ -16,7 +16,7 @@ Native Shell provides eleven standard modules for TSX, imported by their bare na
 | `os` | `platform()`, `arch()`, `homedir()`, `EOL`, default |
 | `console` | default: the VM's `console` (`log`, `info`, `debug`, `warn`, `error`) |
 | `fs/promises` | `readFile`, `writeFile`, `readdir`, `exists`, `mkdir`, `rename`, `unlink`, `rmdir`, `stat`, `lstat`, `readlink`, default |
-| `process` | `run`, `spawn`, `exit`, `platform`, `arch`, `nextTick`, `ChildProcess`, default; the default object also has `env` and `dataDir` and is the global `process` |
+| `process` | `run`, `spawn`, `exit`, `platform`, `arch`, `nextTick`, `ChildProcess`, default; the default object also has `env`, `dataDir` and `cacheDir` and is the global `process` |
 | `net` | `connect`, `Socket`, default |
 | `websocket` | `connect(url, options?)` resolving a `WebSocketConnection` (`read`, `write`, `close(code?, reason?)`, `closeCode`, `closeReason`), `WebSocketConnection`, default; the global `WebSocket` constructor on native hosts |
 
@@ -53,7 +53,7 @@ The modules follow Node's names and shapes for the subset they export, and gpui-
 - A `ChildProcess` listener receives the event's payload: the output text, or the exit's `{ code, signal }` (with `error` and `errorCode` when the runtime ended the child). `on` returns the child. `run` resolves `{ code, signal, stdout, stderr }`: gpui-shell's output with the signal that ended the child.
 - A child's environment is a small set from the host plus the names the app is granted, and it runs in the app's data directory or a `cwd` within an `fs.write` root ([Processes](#processes)).
 - `process.platform`, `process.arch`, `os.platform()` and `os.arch()` give Rust's `std::env::consts` names, as gpui-shell's do: `"macos"`, `"windows"`, `"linux"`, `"ios"`, `"android"`; `"aarch64"`, `"x86_64"` ([OS metadata](#os-metadata-and-logging)).
-- `process.dataDir` is `null` when the host has no data directory; `process.exit` asks the host to close the app surface.
+- `process.dataDir` is `null` when the host has no data directory, and `process.cacheDir` when it has no cache directory (the web, disk caching off), the path `${cacheDir}` names; `process.exit` asks the host to close the app surface.
 - Limits are part of each API: sizes, counts and timeouts are listed with each module below.
 
 ## Failures
@@ -112,7 +112,7 @@ videos and sounds show ([sandbox](../docs/sandbox-and-capabilities.md#network)).
 
 A file the user pastes into an input or drops on a view is readable at its exact path for the rest of the app's run, whatever the `read` roots say: once the `onPaste` or `onFileDrop` handler gets its `file:` URL in `uris`, `readFile`, `stat`, `exists` and the other `read` operations accept that path (as the URL names it, or resolved), as a file chosen in a picker would be. Only that path: a dropped folder lists its own entries but nothing in it is granted, nothing beside a file is, a drag that only entered (`onFileDragEnter`) grants nothing, and no `write` operation is granted. An embedding host that narrows `fs.read` narrows these too. The file is opened without listing its folder, so it reads even where the app may not list that folder, as with a screenshot's floating thumbnail dragged in on macOS.
 
-Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the host), `${pluginDir}` (the app's directory), `${homeDir}`, or paths relative to the app's directory. A relative path in a call is resolved in each granted root in turn. An embedding host may narrow the grants further. Every operation stays inside its granted root, symlinks included; an absolute path is checked as written, so a root is reached by its own path (or its resolved one), not through a link outside it. `lstat`, `readlink`, `exists`, `unlink`, `rename` and `rmdir` act on a symlink itself: `exists` is `true` for a symlink whose target is missing, and `unlink` removes the link and keeps its target.
+Roots are absolute paths, `${dataDir}` (this app's data directory, chosen by the host), `${pluginDir}` (the app's directory), `${homeDir}`, `${cacheDir}` (this app's cache directory, as `cache_dir()` reports it; nothing is granted where the app has none, such as the web or with disk caching off), or paths relative to the app's directory. `"/"` is the whole file system: every local drive on Windows (not network shares). An absolute path only one platform has (`C:/` on Windows, `/Users` on macOS) grants nothing on the others, and `nsh check` warns about it. A relative path in a call is resolved in each granted root in turn. An embedding host may narrow the grants further. Every operation stays inside its granted root, symlinks included; an absolute path is checked as written, so a root is reached by its own path (or its resolved one), not through a link outside it. `lstat`, `readlink`, `exists`, `unlink`, `rename` and `rmdir` act on a symlink itself: `exists` is `true` for a symlink whose target is missing, and `unlink` removes the link and keeps its target.
 
 Failures carry Node's error properties: `code` (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`, `ELOOP`, `EACCES`, `EPERM`, ...; `EILSEQ` for text that is not UTF-8, `ERR_FS_FILE_TOO_LARGE` past the read limit), `syscall` and `path`, so `error.code === "ENOENT"` tells a missing file apart. A path outside the grants rejects with `ERR_ACCESS_DENIED`, a call on iOS or Android (whose apps keep data with [`Storage`](./nsh.md#storage)) with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, and a wrong argument (an unknown encoding or option) with a `TypeError`.
 
@@ -133,7 +133,7 @@ Browser storage is scoped to the page's origin and the app's own namespace, with
 }
 ```
 
-Commands match `process.execute` exactly: `git` and `/usr/bin/git` are separate grants. Bare commands resolve through the absolute directories of the host's `PATH`; on Windows a bare command also finds `<name>.com` and `<name>.exe` there. A batch file (`.cmd`, `.bat`) runs through `cmd.exe`: grant its absolute path (`C:\Windows\System32\cmd.exe`) and pass `/d`, `/c` and the script as arguments. A child's environment is `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG` and `LC_*` from the host, plus the names `process.env` grants (matched exactly, ignoring case only on Windows, whose environment does). A child runs in the app's data directory (created when missing), or in `cwd`, an existing directory within an `fs.write` root, since the child may write where it runs. An embedding host can narrow the grants.
+Commands match `process.execute` exactly: `git` and `/usr/bin/git` are separate grants. Bare commands resolve through the absolute directories of the host's `PATH`; on Windows a bare command also finds `<name>.com` and `<name>.exe` there. A batch file (`.cmd`, `.bat`) runs through `cmd.exe`: grant its absolute path (`C:\Windows\System32\cmd.exe`) and pass `/d`, `/c` and the script as arguments. A child's environment is `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`, `APPDATA`, `LOCALAPPDATA`, `PATHEXT`, `ComSpec` and `ProgramFiles` from the host (the Windows names are set only there), plus the names `process.env` grants (matched exactly, ignoring case only on Windows, whose environment does). A child runs in the app's data directory (created when missing), or in `cwd`, an existing directory within an `fs.write` root, since the child may write where it runs. An embedding host can narrow the grants.
 
 ```tsx tabs
 import process from "process";

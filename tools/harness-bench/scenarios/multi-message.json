@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "scenario": "multi-message",
+  "seed": 41006,
+  "fixture": "multi-message-v1",
+  "track": "native",
+  "fixtures": {
+    "source": {
+      "kind": "file",
+      "path": "src/lib.rs",
+      "content": "pub fn status() -> &'static str {\n    \"pending\"\n}\n"
+    },
+    "verify": {
+      "kind": "command",
+      "command": "grep -Fx -- '    \"ready\"' 'src/lib.rs'"
+    }
+  },
+  "steps": [
+    {
+      "id": "read",
+      "readFile": { "path": "src/lib.rs", "expectMarker": "\"pending\"" }
+    },
+    {
+      "id": "first",
+      "finalAnswer": {
+        "text": "MULTI_MESSAGE_READ_OK: src/lib.rs reports pending.",
+        "expectMarkers": ["MULTI_MESSAGE_READ_OK"],
+        "thenUserMessage": "Now change the status in src/lib.rs to ready and verify it."
+      }
+    },
+    {
+      "id": "edit",
+      "editFile": { "path": "src/lib.rs", "old": "\"pending\"", "new": "\"ready\"" }
+    },
+    {
+      "id": "check",
+      "parallelBatch": [
+        { "readFile": { "path": "src/lib.rs", "expectMarker": "\"ready\"" } },
+        { "shell": { "commandId": "verify" } }
+      ]
+    },
+    {
+      "id": "second",
+      "finalAnswer": {
+        "text": "MULTI_MESSAGE_EDIT_OK: src/lib.rs now reports ready.",
+        "expectMarkers": ["MULTI_MESSAGE_EDIT_OK"],
+        "thenUserMessage": "Finally, record the change in CHANGELOG.md."
+      }
+    },
+    {
+      "id": "record",
+      "writeFile": { "path": "CHANGELOG.md", "content": "- status is ready\n" }
+    },
+    {
+      "id": "done",
+      "finalAnswer": {
+        "text": "MULTI_MESSAGE_DONE_OK: the change is recorded.",
+        "expectMarkers": ["MULTI_MESSAGE_DONE_OK"]
+      }
+    }
+  ]
+}

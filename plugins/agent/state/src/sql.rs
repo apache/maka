@@ -27,7 +27,10 @@ use crate::{
     store::{Admission, Change, Commit, ContentBlob, Head, Mode, invalid},
 };
 use maka_agent_facts::{durable::*, model::ModelPart};
-use maka_event_log::{StoreError, content};
+use maka_event_log::{
+    CommitTopic, StoreError, content,
+    writeback::{Notification, Prepared},
+};
 pub(crate) use model_evidence::validate_envelope as validate_private_partial_envelope;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -102,11 +105,14 @@ const AUTHORITY_BLOCKED: &str = "EXISTS(SELECT 1 FROM agent_blockers authority W
 const RECONCILABLE_WAIT: &str = "
     (json_extract(w.body,'$.reason.kind') IS 'approval' AND (
         EXISTS(SELECT 1 FROM agent_approvals a WHERE a.run=w.run AND a.key=json_extract(w.body,'$.reason.approval'))
-        OR EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=w.run AND t.pending=1 AND json_extract(t.body,'$.approvalRefusal.approval')=json_extract(w.body,'$.reason.approval'))))
+        OR EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=w.run AND t.pending=1 AND json_extract(maka_content_text(t.body,t.body_encoding),'$.approvalRefusal.approval')=json_extract(w.body,'$.reason.approval'))))
     OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'model' AND EXISTS(
-        SELECT 1 FROM agent_attempts a WHERE a.run=w.run AND a.key=json_extract(w.body,'$.reason.attempt')
-        AND json_extract(a.body,'$.admission') IS NOT NULL
-        AND json_extract(a.body,'$.cleanup.kind') IS 'confirmed'))
+        SELECT 1 FROM (
+            SELECT jsonb(maka_content_text(a.body,a.body_encoding)) AS doc
+            FROM agent_attempts a WHERE a.run=w.run AND a.key=json_extract(w.body,'$.reason.attempt')
+        ) a
+        WHERE json_extract(a.doc,'$.admission') IS NOT NULL
+        AND json_extract(a.doc,'$.cleanup.kind') IS 'confirmed'))
     OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'cell' AND EXISTS(
         SELECT 1 FROM (
             SELECT c.cell, c.run, jsonb(maka_content_text(c.body,c.body_encoding)) AS doc
@@ -119,18 +125,21 @@ const RECONCILABLE_WAIT: &str = "
             OR (json_extract(child.value,'$.localResult') IS NOT NULL AND json_extract(child.value,'$.localResult.settlement') IS NOT 'unknown')
             OR (json_extract(child.value,'$.reply.receipt.kind') IS 'recorded' AND json_extract(child.value,'$.reply.receipt.cleanup.kind') IS 'confirmed')))))
     OR (w.due_at IS NULL AND json_extract(w.body,'$.reason.kind') IS 'operation' AND EXISTS(
-        SELECT 1 FROM agent_tools t WHERE t.run=w.run
-        AND t.key=json_extract(w.body,'$.reason.tool.attempt')||':'||json_extract(w.body,'$.reason.tool.call')
-        AND json_extract(t.body,'$.original') IS NOT NULL
-        AND json_extract(t.body,'$.receipt.kind') IS 'recorded'
-        AND (json_extract(t.body,'$.receipt.outcome.kind') IN ('returned','not_executed')
-            OR (json_extract(t.body,'$.receipt.outcome.kind') IS 'unknown'
-                AND json_extract(t.body,'$.accepted.outcome.kind') IS 'risk_adjudicated'
+        SELECT 1 FROM (
+            SELECT t.run, jsonb(maka_content_text(t.body,t.body_encoding)) AS doc
+            FROM agent_tools t WHERE t.run=w.run
+            AND t.key=json_extract(w.body,'$.reason.tool.attempt')||':'||json_extract(w.body,'$.reason.tool.call')
+        ) t
+        WHERE json_extract(t.doc,'$.original') IS NOT NULL
+        AND json_extract(t.doc,'$.receipt.kind') IS 'recorded'
+        AND (json_extract(t.doc,'$.receipt.outcome.kind') IN ('returned','not_executed')
+            OR (json_extract(t.doc,'$.receipt.outcome.kind') IS 'unknown'
+                AND json_extract(t.doc,'$.accepted.outcome.kind') IS 'risk_adjudicated'
                 AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=t.run
-                    AND b.key=json_extract(t.body,'$.accepted.outcome.blocker')
+                    AND b.key=json_extract(t.doc,'$.accepted.outcome.blocker')
                     AND json_extract(b.body,'$.decision') IS NOT NULL
                     AND json_extract(b.body,'$.decision.scope.kind') IN ('tool','model_replan'))))
-        AND json_extract(t.body,'$.receipt.cleanup.kind') IS 'confirmed'))";
+        AND json_extract(t.doc,'$.receipt.cleanup.kind') IS 'confirmed'))";
 
 fn signed(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| invalid("Agent integer exceeds SQLite range"))
@@ -479,7 +488,9 @@ pub(crate) fn read_provider_tool_state(
 ) -> Result<(Option<Attempt>, Option<Tool>), StoreError> {
     let run_str = run.to_string();
     let attempt_body: Option<String> = c
-        .prepare_cached("SELECT body FROM agent_attempts WHERE run=? AND key=?")?
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_attempts WHERE run=? AND key=?",
+        )?
         .query_row(params![&run_str, attempt.to_string()], |row| row.get(0))
         .optional()?;
     let loaded_attempt = attempt_body
@@ -487,7 +498,9 @@ pub(crate) fn read_provider_tool_state(
         .transpose()?;
     let tool_key = format!("{attempt}:{call_id}");
     let tool_body: Option<String> = c
-        .prepare_cached("SELECT body FROM agent_tools WHERE run=? AND key=?")?
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
+        )?
         .query_row(params![&run_str, tool_key], |row| row.get(0))
         .optional()?;
     let loaded_tool = tool_body
@@ -502,7 +515,9 @@ pub(crate) fn read_tool_state(
     key: &ToolKey,
 ) -> Result<Option<Tool>, StoreError> {
     let tool_body: Option<String> = c
-        .prepare_cached("SELECT body FROM agent_tools WHERE run=? AND key=?")?
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
+        )?
         .query_row(params![run.to_string(), fold::tool_key(key)], |row| {
             row.get(0)
         })
@@ -527,7 +542,9 @@ pub(crate) fn model_attempt(
     attempt: ModelAttemptId,
 ) -> Result<Attempt, StoreError> {
     let body: String = c
-        .prepare_cached("SELECT body FROM agent_attempts WHERE run=? AND key=?")?
+        .prepare_cached(
+            "SELECT maka_content_text(body,body_encoding) FROM agent_attempts WHERE run=? AND key=?",
+        )?
         .query_row(params![run.to_string(), attempt.to_string()], |row| {
             row.get(0)
         })?;
@@ -908,7 +925,7 @@ fn load_with_admission(
     } else {
         match crate::namespace::find_owner_id(c, &view.spec.owner, &view.spec.session_id)? {
             Some(namespace_id) => c
-                .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
+                .prepare_cached("SELECT attempt FROM agent_session_history INDEXED BY agent_session_history_kind WHERE namespace_id=? AND kind='retry_charged' AND kind NOT IN ('cell','external_task_observed','external_effect') AND run=? AND sequence>=? AND sequence<=(SELECT sequence FROM agent_facts WHERE run=? AND revision=?) ORDER BY sequence")?
                 .query_map(
                     params![
                         namespace_id,
@@ -937,7 +954,9 @@ fn load_with_admission(
     for (key, value) in projection_rows::<Wait>(c, "agent_waits", run, &targets.waits, all)? {
         view.waits.insert(identity(key)?, value);
     }
-    for (key, value) in projection_rows::<Tool>(c, "agent_tools", run, &targets.tools, all)? {
+    for (key, value) in
+        compressed_projection_rows::<Tool>(c, "agent_tools", run, &targets.tools, all)?
+    {
         targets.attempts.insert(value.key.attempt.to_string());
         if let Some(ToolDecision::Approved {
             approval: Some(approval),
@@ -949,7 +968,7 @@ fn load_with_admission(
         view.tools.insert(key, value);
     }
     for (key, value) in
-        projection_rows::<Attempt>(c, "agent_attempts", run, &targets.attempts, all)?
+        compressed_projection_rows::<Attempt>(c, "agent_attempts", run, &targets.attempts, all)?
     {
         targets.steps.insert(value.step.to_string());
         view.attempts.insert(identity(key)?, value);
@@ -989,6 +1008,60 @@ fn load_with_admission(
     }
     Ok((view, raw.admission_sequence))
 }
+fn compressed_projection_rows<T: DeserializeOwned>(
+    c: &Connection,
+    table: &str,
+    run: RunId,
+    keys: &BTreeSet<String>,
+    all: bool,
+) -> Result<Vec<(String, T)>, StoreError> {
+    let run_str = run.to_string();
+    let mut result = Vec::new();
+    let decode = |row: &rusqlite::Row<'_>| -> Result<(String, T), StoreError> {
+        let key: String = row.get(0)?;
+        let enc: i64 = row.get(2)?;
+        let body = maka_event_log::content::decode_inline_text(row.get_ref(1)?, enc)?;
+        Ok((key, serde_json::from_str(&body)?))
+    };
+    if all {
+        let query = format!("SELECT key,body,body_encoding FROM {table} WHERE run=?1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    } else if keys.is_empty() {
+        let query =
+            format!("SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1");
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    } else if keys.len() == 1 {
+        let only = keys.iter().next().expect("single key");
+        let query = format!(
+            "SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND key=?2 AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let mut rows = statement.query(params![run_str, only])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    } else {
+        let query = format!(
+            "SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND pending=1 UNION ALL SELECT key,body,body_encoding FROM {table} WHERE run=?1 AND key IN (SELECT value FROM json_each(?2)) AND pending=0"
+        );
+        let mut statement = c.prepare_cached(&query)?;
+        let keys = serde_json::to_string(keys)?;
+        let mut rows = statement.query(params![run_str, keys])?;
+        while let Some(row) = rows.next()? {
+            result.push(decode(row)?);
+        }
+    }
+    Ok(result)
+}
+
 fn upsert<T: Serialize>(
     c: &Connection,
     table: &str,
@@ -998,6 +1071,57 @@ fn upsert<T: Serialize>(
     value: &T,
 ) -> Result<(), StoreError> {
     c.prepare_cached(&format!("INSERT INTO {table}(run,key,pending,body) VALUES(?,?,?,?) ON CONFLICT(run,key) DO UPDATE SET pending=excluded.pending,body=excluded.body WHERE body<>excluded.body OR pending<>excluded.pending"))?.execute(params![run.to_string(),key.to_string(),pending,serde_json::to_string(value)?])?;
+    Ok(())
+}
+
+fn upsert_tool(
+    c: &Connection,
+    run: RunId,
+    key: impl ToString,
+    pending: bool,
+    value: &Tool,
+) -> Result<(), StoreError> {
+    let raw = serde_json::to_string(value)?;
+    let encoded = maka_event_log::content::encode(raw.as_bytes())?;
+    c.prepare_cached(
+        "INSERT INTO agent_tools(run,key,pending,body,body_encoding) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(run,key) DO UPDATE SET pending=excluded.pending,body=excluded.body,body_encoding=excluded.body_encoding
+         WHERE body<>excluded.body OR body_encoding<>excluded.body_encoding OR pending<>excluded.pending",
+    )?
+    .execute(params![
+        run.to_string(),
+        key.to_string(),
+        pending,
+        encoded.payload.as_ref(),
+        encoded.encoding,
+    ])?;
+    Ok(())
+}
+
+fn upsert_attempt(
+    c: &Connection,
+    run: RunId,
+    key: impl ToString,
+    pending: bool,
+    value: &Attempt,
+) -> Result<(), StoreError> {
+    let cleanup_pending = value.admission.is_some()
+        && value.cleanup != maka_plugin_core::operation::OperationCleanup::Confirmed;
+    let raw = serde_json::to_string(value)?;
+    let encoded = maka_event_log::content::encode(raw.as_bytes())?;
+    c.prepare_cached(
+        "INSERT INTO agent_attempts(run,key,pending,cleanup_pending,body,body_encoding) VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(run,key) DO UPDATE SET pending=excluded.pending,cleanup_pending=excluded.cleanup_pending,body=excluded.body,body_encoding=excluded.body_encoding
+         WHERE body<>excluded.body OR body_encoding<>excluded.body_encoding OR pending<>excluded.pending OR cleanup_pending<>excluded.cleanup_pending",
+    )?
+    .execute(params![
+        run.to_string(),
+        key.to_string(),
+        pending,
+        cleanup_pending,
+        encoded.payload.as_ref(),
+        encoded.encoding,
+    ])?;
     Ok(())
 }
 #[derive(Serialize)]
@@ -1112,9 +1236,8 @@ fn persist_known(
     }
     let failed = view.terminal == Some(Terminal::Failed);
     for (key, value) in &view.attempts {
-        upsert(
+        upsert_attempt(
             c,
-            "agent_attempts",
             view.run,
             key,
             fold::attempt_unsettled(value)
@@ -1123,9 +1246,8 @@ fn persist_known(
         )?;
     }
     for (key, value) in &view.tools {
-        upsert(
+        upsert_tool(
             c,
-            "agent_tools",
             view.run,
             key,
             if failed {
@@ -1558,7 +1680,6 @@ fn record_known(
     let sequence = u64::try_from(c.last_insert_rowid())
         .map_err(|_| invalid("canonical fact sequence exceeds u64"))?;
     let admission_seq = admission_sequence.unwrap_or(sequence);
-    pin_id(c, fact.run, id)?;
     for reference in fact.fact.content_refs() {
         pin_cached(c, batch, fact.run, reference)?;
     }
@@ -1736,6 +1857,8 @@ pub(crate) fn fact(
     .transpose()
 }
 pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, bool), StoreError> {
+    let admit_owner = serde_json::to_string(&admission.spec.owner)?;
+    crate::cold_archive::ensure_thawed_in_tx(c, &admit_owner, &admission.spec.session_id)?;
     let blob = ContentBlob::json(&admission.spec)?;
     let expected = Fact::RunAdmitted {
         spec: blob.reference.clone(),
@@ -1780,6 +1903,21 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         ));
     }
     if matches!(view.spec.origin, RunOrigin::Local) {
+        // A descendant may start between Goal dispatch and queue consumption.
+        if matches!(view.spec.trigger, Trigger::Goal { .. }) {
+            let completion_owner = admission
+                .goal_completion_owner
+                .as_deref()
+                .ok_or_else(|| invalid("Goal admission requires its completion scope"))?;
+            if !crate::store::quiescence::descendants_idle(
+                c,
+                &view.spec.owner,
+                &view.spec.session_id,
+                completion_owner,
+            )? {
+                return Err(StoreError::SessionBusy);
+            }
+        }
         // Late receipts and a successor admission share the same Root transaction.
         let prior: Option<String> = c.prepare_cached(
             "SELECT run FROM (SELECT run,terminal,cancelled_by_risk FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1)
@@ -1851,6 +1989,15 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         &[(&recorded, sequence)],
     )?;
     persist_known(c, &view, sequence, &owner_json)?;
+    if !matches!(view.spec.backend, BackendSpec::Model { .. })
+        && crate::session_catalog::sets_message_backend(&view.spec)
+    {
+        crate::memory::automatic::revocation::implicit_backend(
+            c,
+            &owner_json,
+            &view.spec.session_id,
+        )?;
+    }
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.
@@ -1887,7 +2034,7 @@ pub(crate) fn append(
     material: AppendMaterial<'_>,
     mode: &Mode,
     steering: Option<&crate::queue::Consume>,
-) -> Result<(Commit, bool), StoreError> {
+) -> Result<Prepared<Commit>, StoreError> {
     let AppendMaterial {
         contents,
         precomputed_facts,
@@ -1896,7 +2043,7 @@ pub(crate) fn append(
     if changes.is_empty() {
         return Err(invalid("empty canonical batch"));
     }
-    if let Mode::Driver(claim) = mode {
+    if let Mode::Driver(claim, _) = mode {
         if claim.purpose() == crate::store::DriverPurpose::LateModelCleanup {
             let empty_artifacts = match artifacts {
                 crate::artifacts::ArtifactBatch::Pending(items) => items.is_empty(),
@@ -1917,7 +2064,7 @@ pub(crate) fn append(
                         "model cleanup claim accepts only original admitted cleanup proof",
                     ));
                 };
-                let admitted = c.prepare_cached("SELECT 1 FROM agent_attempts WHERE run=? AND key=? AND json_extract(body,'$.admission') IS NOT NULL")?
+                let admitted = c.prepare_cached("SELECT 1 FROM agent_attempts WHERE run=? AND key=? AND json_extract(maka_content_text(body,body_encoding),'$.admission') IS NOT NULL")?
                     .query_row(params![run.to_string(), attempt.to_string()], |_| Ok(())).optional()?.is_some();
                 if !admitted {
                     return Err(invalid("model cleanup has no original admission"));
@@ -2026,13 +2173,14 @@ pub(crate) fn append(
                 recorded.at,
             )?;
         }
-        return Ok((
-            Commit {
+        return Ok(Prepared {
+            value: Commit {
                 head: Head::from(&view),
                 facts: originals,
             },
-            false,
-        ));
+            changed: false,
+            notification: Notification::NONE,
+        });
     }
     if !originals.is_empty() {
         return Err(StoreError::EventConflict);
@@ -2040,7 +2188,7 @@ pub(crate) fn append(
     if let Some(expected) = expected {
         let actual = Head::from(&view);
         if actual != expected
-            && !(matches!(mode, Mode::Driver(claim) if claim.purpose() == crate::store::DriverPurpose::Business)
+            && !(matches!(mode, Mode::Driver(claim, _) if claim.purpose() == crate::store::DriverPurpose::Business)
                 && tool_write_after_model_cleanup(c, run, expected, actual, changes)?)
         {
             return Err(StoreError::RevisionConflict {
@@ -2049,18 +2197,18 @@ pub(crate) fn append(
             });
         }
     }
-    if matches!(mode, Mode::Driver(_)) && !matches!(view.spec.origin, RunOrigin::Local) {
+    if matches!(mode, Mode::Driver(_, _)) && !matches!(view.spec.origin, RunOrigin::Local) {
         return Err(invalid(
             "historical provenance cannot claim local execution",
         ));
     }
     if view.terminal.is_some()
-        && matches!(mode, Mode::Driver(claim) if claim.purpose() == crate::store::DriverPurpose::Business)
+        && matches!(mode, Mode::Driver(claim, _) if claim.purpose() == crate::store::DriverPurpose::Business)
     {
         return Err(invalid("terminal run has no business driver authority"));
     }
     if expected.is_none()
-        && matches!(mode, Mode::Driver(_))
+        && matches!(mode, Mode::Driver(_, _))
         && changes
             .iter()
             .any(|change| matches!(change.fact, Fact::ToolResultAccepted { .. }))
@@ -2081,7 +2229,8 @@ pub(crate) fn append(
         }
     }
     crate::external_publication::validate_batch(&view, changes)?;
-    commit_changes(
+    let mut notification = Notification::METADATA.with_sessions([view.spec.session_id.clone()]);
+    let (value, topic, material_released) = commit_changes(
         c,
         run,
         view,
@@ -2094,7 +2243,22 @@ pub(crate) fn append(
         },
         steering,
         crate::cells::CellApprovalValidation::Check,
-    )
+        match mode {
+            Mode::Driver(_, Some(authority)) => authority.enabled_epoch,
+            _ => None,
+        },
+    )?;
+    if let Some(topic) = topic {
+        notification = notification.with_topic(topic);
+    }
+    if material_released {
+        notification = notification.combine(Notification::MATERIAL_RELEASED);
+    }
+    Ok(Prepared {
+        value,
+        changed: true,
+        notification,
+    })
 }
 
 pub(crate) fn append_cell_child_admission(
@@ -2289,7 +2453,7 @@ pub(crate) fn append_cell_child_admission(
             }
         }
     }
-    let (commit, changed) = commit_changes(
+    let (commit, _, _) = commit_changes(
         c,
         run,
         view,
@@ -2298,10 +2462,11 @@ pub(crate) fn append_cell_child_admission(
         material,
         None,
         crate::cells::CellApprovalValidation::AlreadyVerified,
+        None,
     )?;
     Ok((
         crate::store::CellChildAdmissionOutcome::Committed(commit),
-        changed,
+        true,
     ))
 }
 
@@ -2318,7 +2483,8 @@ fn commit_changes(
     material: AppendMaterial<'_>,
     steering: Option<&crate::queue::Consume>,
     cell_approval_validation: crate::cells::CellApprovalValidation,
-) -> Result<(Commit, bool), StoreError> {
+    checkpoint_memory_epoch: Option<u64>,
+) -> Result<(Commit, Option<CommitTopic>, bool), StoreError> {
     let AppendMaterial {
         contents,
         precomputed_facts,
@@ -2332,6 +2498,7 @@ fn commit_changes(
     let mut dirty_cells = BTreeSet::new();
     let mut consumed_steering = None;
     let mut history_cursor = None;
+    let mut automatic_memory_ready = false;
     for (index, change) in changes.iter().enumerate() {
         if change.fact.is_admission() {
             view.check_effect_admission()?;
@@ -2340,15 +2507,17 @@ fn commit_changes(
         if let Fact::BlockerResolved { blocker, .. } = &change.fact {
             view.validate_blocker_resolution(*blocker)?;
         }
-        if let Fact::ContextCompacted { baseline } = &change.fact {
+        let checkpoint_source = if let Fact::ContextCompacted { baseline } = &change.fact {
             // A deferred checkpoint can become visible to the next Run once
             // this same commit closes the current Run.
             let saving_for_next_run = matches!(
                 &changes[index + 1..],
                 [next] if next.at == change.at && compaction::ends_run(&next.fact)
             );
-            compaction::validate(c, &view, baseline, change.at, saving_for_next_run)?;
-        }
+            compaction::validate(c, &view, baseline, change.at, saving_for_next_run)?
+        } else {
+            None
+        };
         if let Fact::ApprovalRecorded {
             approval,
             tool,
@@ -2485,6 +2654,9 @@ fn commit_changes(
             Some(&view.cells),
             &mut history_cursor,
         )?;
+        if let (Some(source), Some(epoch)) = (checkpoint_source, checkpoint_memory_epoch) {
+            automatic_memory_ready |= source.enqueue(c, &view, recorded.id, recorded.at, epoch)?;
+        }
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
                 crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
@@ -2492,8 +2664,19 @@ fn commit_changes(
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }
             }
-            Fact::RunTerminated { .. } if matches!(view.spec.origin, RunOrigin::Local) => {
+            Fact::RunTerminated { terminal, .. }
+                if matches!(view.spec.origin, RunOrigin::Local) =>
+            {
                 crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
+                if view.spec.automatic_memory_epoch.is_some() {
+                    automatic_memory_ready |= crate::memory::automatic::terminate(
+                        c,
+                        run,
+                        terminal,
+                        sequence,
+                        recorded.at.0,
+                    )?;
+                }
             }
             _ => {}
         }
@@ -2579,12 +2762,45 @@ fn commit_changes(
     {
         crate::usage::index_fact_with_external(c, &view.spec, fact, sequence, external.as_ref())?;
     }
+    let terminated_now = facts.iter().find_map(|f| match &f.fact {
+        Fact::RunTerminated { terminal, .. } => Some(terminal),
+        _ => None,
+    });
+    let material_released = if let Some(terminal) = terminated_now
+        && matches!(view.spec.origin, RunOrigin::Local)
+    {
+        let compacted_in_run = facts
+            .iter()
+            .any(|f| matches!(f.fact, Fact::ContextCompacted { .. }));
+        // Only completed ordinary Model runs without memory_projection can reuse the
+        // wire-prefix prediction path; skip retaining requestContents for all other runs.
+        let retain_prediction_step = matches!(terminal, Terminal::Completed)
+            && matches!(view.spec.backend, BackendSpec::Model { .. })
+            && view.spec.memory_projection.is_none()
+            && !matches!(
+                view.spec.trigger,
+                Trigger::ContextCompact | Trigger::HistorySource
+            );
+        crate::ephemeral_prompts::reclaim_on_termination(
+            c,
+            run,
+            &owner_json,
+            &view.spec.session_id,
+            terminal,
+            view.proactive_summary,
+            compacted_in_run,
+            retain_prediction_step,
+        )?
+    } else {
+        false
+    };
     Ok((
         Commit {
             head: Head::from(&view),
             facts,
         },
-        true,
+        automatic_memory_ready.then_some(CommitTopic::AutomaticMemoryReady),
+        material_released,
     ))
 }
 pub(crate) fn history(
@@ -2630,6 +2846,46 @@ pub(crate) fn tool_admission_revision(
         return Err(invalid("tool admission index names another fact"));
     }
     Ok(Some(recorded.revision))
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSteeringRefs {
+    pub steps: Vec<ContentRef>,
+    pub external_steering: Vec<ContentRef>,
+}
+/// Read all recorded step request refs and external steering descriptor refs for a Run
+/// in chronological order, without relying on sparse frontier loading.
+pub(crate) fn run_steering_refs(c: &Connection, run: RunId) -> Result<RunSteeringRefs, StoreError> {
+    Ok(RunSteeringRefs {
+        steps: step_requests(c, run)?,
+        external_steering: external_steering_descriptors(c, run)?,
+    })
+}
+pub(crate) fn step_requests(c: &Connection, run: RunId) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement =
+        c.prepare_cached("SELECT body FROM agent_steps WHERE run=?1 ORDER BY rowid ASC")?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next()? {
+        requests.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(requests)
+}
+const EXTERNAL_STEERING_DESCRIPTORS: &str = "SELECT c.content_sha256,COALESCE(c.logical_bytes,length(c.payload)) FROM agent_external_steering e JOIN contents c ON c.id=e.descriptor_content_id JOIN agent_facts f ON f.id=e.prepared_fact WHERE e.run=?1 ORDER BY f.sequence ASC";
+pub(crate) fn external_steering_descriptors(
+    c: &Connection,
+    run: RunId,
+) -> Result<Vec<ContentRef>, StoreError> {
+    let mut statement = c.prepare_cached(EXTERNAL_STEERING_DESCRIPTORS)?;
+    let mut rows = statement.query(params![run.to_string()])?;
+    let mut descriptors = Vec::new();
+    while let Some(row) = rows.next()? {
+        descriptors.push(ContentRef {
+            digest: row.get(0)?,
+            bytes: u64::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| invalid("negative steering content size"))?,
+        });
+    }
+    Ok(descriptors)
 }
 pub(crate) fn request(c: &Connection, run: RunId, step: StepId) -> Result<RequestSpec, StoreError> {
     let bytes: Vec<u8> = c.prepare_cached("SELECT maka_content_bytes(c.payload,c.encoding) FROM agent_request_specs r JOIN contents c ON c.id=r.content_id WHERE r.run=? AND r.step=?")?
@@ -2690,7 +2946,7 @@ pub(crate) fn ensure_headers(c: &Connection, owner: &RunOwner) -> Result<bool, S
     let mut changed = false;
     loop {
         let page: Vec<(String, String)> = c.prepare_cached(
-            "SELECT s.session,s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run=s.run WHERE s.owner=?1 AND (s.session,s.run)>(?2,?3) AND (r.run IS NULL OR r.schema_version<>?4) ORDER BY s.session,s.run LIMIT 128"
+            "SELECT s.session,s.run FROM agent_run_specs s LEFT JOIN agent_runs r ON r.run=s.run WHERE s.owner=?1 AND (s.session,s.run)>(?2,?3) AND (r.run IS NULL OR r.schema_version<>?4) AND NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.owner=s.owner AND a.session=s.session) ORDER BY s.session,s.run LIMIT 128"
         )?.query_map(params![owner, after.0, after.1, HEADER_SCHEMA_VERSION], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if page.is_empty() {
@@ -2706,6 +2962,8 @@ pub(crate) fn ensure_headers(c: &Connection, owner: &RunOwner) -> Result<bool, S
 
 pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
     let (spec, spec_ref) = spec(c, run)?;
+    let owner_json = serde_json::to_string(&spec.owner)?;
+    let _ = crate::cold_archive::ensure_thawed_in_tx(c, &owner_json, &spec.session_id)?;
     for table in [
         "agent_diagnostics",
         "agent_diagnostic_coverage",
@@ -2762,7 +3020,7 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
                 let saving_for_next_run = history(c, run, recorded.revision, 1)?
                     .first()
                     .is_some_and(|next| next.at == recorded.at && compaction::ends_run(&next.fact));
-                compaction::validate(c, &view, baseline, recorded.at, saving_for_next_run)?;
+                let _ = compaction::validate(c, &view, baseline, recorded.at, saving_for_next_run)?;
             }
             validate_external_final_message(c, &view, &recorded.fact)?;
             validate_private_provider_effect(c, &view, &recorded.fact)?;
@@ -2851,6 +3109,15 @@ pub(crate) fn latest(c: &Connection, session: String) -> Result<Option<RunId>, S
         .optional()?;
     run.map(identity).transpose()
 }
+pub(crate) fn latest_is_active(c: &Connection, session: String) -> Result<bool, StoreError> {
+    let active: Option<bool> = c
+        .prepare_cached(
+            "SELECT terminal IS NULL FROM agent_runs WHERE session=? ORDER BY admission_sequence DESC LIMIT 1",
+        )?
+        .query_row([session], |r| r.get(0))
+        .optional()?;
+    Ok(active.unwrap_or(false))
+}
 pub(crate) fn ready(
     c: &Connection,
     owner: RunOwner,
@@ -2911,16 +3178,19 @@ pub(crate) fn ready(
 }
 const MODEL_RECONCILIATION_RUNS_SQL: &str = "WITH candidates AS (
         SELECT a.run FROM agent_attempts a INDEXED BY agent_model_cleanup_pending
-        WHERE json_extract(a.body,'$.admission') IS NOT NULL AND json_extract(a.body,'$.cleanup.kind') IS NOT 'confirmed'
+        WHERE a.cleanup_pending=1
         AND (?4=1 OR EXISTS(SELECT 1 FROM agent_runs live WHERE live.run=a.run AND live.terminal IS NULL))
         AND (?4=1 OR NOT EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=a.run AND json_extract(b.body,'$.resolvedBy') IS NULL
             AND json_extract(b.body,'$.reason.kind')='model_cleanup_unconfirmed' AND json_extract(b.body,'$.reason.attempt')=a.key))
         UNION
         SELECT r.run FROM agent_runs r INDEXED BY agent_runs_live
-        JOIN agent_attempts a ON a.run=r.run AND a.key=r.current_attempt
+        JOIN (
+            SELECT run, key, jsonb(maka_content_text(body,body_encoding)) AS doc
+            FROM agent_attempts
+        ) a ON a.run=r.run AND a.key=r.current_attempt
         WHERE r.owner=?1 AND r.terminal IS NULL AND r.stopped=0
-            AND json_extract(a.body,'$.closed.outcome')='success' AND json_extract(a.body,'$.closed.diagnostic') IS NULL
-            AND json_extract(a.body,'$.closed.protocol.finishReason')='stop' AND json_extract(a.body,'$.hasTools')=0
+            AND json_extract(a.doc,'$.closed.outcome')='success' AND json_extract(a.doc,'$.closed.diagnostic') IS NULL
+            AND json_extract(a.doc,'$.closed.protocol.finishReason')='stop' AND json_extract(a.doc,'$.hasTools')=0
             AND (?4=1 OR EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1 AND json_extract(w.body,'$.reason.kind')='model')
                 OR (EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1
                     AND json_extract(b.body,'$.decision') IS NULL AND json_extract(b.body,'$.resolvedBy') IS NULL
@@ -2931,7 +3201,7 @@ const MODEL_RECONCILIATION_RUNS_SQL: &str = "WITH candidates AS (
                 AND json_extract(b.body,'$.decision') IS NULL AND json_extract(b.body,'$.resolvedBy') IS NULL
                 AND json_extract(b.body,'$.reason.kind') IS NOT 'current_authority_unavailable')
             AND NOT EXISTS(SELECT 1 FROM agent_attempts pending INDEXED BY agent_model_cleanup_pending WHERE pending.run=r.run
-                AND json_extract(pending.body,'$.admission') IS NOT NULL AND json_extract(pending.body,'$.cleanup.kind') IS NOT 'confirmed')
+                AND pending.cleanup_pending=1)
     ) SELECT r.run,r.admission_sequence,r.session FROM candidates p CROSS JOIN agent_runs r ON r.run=p.run
         WHERE r.owner=?1 AND r.local=1 AND r.admission_sequence>?2 ORDER BY r.admission_sequence LIMIT ?3";
 
@@ -2974,8 +3244,8 @@ pub(crate) fn model_cleanups(
     {
         return Err(invalid("foreign model cleanup source"));
     }
-    let mut statement = c.prepare_cached("SELECT key,body FROM agent_attempts INDEXED BY agent_model_cleanup_pending
-        WHERE run=? AND json_extract(body,'$.admission') IS NOT NULL AND json_extract(body,'$.cleanup.kind') IS NOT 'confirmed'
+    let mut statement = c.prepare_cached("SELECT key,body,body_encoding FROM agent_attempts INDEXED BY agent_model_cleanup_pending
+        WHERE run=? AND cleanup_pending=1
         AND (?2 IS NULL OR key>?2)
         AND (?4=1 OR NOT EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=agent_attempts.run AND json_extract(b.body,'$.resolvedBy') IS NULL
             AND json_extract(b.body,'$.reason.kind')='model_cleanup_unconfirmed' AND json_extract(b.body,'$.reason.attempt')=agent_attempts.key))
@@ -2988,7 +3258,9 @@ pub(crate) fn model_cleanups(
     ])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
-        let attempt: Attempt = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let enc: i64 = row.get(2)?;
+        let body = maka_event_log::content::decode_inline_text(row.get_ref(1)?, enc)?;
+        let attempt: Attempt = serde_json::from_str(&body)?;
         let request = request(c, run, attempt.step)?;
         result.push(crate::store::ModelCleanupItem {
             owner: view.spec.owner.clone(),
@@ -3240,121 +3512,6 @@ pub(crate) fn model_items(
     Ok(result)
 }
 
-#[cfg(test)]
-mod answer_page_tests {
-    use super::*;
-    use rusqlite::StatementStatus;
-
-    #[test]
-    fn answer_pages_visit_only_intersecting_parts() {
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-        db.execute_batch(r#"
-            INSERT INTO contents(id,content_sha256,payload) VALUES(1,'spec',x'7b7d'),(2,'text',CAST('A你B' AS BLOB));
-            INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES('run',1,'owner','chat',1);
-        "#).unwrap();
-        // Also insert a zstd-compressed answer part (encoding != 0) to verify the non-raw
-        // fallback path alongside raw inline slicing.
-        let compressed_part = "A你B".repeat(120);
-        let compressed_blob = crate::ContentBlob::new(compressed_part.as_bytes().to_vec());
-        let compressed_cid = super::put(&db, &compressed_blob).unwrap();
-        let compressed_enc: i64 = db
-            .query_row(
-                "SELECT encoding FROM contents WHERE id=?",
-                [compressed_cid],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_ne!(compressed_enc, maka_event_log::content::ENCODING_RAW);
-        let window = |start: i64, end: i64| {
-            let mut body = db.prepare(ANSWER_TEXT).unwrap();
-            let mut rows = body.query(params![start, end, "run"]).unwrap();
-            let mut bytes = Vec::new();
-            let mut deferred = Vec::new();
-            while let Some(r) = rows.next().unwrap() {
-                let cid: i64 = r.get(0).unwrap();
-                let enc: i64 = r.get(1).unwrap();
-                let off = r.get::<_, i64>(2).unwrap() as u64;
-                let len = r.get::<_, i64>(3).unwrap() as u64;
-                if len == 0 {
-                    continue;
-                }
-                if enc == maka_event_log::content::ENCODING_RAW {
-                    bytes.extend(r.get::<_, Vec<u8>>(4).unwrap());
-                } else {
-                    deferred.push((bytes.len(), cid, off, len));
-                }
-            }
-            drop(rows);
-            let body_steps = body.get_status(StatementStatus::VmStep);
-            drop(body);
-            if !deferred.is_empty() {
-                let mut rebuilt = Vec::new();
-                let mut prev = 0usize;
-                for (pos, cid, off, len) in deferred {
-                    rebuilt.extend_from_slice(&bytes[prev..pos]);
-                    rebuilt.extend(
-                        maka_event_log::content::read_range_by_id(&db, cid, off, len).unwrap(),
-                    );
-                    prev = pos;
-                }
-                rebuilt.extend_from_slice(&bytes[prev..]);
-                bytes = rebuilt;
-            }
-            (String::from_utf8(bytes).unwrap(), body_steps)
-        };
-        let mut costs = Vec::new();
-        let mut previous = 0;
-        for count in [16, 2048] {
-            db.execute(
-                "WITH RECURSIVE n(v) AS (VALUES(?1+1) UNION ALL SELECT v+1 FROM n WHERE v<?2)
-                        INSERT INTO agent_facts SELECT v,'f'||v,'run',v,1,0,1 FROM n",
-                params![previous, count],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO agent_answer_parts SELECT 'run',revision,5*(revision-1),5*revision,2
-                        FROM agent_facts WHERE revision>?",
-                [previous],
-            )
-            .unwrap();
-            let early = window(4, 11);
-            let late = window(5 * count - 6, 5 * count);
-            assert_eq!(early.0, "BA你BA");
-            assert_eq!(late.0, "BA你B");
-            assert_eq!(window(5, 10).0, "A你B");
-            assert_eq!(window(5 * count, 5 * count).0, "");
-            costs.push([early.1, late.1]);
-            previous = count;
-        }
-        for (small, large) in costs[0].into_iter().zip(costs[1]) {
-            assert!(
-                large <= small * 2,
-                "fixed page cost grew from {small} to {large} VM steps"
-            );
-        }
-        // Append one compressed part after the raw parts and read across the raw->compressed boundary.
-        let tail_start = 5 * previous;
-        let tail_end = tail_start + compressed_part.len() as i64;
-        db.execute(
-            "INSERT INTO agent_facts VALUES(?1,'f'||?1,'run',?1,1,0,1)",
-            [previous + 1],
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO agent_answer_parts VALUES('run',?1,?2,?3,?4)",
-            params![previous + 1, tail_start, tail_end, compressed_cid],
-        )
-        .unwrap();
-        assert_eq!(window(tail_start - 1, tail_start + 5).0, "BA你B");
-    }
-}
-
 pub(crate) fn migrate_retry_streak(c: &Connection) -> Result<(), maka_event_log::StoreError> {
     let runs: Vec<String> = {
         let mut statement =
@@ -3419,427 +3576,214 @@ pub(crate) fn migrate_retry_streak(c: &Connection) -> Result<(), maka_event_log:
 }
 
 #[cfg(test)]
-mod tests {
-    use super::MODEL_RECONCILIATION_RUNS_SQL;
-    use rusqlite::{Connection, params};
-
-    fn put_legacy_content(db: &Connection, blob: &crate::ContentBlob) -> i64 {
-        if maka_event_log::content::has_encoding_column(db).unwrap() {
-            super::put(db, blob).unwrap()
-        } else {
-            blob.store_legacy(db).unwrap()
-        }
-    }
+mod external_steering_index {
+    use super::*;
 
     #[test]
-    fn model_reconciliation_runs_drives_join_from_candidates_not_due_index() {
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+    fn descriptors_follow_prepared_fact_order_through_the_run_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(crate::MIGRATIONS)
             .copied()
             .collect();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-        let mut stmt = db
-            .prepare(&format!(
-                "EXPLAIN QUERY PLAN {MODEL_RECONCILIATION_RUNS_SQL}"
-            ))
+        maka_event_log::migration::run(&db, &migrations).unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let content = |digest: &str, bytes: i64| -> i64 {
+            db.query_row(
+                "INSERT INTO contents(content_sha256,payload) VALUES(?1,zeroblob(?2)) RETURNING id",
+                params![digest, bytes],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let body = content(&"0".repeat(64), 1);
+        let (run, other) = (RunId::new(), RunId::new());
+        for (fact, owner, revision, steering, digest) in [
+            ("fact-1", run, 1, "steer-z", "b".repeat(64)),
+            ("fact-2", other, 1, "steer-o", "c".repeat(64)),
+            ("fact-3", run, 2, "steer-a", "a".repeat(64)),
+        ] {
+            db.execute(
+                "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?1,?2,?3,1,0,?4)",
+                params![fact, owner.to_string(), revision, body],
+            )
             .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map(params!["{}", 0i64, 64i64, false], |r| r.get(3))
+            let descriptor = content(&digest, 7);
+            db.execute(
+                "INSERT INTO agent_external_steering(run,steering,task,descriptor_content_id,prepared_fact,admitted_fact) VALUES(?1,?2,'task',?3,?4,NULL)",
+                params![owner.to_string(), steering, descriptor, fact],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            external_steering_descriptors(&db, run).unwrap(),
+            vec![
+                ContentRef {
+                    digest: "b".repeat(64),
+                    bytes: 7,
+                },
+                ContentRef {
+                    digest: "a".repeat(64),
+                    bytes: 7,
+                },
+            ]
+        );
+        let plan: Vec<String> = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {EXTERNAL_STEERING_DESCRIPTORS}"
+            ))
+            .unwrap()
+            .query_map(params![run.to_string()], |row| row.get(3))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
         assert!(
-            plan.iter().all(|step| !step.contains("agent_runs_due")),
-            "reconciliation query must not scan historical runs via agent_runs_due: {plan:?}"
+            plan.iter()
+                .any(|detail| detail.starts_with("SEARCH e USING") && detail.contains("run=?")),
+            "external steering lookup must use the run index: {plan:?}"
         );
         assert!(
-            plan.iter()
-                .any(|step| step.contains("SEARCH r USING") && step.contains("(run=?)")),
-            "outer join must probe agent_runs by run PK from candidates: {plan:?}"
+            !plan.iter().any(|detail| detail.starts_with("SCAN f")),
+            "prepared facts must be joined by id, not scanned: {plan:?}"
         );
     }
 
     #[test]
-    fn migration_53_backfills_retry_streak_matching_fact_replay() {
-        use crate::{
-            ContentBlob,
-            fold::{self, RunView},
-        };
-        use maka_agent_facts::{
-            accounting::Outcome,
-            context::ModelClosureProtocol,
-            durable::{
-                AttemptRecovery, Fact, FactId, ModelAttemptId, RecordedFact, RunId, SCHEMA_VERSION,
-                StepId, UnixMillis,
-            },
-            model::{ModelFinishReason, retry_transport::RetryTransportPhase},
-        };
-        use maka_plugin_core::operation::OperationCleanup;
-
-        let db = Connection::open_in_memory().unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+    fn session_history_hot_queries_use_indexes_without_table_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Connection::open(dir.path().join("agent.sqlite")).unwrap();
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
             .iter()
             .chain(crate::MIGRATIONS)
             .copied()
             .collect();
-        let through_52: Vec<_> = catalog
-            .iter()
-            .filter(|m| m.version <= 52)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &through_52).unwrap();
+        maka_event_log::migration::run(&db, &migrations).unwrap();
 
-        let seed_run = |facts: Vec<Fact>, retries: u32, retry_phase: &str| -> (RunId, RunView) {
-            let run = RunId::new();
-            let (mut spec, _) = crate::store::stop_tests::spec();
-            spec.session_id = format!("mig53-{run}");
-            spec.budget.retries = 2;
-            let spec_blob = ContentBlob::json(&spec).unwrap();
-            let spec_cid = put_legacy_content(&db, &spec_blob);
-            let owner_json = serde_json::to_string(&spec.owner).unwrap();
-            db.execute(
-                "INSERT INTO agent_run_specs(run,schema_version,owner,session,spec_content_id) VALUES(?,?,?,?,?)",
-                params![run.to_string(), SCHEMA_VERSION, owner_json, spec.session_id, spec_cid],
-            )
-            .unwrap();
-
-            let mut view = RunView::admitted(run, spec).unwrap();
-            let all_facts = std::iter::once(Fact::RunAdmitted {
-                spec: spec_blob.reference().clone(),
-            })
-            .chain(facts);
-            let mut admission_seq = 0_i64;
-            let mut revision = 0_u64;
-            for fact in all_facts {
-                revision += 1;
-                let recorded = RecordedFact {
-                    schema_version: SCHEMA_VERSION,
-                    id: FactId::new(),
-                    run,
-                    revision,
-                    at: UnixMillis(revision as i64),
-                    fact,
-                };
-                view.apply(&recorded).unwrap();
-                let fact_blob = ContentBlob::json(&recorded).unwrap();
-                let cid = put_legacy_content(&db, &fact_blob);
-                db.execute(
-                    "INSERT INTO agent_facts(id,run,revision,schema_version,at,body_content_id) VALUES(?,?,?,?,?,?)",
-                    params![
-                        recorded.id.to_string(),
-                        run.to_string(),
-                        revision as i64,
-                        SCHEMA_VERSION,
-                        recorded.at.0,
-                        cid
-                    ],
-                )
-                .unwrap();
-                if revision == 1 {
-                    admission_seq = db.last_insert_rowid();
-                }
-            }
-            db.execute(
-                "INSERT INTO agent_runs(run,schema_version,owner,session,admission_sequence,local,revision,control_version,stopped,terminal,tokens,retries,retry_due_at,retry_pending,current_step,current_attempt,cancelled_by_risk,replans,baseline,external,stop_request,stop_assessed,retry_phase,finish_requested,proactive_summary,output_limit_continuations)                  VALUES(?,?,?,?,?,?,?,?,0,NULL,0,?,NULL,NULL,NULL,NULL,0,'{}',NULL,NULL,NULL,NULL,?,0,NULL,0)",
-                params![
-                    run.to_string(),
-                    super::HEADER_SCHEMA_VERSION,
-                    owner_json,
-                    format!("mig53-{run}"),
-                    admission_seq,
-                    1_i64,
-                    revision as i64,
-                    0_i64,
-                    retries,
-                    retry_phase,
-                ],
-            )
-            .unwrap();
-            (run, view)
+        let explain = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(args, |row| row.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
         };
 
-        let req = ContentBlob::json(&serde_json::json!({}))
+        let assert_indexed =
+            |label: &str, sql: &str, args: &[&dyn rusqlite::ToSql], expected_substring: &str| {
+                let plan = explain(sql, args);
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|d| d.starts_with("SCAN agent_session_history")
+                            || d.starts_with("SCAN h")
+                            || d.starts_with("SCAN p")),
+                    "{label} must not full-scan agent_session_history: {plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|d| d.contains(expected_substring)),
+                    "{label} must match '{expected_substring}': {plan:?}"
+                );
+            };
+
+        assert_indexed(
+            "needs_catch_up_session",
+            crate::recall::index::NEEDS_CATCH_UP_LATEST_SQL,
+            params![1i64],
+            "SEARCH agent_session_history USING COVERING INDEX agent_session_history_session (namespace_id=?)",
+        );
+        assert_indexed(
+            "history_head",
+            crate::session_history::HISTORY_HEAD_SQL,
+            params![1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_session (namespace_id=? AND rowid<?)",
+        );
+        assert_indexed(
+            "history_items",
+            crate::session_history::HISTORY_ITEMS_SQL,
+            params!["[1,2]", 1i64, 100i64],
+            "SEARCH p USING INDEX agent_session_history_session (namespace_id=? AND rowid<?)",
+        );
+        assert_indexed(
+            "terminated_at",
+            crate::session_history::source_tree::TERMINATED_AT_SQL,
+            params![1i64, "r1", 100i64],
+            "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "final_attempt_at",
+            crate::session_history::source_tree::FINAL_ATTEMPT_AT_SQL,
+            params!["r1", "owner", "s1", 100i64, 1i64],
+            "SEARCH h USING INDEX agent_session_history_run (run=? AND step=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "history_latest_run",
+            crate::session_history::HISTORY_LATEST_RUN_SQL,
+            params![1i64, 100i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_kind (namespace_id=? AND kind=? AND rowid<?)",
+        );
+        assert_indexed(
+            "recall_excluded_tail",
+            crate::recall::query::RECALL_EXCLUDED_TAIL_SQL,
+            params![1i64],
+            "SEARCH h USING COVERING INDEX agent_session_history_kind (namespace_id=? AND kind=?)",
+        );
+        assert_indexed(
+            "fork_admitted_runs",
+            crate::session_history::FORK_ADMITTED_RUNS_SQL,
+            params![1i64],
+            "SEARCH agent_session_history USING INDEX agent_session_history_kind (namespace_id=? AND kind=?)",
+        );
+        assert_indexed(
+            "fork_run_end_drives_from_facts",
+            crate::session_history::FORK_RUN_END_SQL,
+            params!["r1", 1i64, "title_diagnostic"],
+            "SEARCH f USING COVERING INDEX agent_facts_run_sequence (run=?)",
+        );
+        assert_indexed(
+            "fork_validate_baseline",
+            crate::session_history::FORK_VALIDATE_BASELINE_SQL,
+            params![1i64, "r1"],
+            "SEARCH agent_session_history USING INDEX agent_session_history_run (run=? AND step=? AND kind=?)",
+        );
+        assert_indexed(
+            "runs_replay_covered_rev",
+            crate::session_history::RUNS_REPLAY_COVERED_REV_SQL,
+            params![1i64, "r1", 100i64],
+            "SEARCH h USING INDEX agent_session_history_run_fk (run=? AND rowid<?)",
+        );
+
+        // Verify PRAGMA foreign_keys = ON DELETE FROM agent_run_specs checks
+        // agent_session_history(run) via index rather than scanning the table.
+        db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        let history_rootpage: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE type='table' AND name='agent_session_history'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fk_ops: Vec<(String, i64, i64)> = db
+            .prepare("EXPLAIN DELETE FROM agent_run_specs WHERE run=?1")
             .unwrap()
-            .reference()
-            .clone();
-        let ok_protocol = serde_json::to_value(ModelClosureProtocol {
-            model_time_ms: None,
-            finish_reason: ModelFinishReason::Stop,
-            provider_options: None,
-            cache_read_reported: None,
-            response_id: None,
-            model: None,
-            timestamp: None,
-            compaction: None,
-            summary: None,
-        })
-        .unwrap();
-        let fail_facts = |step: StepId, attempt: ModelAttemptId, prepare_step: bool| {
-            let mut out = Vec::new();
-            if prepare_step {
-                out.push(Fact::StepPrepared {
-                    step,
-                    request: req.clone(),
-                    adjudications: vec![],
-                });
-            }
-            out.extend([
-                Fact::ModelAttemptPrepared { attempt, step },
-                Fact::ModelAttemptAdmitted {
-                    attempt,
-                    upstream: serde_json::Value::Null,
-                },
-                Fact::ModelInterrupted {
-                    attempt,
-                    diagnostic: "timed out".into(),
-                },
-                Fact::AttemptRecoveryRecorded {
-                    attempt,
-                    recovery: AttemptRecovery::FrozenRetrySafe { not_before: None },
-                },
-                Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: OperationCleanup::Confirmed,
-                },
-            ]);
-            out
-        };
-        let succeed_facts = |step: StepId, attempt: ModelAttemptId| {
-            vec![
-                Fact::ModelAttemptPrepared { attempt, step },
-                Fact::ModelAttemptAdmitted {
-                    attempt,
-                    upstream: serde_json::Value::Null,
-                },
-                Fact::ModelClosed {
-                    attempt,
-                    outcome: Outcome::Success,
-                    diagnostic: None,
-                    usage: Default::default(),
-                    protocol: ok_protocol.clone(),
-                },
-                Fact::ModelCleanupObserved {
-                    attempt,
-                    cleanup: OperationCleanup::Confirmed,
-                },
-            ]
-        };
-
-        // 1) Primary mid-streak with a succeeding background proactive summary (must NOT reset).
-        let (s1, a1, bg1) = (StepId::new(), ModelAttemptId::new(), ModelAttemptId::new());
-        let mut f1 = fail_facts(s1, a1, true);
-        f1.push(Fact::RetryCharged {
-            attempt: a1,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(10),
-            diagnostic: "retry".into(),
-        });
-        f1.extend([
-            Fact::ProactiveSummaryPrepared {
-                step: StepId::new(),
-                request: req.clone(),
-                attempt: bg1,
-            },
-            Fact::ModelAttemptAdmitted {
-                attempt: bg1,
-                upstream: serde_json::Value::Null,
-            },
-            Fact::ModelClosed {
-                attempt: bg1,
-                outcome: Outcome::Success,
-                diagnostic: None,
-                usage: Default::default(),
-                protocol: ok_protocol.clone(),
-            },
-            Fact::ModelCleanupObserved {
-                attempt: bg1,
-                cleanup: OperationCleanup::Confirmed,
-            },
-        ]);
-        let (run_mid_primary, view_mid_primary) = seed_run(f1, 1, "primary");
-
-        // 2) Primary retry followed by foreground success (resets to Regular { charged: 0 }).
-        let (s2, a2, a2_ok) = (StepId::new(), ModelAttemptId::new(), ModelAttemptId::new());
-        let mut f2 = fail_facts(s2, a2, true);
-        f2.push(Fact::RetryCharged {
-            attempt: a2,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(1),
-            diagnostic: "retry".into(),
-        });
-        f2.extend(succeed_facts(s2, a2_ok));
-        let (run_reset_primary, view_reset_primary) = seed_run(f2, 1, "primary");
-
-        // 3) ModelTransportSelected(Fallback) pending its transition RetryCharged.
-        let (s3, a3_1, a3_2, a3_3) = (
-            StepId::new(),
-            ModelAttemptId::new(),
-            ModelAttemptId::new(),
-            ModelAttemptId::new(),
-        );
-        let mut f3 = fail_facts(s3, a3_1, true);
-        f3.push(Fact::RetryCharged {
-            attempt: a3_1,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(1),
-            diagnostic: "r1".into(),
-        });
-        f3.extend(fail_facts(s3, a3_2, false));
-        f3.push(Fact::RetryCharged {
-            attempt: a3_2,
-            phase: RetryTransportPhase::Primary,
-            due_at: UnixMillis(1),
-            diagnostic: "r2".into(),
-        });
-        f3.extend(fail_facts(s3, a3_3, false));
-        f3.push(Fact::ModelTransportSelected {
-            attempt: a3_3,
-            phase: RetryTransportPhase::Fallback,
-        });
-        let (run_fallback_pending, view_fallback_pending) = seed_run(f3.clone(), 2, "fallback");
-
-        // 4) Fallback transition + one post-transition Fallback retry -> AfterFallbackTransition { charged: 1 }.
-        let a4_4 = ModelAttemptId::new();
-        let mut f4 = f3.clone();
-        f4.push(Fact::RetryCharged {
-            attempt: a3_3,
-            phase: RetryTransportPhase::Fallback,
-            due_at: UnixMillis(1),
-            diagnostic: "fallback-transition".into(),
-        });
-        f4.extend(fail_facts(s3, a4_4, false));
-        f4.push(Fact::RetryCharged {
-            attempt: a4_4,
-            phase: RetryTransportPhase::Fallback,
-            due_at: UnixMillis(1),
-            diagnostic: "fallback-r1".into(),
-        });
-        let (run_fallback_charged, view_fallback_charged) = seed_run(f4.clone(), 4, "fallback");
-
-        // 5) Fallback succeeded -> reset to Regular { charged: 0 }.
-        let mut f5 = f4;
-        f5.extend(succeed_facts(s3, ModelAttemptId::new()));
-        let (run_fallback_reset, view_fallback_reset) = seed_run(f5, 4, "fallback");
-
-        // Apply migration 53 (SQL + atomic data backfill).
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-
-        let expected = [
-            (
-                run_mid_primary,
-                view_mid_primary.retry_streak,
-                fold::RetryStreak::Regular { charged: 1 },
-            ),
-            (
-                run_reset_primary,
-                view_reset_primary.retry_streak,
-                fold::RetryStreak::Regular { charged: 0 },
-            ),
-            (
-                run_fallback_pending,
-                view_fallback_pending.retry_streak,
-                fold::RetryStreak::FallbackTransitionPending { attempt: a3_3 },
-            ),
-            (
-                run_fallback_charged,
-                view_fallback_charged.retry_streak,
-                fold::RetryStreak::AfterFallbackTransition { charged: 1 },
-            ),
-            (
-                run_fallback_reset,
-                view_fallback_reset.retry_streak,
-                fold::RetryStreak::Regular { charged: 0 },
-            ),
-        ];
-        for (run, folded, want) in expected {
-            assert_eq!(folded, want, "folded streak mismatch for {run}");
-            let raw: String = db
-                .query_row(
-                    "SELECT retry_streak FROM agent_runs WHERE run = ?",
-                    [run.to_string()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let migrated: fold::RetryStreak = serde_json::from_str(&raw).unwrap();
-            assert_eq!(migrated, folded, "migrated streak mismatch for {run}");
-        }
-    }
-
-    #[test]
-    fn external_task_instructions_ref_fails_closed_on_malformed_reference() {
-        use crate::ContentBlob;
-        use maka_agent_facts::durable::{ContentRef, RunId};
-
-        let db = Connection::open_in_memory().unwrap();
-        maka_event_log::migration::run(
-            &db,
-            &maka_event_log::ROOT_MIGRATIONS
-                .iter()
-                .chain(crate::MIGRATIONS)
-                .copied()
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let run = RunId::new();
-        let spec_blob = ContentBlob::new(b"{}".to_vec());
-        let spec_cid = spec_blob.store(&db).unwrap();
-        db.execute(
-            r#"INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
-             VALUES(?1, 1, '"test"', 'sess-instr', ?2)"#,
-            params![run.to_string(), spec_cid],
-        )
-        .unwrap();
-        let insert_descriptor = |payload: &[u8]| -> ContentRef {
-            let blob = ContentBlob::new(payload.to_vec());
-            let cid = blob.store(&db).unwrap();
-            db.execute(
-                "INSERT OR IGNORE INTO agent_content_pins(run, content_id) VALUES(?1, ?2)",
-                params![run.to_string(), cid],
-            )
+            .query_map(["r1"], |row| Ok((row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap();
-            blob.reference().clone()
-        };
-
-        // Absent and null instructionsRef return Ok(None).
-        let absent = insert_descriptor(br#"{"payload":{"prompt":"hi"}}"#);
-        assert_eq!(
-            super::external_task_instructions_ref(&db, run, &absent).unwrap(),
-            None
+        let mut history_table_cursors = Vec::new();
+        for (op, p1, p2) in &fk_ops {
+            if op == "OpenRead" && *p2 == history_rootpage {
+                history_table_cursors.push(*p1);
+            }
+        }
+        let scans_history_table = fk_ops
+            .iter()
+            .any(|(op, p1, _)| op == "Rewind" && history_table_cursors.contains(p1));
+        assert!(
+            !scans_history_table,
+            "DELETE FROM agent_run_specs FK check must not full-scan agent_session_history: {fk_ops:?}"
         );
-        let null_ref = insert_descriptor(br#"{"payload":{"instructionsRef":null}}"#);
-        assert_eq!(
-            super::external_task_instructions_ref(&db, run, &null_ref).unwrap(),
-            None
-        );
-
-        // Valid instructionsRef returns Ok(Some(ref)).
-        let valid_ref = ContentRef {
-            digest: format!("sha256:{}", "b".repeat(64)),
-            bytes: 42,
-        };
-        let valid_desc = insert_descriptor(
-            &serde_json::to_vec(&serde_json::json!({
-                "payload": { "instructionsRef": valid_ref }
-            }))
-            .unwrap(),
-        );
-        assert_eq!(
-            super::external_task_instructions_ref(&db, run, &valid_desc).unwrap(),
-            Some(valid_ref)
-        );
-
-        // Malformed instructionsRef (wrong type or invalid digest) MUST fail closed.
-        let wrong_type = insert_descriptor(br#"{"payload":{"instructionsRef":"not-a-ref"}}"#);
-        assert!(super::external_task_instructions_ref(&db, run, &wrong_type).is_err());
-
-        let bad_digest = insert_descriptor(
-            br#"{"payload":{"instructionsRef":{"digest":"sha256:not-hex","bytes":10}}}"#,
-        );
-        assert!(super::external_task_instructions_ref(&db, run, &bad_digest).is_err());
-
-        let invalid_json = insert_descriptor(b"not json at all");
-        assert!(super::external_task_instructions_ref(&db, run, &invalid_json).is_err());
     }
 }

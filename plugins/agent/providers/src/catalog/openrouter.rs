@@ -95,6 +95,17 @@ pub(crate) fn model(row: &Value) -> Result<ModelInfo, String> {
         capabilities.function_calling = Some(contains(parameters, "tools"));
         model.structured_output = Some(contains(parameters, "structured_outputs"));
     }
+    if let Some(endpoints) = row.get("endpoints") {
+        let endpoints = array(endpoints)?;
+        let has_images = contains(endpoints, "/api/v1/images");
+        let has_chat = contains(endpoints, "/api/v1/chat/completions");
+        if !has_chat {
+            capabilities.chat = Some(false);
+        }
+        if !has_images && !has_chat {
+            capabilities.image_generation = Some(false);
+        }
+    }
     if capabilities != ModelCapabilities::default() {
         model.capabilities = Some(capabilities);
     }

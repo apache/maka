@@ -30,6 +30,9 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Dark appearance.
     pub dark: bool,
+    /// The system's accent color, in a shade for each appearance
+    /// ([`crate::platform::Environment::accent_color`]).
+    pub accent_color: Option<super::AdaptiveColor>,
     /// The user's text size relative to the default.
     pub font_scale: f32,
     /// Less motion asked for.
@@ -39,6 +42,9 @@ pub struct Environment {
     /// The platform's screen readers follow active descendants
     /// ([`crate::platform::Environment::reads_active_descendants`]).
     pub reads_active_descendants: bool,
+    /// The system's keyboard cues setting
+    /// ([`crate::platform::Environment::keyboard_cues`]).
+    pub keyboard_cues: Option<bool>,
     /// Right-to-left layout.
     pub rtl: bool,
     /// Device pixels per point.
@@ -64,9 +70,6 @@ pub struct Environment {
     /// Ctrl stands in for Command: labels show Command as Ctrl
     /// ([`crate::platform::Environment::ctrl_for_command`]).
     pub ctrl_for_command: bool,
-    /// The host tracks native focus paths and matches `within`-scoped shortcuts
-    /// ([`crate::platform::Environment::native_focus_scopes`]).
-    pub native_focus_scopes: bool,
     /// The embedding app answers `nsh/host`'s calls
     /// ([`crate::platform::Environment::host`]).
     pub host: bool,
@@ -148,10 +151,12 @@ impl Default for Environment {
             keyboard_height: Points(0.0),
             keyboard_duration: 0.0,
             dark: false,
+            accent_color: None,
             font_scale: 1.0,
             reduce_motion: false,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             rtl: false,
             pixel_ratio: 1.0,
             os: Os::default(),
@@ -162,7 +167,6 @@ impl Default for Environment {
             locale_settings: LocaleSettings::default(),
             apple_keyboard: false,
             ctrl_for_command: false,
-            native_focus_scopes: false,
             host: false,
             lifecycle: Lifecycle::Active,
             wake_count: 0,

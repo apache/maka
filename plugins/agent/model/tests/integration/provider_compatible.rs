@@ -37,6 +37,7 @@ fn request(base_url: &str) -> ModelRequest {
         provider: ProviderConfig {
             image_input: None,
             adapter: None,
+            connection_id: None,
             capabilities: Default::default(),
             kind: ProviderKind::OpenaiCompatible {
                 name: "local-gateway".into(),
@@ -48,6 +49,8 @@ fn request(base_url: &str) -> ModelRequest {
             network: Default::default(),
             body_overlay: None,
             request_compression: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
         },
         prompt: vec![maka_model::prompt::Message::user("hello")].into(),
         tools: vec![],
@@ -308,7 +311,7 @@ async fn usage_retreat_is_exact_once_and_shared_only_with_executor_clones() {
         let executor = ModelExecutor::new(Duration::from_secs(10)).unwrap();
         assert!(collect(&executor, &url).await.is_err());
         assert!(collect(&executor.clone(), &url).await.is_ok());
-        let other = format!("{url}/other");
+        let other = url.trim_end_matches("/v1").to_owned();
         assert!(collect(&executor, &other).await.is_err());
         assert!(collect(&executor, &other).await.is_err());
         let fresh = ModelExecutor::new(Duration::from_secs(10)).unwrap();

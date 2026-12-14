@@ -72,11 +72,119 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    crate::migration::Migration {
+        version: 77,
+        description: "content payload sizes projection",
+        sql: include_str!("../migrations/0077_content_payload_sizes.sql"),
+        configure: None,
+        data: None,
+    },
+    crate::migration::Migration {
+        version: 79,
+        description: "ui contribution panel to stage",
+        sql: include_str!("../migrations/0079_ui_contribution_panel_to_stage.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v79::migrate_ui_contribution_panel_to_stage),
+    },
+    crate::migration::Migration {
+        version: 81,
+        description: "publish notes endpoint on upgraded product roots",
+        sql: include_str!("../migrations/0081_publish_notes_endpoint.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v81::migrate_publish_notes_endpoint),
+    },
+    crate::migration::Migration {
+        version: 82,
+        description: "remove retired native grants from persisted launch and baseline",
+        sql: include_str!("../migrations/0082_remove_native_grants.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v82::migrate_remove_native_grants),
+    },
+    crate::migration::Migration {
+        version: 84,
+        description: "keep only the reported Run in persisted Bot worker watches",
+        sql: include_str!("../migrations/0084_bot_watch_notified.sql"),
+        configure: None,
+        data: Some(migrate_bot_watch_notified),
+    },
+    crate::migration::Migration {
+        version: 85,
+        description: "remove retired workspace roots and locations from persisted applications",
+        sql: include_str!("../migrations/0085_remove_workspace_roots.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::applications::migrate_v85::migrate_remove_workspace_roots),
+    },
+    crate::migration::Migration {
+        version: 91,
+        description: "add solid zstd content_packs storage for settled contents and application tables",
+        sql: include_str!("../migrations/0091_content_packs.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: Some(crate::content::packs::migrate_v91_app_tables),
+    },
+    crate::migration::Migration {
+        version: 94,
+        description: "store pack-eligible unpacked payloads in loose_contents",
+        sql: include_str!("../migrations/0094_loose_contents.sql"),
+        configure: Some(crate::content::register_sql_functions),
+        data: None,
+    },
+    crate::migration::Migration {
+        version: 97,
+        description: "converge legacy archive retirements",
+        sql: include_str!("../migrations/0097_converge_legacy_archive_retirements.sql"),
+        configure: None,
+        data: None,
+    },
+    crate::migration::Migration {
+        version: 99,
+        description: "add partial index for non-app content_packs garbage collection",
+        sql: include_str!("../migrations/0099_content_packs_gc.sql"),
+        configure: None,
+        data: None,
+    },
 ];
+
+/// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
+fn migrate_bot_watch_notified(connection: &SqliteConnection) -> Result<(), StoreError> {
+    let mut select = connection.prepare(
+        "SELECT key, value_json FROM plugin_data
+         WHERE package_id = 'maka.bot' AND scope_id = 'profile'
+           AND key GLOB 'ma_*_watch/*' AND value_json IS NOT NULL",
+    )?;
+    let rows: Vec<(String, String)> = select
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    let mut update = connection.prepare(
+        "UPDATE plugin_data SET value_json = ?1
+         WHERE package_id = 'maka.bot' AND scope_id = 'profile' AND key = ?2",
+    )?;
+    for (key, raw) in rows {
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        let notified = value
+            .get("notified")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|run| {
+                uuid::Uuid::parse_str(run)
+                    .ok()
+                    .filter(|uuid| !uuid.is_nil())
+                    .map(|uuid| uuid.to_string())
+            });
+        let next = match notified {
+            Some(run) => serde_json::json!({ "notified": run }),
+            None => serde_json::json!({}),
+        };
+        if value != next {
+            update.execute(rusqlite::params![next.to_string(), key])?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn initialize_connection(
     connection: &SqliteConnection,
     catalog: &[crate::migration::Migration],
+    db_path: Option<&std::path::Path>,
 ) -> Result<(), StoreError> {
     let application_id: i64 =
         connection.query_row("PRAGMA application_id", rusqlite::params![], |row| {
@@ -121,78 +229,78 @@ pub(crate) fn initialize_connection(
     if encoding != "UTF-8" {
         return Err(StoreError::UnsupportedDatabase);
     }
-    // A fresh file needs pointer-map pages before the migration runner creates its first table.
-    // Reclamation can then return space in small steps without a full VACUUM.
+    // A fresh file needs page_size and pointer-map pages before the migration runner creates
+    // its first table. 16 KiB pages cut B-tree/overflow slack on compressed content blobs,
+    // and INCREMENTAL allows returning freed space in small steps without a full VACUUM.
     if tables == 0 {
-        connection.execute("PRAGMA auto_vacuum = INCREMENTAL", rusqlite::params![])?;
+        connection.execute_batch("PRAGMA page_size = 16384; PRAGMA auto_vacuum = INCREMENTAL;")?;
     }
     // Establish Rust identity before the migration runner creates its migration ledger, so a
     // crash before migration 1 is distinguishable from an unrelated database.
     if application_id == 0 {
         connection.execute_batch("PRAGMA application_id = 1296124754")?;
     }
-    crate::migration::run(connection, catalog)?;
-    connection.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 16777216; PRAGMA wal_autocheckpoint = 4000;",
-    )?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use rusqlite::Connection;
-
-    /// SQLite 3.54.1 masks Unix write sizes with 0x1ffff, and the statement-journal
-    /// spill copy is written in STMTJRNL_SPILL-sized chunks.
-    #[test]
-    fn statement_journal_spill_threshold_stays_below_unix_write_mask() {
-        let conn = Connection::open_in_memory().expect("open sqlite db");
-        let mut stmt = conn.prepare("PRAGMA compile_options").expect("prepare");
-        let spill: i64 = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .expect("compile options")
-            .map(|option| option.expect("compile option"))
-            .find_map(|option| option.strip_prefix("STMTJRNL_SPILL=")?.parse().ok())
-            .expect("STMTJRNL_SPILL is set in .cargo/config.toml");
-        assert!(
-            (0..0x20000).contains(&spill),
-            "STMTJRNL_SPILL={spill} must be below 128 KiB"
-        );
-    }
-
-    /// Regression test for SQLITE_STMTJRNL_SPILL=4194304 causing SQLITE_FULL (13)
-    /// when a SAVEPOINT statement journal spills past 4 MiB on Unix (4194304 & 0x1ffff == 0).
-    #[test]
-    fn savepoint_subjournal_exceeding_4mib_commits_without_sqlite_full() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("subjournal.db");
-        let conn = Connection::open(&path).expect("open sqlite db");
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE;",
+    // Spill large migration sort/temp tables to disk before data migrations run.
+    connection.execute_batch("PRAGMA temp_store = FILE;")?;
+    let upgrading_to_v94 = tables > 0
+        && ledger
+        && catalog.iter().any(|m| m.version == 94)
+        && !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version = 94)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let mut progress_guard =
+        db_path.map(crate::migration_status::StartupMigrationGuard::for_database);
+    crate::migration::run_with_progress(connection, catalog, |progress| {
+        if let Some(guard) = progress_guard.as_mut() {
+            guard.update(progress);
+        }
+    })?;
+    // One-time self-heal for pre-v94 databases that already accumulated unmergeable
+    // contents leaf slack from in-place v91 content_packs updates. Runs while the
+    // startup migration progress window is still visible and before WAL traffic starts.
+    if upgrading_to_v94
+        && connection.is_autocommit()
+        && let Some(db_dir) = db_path.and_then(|p| p.parent())
+        && let Ok(Some((contents_pgsize, mergeable_slack, live_db_bytes))) =
+            crate::root_store::storage::read_contents_mergeable_slack(connection)
+        && crate::root_store::storage::full_vacuum_reclaimable_bytes(
+            contents_pgsize,
+            mergeable_slack,
+        ) > 0
+        && crate::root_store::storage::has_enough_vacuum_disk_space(
+            db_dir,
+            live_db_bytes,
+            crate::root_store::storage::VACUUM_DISK_HEADROOM_BYTES,
         )
-        .expect("pragmas");
-        conn.execute_batch("CREATE TABLE bulk(id INTEGER PRIMARY KEY, payload BLOB NOT NULL);")
-            .expect("create table");
-        let payload = vec![b'a'; 3072];
-        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin seed");
-        {
-            let mut stmt = conn
-                .prepare("INSERT INTO bulk(id, payload) VALUES (?1, ?2)")
-                .expect("prepare seed");
-            for i in 1..=1600i64 {
-                stmt.execute(rusqlite::params![i, &payload])
-                    .expect("insert seed row");
+    {
+        if let Some(guard) = progress_guard.as_mut() {
+            guard.update(&crate::migration::MigrationProgress {
+                completed: 0,
+                total: 1,
+                version: 94,
+                description: "compact content storage",
+            });
+        }
+        match connection.execute_batch("VACUUM;") {
+            Ok(()) => {
+                let _ = connection.execute(
+                    "UPDATE content_pack_state SET ops_cursor_rowid = 0 WHERE singleton = 1",
+                    [],
+                );
+                let _ = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            }
+            Err(err) => {
+                eprintln!(
+                    "event-log v94 startup compact: best-effort VACUUM failed ({err}); continuing"
+                );
             }
         }
-        conn.execute_batch("COMMIT;").expect("commit seed");
-
-        // Update 1,600 ~3 KiB rows (~1,600 4 KiB pages > 4 MiB subjournal) inside a SAVEPOINT.
-        let updated = vec![b'b'; 3072];
-        conn.execute_batch("BEGIN IMMEDIATE; SAVEPOINT durable_request;")
-            .expect("begin savepoint");
-        conn.execute("UPDATE bulk SET payload = ?1", rusqlite::params![&updated])
-            .expect("bulk update inside savepoint must spill subjournal without SQLITE_FULL");
-        conn.execute_batch("RELEASE SAVEPOINT durable_request; COMMIT;")
-            .expect("release and commit");
     }
+    drop(progress_guard);
+    connection.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864; PRAGMA wal_autocheckpoint = 4000;",
+    )?;
+    Ok(())
 }

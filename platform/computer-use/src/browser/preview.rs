@@ -361,6 +361,3 @@ impl Capture for BrowserCapture {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

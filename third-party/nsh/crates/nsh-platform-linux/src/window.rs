@@ -33,8 +33,8 @@ use nsh_core::{
     Bounds, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
         CloseReason, DesktopCommand, Display, DisplayId, MainWindowOptions, OpenWindow, ResizeEdge,
-        TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause, WindowControl,
-        WindowEvent, WindowFrameStyle, WindowKind, WindowMode, WindowPlacement,
+        SizeToContent, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause,
+        WindowControl, WindowEvent, WindowFrameStyle, WindowKind, WindowMode, WindowPlacement,
         WindowPointerEvents, WindowProgress, WindowRequest, WindowState,
     },
     geometry::{point, size},
@@ -443,6 +443,19 @@ pub(crate) fn fps_follow_any(surface: &Surface) {
     }
 }
 
+/// The content overlay of the app's first top-level `<Window>`, the one
+/// the performance monitor follows too.
+#[cfg(feature = "dev")]
+pub(crate) fn main_content_overlay(surface: &Surface) -> Option<gtk::Overlay> {
+    let windows = surface.windows.borrow();
+    let mut all: Vec<_> = windows.iter().collect();
+    all.sort_by_key(|(id, _)| **id);
+    all.iter()
+        .find(|(_, w)| w.parent.is_none())
+        .or(all.first())
+        .map(|(_, w)| w.overlay.clone())
+}
+
 /// The window the surface is in.
 fn main_window(surface: &Surface) -> Option<gtk::Window> {
     surface.root.root().and_downcast::<gtk::Window>()
@@ -525,6 +538,45 @@ pub(crate) fn command(
     }
 }
 
+/// Whether the core already laid out the opening window's root in the commit
+/// that opened it at the exact content size GTK is given (`EdgeInsets::default()`),
+/// so the window can show at the end of that batch without a second
+/// `set_root_size` round trip.
+fn core_laid_out_at_content_size(open: &OpenWindow, content: Size<Points>) -> bool {
+    let Some(core_size) = open
+        .placement
+        .map(|p| p.bounds.size)
+        .or(open.options.default_size)
+    else {
+        return false;
+    };
+    if core_size != content {
+        return false;
+    }
+    // `sizeToContent` lays out auto axes at `MaxContent` and resizes via
+    // `WindowRequest::SetContentSize`, not at `content`.
+    if !matches!(
+        open.options.attributes.size_to_content,
+        None | Some(SizeToContent::Off)
+    ) {
+        return false;
+    }
+    // GTK's `set_default_size` takes integer points >= 1; if rounding or
+    // clamping alters the size, keep the explicit `resize` round trip.
+    if pixels(content.width.0) as f32 != content.width.0
+        || pixels(content.height.0) as f32 != content.height.0
+    {
+        return false;
+    }
+    // `minSize` applies `set_size_request`, forcing GTK larger than `content`.
+    if let Some(min) = open.options.attributes.min_size.flatten()
+        && (min.width > content.width || min.height > content.height)
+    {
+        return false;
+    }
+    true
+}
+
 /// Shows dialog root `view` in a new window, hidden until its first frame
 /// is mounted.
 fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
@@ -548,6 +600,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let window = gtk::Window::new();
     window.add_css_class("nsh-window");
     crate::surface::reveal_on_frames(window.upcast_ref());
+    crate::gpu::reveal_on_frames(window.upcast_ref(), surface);
     let main = main_window(surface);
     if let Some(app) = main.as_ref().and_then(|w| w.application()) {
         window.set_application(Some(&app));
@@ -562,10 +615,11 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         .map(|p| p.bounds.size)
         .or(options.default_size)
         .unwrap_or(size(Points(DEFAULT_SIZE.0), Points(DEFAULT_SIZE.1)));
+    let already_laid_out = core_laid_out_at_content_size(open, content);
     window.set_default_size(pixels(content.width.0), pixels(content.height.0));
     let mode = open
         .placement
-        .map(|p| p.mode)
+        .map(|p| kept_mode(p.mode, maximized_is_meaningless()))
         .or(options.default_mode)
         .unwrap_or_default();
     match mode {
@@ -591,8 +645,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             view: view.downgrade(),
             parent: open.parent,
             attributes: WindowAttributes::default(),
-            reported: None,
-            pending: Some(false),
+            reported: already_laid_out.then_some(content),
+            pending: Some(already_laid_out),
             focus_on_show: false,
             header: Header::System,
             controls: None,
@@ -608,12 +662,34 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         },
     );
     set_attributes(surface, id, &options.attributes);
+    // The app's appearance was settled before this window opened (under
+    // `run_app`, on the invisible host): it takes it now, or its menus stay
+    // light in a dark app until the appearance changes once more.
+    apply_scheme(surface, id);
     if surface.fps_window().is_none() {
         surface.fps_follow(Some((window.upcast_ref(), &overlay_of(surface, id))));
     }
-    // The root is laid out at the window's size before it shows (the
-    // allocation corrects it once mapped).
-    resize(surface, view, content.width.0, content.height.0);
+    if already_laid_out {
+        // The core already laid this root out at `content` in the commit
+        // that opened it: record its frame and environment without asking
+        // the engine for a redundant second layout round trip.
+        let frame = Bounds::new(point(Points(0.0), Points(0.0)), content);
+        if std::mem::replace(&mut view.state_mut().frame, frame) != frame {
+            view.queue_allocate();
+        }
+        // The core may have laid this root out at another size before it
+        // opened (a `<Window>` scene's root, laid out in the app root at the
+        // main surface's size): with no allocation that differs from
+        // `content` (a hidden title bar), `resize` never corrects it (#5541).
+        surface.control(|c| c.set_root_size(id, content, EdgeInsets::default()));
+        crate::system::window_environment(surface);
+        crate::navigation::resize_modals(surface);
+        crate::system::root_resized(view, content.width.0, content.height.0);
+    } else {
+        // The root is laid out at the window's size before it shows (the
+        // allocation corrects it once mapped).
+        resize(surface, view, content.width.0, content.height.0);
+    }
     // Its scale is the app's `pixelRatio()` while it is the primary window.
     let weak = Rc::downgrade(surface);
     view.connect_scale_factor_notify(move |_| {
@@ -621,12 +697,14 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             crate::system::window_environment(&surface);
         }
     });
-    let weak = Rc::downgrade(surface);
-    glib::timeout_add_local_once(FIRST_FRAME, move || {
-        if let Some(surface) = weak.upgrade() {
-            show_first(&surface, id);
-        }
-    });
+    if !already_laid_out {
+        let weak = Rc::downgrade(surface);
+        glib::timeout_add_local_once(FIRST_FRAME, move || {
+            if let Some(surface) = weak.upgrade() {
+                show_first(&surface, id);
+            }
+        });
+    }
 }
 
 /// Follows window `id`'s size, state, focus and close presses.
@@ -655,7 +733,10 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     let resized = view.downgrade();
     view.on_resize(move |width, height| {
         if let (Some(surface), Some(view)) = (weak.upgrade(), resized.upgrade()) {
-            resize(&surface, &view, width, height);
+            if resize(&surface, &view, width, height) {
+                let size = Size::new(Points(width), Points(height));
+                surface.await_layout(id, size, view.frame_clock());
+            }
             pass_pointer(&surface, id);
             state_changed(&surface, id);
         }
@@ -692,6 +773,9 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     });
     let weak = Rc::downgrade(surface);
     window.connect_realize(move |window| {
+        if window.renderer().is_some() {
+            crate::app::release_prepared_renderer();
+        }
         let Some(gdk_surface) = window.surface() else {
             return;
         };
@@ -720,6 +804,11 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
+        // Frames asked for while no window showed wait on a clock that does
+        // not tick: move them to this window's (`tick_root`).
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
@@ -728,7 +817,14 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             }
         });
     });
-    window.connect_unmap(|_| crate::system::lifecycle_changed());
+    let weak = Rc::downgrade(surface);
+    window.connect_unmap(move |_| {
+        crate::system::lifecycle_changed();
+        // Its clock stops: frames move to a window that still shows.
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
+    });
     let weak = Rc::downgrade(surface);
     window.connect_close_request(move |_| {
         let Some(surface) = weak.upgrade() else {
@@ -759,6 +855,22 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     }
 }
 
+/// Whether window `id` closes on an unused Escape (`closeOnEscape`).
+pub(crate) fn closes_on_escape(surface: &Surface, id: NodeId) -> bool {
+    id != ROOT_ID
+        && surface
+            .windows
+            .borrow()
+            .get(&id)
+            .is_some_and(|w| w.attributes.close_on_escape == Some(true))
+}
+
+/// Whether `window` closes on an unused Escape (`closeOnEscape`).
+#[cfg(feature = "dev")]
+pub(crate) fn window_closes_on_escape(surface: &Surface, window: &gtk::Window) -> bool {
+    id_of(surface, window).is_some_and(|id| closes_on_escape(surface, id))
+}
+
 /// A key nothing in window `id` of the app's own used: going back among
 /// its modals and stacks first (Escape, Alt+Left), then `closeOnEscape`.
 /// Whether it was taken.
@@ -772,13 +884,7 @@ fn window_key(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, state: gdk::Modi
             | gdk::ModifierType::SHIFT_MASK
             | gdk::ModifierType::SUPER_MASK,
     );
-    let escape = key == gdk::Key::Escape
-        && plain
-        && surface
-            .windows
-            .borrow()
-            .get(&id)
-            .is_some_and(|w| w.attributes.close_on_escape == Some(true));
+    let escape = key == gdk::Key::Escape && plain && closes_on_escape(surface, id);
     if escape {
         policy_close(surface, id, WindowCloseCause::Escape);
     }
@@ -820,17 +926,17 @@ pub(crate) fn set_quitting() {
 }
 
 /// The window's root view was given `width` × `height`: the core lays the
-/// root out at that size.
-fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
+/// root out at that size. Whether that is a new size.
+fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) -> bool {
     let id = view.id();
     let size = Size::new(Points(width), Points(height));
     {
         let mut windows = surface.windows.borrow_mut();
         let Some(w) = windows.get_mut(&id) else {
-            return;
+            return false;
         };
         if w.reported == Some(size) {
-            return;
+            return false;
         }
         w.reported = Some(size);
     }
@@ -844,6 +950,7 @@ fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) {
     // The dialogs shown in it follow.
     crate::navigation::resize_modals(surface);
     crate::system::root_resized(view, width, height);
+    true
 }
 
 /// A batch was mounted: the windows whose first frame it holds show.
@@ -937,6 +1044,7 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
 fn hide(surface: &Surface, id: NodeId) {
     let Some(window) = surface.windows.borrow_mut().get_mut(&id).map(|w| {
         w.pending = None;
+        w.focus_on_show = false;
         w.window.clone()
     }) else {
         return;
@@ -1518,7 +1626,18 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         return log::debug!("window: no window for {id}");
     };
     match request {
-        WindowRequest::Show => show(surface, id),
+        WindowRequest::Show => {
+            // A window waiting for its first frame shows with it.
+            if surface
+                .windows
+                .borrow()
+                .get(&id)
+                .is_some_and(|w| w.pending.is_some())
+            {
+                return;
+            }
+            show(surface, id);
+        }
         WindowRequest::Hide => hide(surface, id),
         WindowRequest::Focus | WindowRequest::Restore => {
             if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
@@ -1527,7 +1646,6 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
                     w.focus_on_show = true;
                     return;
                 }
-                w.pending = None;
                 SHOWN.set(SHOWN.get() + 1);
                 w.shown = SHOWN.get();
             }
@@ -1749,6 +1867,40 @@ fn report(surface: &Surface, id: NodeId, event: WindowEvent) {
 
 // --- State ------------------------------------------------------------------------------
 
+/// Whether the compositor tells every toplevel it is maximized, whatever
+/// its layout. Hyprland does (it marks each window maximized when it maps
+/// so GTK drops its client-side decorations, and never clears it), so
+/// there the flag says nothing about a tiled, floating or maximized window.
+fn maximized_is_meaningless() -> bool {
+    // Tests run under any desktop: they see GTK's flag as is.
+    thread_local! {
+        static HYPRLAND: bool =
+            !cfg!(test) && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    }
+    HYPRLAND.with(|h| *h)
+}
+
+/// Whether `window` is maximized as far as its kept mode goes.
+fn reported_maximized(window: &gtk::Window) -> bool {
+    maximized_flag(window.is_maximized(), maximized_is_meaningless())
+}
+
+/// The maximized flag GTK reports, ignored where the compositor sets it
+/// on every window.
+fn maximized_flag(maximized: bool, meaningless: bool) -> bool {
+    maximized && !meaningless
+}
+
+/// The kept `mode` a window reopens in: a maximized one kept where the
+/// flag is meaningless (an earlier build saved tiled windows so) opens
+/// normal, at its kept size, instead of maximized.
+fn kept_mode(mode: WindowMode, meaningless: bool) -> WindowMode {
+    match mode {
+        WindowMode::Maximized if meaningless => WindowMode::Normal,
+        mode => mode,
+    }
+}
+
 /// The mode of a window in full screen or maximized.
 fn mode_of(fullscreen: bool, maximized: bool) -> WindowMode {
     if fullscreen {
@@ -1848,14 +2000,20 @@ fn state_of(
         .as_ref()
         .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
         .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED));
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     if mode == WindowMode::Normal && !minimized {
         *normal = Some(bounds);
     }
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, normal.unwrap_or(bounds)));
     state.mode = mode;
     state.minimized = minimized;
-    state.visible = window.is_visible() && !minimized;
+    // A suspended toplevel (on another workspace or fully covered on
+    // Wayland) is not visible either, though it is not minimized.
+    let suspended = gdk_surface
+        .as_ref()
+        .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
+        .is_some_and(|s| s.contains(gdk::ToplevelState::SUSPENDED));
+    state.visible = window.is_visible() && !minimized && !suspended;
     state.focused = is_focused(window);
     state.content_bounds = content_bounds;
     state.native_content_bounds = native;
@@ -1889,6 +2047,24 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
         return;
     };
     w.tracker.normal = normal;
+    // GTK 4 clears an unmapped window's allocation, so `state_of` returns `None`
+    // once it hides. Reuse the last reported state with `visible` and `focused`
+    // cleared only after the window has reported once, keeping `WindowRef.state()`
+    // `null` before its first show.
+    // A window shown again has no allocation until GTK lays it out (and one
+    // shown at its old size may get no resize): it is back where it was left.
+    let next = next.or_else(|| {
+        w.tracker.last.and_then(|seen| {
+            hidden(&window, Some(seen)).or_else(|| {
+                window.is_mapped().then(|| {
+                    let mut state = seen;
+                    state.visible = !state.minimized;
+                    state.focused = is_focused(&window);
+                    state
+                })
+            })
+        })
+    });
     let Some(next) = next else {
         return;
     };
@@ -1965,7 +2141,7 @@ pub(crate) fn launch_hidden(surface: &Surface) {
     main_state_changed(surface);
 }
 
-/// The state of a hidden main window, which GTK has no size for: where it
+/// The state of a hidden window, which GTK has no size for: where it
 /// was left (`seen`, its state when it last had a size: mode and bounds),
 /// or, not shown yet (nsh.json `window.defaultVisible: false`) or changed
 /// by the app since, as GTK holds it for its next show: in its mode, at
@@ -1994,7 +2170,7 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
         point(Points(0.0), Points(0.0)),
         size(Points(width as f32), Points(height as f32)),
     );
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, bounds));
     state.visible = false;
     Some(state)
@@ -2205,6 +2381,7 @@ pub(crate) fn launch_main(
     if !launch.attributes.is_empty() {
         main_attributes(surface, &launch.attributes);
     }
+    let kept = kept.map(|mode| kept_mode(mode, maximized_is_meaningless()));
     match kept.or(launch.default_mode).unwrap_or_default() {
         WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
@@ -2720,6 +2897,39 @@ fn launcher_params(app_id: &str, progress: Option<WindowProgress>, urgent: bool)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiled_windows_under_hyprland_keep_the_normal_mode() {
+        use super::{WindowMode, kept_mode, maximized_flag, mode_of};
+        // GNOME, KDE, sway: the flag means maximized.
+        assert_eq!(
+            mode_of(false, maximized_flag(true, false)),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            mode_of(false, maximized_flag(false, false)),
+            WindowMode::Normal
+        );
+        // Hyprland sets it on every window (#5424).
+        assert_eq!(
+            mode_of(false, maximized_flag(true, true)),
+            WindowMode::Normal
+        );
+        assert_eq!(
+            mode_of(true, maximized_flag(true, true)),
+            WindowMode::FullScreen
+        );
+        // A maximized mode an earlier build kept there reopens normal.
+        assert_eq!(kept_mode(WindowMode::Maximized, true), WindowMode::Normal);
+        assert_eq!(
+            kept_mode(WindowMode::Maximized, false),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            kept_mode(WindowMode::FullScreen, true),
+            WindowMode::FullScreen
+        );
+    }
+
     use nsh_core::desktop::ProgressState;
     use nsh_engine::Lifecycle;
 
@@ -2794,6 +3004,148 @@ mod tests {
                 WindowPlacement::new(WindowMode::Maximized, opening)
             );
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_hidden_app_window_reads_where_it_was_left() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            // Before its first show, stay unreported so `WindowRef.state()` remains `null`.
+            state_changed(&surface, 41);
+            assert_eq!(surface.windows.borrow()[&41].tracker.last, None);
+            // Once shown and hidden, GTK drops its size to zero: keep the last bounds and
+            // mode while clearing `visible` and `focused` immediately (no settle delay).
+            let mut seen = state(640.0);
+            seen.mode = WindowMode::Maximized;
+            seen.placement = WindowPlacement::new(WindowMode::Maximized, seen.bounds);
+            seen.visible = true;
+            seen.focused = true;
+            surface
+                .windows
+                .borrow_mut()
+                .get_mut(&41)
+                .expect("app window")
+                .tracker
+                .last = Some(seen);
+            state_changed(&surface, 41);
+            let windows = surface.windows.borrow();
+            let tracker = &windows[&41].tracker;
+            let left = tracker.last.expect("hidden app window state");
+            assert!(!left.visible && !left.focused);
+            assert_eq!(left.mode, seen.mode);
+            assert_eq!(left.bounds, seen.bounds);
+            assert_eq!(left.placement, seen.placement);
+            assert!(tracker.settle.is_none());
+            drop(windows);
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    #[test]
+    fn opened_windows_only_report_their_own_layout_size() {
+        use std::sync::Mutex;
+
+        use nsh_core::{
+            element::desktop::{open_window, window},
+            prelude::*,
+        };
+
+        const WINDOWS: [(&str, f32, f32); 2] = [("small", 400.0, 300.0), ("tall", 260.0, 520.0)];
+        static LAYOUTS: Mutex<Vec<(&str, f32, f32)>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn Opener() -> impl IntoElement {
+            request_animation_frame(|_| {
+                for (name, w, h) in WINDOWS {
+                    open_window(window().id(name).default_size(size(px(w), px(h))).content(
+                        move || {
+                            view()
+                                .flex_1()
+                                .on_layout(move |b: &Bounds<Points>| {
+                                    LAYOUTS.lock().unwrap().push((
+                                        name,
+                                        b.size.width.0,
+                                        b.size.height.0,
+                                    ));
+                                })
+                                .child(text(name))
+                        },
+                    ));
+                }
+            });
+            view().size_full().child(text("main"))
+        }
+
+        crate::gtk_test::run(|| {
+            let surface = crate::AppView::new(crate::AppOptions {
+                size: (900, 700),
+                ..Default::default()
+            });
+            let host = gtk::Window::new();
+            host.set_default_size(900, 700);
+            host.set_child(Some(&surface.widget()));
+            host.present();
+            surface.load(nsh_engine::App::Rust(nsh_engine::Root::of::<Opener>()));
+            let laid_out = crate::gtk_test::wait_until(|| {
+                let seen = LAYOUTS.lock().unwrap();
+                WINDOWS
+                    .iter()
+                    .all(|(name, ..)| seen.iter().any(|(n, ..)| n == name))
+            });
+            // Keep dispatching frames after the first correct layout: an
+            // intervening host-sized callback can be followed by a correct one.
+            let until = Instant::now() + Duration::from_millis(300);
+            crate::gtk_test::wait_until(|| Instant::now() >= until);
+            surface.stop();
+            host.destroy();
+            let seen = std::mem::take(&mut *LAYOUTS.lock().unwrap());
+            println!("window_layout: {seen:?}");
+            assert!(laid_out, "the windows never laid out: {seen:?}");
+            assert!(
+                seen.iter().all(|layout| WINDOWS.contains(layout)),
+                "a window was laid out at another window's size: {seen:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn hiding_a_shown_app_window_updates_state() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&42].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            let shown = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("shown app window state");
+            hide(&surface, 42);
+            assert!(crate::gtk_test::wait_until(|| !window.is_mapped()));
+            let hidden_state = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("hidden app window state");
+            assert!(!hidden_state.visible && !hidden_state.focused);
+            assert_eq!(hidden_state.bounds, shown.bounds);
+            assert_eq!(hidden_state.placement, shown.placement);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            assert!(removed(&surface, &view));
         });
     }
 
@@ -2899,6 +3251,49 @@ mod tests {
         }
     }
 
+    /// Stopping the app with its windows still open (it quits) takes each
+    /// window's view out of its overlay while the view is alive: the
+    /// mounter dropping it first left the overlay a freed child (#4690).
+    #[test]
+    fn stopping_with_open_windows_leaves_gtk_no_freed_child() {
+        crate::gtk_test::run(|| {
+            let criticals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = criticals.clone();
+            let handler = glib::log_set_handler(
+                Some("Gtk"),
+                glib::LogLevels::LEVEL_CRITICAL,
+                false,
+                false,
+                move |_, _, message| {
+                    eprintln!("Gtk-CRITICAL: {message}");
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                },
+            );
+            for round in 0..3 {
+                let surface = crate::gtk_test::surface();
+                let mut watched = Vec::new();
+                for id in 0..3 {
+                    let view = NshView::new(40 + id, nsh_core::ViewKind::View);
+                    open(&surface, &view, &OpenWindow::default());
+                    surface
+                        .mounter
+                        .borrow_mut()
+                        .views
+                        .insert(40 + id, view.clone());
+                    watched.push(view.downgrade());
+                }
+                surface.stop();
+                assert!(surface.windows.borrow().is_empty(), "round {round}");
+                assert!(
+                    watched.iter().all(|v| v.upgrade().is_none()),
+                    "round {round}: the views go with their windows"
+                );
+            }
+            glib::log_remove_handler(Some("Gtk"), handler);
+            assert_eq!(criticals.load(std::sync::atomic::Ordering::Relaxed), 0);
+        });
+    }
+
     /// A window of the app's own is opening until the commit after the one
     /// that opened it is mounted, or the engine laid it out at its size,
     /// or until its wait for that runs out.
@@ -2935,6 +3330,162 @@ mod tests {
             assert!(removed(&surface, &view));
             assert!(removed(&surface, &second));
             assert!(removed(&surface, &third));
+        });
+    }
+
+    #[test]
+    fn core_initial_layout_size_matching() {
+        let content = size(Points(800.0), Points(600.0));
+        // Neither placement nor default_size: core laid out at MaxContent, not DEFAULT_SIZE.
+        let mut open = OpenWindow::default();
+        assert!(!core_laid_out_at_content_size(
+            &open,
+            size(Points(DEFAULT_SIZE.0), Points(DEFAULT_SIZE.1)),
+        ));
+        // Explicit default_size matching integer content size.
+        open.options.default_size = Some(content);
+        assert!(core_laid_out_at_content_size(&open, content));
+        // Mismatched content size.
+        assert!(!core_laid_out_at_content_size(
+            &open,
+            size(Points(900.0), Points(600.0)),
+        ));
+        // Fractional size that GTK's integer `set_default_size` rounds.
+        let fractional = size(Points(800.4), Points(600.0));
+        open.options.default_size = Some(fractional);
+        assert!(!core_laid_out_at_content_size(&open, fractional));
+        // Zero/clamped size.
+        let zero = size(Points(0.0), Points(600.0));
+        open.options.default_size = Some(zero);
+        assert!(!core_laid_out_at_content_size(&open, zero));
+        // Restored placement overrides default_size.
+        open.options.default_size = Some(size(Points(500.0), Points(400.0)));
+        let mut placement = WindowPlacement::default();
+        placement.bounds = Bounds::new(point(Points(0.0), Points(0.0)), content);
+        open.placement = Some(placement);
+        assert!(core_laid_out_at_content_size(&open, content));
+        // `sizeToContent` lays out auto axes at MaxContent, not at `content`.
+        open.options.attributes.size_to_content = Some(SizeToContent::Both);
+        assert!(!core_laid_out_at_content_size(&open, content));
+        open.options.attributes.size_to_content = Some(SizeToContent::Width);
+        assert!(!core_laid_out_at_content_size(&open, content));
+        open.options.attributes.size_to_content = Some(SizeToContent::Off);
+        assert!(core_laid_out_at_content_size(&open, content));
+        // `minSize` larger than `content` forces GTK larger than core's layout.
+        open.options.attributes.min_size = Some(Some(size(Points(900.0), Points(400.0))));
+        assert!(!core_laid_out_at_content_size(&open, content));
+        open.options.attributes.min_size = Some(Some(size(Points(400.0), Points(300.0))));
+        assert!(core_laid_out_at_content_size(&open, content));
+    }
+
+    #[test]
+    fn window_with_matching_initial_size_shows_on_first_batch() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let content = size(Points(640.0), Points(480.0));
+            let mut open_win = OpenWindow::default();
+            open_win.options.default_size = Some(content);
+            let view = NshView::new(140, nsh_core::ViewKind::View);
+            open(&surface, &view, &open_win);
+            assert!(opening(&surface));
+            assert_eq!(surface.windows.borrow()[&140].reported, Some(content));
+            // End of the commit that opened it: already laid out at `content`,
+            // so a single `batch_applied` shows it with no second round trip.
+            batch_applied(&surface);
+            assert!(!opening(&surface));
+            assert!(surface.windows.borrow()[&140].window.is_visible());
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    #[test]
+    fn focus_waits_for_first_frame_and_activates_when_shown() {
+        struct BackgroundGuard(bool);
+        impl Drop for BackgroundGuard {
+            fn drop(&mut self) {
+                BACKGROUND.set(self.0);
+                BACKGROUND_KEY.with_borrow_mut(|k| k.take());
+            }
+        }
+
+        crate::gtk_test::run(|| {
+            let _bg = BackgroundGuard(BACKGROUND.replace(true));
+            BACKGROUND_KEY.with_borrow_mut(|k| k.take());
+
+            let surface = crate::gtk_test::surface();
+            let mut panel = OpenWindow::default();
+            panel.options.attributes.activate = Some(false);
+
+            let view = NshView::new(43, nsh_core::ViewKind::View);
+            open(&surface, &view, &panel);
+            let win = surface.windows.borrow()[&43].window.clone();
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+
+            // Show and Focus while waiting for the first frame must not show or focus early.
+            request(&surface, 43, &WindowRequest::Show);
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+            request(&surface, 43, &WindowRequest::Focus);
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+
+            // First frame shows the panel and honors the deferred focus request.
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(!opening(&surface));
+            assert!(win.is_visible());
+            assert!(
+                is_focused(&win),
+                "deferred focus must activate even an activate=false panel on first show"
+            );
+
+            // Control: an activate=false panel without Focus shows without taking focus.
+            let passive = NshView::new(44, nsh_core::ViewKind::View);
+            open(&surface, &passive, &panel);
+            let passive_win = surface.windows.borrow()[&44].window.clone();
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(passive_win.is_visible());
+            assert!(
+                !is_focused(&passive_win),
+                "activate=false panel without Focus must remain unfocused on first show"
+            );
+
+            // Hide cancels a pending first-frame show and its deferred focus.
+            let hidden = NshView::new(45, nsh_core::ViewKind::View);
+            open(&surface, &hidden, &panel);
+            let hidden_win = surface.windows.borrow()[&45].window.clone();
+            request(&surface, 45, &WindowRequest::Focus);
+            assert!(!hidden_win.is_visible());
+            request(&surface, 45, &WindowRequest::Hide);
+            assert!(!hidden_win.is_visible());
+            assert!(!is_focused(&hidden_win));
+            assert!(!opening(&surface));
+
+            // Hide -> Show -> first frame: Hide clears pending and deferred focus,
+            // Show makes the window visible, and first-frame batches keep it visible
+            // without reviving the cancelled deferred focus.
+            let reshow = NshView::new(46, nsh_core::ViewKind::View);
+            open(&surface, &reshow, &panel);
+            let reshow_win = surface.windows.borrow()[&46].window.clone();
+            request(&surface, 46, &WindowRequest::Focus);
+            request(&surface, 46, &WindowRequest::Hide);
+            assert!(!reshow_win.is_visible());
+            request(&surface, 46, &WindowRequest::Show);
+            assert!(reshow_win.is_visible());
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(reshow_win.is_visible());
+            assert!(!is_focused(&reshow_win));
+
+            assert!(removed(&surface, &view));
+            assert!(removed(&surface, &passive));
+            assert!(removed(&surface, &hidden));
+            assert!(removed(&surface, &reshow));
         });
     }
 
@@ -2996,6 +3547,98 @@ mod tests {
             // Closing the last one leaves the app in the background.
             assert!(removed(&surface, &view));
             assert_eq!(reported(), Lifecycle::Background);
+        });
+    }
+
+    /// A frame JS asks for while no window shows waits on the hidden host's
+    /// clock, which never ticks: it runs once a window of the app's own
+    /// shows.
+    #[test]
+    fn a_frame_asked_for_before_a_window_shows_runs_when_it_does() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            assert!(!surface.root.is_mapped(), "the host never shows");
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&40].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the host's clock"
+            );
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    /// The window whose clock a frame waits on hides: the frame runs on the
+    /// clock of the one that still shows. Hidden and shown again before it
+    /// ticks, a window runs one tick callback, not two.
+    #[test]
+    fn a_frame_moves_to_a_window_that_still_shows() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let first = NshView::new(40, nsh_core::ViewKind::View);
+            let second = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &first, &OpenWindow::default());
+            open(&surface, &second, &OpenWindow::default());
+            let window = |id| surface.windows.borrow()[&id].window.clone();
+            let (first_window, second_window) = (window(40), window(41));
+            first_window.present();
+            second_window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                first_window.is_mapped() && second_window.is_mapped()
+            }));
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            let (hidden, shown, view) = if surface.ticking_or_root() == first {
+                (&first_window, &second_window, &second)
+            } else {
+                assert_eq!(surface.ticking_or_root(), second);
+                (&second_window, &first_window, &first)
+            };
+            hidden.set_visible(false);
+            assert!(!hidden.is_mapped());
+            assert_eq!(&surface.ticking_or_root(), view);
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the hidden window's clock"
+            );
+            // Only `shown` shows: frames tick on its clock. It hides (they
+            // move to the host's, which never ticks) and shows again.
+            let counters = Rc::new(RefCell::new(Vec::new()));
+            surface.add_frame_callback({
+                let counters = counters.clone();
+                let (shown, view) = (shown.clone(), view.clone());
+                move |_, _| {
+                    if shown.is_mapped() {
+                        let clock = view.frame_clock().expect("a shown view has a clock");
+                        counters.borrow_mut().push(clock.frame_counter());
+                    }
+                    if counters.borrow().len() < 12 {
+                        crate::surface::Next::Frame
+                    } else {
+                        crate::surface::Next::Done
+                    }
+                }
+            });
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 2));
+            shown.set_visible(false);
+            assert!(!shown.is_mapped());
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            shown.present();
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 12));
+            let counters = counters.borrow();
+            assert!(
+                counters.windows(2).all(|pair| pair[0] < pair[1]),
+                "a frame ran twice on one tick: {counters:?}"
+            );
+            drop(counters);
+            assert!(removed(&surface, &first));
+            assert!(removed(&surface, &second));
         });
     }
 
@@ -3167,6 +3810,356 @@ mod tests {
             window.destroy();
             assert!(host_untouched, "box-none on a host's window");
             assert!(none_passes, "none on a host's window");
+        });
+    }
+
+    #[test]
+    fn close_on_escape_focused_input_dialog_and_ime() {
+        use gtk::prelude::RootExt;
+        use nsh_core::{
+            Bounds, InputConfig, ModalConfig, MountItem, Point, Points, Size, ViewKind,
+        };
+
+        use crate::gtk_test::{run, surface, view, wait_until};
+
+        run(|| {
+            let focus_in = |window: &gtk::Window, target: &NshView| {
+                RootExt::focus(window).is_some_and(|w| w == *target || w.is_ancestor(target))
+            };
+            let setup_window =
+                |surface: &Rc<Surface>, id: NodeId, close_on_escape: bool, multiline: bool| {
+                    let mut open_win = OpenWindow::default();
+                    open_win.options.attributes.close_on_escape = Some(close_on_escape);
+                    {
+                        let mut mounter = surface.mounter.borrow_mut();
+                        mounter.apply(
+                            surface,
+                            &MountItem::Create {
+                                id,
+                                kind: ViewKind::View,
+                            },
+                        );
+                    }
+                    let win_view = view(surface, id);
+                    open(surface, &win_view, &open_win);
+                    {
+                        let mut mounter = surface.mounter.borrow_mut();
+                        mounter.apply(
+                            surface,
+                            &MountItem::Create {
+                                id: id + 1,
+                                kind: ViewKind::Input,
+                            },
+                        );
+                        mounter.apply(
+                            surface,
+                            &MountItem::Insert {
+                                parent: id,
+                                child: id + 1,
+                                before: None,
+                            },
+                        );
+                        mounter.apply(
+                            surface,
+                            &MountItem::Frame {
+                                id: id + 1,
+                                frame: Bounds::new(
+                                    Point::new(Points(10.0), Points(10.0)),
+                                    Size::new(Points(200.0), Points(60.0)),
+                                ),
+                            },
+                        );
+                        let config = InputConfig {
+                            multiline,
+                            ..Default::default()
+                        };
+                        mounter.apply(
+                            surface,
+                            &MountItem::Input {
+                                id: id + 1,
+                                config: Box::new(config),
+                            },
+                        );
+                    }
+                    let window = surface.windows.borrow()[&id].window.clone();
+                    let input = view(surface, id + 1);
+                    window.present();
+                    assert!(wait_until(|| window.is_mapped() && input.is_mapped()));
+                    crate::text_input::focus(&input);
+                    assert!(wait_until(|| focus_in(&window, &input)));
+                    (window, input)
+                };
+
+            // 1. closeOnEscape window with focused input closes on first Escape.
+            {
+                let surface = surface();
+                let (window, _) = setup_window(&surface, 50, true, false);
+                assert!(window_key(
+                    &surface,
+                    50,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(
+                    !window.is_visible(),
+                    "first Escape must close closeOnEscape window"
+                );
+                window.destroy();
+            }
+
+            // 2. Non-closeOnEscape window with focused input only blurs on first Escape.
+            {
+                let surface = surface();
+                let (window, _) = setup_window(&surface, 60, false, false);
+                assert!(window_key(
+                    &surface,
+                    60,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(
+                    window.is_visible(),
+                    "window without closeOnEscape stays open"
+                );
+                assert!(
+                    RootExt::focus(&window).is_none(),
+                    "first Escape blurs focused input"
+                );
+                window.destroy();
+            }
+
+            // 3. Inner Dialog with focused input takes priority over outer closeOnEscape window.
+            {
+                let surface = surface();
+                let (window, _) = setup_window(&surface, 70, true, false);
+                {
+                    let mut mounter = surface.mounter.borrow_mut();
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Create {
+                            id: 72,
+                            kind: ViewKind::Modal,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::ModalConfig {
+                            id: 72,
+                            config: ModalConfig {
+                                window: 70,
+                                close_on_escape: true,
+                                ..Default::default()
+                            },
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Frame {
+                            id: 72,
+                            frame: Bounds::new(
+                                Point::new(Points(0.0), Points(0.0)),
+                                Size::new(Points(320.0), Points(200.0)),
+                            ),
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Insert {
+                            parent: 70,
+                            child: 72,
+                            before: None,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Create {
+                            id: 73,
+                            kind: ViewKind::Input,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Insert {
+                            parent: 72,
+                            child: 73,
+                            before: None,
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Frame {
+                            id: 73,
+                            frame: Bounds::new(
+                                Point::new(Points(10.0), Points(10.0)),
+                                Size::new(Points(200.0), Points(36.0)),
+                            ),
+                        },
+                    );
+                    mounter.apply(
+                        &surface,
+                        &MountItem::Input {
+                            id: 73,
+                            config: Box::new(InputConfig::default()),
+                        },
+                    );
+                }
+                crate::navigation::end_batch(&surface);
+                let modal_input = view(&surface, 73);
+                assert!(wait_until(|| modal_input.is_mapped()));
+                crate::text_input::focus(&modal_input);
+                assert!(wait_until(|| focus_in(&window, &modal_input)));
+
+                assert!(window_key(
+                    &surface,
+                    70,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(
+                    window.is_visible(),
+                    "first Escape must close inner Dialog, not outer window"
+                );
+                // Second Escape closes the outer closeOnEscape window.
+                assert!(window_key(
+                    &surface,
+                    70,
+                    gdk::Key::Escape,
+                    gdk::ModifierType::empty()
+                ));
+                assert!(!window.is_visible(), "second Escape closes outer window");
+                window.destroy();
+            }
+
+            // 4. Real GTK IM composition (Ctrl+Shift+U) on both single-line
+            // GtkText and multiline GtkTextView: first Escape (both physical
+            // XTest Escape and programmatic window_key/back) clears native
+            // preedit while keeping focus and window open; second Escape closes
+            // the closeOnEscape window.
+            #[cfg(feature = "dev")]
+            if gdk::Display::default().is_some_and(|d| d.type_().name() == "GdkX11Display") {
+                let ran = crate::xtest::Xtest::with(|x| {
+                    for (idx, multiline) in [false, true].into_iter().enumerate() {
+                        let base = 80 + (idx as NodeId) * 20;
+
+                        // Path A: real physical Escape keystroke through GTK controllers & IM.
+                        {
+                            let surface = surface();
+                            let (window, input) = setup_window(&surface, base, true, multiline);
+                            crate::text_input::use_simple_im_for_test(&input);
+                            x.focus(&window);
+                            assert!(wait_until(|| window.is_active()));
+                            crate::text_input::focus(&input);
+                            assert!(wait_until(|| focus_in(&window, &input)));
+
+                            assert!(x.stroke(
+                                &[crate::xtest::CONTROL_L, crate::xtest::SHIFT_L],
+                                crate::xtest::char_keysym('u'),
+                            ));
+                            assert!(
+                                wait_until(|| {
+                                    crate::text_input::is_composing_for_test(&input)
+                                        && !crate::text_input::native_preedit_for_test(&input)
+                                            .is_empty()
+                                }),
+                                "multiline={multiline}: Ctrl+Shift+U must start real GTK preedit"
+                            );
+
+                            assert!(x.stroke(
+                                &[],
+                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape),
+                            ));
+                            assert!(
+                                wait_until(|| {
+                                    !crate::text_input::is_composing_for_test(&input)
+                                        && crate::text_input::native_preedit_for_test(&input)
+                                            .is_empty()
+                                }),
+                                "multiline={multiline}: physical Escape must clear native preedit"
+                            );
+                            assert!(
+                                window.is_visible(),
+                                "multiline={multiline}: physical Escape during IME must not close window"
+                            );
+                            assert!(
+                                focus_in(&window, &input),
+                                "multiline={multiline}: physical Escape during IME must keep focus"
+                            );
+
+                            assert!(x.stroke(
+                                &[],
+                                crate::xtest::key_keysym(nsh_core::keymap::Key::Escape),
+                            ));
+                            assert!(
+                                wait_until(|| !window.is_visible()),
+                                "multiline={multiline}: second physical Escape must close window"
+                            );
+                            window.destroy();
+                        }
+
+                        // Path B: programmatic window_key (back()) path resets native GTK IM context.
+                        {
+                            let surface = surface();
+                            let (window, input) =
+                                setup_window(&surface, base + 10, true, multiline);
+                            crate::text_input::use_simple_im_for_test(&input);
+                            x.focus(&window);
+                            assert!(wait_until(|| window.is_active()));
+                            crate::text_input::focus(&input);
+                            assert!(wait_until(|| focus_in(&window, &input)));
+
+                            assert!(x.stroke(
+                                &[crate::xtest::CONTROL_L, crate::xtest::SHIFT_L],
+                                crate::xtest::char_keysym('u'),
+                            ));
+                            assert!(
+                                wait_until(|| {
+                                    crate::text_input::is_composing_for_test(&input)
+                                        && !crate::text_input::native_preedit_for_test(&input)
+                                            .is_empty()
+                                }),
+                                "multiline={multiline}: Ctrl+Shift+U must start real GTK preedit (back path)"
+                            );
+
+                            assert!(window_key(
+                                &surface,
+                                base + 10,
+                                gdk::Key::Escape,
+                                gdk::ModifierType::empty()
+                            ));
+                            assert!(
+                                !crate::text_input::is_composing_for_test(&input),
+                                "multiline={multiline}: window_key Escape must end composition"
+                            );
+                            assert!(
+                                crate::text_input::native_preedit_for_test(&input).is_empty(),
+                                "multiline={multiline}: window_key Escape must reset native GTK IM preedit"
+                            );
+                            assert!(
+                                window.is_visible(),
+                                "multiline={multiline}: window_key Escape during IME must not close window"
+                            );
+                            assert!(
+                                focus_in(&window, &input),
+                                "multiline={multiline}: window_key Escape during IME must keep focus"
+                            );
+
+                            assert!(window_key(
+                                &surface,
+                                base + 10,
+                                gdk::Key::Escape,
+                                gdk::ModifierType::empty()
+                            ));
+                            assert!(
+                                !window.is_visible(),
+                                "multiline={multiline}: second window_key Escape must close window"
+                            );
+                            window.destroy();
+                        }
+                    }
+                    x.restore_mapping();
+                });
+                assert!(ran.is_some(), "XTest must be available under X11");
+            }
         });
     }
 }

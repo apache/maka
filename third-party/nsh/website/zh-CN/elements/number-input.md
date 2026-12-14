@@ -124,6 +124,7 @@ const price = signal<number | null>(19.95);
 | `readonly` | `.readonly(..)` | `boolean` | `false` | 文本可以选择和复制，但不能通过输入或步进修改；按钮禁用。 |
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 输入框为空时显示。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 没有可见标签时，屏幕阅读器为输入框朗读的内容。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述输入框的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `controlsRight` | `.controls_right(..)` | `boolean` | `false` | 两个按钮竖着放在输入框右边，增加在上、减少在下。在创建时读取。 |
 | `inputClass`、`inputStyle` | `.input_style(\|s\| ..)` | `string`、`StyleProp<InputStyle>` | 无 | 输入框：它的盒子和文字（`color`、`fontSize`、`textAlign`、`placeholderColor`）。 |
 | `decrementButtonClass`、`decrementButtonStyle` | `.decrement_button_style(\|s\| ..)` | `string`、`StyleProp<ViewStyle>` | 无 | 减少按钮。 |

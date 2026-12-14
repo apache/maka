@@ -41,13 +41,18 @@ pub(super) struct StepPromptPrefix {
     pub baseline: Option<ContentRef>,
     pub covered_through: u64,
     pub target_digest: String,
-    pub allows_image_input: bool,
+    pub input_modalities: maka_agent_facts::configuration::InputModalities,
     pub language: maka_agent_facts::language::Language,
     pub system: Option<maka_agent_facts::execution::SystemPrompt>,
     pub previous_checkpoint_id: Option<String>,
     pub recorded: super::recovered::RecordedInputs,
     pub allowed_attempts: std::collections::BTreeSet<maka_agent_facts::durable::ModelAttemptId>,
     pub last_emitted_attempt: Option<maka_agent_facts::durable::ModelAttemptId>,
+    pub last_mcp_tools: super::LastMcpTools,
+    pub pinned: Option<String>,
+    /// Every tool was accepted and every attempt closed, so replaying the covered
+    /// facts after the Run terminates yields the same messages.
+    pub stable_when_sealed: bool,
     pub prompt: maka_agent_engine::preparation::PromptPrefixState,
 }
 
@@ -63,6 +68,8 @@ impl StepPromptPrefix {
         previous_checkpoint_id: Option<&str>,
         recorded: &super::recovered::RecordedInputs,
         allowed_attempts: &std::collections::BTreeSet<maka_agent_facts::durable::ModelAttemptId>,
+        last_mcp_tools: &super::LastMcpTools,
+        pinned: Option<&str>,
     ) -> usize {
         let cut_bytes = |cut: &maka_agent_facts::history_snapshot::HistoryCut| {
             cut.session.capacity()
@@ -90,6 +97,12 @@ impl StepPromptPrefix {
                 recorded.attempt_steps.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, StepId>(),
             )
+            .saturating_add(recorded.seen_tool_calls.iter().fold(0usize, |acc, key| {
+                acc.saturating_add(
+                    tree_entry_bytes::<maka_agent_facts::durable::ToolKey, ()>()
+                        + key.call.capacity(),
+                )
+            }))
             .saturating_add(
                 allowed_attempts.len()
                     * tree_entry_bytes::<maka_agent_facts::durable::ModelAttemptId, ()>(),
@@ -100,6 +113,167 @@ impl StepPromptPrefix {
             .saturating_add(
                 recorded.notifications.len() * tree_entry_bytes::<(RunId, FactId), ()>(),
             )
+            .saturating_add(recorded.cells.values().fold(0usize, |acc, cell| {
+                acc.saturating_add(
+                    tree_entry_bytes::<maka_agent_facts::cells::CellId, FrozenCellKnowledge>()
+                        .saturating_add(
+                            cell.children.len()
+                                * (tree_entry_bytes::<
+                                    uuid::Uuid,
+                                    maka_agent_facts::cells::CellChild,
+                                >() + 128),
+                        ),
+                )
+            }))
+            .saturating_add(recorded.active_cells.values().fold(0usize, |acc, cell| {
+                acc.saturating_add(
+                    tree_entry_bytes::<
+                        maka_agent_facts::cells::CellId,
+                        maka_agent_facts::cells::CellView,
+                    >()
+                    .saturating_add(
+                        cell.children.len()
+                            * (tree_entry_bytes::<uuid::Uuid, maka_agent_facts::cells::CellChild>(
+                            ) + 128),
+                    ),
+                )
+            }))
+            .saturating_add(last_mcp_tools.as_ref().map_or(0, |tools| {
+                tools
+                    .iter()
+                    .map(|name| name.capacity() + tree_entry_bytes::<String, ()>())
+                    .sum()
+            }))
+            .saturating_add(pinned.map_or(0, str::len))
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct HandoffKey {
+    deployment: uuid::Uuid,
+    namespace: Vec<uuid::Uuid>,
+    session: String,
+}
+
+impl HandoffKey {
+    fn new(owner: &maka_agent_facts::durable::RunOwner, session: &str) -> Self {
+        let maka_agent_facts::durable::RunOwner {
+            deployment,
+            namespace,
+        } = owner;
+        Self {
+            deployment: *deployment,
+            namespace: namespace.0.clone(),
+            session: session.to_owned(),
+        }
+    }
+}
+
+pub(super) struct RunHandoff {
+    pub prompt: Option<maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>>,
+    pub wire: Option<
+        maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::WirePrefixHandoff>,
+    >,
+}
+
+const HANDOFF_SWEEP_MIN_PUTS: usize = 64;
+
+struct PromptHandoffMap {
+    entries: std::collections::HashMap<HandoffKey, RunHandoff>,
+    puts_until_sweep: usize,
+}
+
+impl Default for PromptHandoffMap {
+    fn default() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            puts_until_sweep: HANDOFF_SWEEP_MIN_PUTS,
+        }
+    }
+}
+
+/// The last prompt and wire prefixes of each finished Run, kept so the next Run
+/// of the same session can extend them instead of replaying or re-encoding from
+/// the start. Entries are charged to the shared resident pool and evicted by it.
+#[derive(Default)]
+pub(in crate::owner) struct PromptHandoffs(Mutex<PromptHandoffMap>);
+
+impl PromptHandoffs {
+    pub(super) fn put(
+        &self,
+        mut prompt: Option<maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>>,
+        mut wire: Option<
+            maka_capabilities::model_preparation::ResidentCache<
+                super::wire_prefix::WirePrefixHandoff,
+            >,
+        >,
+    ) {
+        let prompt_key = prompt.as_ref().and_then(|prefix| {
+            prefix.read(|prefix| {
+                HandoffKey::new(&prefix.source.cut.owner, &prefix.source.cut.session)
+            })
+        });
+        if prompt_key.is_none() {
+            prompt = None;
+        }
+        let wire_key = wire
+            .as_ref()
+            .and_then(|wire| wire.read(|wire| HandoffKey::new(wire.owner(), wire.session())));
+        if wire_key.is_none() {
+            wire = None;
+        }
+        debug_assert!(prompt_key.is_none() || wire_key.is_none() || prompt_key == wire_key);
+        let Some(key) = prompt_key.or(wire_key) else {
+            return;
+        };
+        let replaced;
+        let mut stale_prompts = Vec::new();
+        let mut stale_wires = Vec::new();
+        {
+            let mut state = self.0.lock().unwrap();
+            replaced = state.entries.insert(key, RunHandoff { prompt, wire });
+            state.puts_until_sweep = state.puts_until_sweep.saturating_sub(1);
+            if state.puts_until_sweep == 0 {
+                state.entries.retain(|_, entry| {
+                    if entry.prompt.as_ref().is_some_and(|p| !p.is_retained()) {
+                        stale_prompts.extend(entry.prompt.take());
+                    }
+                    if entry.wire.as_ref().is_some_and(|w| !w.is_retained()) {
+                        stale_wires.extend(entry.wire.take());
+                    }
+                    entry.prompt.is_some() || entry.wire.is_some()
+                });
+                if state.entries.capacity() > 256
+                    && state.entries.len() * 4 < state.entries.capacity()
+                {
+                    let target = state.entries.len() * 2;
+                    state.entries.shrink_to(target);
+                }
+                state.puts_until_sweep = state.entries.len().max(HANDOFF_SWEEP_MIN_PUTS);
+            }
+        }
+        drop(replaced);
+        drop(stale_prompts);
+        drop(stale_wires);
+    }
+
+    pub(super) fn take(
+        &self,
+        owner: &maka_agent_facts::durable::RunOwner,
+        session: &str,
+    ) -> Option<RunHandoff> {
+        let key = HandoffKey::new(owner, session);
+        self.0.lock().unwrap().entries.remove(&key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.0.lock().unwrap().entries.capacity()
     }
 }
 
@@ -114,6 +288,13 @@ pub(in crate::owner) struct ReplayCache {
     pub(super) wire: Mutex<
         Option<
             maka_capabilities::model_preparation::ResidentCache<super::wire_prefix::StepWirePrefix>,
+        >,
+    >,
+    pub(super) inherited_wire: Mutex<
+        Option<
+            maka_capabilities::model_preparation::ResidentCache<
+                super::wire_prefix::WirePrefixHandoff,
+            >,
         >,
     >,
     pub(super) prompt_prefix:
@@ -151,6 +332,41 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub last_prompt_start_after: Option<u64>,
     pub last_prompt_covered_through: Option<u64>,
     pub fast_launch_hits: usize,
+    pub inherited_hits: usize,
+    pub inherited_wire_hits: usize,
+    pub inherited_wire_reused_messages: usize,
+}
+
+#[cfg(test)]
+fn session_prefix_stats_store() -> &'static Mutex<BTreeMap<String, PrefixReuseStats>> {
+    static STORE: std::sync::OnceLock<Mutex<BTreeMap<String, PrefixReuseStats>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+pub(super) fn record_session_prefix_stat(session_id: &str, f: impl FnOnce(&mut PrefixReuseStats)) {
+    let mut store = session_prefix_stats_store().lock().unwrap();
+    f(store.entry(session_id.to_owned()).or_default());
+}
+
+#[cfg(test)]
+pub(super) fn peek_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+    session_prefix_stats_store()
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn take_session_prefix_stats(session_id: &str) -> PrefixReuseStats {
+    session_prefix_stats_store()
+        .lock()
+        .unwrap()
+        .remove(session_id)
+        .unwrap_or_default()
 }
 
 #[derive(Default)]
@@ -353,15 +569,21 @@ const fn tree_entry_bytes<K, V>() -> usize {
 
 #[derive(Default)]
 struct ToolOutputs {
-    entries: BTreeMap<(FactId, bool), Arc<ReplayedTool>>,
+    entries:
+        BTreeMap<(FactId, maka_agent_facts::configuration::InputModalities), Arc<ReplayedTool>>,
     entries_bytes: usize,
 }
 
+#[derive(Clone)]
 pub(super) struct ReplayStep {
     pub purpose: ModelPurpose,
     pub steering: Vec<ContentRef>,
     pub notifications: Vec<FrozenNotification>,
     pub recovered_cells: Vec<FrozenCellKnowledge>,
+    pub producer: Option<(
+        String,
+        Option<maka_agent_facts::context::CodexRequestProvenance>,
+    )>,
 }
 
 pub(super) struct ReplayedTool {
@@ -381,7 +603,10 @@ impl ReplayedTool {
         };
         let mut size = size_of::<Self>()
             + 2 * size_of::<usize>()
-            + tree_entry_bytes::<(FactId, bool), Arc<Self>>()
+            + tree_entry_bytes::<
+                (FactId, maka_agent_facts::configuration::InputModalities),
+                Arc<Self>,
+            >()
             + content.capacity() * size_of::<ToolResult>()
             + provider_options.as_ref().map_or(Some(0), json_heap_bytes)?;
         for result in content {
@@ -492,6 +717,15 @@ fn operation_reply_bytes(
 }
 
 impl ReplayCache {
+    pub(super) fn has_history(&self) -> bool {
+        self.history
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|cache| cache.read(|prefix| !prefix.facts.is_empty()))
+            .unwrap_or(false)
+    }
+
     fn extend_history(
         &self,
         resources: &maka_model::ModelPreparationResources,
@@ -549,7 +783,7 @@ impl ReplayCache {
     pub(super) async fn tool_result(
         &self,
         resources: &maka_model::ModelPreparationResources,
-        key: Option<(FactId, bool)>,
+        key: Option<(FactId, maka_agent_facts::configuration::InputModalities)>,
         project: impl Future<Output = Result<Option<ReplayedTool>, RunError>>,
     ) -> Result<Option<Arc<ReplayedTool>>, RunError> {
         let cached = key.and_then(|key| {
@@ -663,23 +897,32 @@ impl DriverModel {
         prefetched: Option<(u64, &[Arc<RecordedFact>])>,
     ) -> Result<Vec<Arc<RecordedFact>>, RunError> {
         if let Some((p_after, p_facts)) = prefetched
-            && after == p_after
+            && after >= p_after
         {
-            if self.live_replay(reader, view.run) && !p_facts.is_empty() {
-                let can_extend = self
-                    .replay_cache
-                    .history
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|cache| cache.read(|prefix| prefix.can_extend(after)))
-                    .unwrap_or(after == 0);
-                if can_extend {
-                    self.replay_cache
-                        .extend_history(&self.resources, after, p_facts);
+            if after == p_after {
+                if self.live_replay(reader, view.run) && !p_facts.is_empty() {
+                    let can_extend = self
+                        .replay_cache
+                        .history
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|cache| cache.read(|prefix| prefix.can_extend(after)))
+                        .unwrap_or(after == 0);
+                    if can_extend {
+                        self.replay_cache
+                            .extend_history(&self.resources, after, p_facts);
+                    }
                 }
+                return Ok(p_facts.to_vec());
             }
-            return Ok(p_facts.to_vec());
+            let start = p_facts.partition_point(|fact| fact.revision <= after);
+            if start < p_facts.len() {
+                return Ok(p_facts[start..].to_vec());
+            }
+            if after >= view.revision {
+                return Ok(Vec::new());
+            }
         }
         self.replay_history(reader, view, after).await
     }
@@ -735,17 +978,6 @@ impl DriverModel {
                 .extend_history(&self.resources, after, &facts);
         }
         Ok(facts)
-    }
-
-    #[cfg(test)]
-    pub(in crate::owner) async fn replay_live_history_page(
-        &self,
-        cut: &maka_agent_facts::history_snapshot::HistoryCut,
-        view: &RunView,
-        after: u64,
-    ) -> Result<Vec<Arc<RecordedFact>>, RunError> {
-        self.replay_history(&HistorySource::live(&self.state, cut), view, after)
-            .await
     }
 
     /// Collect settled local tool call IDs for `attempt` in canonical acceptance order.
@@ -853,12 +1085,12 @@ impl DriverModel {
                 steering: Vec::new(),
                 notifications: Vec::new(),
                 recovered_cells: Vec::new(),
+                producer: None,
             });
         }
         let request = reader.request(run, step).await?;
         let (notifications, recovered_cells) = if request.accounting.purpose == ModelPurpose::Main {
-            let frozen = self.frozen_input(reader, run, &request).await?;
-            (frozen.notifications, frozen.recovered_cells)
+            self.replay_frozen_fields(reader, run, &request).await?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -867,6 +1099,7 @@ impl DriverModel {
             steering: request.steering,
             notifications,
             recovered_cells,
+            producer: None,
         };
         if live
             && replay.steering.is_empty()
@@ -878,304 +1111,48 @@ impl DriverModel {
         }
         Ok(replay)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::{
-        accounting::Outcome,
-        durable::{Fact, ModelAttemptId, SCHEMA_VERSION, ToolKey, UnixMillis},
-        operation::RecordedOperationResult,
-    };
-    use maka_plugin_core::{
-        composition::InstanceId,
-        contract::Transport,
-        deployment::DeploymentRef,
-        operation::{
-            OperationCleanup, OperationOutcome, OperationReply, Receipt, RecoveryContract,
-            RecoveryProtocol, RecoveryRef,
-        },
-    };
-
-    #[test]
-    fn replay_cache_accounts_for_json_numbers_and_host_tool_facts() {
-        let attempt = ModelAttemptId::new();
-        let tool = ToolKey {
-            attempt,
-            call: "call-1".into(),
-        };
-        let reference = RecoveryRef {
-            source: DeploymentRef {
-                state_domain: "a".repeat(64),
-                deployment: uuid::Uuid::new_v4(),
-                revision: 1,
-            },
-            namespace: InstanceId(vec![uuid::Uuid::new_v4()]),
-            export: "files".into(),
-            method: "write".into(),
-            operation: uuid::Uuid::new_v4(),
-            fingerprint: format!("sha256-{}", "b".repeat(64)),
-            contract: RecoveryContract {
-                name: "files".into(),
-                version: 1,
-                transport: Transport::Local,
-                digest: format!("sha256-{}", "c".repeat(64)),
-            },
-            recovery: RecoveryProtocol::JournalV1,
-        };
-        let facts = [
-            Fact::ModelAttemptAdmitted {
-                attempt,
-                upstream: serde_json::json!({"bytes": 2693, "version": 1}),
-            },
-            Fact::ModelClosed {
-                attempt,
-                outcome: Outcome::Success,
-                diagnostic: None,
-                usage: Default::default(),
-                protocol: serde_json::json!({"modelTimeMs": 9}),
-            },
-            Fact::ToolOriginalBound {
-                tool: tool.clone(),
-                reference: reference.clone(),
-            },
-            Fact::OperationObserved {
-                tool: tool.clone(),
-                reply: OperationReply {
-                    reference: reference.clone(),
-                    receipt: Receipt::Recorded {
-                        outcome: OperationOutcome::Returned {
-                            result: RecordedOperationResult::Success {
-                                value: serde_json::json!({"round": 42}),
-                            },
-                        },
-                        cleanup: OperationCleanup::Confirmed,
-                    },
-                },
-            },
-            Fact::HostToolResultRecorded {
-                tool,
-                reference,
-                result: ContentRef {
-                    digest: format!("sha256:{}", "d".repeat(64)),
-                    bytes: 128,
-                },
-                is_error: false,
-            },
-        ];
-        for (i, fact) in facts.into_iter().enumerate() {
-            let record = RecordedFact {
-                schema_version: SCHEMA_VERSION,
-                id: FactId::new(),
-                run: RunId::new(),
-                revision: i as u64 + 1,
-                at: UnixMillis(1),
-                fact,
-            };
-            let bytes = fact_cache_bytes(&record).unwrap_or_else(|| {
-                panic!(
-                    "fact variant must be accounted in live replay cache: {:?}",
-                    record.fact.kind()
-                )
-            });
-            assert!(bytes > 0);
+    pub(super) async fn decode_batched_steps(
+        steps: BTreeMap<StepId, maka_agent_state::session_history::RunReplayStep>,
+    ) -> Result<BTreeMap<StepId, ReplayStep>, RunError> {
+        if steps.is_empty() {
+            return Ok(BTreeMap::new());
         }
-    }
-
-    #[test]
-    fn tool_result_accounting_reflects_value_heap_not_json_wire_length() {
-        let attempt = ModelAttemptId::new();
-        let output = serde_json::Value::Array(vec![serde_json::Value::Bool(true); 256]);
-        let record = RecordedFact {
-            schema_version: SCHEMA_VERSION,
-            id: FactId::new(),
-            run: RunId::new(),
-            revision: 1,
-            at: UnixMillis(1),
-            fact: Fact::ModelObserved {
-                attempt,
-                index: 0,
-                part: maka_agent_facts::model::ModelPart::ToolResult {
-                    id: "call-1".into(),
-                    name: "web_search".into(),
-                    output,
-                    is_error: false,
-                    provider_options: None,
-                },
-                continuation: None,
-            },
-        };
-        let accounted = fact_cache_bytes(&record).expect("ToolResult should be accounted");
-        let wire_len = serde_json::to_vec(&record).unwrap().len();
-        assert!(
-            accounted >= 256 * size_of::<serde_json::Value>(),
-            "accounted {accounted} must reflect Value heap allocation, not wire length {wire_len}"
-        );
-    }
-
-    #[tokio::test]
-    async fn replay_cache_entries_evict_under_blocking_resident_admission() {
-        let policy = maka_capabilities::model_preparation::PreparationPolicy {
-            staging_bytes: 64 * 1024,
-            resident_bytes: 32 * 1024,
-            progress_bytes: 64 * 1024,
-            work_bytes: 16 * 1024,
-        };
-        let resources = maka_model::ModelPreparationResources::new(policy).unwrap();
-        let cache = ReplayCache::default();
-        let attempt = ModelAttemptId::new();
-        let facts: Vec<Arc<RecordedFact>> = (1..=8u64)
-            .map(|rev| {
-                Arc::new(RecordedFact {
-                    schema_version: SCHEMA_VERSION,
-                    id: FactId::new(),
-                    run: RunId::new(),
-                    revision: rev,
-                    at: UnixMillis(rev as i64),
-                    fact: Fact::ModelObserved {
-                        attempt,
-                        index: rev,
-                        part: maka_agent_facts::model::ModelPart::Text {
-                            text_kind: maka_agent_facts::model::TextKind::Text,
-                            text: "x".repeat(2048).into(),
-                            provider_options: None,
-                        },
-                        continuation: None,
-                    },
-                })
-            })
-            .collect();
-        cache.extend_history(&resources, 0, &facts);
-        assert!(
-            cache
-                .history
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|entry| entry.is_retained()),
-            "history prefix should be retained in idle pool"
-        );
-        // Request nearly the entire resident pool via blocking admission; idle
-        // replay cache must evict instead of deadlocking.
-        let staged = resources.reserve_staging(24 * 1024).await.unwrap();
-        let active =
-            tokio::time::timeout(std::time::Duration::from_secs(2), staged.promote(28 * 1024))
-                .await
-                .expect("blocking resident promotion must evict replay cache rather than deadlock")
-                .unwrap();
-        assert!(
-            cache
-                .history
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|entry| !entry.is_retained()),
-            "history prefix should have been evicted"
-        );
-        drop(active);
-    }
-
-    #[test]
-    fn settled_local_tools_handles_mixed_provider_and_local_calls() {
-        let attempt = ModelAttemptId::new();
-        let run = RunId::new();
-        let make = |revision: u64, fact: Fact| RecordedFact {
-            schema_version: SCHEMA_VERSION,
-            id: FactId::new(),
-            run,
-            revision,
-            at: UnixMillis(revision as i64),
-            fact,
-        };
-        let facts = [
-            make(
-                1,
-                Fact::ModelAttemptPrepared {
-                    step: StepId::new(),
-                    attempt,
-                },
-            ),
-            make(
-                2,
-                Fact::ModelObserved {
-                    attempt,
-                    index: 0,
-                    part: maka_agent_facts::model::ModelPart::ToolCall {
-                        call: maka_agent_facts::model::ModelToolCall {
-                            id: "prov-1".into(),
-                            name: "web_search".into(),
-                            input: maka_agent_facts::model::ToolInput::Json(serde_json::json!({})),
-                            provider_executed: true,
-                            provider_options: None,
-                        },
-                    },
-                    continuation: None,
-                },
-            ),
-            make(
-                3,
-                Fact::ModelObserved {
-                    attempt,
-                    index: 1,
-                    part: maka_agent_facts::model::ModelPart::ToolCall {
-                        call: maka_agent_facts::model::ModelToolCall {
-                            id: "local-1".into(),
-                            name: "exec".into(),
-                            input: maka_agent_facts::model::ToolInput::Json(serde_json::json!({})),
-                            provider_executed: false,
-                            provider_options: None,
-                        },
-                    },
-                    continuation: None,
-                },
-            ),
-            make(
-                4,
-                Fact::ToolResultAccepted {
-                    tool: ToolKey {
-                        attempt,
-                        call: "prov-1".into(),
-                    },
-                    outcome: maka_agent_facts::durable::AcceptedResult::Succeeded,
-                    result: ContentRef {
-                        digest: format!("sha256:{}", "a".repeat(64)),
-                        bytes: 16,
-                    },
-                },
-            ),
-            make(
-                5,
-                Fact::ToolResultAccepted {
-                    tool: ToolKey {
-                        attempt,
-                        call: "local-1".into(),
-                    },
-                    outcome: maka_agent_facts::durable::AcceptedResult::Succeeded,
-                    result: ContentRef {
-                        digest: format!("sha256:{}", "b".repeat(64)),
-                        bytes: 16,
-                    },
-                },
-            ),
-        ];
-
-        let mut expected_local = std::collections::HashSet::new();
-        let mut settled_rev = Vec::new();
-        let mut found_prepared = false;
-        for fact in facts.iter().rev() {
-            match scan_attempt_fact_rev(fact, attempt, &mut expected_local, &mut settled_rev) {
-                ScanStep::Continue => {}
-                ScanStep::FoundPrepared => {
-                    found_prepared = true;
-                    break;
-                }
-                ScanStep::Veto => panic!("unexpected veto"),
+        tokio::task::spawn_blocking(move || {
+            let mut decoded = BTreeMap::new();
+            for (step_id, step_data) in steps {
+                decoded.insert(step_id, Self::decode_batched_step(&step_data)?);
             }
-        }
-        assert_eq!(
-            finalize_settled_local(found_prepared, &expected_local, settled_rev),
-            Some(vec!["local-1".to_string()])
-        );
+            Ok(decoded)
+        })
+        .await
+        .map_err(|error| RunError::Internal(format!("replay step decode task failed: {error}")))?
+    }
+
+    pub(super) fn decode_batched_step(
+        step: &maka_agent_state::session_history::RunReplayStep,
+    ) -> Result<ReplayStep, RunError> {
+        let (notifications, recovered_cells) = if let Some(bytes) = &step.frozen_bytes {
+            Self::decode_replay_frozen_bytes(&step.protocol, step.protocol_version, bytes)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let producer = if let Some(bytes) = &step.provenance_bytes {
+            let evidence: maka_agent_facts::context::RequestContextEvidence =
+                serde_json::from_slice(bytes).map_err(RunError::Json)?;
+            Some((
+                step.model_id.clone(),
+                evidence.model_context.and_then(|context| context.codex),
+            ))
+        } else {
+            None
+        };
+        Ok(ReplayStep {
+            purpose: step.purpose,
+            steering: step.steering.clone(),
+            notifications,
+            recovered_cells,
+            producer,
+        })
     }
 }

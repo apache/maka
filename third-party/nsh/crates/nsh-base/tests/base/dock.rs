@@ -4,13 +4,14 @@
 //! `render_handle` draws, and the ref's methods
 //! close panels, toggle docks and zoom; a bar's tabs that do not fit
 //! scroll and the displayed one comes into view; `render_toolbar`
-//! draws the toolbar of a group's displayed tab; a locked area moves nothing, and
+//! draws the toolbar of a group's displayed tab; `panels` keeps a panel from
+//! closing, zooming or showing; a locked area moves nothing, and
 //! at compact width the center shows one group with every panel's tab.
 //! The app controls the layout: what it shows is what the area reported.
 
 use nsh_base::dock::{
     DockArea, DockAreaApi, DockAreaEvent, DockAreaLayout, DockDropIndicator, DockLayout, DockNode,
-    DockPanel, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
+    DockPanel, DockPanelOptions, DockPlacement, DockRegion, DockTab, PanelId, dock_area,
 };
 use nsh_core::{
     Size, ViewKind,
@@ -20,6 +21,12 @@ use nsh_core::{
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
+
+thread_local! {
+    /// How many times each panel was rendered.
+    static MOUNTS: std::cell::RefCell<std::collections::HashMap<String, usize>> =
+        Default::default();
+}
 
 /// A layout as text: a split is `h(..)` / `v(..)` of its children, each
 /// with its slot size when it has one (`:300`), a tab group `[a *b]`, the
@@ -77,6 +84,24 @@ fn layout_text(layout: &DockAreaLayout) -> String {
     out
 }
 
+/// The layout of `two_groups` with the first group at 300, written as an app
+/// writes one in TSX: no node has an id (a `DockLayout` assigns them).
+fn written_without_ids() -> DockAreaLayout {
+    fn tabs(panels: &[&'static str]) -> DockNode {
+        DockNode::Tabs {
+            id: None,
+            panels: panels.iter().map(|panel| PanelId::from(*panel)).collect(),
+            active_index: 0,
+        }
+    }
+    DockAreaLayout::new(DockNode::Split {
+        id: None,
+        axis: Axis::Horizontal,
+        children: vec![tabs(&["a", "b"]), tabs(&["c"])],
+        sizes: vec![Some(px(300.0)), None],
+    })
+}
+
 /// Two groups side by side (`a b`, 400 wide, and `c`).
 fn two_groups() -> DockAreaLayout {
     DockAreaLayout::new(
@@ -111,6 +136,8 @@ struct WorkspaceProps {
     height: Option<f32>,
     /// The area's `compact`.
     compact: Option<bool>,
+    /// The area's `panels`.
+    panels: Vec<DockPanelOptions>,
 }
 
 /// A dock area of 800 × 600 at the top left (as narrow as the window when
@@ -128,6 +155,8 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
     let (width, height, compact) = (props.width, props.height, props.compact);
     let zoom = signal(String::from("none"));
     let locked = signal(false);
+    let group_a = signal(String::from("none"));
+    let outside = signal(Vec::<String>::new());
     let area = component_ref::<DockArea>();
     let api = move |f: &dyn Fn(&DockAreaApi)| {
         if let Some(api) = area.api::<DockAreaApi>() {
@@ -154,6 +183,7 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                         .layout(move || layout.get())
                         .locked(move || locked.get())
                         .compact(compact)
+                        .panels(props.panels.clone())
                         .tab_bar_class("flex-row h-6")
                         .render_tab(|tab: &DockTab| {
                             view()
@@ -179,9 +209,29 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                                         Box::new(|a| a.toggle_dock(DockPlacement::Bottom)),
                                     ))
                             });
+                            let mounts = MOUNTS.with(|m| {
+                                let mut m = m.borrow_mut();
+                                let n = m.entry(id.clone()).or_insert(0);
+                                *n += 1;
+                                *n
+                            });
+                            // State of the panel's own: kept while it is.
+                            let count = signal(0);
                             view()
                                 .flex_1()
                                 .child(text(format!("Panel {id}")))
+                                .child(text(format!("Mount {id} #{mounts}")))
+                                .child(
+                                    view()
+                                        .test_id(&format!("bump-{id}"))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .on_press(move || count.update(|n| *n += 1)),
+                                )
+                                .child(text({
+                                    let id = id.clone();
+                                    move || format!("Count {id} {}", count.get())
+                                }))
                                 .children(files_buttons)
                                 .on_layout(move |f: &nsh_core::Bounds<Points>| {
                                     let size = (f.size.width.0.round(), f.size.height.0.round());
@@ -210,6 +260,14 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                                 active.update(|log| log.push(format!("{panel}{sign}")));
                             }
                         })
+                        .on_panel_drop_outside(move |event: &DockAreaEvent| {
+                            if let DockAreaEvent::PanelDropOutside(panel, screen) = event {
+                                let at = screen.map_or("none".into(), |p| {
+                                    format!("{}x{}", p.x.0.round(), p.y.0.round())
+                                });
+                                outside.update(|log| log.push(format!("{panel}@{at}")));
+                            }
+                        })
                         .on_zoom_change(move |panel: &Option<PanelId>| {
                             zoom.set(panel.as_ref().map_or("out".into(), |p| p.to_string()))
                         })
@@ -230,6 +288,10 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
             format!("Sizes {}", parts.join(" "))
         }))
         .child(text(move || format!("Zoom {}", zoom.get())))
+        .child(text(move || {
+            format!("Outside [{}]", outside.get().join(" "))
+        }))
+        .child(text(move || format!("Group of a {}", group_a.get())))
         .child(
             view()
                 .flex_row()
@@ -260,6 +322,19 @@ fn Workspace(props: WorkspaceProps) -> impl IntoElement {
                     }),
                 ))
                 .child(button("remove-x", Box::new(|a| a.remove_panel("x".into()))))
+                .child(
+                    view()
+                        .test_id("write-layout")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || layout.set(written_without_ids())),
+                )
+                .child(button(
+                    "show-group-a",
+                    Box::new(move |a| {
+                        group_a.set(format!("{:?}", a.group_of("a".into())));
+                    }),
+                ))
                 .child(button(
                     "remove-all",
                     Box::new(|a| {
@@ -299,6 +374,7 @@ fn start_in(
                 width: frame.map(|f| f.0),
                 height: frame.map(|f| f.1),
                 compact,
+                panels: Vec::new(),
             }
         }))
     };
@@ -321,6 +397,7 @@ fn start_manual(layout: DockAreaLayout, width: f32) -> Headless {
                 width: None,
                 height: None,
                 compact: None,
+                panels: Vec::new(),
             }
         }))
     };
@@ -430,6 +507,87 @@ fn dragging_a_tab_to_the_edge_of_a_group_splits_it() {
 }
 
 #[test]
+fn a_panel_moved_to_another_group_keeps_what_it_rendered() {
+    let mut app = start(two_groups(), 1000.0);
+    assert!(app.shows("Mount a #1"));
+    app.press("id:bump-a").unwrap();
+    app.wait_for("Count a 1").unwrap();
+    // Split off to the right of c: its group goes, a new one holds it.
+    app.drag(
+        "id:tab-a",
+        point(px(720.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [*c] [*a])").unwrap();
+    // Moved by its key: the panel's content is the one rendered first,
+    // with its state.
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+    // Into the middle of c's group (401..600, between the split lines):
+    // moved again, still the same content.
+    app.drag(
+        "id:tab-a",
+        point(px(-140.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+}
+
+#[test]
+fn a_panel_split_off_its_group_keeps_what_it_rendered() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Mount b #1").unwrap();
+    app.press("id:bump-b").unwrap();
+    app.wait_for("Count b 1").unwrap();
+    // Below its own group's content: a split of the group it was in.
+    app.drag(
+        "id:tab-b",
+        point(px(140.0), px(540.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h(v([*a] [*b]):400 [*c])").unwrap();
+    assert!(app.shows("Mount b #1"), "panel b was rendered again");
+    assert!(app.shows("Count b 1"), "panel b lost its state");
+}
+
+#[test]
+fn switching_tabs_in_a_group_keeps_what_each_panel_rendered() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:bump-a").unwrap();
+    app.wait_for("Count a 1").unwrap();
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Mount b #1").unwrap();
+    app.press("id:tab-a").unwrap();
+    app.wait_for("Layout h([*a b]:400 [*c])").unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+}
+
+#[test]
+fn a_panel_keeps_what_it_rendered_through_compact_width() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:bump-a").unwrap();
+    app.wait_for("Count a 1").unwrap();
+    // Compact: one group of every tab, a still the one displayed.
+    app.set_viewport(Size::new(px(400.0), px(900.0))).unwrap();
+    app.wait_for_gone("Panel c", std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+    // Wide again: back in its group.
+    app.set_viewport(Size::new(px(1000.0), px(900.0))).unwrap();
+    app.wait_for("Panel c").unwrap();
+    assert!(app.shows("Mount a #1"), "panel a was rendered again");
+    assert!(app.shows("Count a 1"), "panel a lost its state");
+}
+
+#[test]
 fn dragging_a_tab_into_the_middle_of_a_group_merges_it() {
     let mut app = start(two_groups(), 1000.0);
     app.drag(
@@ -491,8 +649,8 @@ fn line_frame(x: f32, y: f32) -> nsh_core::Bounds<Points> {
 #[test]
 fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
     let mut app = start(two_groups(), 1000.0);
-    // Past the middle of c's tab (400 to 480): after it, the line centered
-    // on its end.
+    // Past the middle of c's tab (401 to 481, past the split's 1 point
+    // line): after it, the line centered on its end.
     app.drag_and_hold(
         "id:tab-a",
         point(px(450.0), px(0.0)),
@@ -502,15 +660,15 @@ fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
     app.wait_until(
         "the line after c",
         std::time::Duration::from_secs(5),
-        |screen| shows_frame(screen, line_frame(479.0, 0.0)),
+        |screen| shows_frame(screen, line_frame(480.0, 0.0)),
     )
     .unwrap();
     assert!(!shows_indicator(app.screen()));
     app.drop_held().unwrap();
     app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
-    assert!(!shows_frame(app.screen(), line_frame(479.0, 0.0)));
+    assert!(!shows_frame(app.screen(), line_frame(480.0, 0.0)));
     // b (alone now, its tab 0 to 80) before c: the line at c's start
-    // (400), centered on it unless the bar starts there.
+    // (401), centered on it unless the bar starts there.
     app.drag_and_hold(
         "id:tab-b",
         point(px(380.0), px(0.0)),
@@ -523,7 +681,7 @@ fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
         |screen| {
             screen.layout_nodes().iter().any(|node| {
                 node.bounds.size == Size::new(px(2.0), px(24.0))
-                    && (px(399.0)..=px(400.0)).contains(&node.bounds.origin.x)
+                    && (px(400.0)..=px(401.0)).contains(&node.bounds.origin.x)
             })
         },
     )
@@ -531,6 +689,79 @@ fn a_drag_along_a_tab_bar_shows_the_insertion_line_and_not_the_indicator() {
     assert!(!shows_indicator(app.screen()));
     app.drop_held().unwrap();
     app.wait_for("Layout h([*b c a])").unwrap();
+}
+
+/// Whether the screen shows any insertion line across a row of tabs.
+fn shows_a_line(screen: &nsh_testing::Screen) -> bool {
+    screen
+        .layout_nodes()
+        .iter()
+        .any(|node| node.bounds.size == Size::new(px(2.0), px(24.0)) && !node.hidden)
+}
+
+#[test]
+fn a_tab_held_over_its_own_slot_shows_no_line_and_moves_nothing() {
+    // a b c d, tabs 80 wide from 0: b's own slot is between a (center 40)
+    // and c (center 200).
+    let layout = DockAreaLayout::new(
+        DockLayout::tabs()
+            .panel("a")
+            .panel("b")
+            .panel("c")
+            .panel("d"),
+    );
+    let mut app = start(layout, 1000.0);
+    app.wait_for("Layout [*a b c d]").unwrap();
+    // Just past the drag threshold, still over b itself.
+    app.drag_and_hold("id:tab-b", point(px(12.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.settle();
+    assert!(!shows_a_line(app.screen()));
+    assert!(!shows_indicator(app.screen()));
+    app.drop_held().unwrap();
+    app.settle();
+    assert!(app.screen().texts().contains(&"Layout [*a b c d]"));
+    // Past c's center: the line between c and d (at 240), then a drop
+    // moves b there.
+    app.drag_and_hold(
+        "id:tab-b",
+        point(px(100.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_until(
+        "the line between c and d",
+        std::time::Duration::from_secs(5),
+        |screen| shows_frame(screen, line_frame(239.0, 0.0)),
+    )
+    .unwrap();
+    app.drop_held().unwrap();
+    app.wait_for("Layout h([a c *b d])").unwrap();
+    // Back over its old place, now c's: before c, a real move.
+    app.drag_and_hold(
+        "id:tab-b",
+        point(px(-80.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_until(
+        "the line between a and c",
+        std::time::Duration::from_secs(5),
+        shows_a_line,
+    )
+    .unwrap();
+    app.drop_held().unwrap();
+    app.wait_for("Layout h([a *b c d])").unwrap();
+    // The last tab over its own place, and the first.
+    for tab in ["id:tab-d", "id:tab-a"] {
+        app.drag_and_hold(tab, point(px(12.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        app.settle();
+        assert!(!shows_a_line(app.screen()), "{tab}");
+        app.drop_held().unwrap();
+    }
+    app.settle();
+    assert!(app.screen().texts().contains(&"Layout h([a *b c d])"));
 }
 
 #[test]
@@ -557,6 +788,94 @@ fn a_drag_over_a_group_s_content_shows_the_indicator_and_no_line() {
     assert_eq!(lines, 0);
     app.drop_held().unwrap();
     app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+}
+
+#[test]
+fn escape_during_a_drag_cancels_it() {
+    let mut app = start(two_groups(), 1000.0);
+    app.drag_and_hold(
+        "id:tab-a",
+        point(px(680.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_until(
+        "the indicator over c",
+        std::time::Duration::from_secs(5),
+        shows_indicator,
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_until(
+        "the indicator gone",
+        std::time::Duration::from_secs(5),
+        |screen| !shows_indicator(screen),
+    )
+    .unwrap();
+    // The pointer lifts where it was: nothing moves.
+    app.drop_held().unwrap();
+    app.wait_for("Layout h([*a b]:400 [*c])").unwrap();
+    assert!(!shows_indicator(app.screen()));
+    // The next drag drops as usual.
+    app.drag(
+        "id:tab-a",
+        point(px(560.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+}
+
+/// Escape is the area's only while a tab is dragged: at compact width,
+/// before and after a drag, it dismisses the presented drawer.
+#[test]
+fn escape_without_a_drag_still_dismisses_a_compact_drawer() {
+    let mut app = start(with_files(), 400.0);
+    app.press("id:toggle-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Panel files", std::time::Duration::from_secs(5))
+        .unwrap();
+    // A drag of the strip, cancelled by Escape: the drawer stays shut.
+    app.drag_and_hold(
+        "id:tab-c",
+        point(px(-170.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.drop_held().unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Layout h([*a b]:400 [*c])")),
+        "the drag moved nothing"
+    );
+    assert!(!app.shows("Panel files"));
+    // After it, Escape dismisses the drawer again; during a drag of the
+    // drawer's own tab it cancels the drag first, and the drawer stays.
+    app.press("id:toggle-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+    app.drag_and_hold(
+        "id:tab-files",
+        point(px(0.0), px(300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.drop_held().unwrap();
+    assert!(app.shows("Panel files"));
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Layout h([*a b]:400 [*c]) left [*files]")),
+        "the drag moved nothing"
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Panel files", std::time::Duration::from_secs(5))
+        .unwrap();
 }
 
 #[test]
@@ -609,6 +928,54 @@ fn a_locked_area_moves_nothing() {
 }
 
 #[test]
+fn a_tab_released_outside_the_window_is_reported_and_moves_nothing() {
+    let mut app = start(two_groups(), 1000.0);
+    // Moved by these from the middle of each tab (a at 40, 12; b at 120,
+    // 12): past the window's left edge, then past its bottom one
+    // (1000 × 900).
+    app.drag(
+        "id:tab-a",
+        point(px(-60.0), px(120.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    app.drag(
+        "id:tab-b",
+        point(px(500.0), px(950.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"), "nothing moved");
+    assert!(app.shows("Removed none"));
+    let log = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Outside ["))
+        .unwrap_or_default()
+        .to_string();
+    // The headless window's content is at the screen's origin.
+    assert_eq!(log, "Outside [a@-20x132 b@620x962]");
+}
+
+#[test]
+fn a_tab_released_inside_the_window_off_every_target_is_not_reported() {
+    let mut app = start(two_groups(), 1000.0);
+    // To 540, 812: below the area (600 tall) in the 900 tall window.
+    app.drag(
+        "id:tab-a",
+        point(px(500.0), px(800.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(200)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Outside []"));
+}
+
+#[test]
 fn dragging_a_split_s_handle_resizes_it() {
     let mut app = start(two_groups(), 1000.0);
     app.drag(
@@ -617,7 +984,7 @@ fn dragging_a_split_s_handle_resizes_it() {
         DragOptions::default(),
     )
     .unwrap();
-    app.wait_for("Layout h([*a b]:500 [*c]:300)").unwrap();
+    app.wait_for("Layout h([*a b]:500 [*c]:299)").unwrap();
 }
 
 #[test]
@@ -660,6 +1027,55 @@ fn a_zoomed_group_fills_the_area() {
     app.wait_for("Zoom out").unwrap();
     app.wait_for("Tab c").unwrap();
     assert!(app.shows("Panel a"));
+}
+
+/// The workspace of `layout`, 1000 wide on a desktop, with the area's
+/// `panels`.
+fn start_with_panels(layout: DockAreaLayout, panels: Vec<DockPanelOptions>) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Workspace>(move || {
+            WorkspaceProps {
+                layout: layout.clone(),
+                width: None,
+                height: None,
+                compact: None,
+                panels: panels.clone(),
+            }
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app
+}
+
+/// `panels`: a panel listed with a flag off does not close, zoom its group
+/// or show; one listed without the flag allows it, as one not listed does.
+#[test]
+fn panels_keep_a_panel_from_closing_zooming_or_showing() {
+    let mut a = DockPanelOptions::new("a");
+    a.zoomable = Some(false);
+    let mut b = DockPanelOptions::new("b");
+    b.visible = Some(false);
+    let mut c = DockPanelOptions::new("c");
+    c.closable = Some(false);
+    let mut app = start_with_panels(two_groups(), vec![a, b, c]);
+    // `b` is hidden: only the tabs of `a` and `c` show.
+    assert!(!app.shows("Tab b"));
+    assert_eq!(app.screen().count("role:tab").unwrap(), 2);
+    // `c` does not close, and `a`'s group does not zoom while it shows.
+    app.press("id:close-c").unwrap();
+    app.press("id:zoom-a").unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Zoom none"));
+    // `a` leaves `closable` unset: it closes (`c`'s group is beside its own).
+    app.press("id:close-a").unwrap();
+    app.wait_for("Layout h([*b]:400 [*c])").unwrap();
+    app.wait_for("Removed a").unwrap();
 }
 
 #[test]
@@ -769,6 +1185,96 @@ fn a_tab_dragged_into_a_dock_moves_there() {
 }
 
 #[test]
+fn a_dock_s_last_tab_dragged_out_moves_and_the_dock_gives_back_its_room() {
+    let mut app = start(with_two_docks(), 1000.0);
+    app.wait_for("Panel terminal").unwrap();
+    let before = sizes(&app);
+    // The bottom dock is 200 high under the center (x 200 to 800): its
+    // only tab is at (200, 400) to (280, 424); c's content is x 600 to 800
+    // above it.
+    app.drag(
+        "id:tab-terminal",
+        point(px(460.0), px(-212.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [] open 200")
+        .unwrap();
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Panel terminal"));
+    // The empty dock takes no room: the center's groups grow down to the
+    // area's bottom.
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = sizes(&app);
+    assert!(
+        after["terminal"].1 > before["c"].1 + 150.0,
+        "{before:?} → {after:?}"
+    );
+}
+
+#[test]
+fn a_dock_with_two_tabs_still_gives_one_away_and_keeps_its_room() {
+    let layout = with_files().with_dock(
+        DockPlacement::Bottom,
+        DockRegion::new(DockLayout::tabs().panel("terminal").panel("output")),
+    );
+    let mut app = start(layout, 1000.0);
+    app.wait_for("Panel terminal").unwrap();
+    let before = sizes(&app);
+    // The same drag as from the dock's only tab.
+    app.drag(
+        "id:tab-terminal",
+        point(px(460.0), px(-212.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for(
+        "Layout h([*a b]:400 [c *terminal]) left [*files] open 200 bottom [*output] open 200",
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = sizes(&app);
+    // The dock keeps its room: the center's groups keep their height.
+    assert_eq!(after["terminal"].1, before["c"].1, "{before:?} → {after:?}");
+}
+
+#[test]
+fn the_center_s_last_tab_drags_nothing() {
+    let mut app = start(
+        DockAreaLayout::new(DockLayout::tabs().panel("a")).with_dock(
+            DockPlacement::Left,
+            DockRegion::new(DockLayout::tabs().panel("files")),
+        ),
+        1000.0,
+    );
+    assert!(app.shows("Panel a"));
+    let layout = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.starts_with("Layout"))
+            .map(str::to_owned)
+    };
+    let before = layout(&app);
+    assert!(
+        before
+            .as_deref()
+            .is_some_and(|l| l.contains("[*a]") && l.contains("left [*files]"))
+    );
+    // From a's tab (200, 0) into the dock's content.
+    app.drag(
+        "id:tab-a",
+        point(px(-140.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert!(app.shows("Removed none"));
+    assert!(app.shows("Panel a"));
+    assert_eq!(layout(&app), before, "the center's last tab stays");
+}
+
+#[test]
 fn dragging_a_dock_s_handle_resizes_it_and_past_its_minimum_closes_it() {
     let mut app = start(with_files(), 1000.0);
     // The dock's handle comes first, then the split's.
@@ -812,6 +1318,47 @@ fn at_compact_width_a_drag_reorders_the_tabs() {
     .unwrap();
     app.wait_for("Layout h([*c a b]:400)").unwrap();
     assert!(app.shows("Panel c"));
+}
+
+/// The id of the group holding `a`, as the area names it.
+fn group_of_a(app: &mut Headless) -> String {
+    app.press("id:show-group-a").unwrap();
+    app.screen()
+        .texts()
+        .into_iter()
+        .find_map(|t| t.strip_prefix("Group of a ").map(str::to_string))
+        .expect("the group of a is shown")
+}
+
+#[test]
+fn a_layout_the_app_writes_again_keeps_its_groups() {
+    let mut app = start(two_groups(), 1000.0);
+    let before = group_of_a(&mut app);
+    assert_ne!(before, "None");
+    assert!(app.shows("Layout h([*a b]:400 [*c])"));
+    // The app writes the layout anew, without ids, resizing the first group.
+    app.press("id:write-layout").unwrap();
+    // The new size shows the layout was passed again.
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    assert_eq!(
+        group_of_a(&mut app),
+        before,
+        "the group of `a` is a new one"
+    );
+}
+
+#[test]
+fn a_center_emptied_of_its_last_group_takes_panels_again() {
+    let mut app = start(two_groups(), 1000.0);
+    app.press("id:remove-all").unwrap();
+    app.wait_for("Empty Center").unwrap();
+    app.press("id:write-layout").unwrap();
+    app.wait_for("Layout h([*a b]:300 [*c])").unwrap();
+    // A panel renders once its tab is the active one.
+    app.press("id:tab-b").unwrap();
+    app.wait_for("Layout h([a *b]:300 [*c])").unwrap();
+    app.press("id:bump-b").unwrap();
+    app.wait_for("Count b 1").unwrap();
 }
 
 #[test]
@@ -901,6 +1448,7 @@ fn a_terminals_compact_sheet_gives_its_panel_the_sheets_rows() {
                 width: None,
                 height: None,
                 compact: Some(true),
+                panels: Vec::new(),
             }
         }))
     };
@@ -940,6 +1488,7 @@ fn start_web_phone(layout: DockAreaLayout) -> Headless {
                 width: None,
                 height: None,
                 compact: None,
+                panels: Vec::new(),
             }
         }))
     };
@@ -990,6 +1539,7 @@ fn a_compact_bottom_dock_lifted_by_the_keyboard_stays_below_the_status_bar() {
                 width: None,
                 height: None,
                 compact: Some(true),
+                panels: Vec::new(),
             }
         }))
     };
@@ -1120,6 +1670,90 @@ fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_vie
     .unwrap();
 }
 
+/// Twelve panels in one group, their tabs 112 wide, in a bar that keeps
+/// 96 at its end, in an area whose width `width-640` and `width-520`
+/// narrow from 720 (#4713).
+#[component]
+fn NarrowingStrip() -> impl IntoElement {
+    let area = component_ref::<DockArea>();
+    let width = signal(px(720.0));
+    let mut tabs = DockLayout::tabs();
+    for i in 0..12 {
+        tabs = tabs.panel(format!("p{i}"));
+    }
+    let button = move |id: &'static str, to: f32| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || width.set(px(to)))
+    };
+    view()
+        .child(
+            view()
+                .test_id("show-last")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.select_panel("p11".into());
+                    }
+                }),
+        )
+        .child(button("width-640", 640.0))
+        .child(button("width-520", 520.0))
+        .child(
+            view().w(move || width.get()).h(px(200.0)).child(
+                dock_area()
+                    .default_layout(DockAreaLayout::new(tabs))
+                    .compact(false)
+                    .tab_bar_class("flex-row h-9 pr-24")
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .test_id(&format!("tab-{}", tab.panel))
+                            .w(px(112.0))
+                            .h(px(36.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .component_ref(&area)
+                    .size_full(),
+            ),
+        )
+}
+
+#[test]
+fn the_displayed_tab_stays_in_view_as_its_bar_narrows() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowingStrip>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab p0").unwrap();
+    let ends_at = |end: f32| {
+        move |screen: &nsh_testing::Screen| {
+            screen
+                .layout_nodes()
+                .iter()
+                .find(|node| node.test_id.as_deref() == Some("tab-p11"))
+                .is_some_and(|tab| tab.bounds.origin.x + tab.bounds.size.width == px(end))
+        }
+    };
+    let wait = std::time::Duration::from_secs(5);
+    // Displayed at 720: its end at the room the bar leaves, 720 - 96.
+    app.press("id:show-last").unwrap();
+    app.wait_until("the displayed tab at 624", wait, ends_at(624.0))
+        .unwrap();
+    // Narrowed: the tab follows the bar's end, without a new selection.
+    app.press("id:width-640").unwrap();
+    app.wait_until("the displayed tab at 544", wait, ends_at(544.0))
+        .unwrap();
+    app.press("id:width-520").unwrap();
+    app.wait_until("the displayed tab at 424", wait, ends_at(424.0))
+        .unwrap();
+}
+
 /// An area of `layout` whose split handles show their place, axis and
 /// state.
 #[derive(Clone, PartialEq, Props)]
@@ -1210,7 +1844,12 @@ fn Toolbar(props: ToolbarProps) -> impl IntoElement {
                     .h(px(24.0))
                     .child(text(format!("Tab {}", tab.panel)))
             })
-            .render_toolbar(|tab: &DockTab| text(format!("Toolbar {} of {}", tab.panel, tab.index)))
+            .render_toolbar(|tab: &DockTab| {
+                view()
+                    .test_id(&format!("toolbar-{}", tab.panel))
+                    .flex_1()
+                    .child(text(format!("Toolbar {} of {}", tab.panel, tab.index)))
+            })
             .render_tab_bar_prefix(|tab: &DockTab| text(format!("Prefix {}", tab.panel)))
             .size_full(),
     )
@@ -1231,6 +1870,122 @@ fn start_toolbar(layout: DockAreaLayout, compact: bool) -> Headless {
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("Tab a").unwrap();
     app
+}
+
+/// The bounds of the view with test ID `id`.
+fn test_bounds(app: &Headless, id: &str) -> nsh_core::Bounds<Points> {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("no view `{id}`"))
+        .bounds
+}
+
+#[test]
+fn a_toolbar_takes_the_room_its_tabs_leave_in_the_bar() {
+    // A toolbar that fills (`flex-1`) runs from the group's last tab to
+    // the end of its bar: a line under it, or buttons at its end, reach
+    // the bar's end.
+    let app = start_toolbar(two_groups(), false);
+    let right = |b: nsh_core::Bounds<Points>| b.origin.x.0 + b.size.width.0;
+    let (last, toolbar) = (test_bounds(&app, "tab-b"), test_bounds(&app, "toolbar-a"));
+    assert!(
+        (toolbar.origin.x.0 - right(last)).abs() <= 0.5,
+        "toolbar {toolbar:?} after {last:?}"
+    );
+    let next = test_bounds(&app, "tab-c");
+    assert!(
+        right(toolbar) > next.origin.x.0 - 80.0,
+        "toolbar {toolbar:?} reaches the bar's end before {next:?}"
+    );
+    assert!(
+        right(toolbar) <= next.origin.x.0,
+        "toolbar {toolbar:?} stays in its bar, before {next:?}"
+    );
+    let other = test_bounds(&app, "toolbar-c");
+    assert!(
+        (right(other) - 800.0).abs() <= 0.5,
+        "the right group's toolbar {other:?} reaches the area's end"
+    );
+}
+
+/// A narrow area with more tabs than its bar fits, ending with a fixed
+/// toolbar at the bar's end (`ml-auto`), as in #4088.
+#[component]
+fn NarrowToolbar() -> impl IntoElement {
+    let panels = ["a", "b", "c", "d", "e", "f"];
+    let mut tabs = DockLayout::tabs();
+    for p in panels {
+        tabs = tabs.panel(p);
+    }
+    view().w(px(300.0)).h(px(200.0)).child(
+        dock_area()
+            .default_layout(DockAreaLayout::new(tabs))
+            .tab_bar_class("flex-row h-9 items-center")
+            .render_tab(|tab: &DockTab| {
+                view()
+                    .test_id(&format!("tab-{}", tab.panel))
+                    .px(px(16.0))
+                    .child(text(format!("Long Tab Name {}", tab.panel)))
+            })
+            .render_toolbar(|_: &DockTab| {
+                view()
+                    .test_id("toolbar")
+                    .ml(nsh_core::prelude::auto())
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .px(px(8.0))
+                    .child(view().test_id("tools").child(text("Find")))
+                    .child(text("More"))
+            })
+            .size_full(),
+    )
+}
+
+#[test]
+fn a_toolbar_keeps_its_width_when_the_tabs_overflow() {
+    // Six long tabs do not fit a 300pt bar: the tabs scroll and the
+    // toolbar keeps its width at the bar's end, its slot not collapsing
+    // to nothing with the toolbar drawn over the last tabs (#4088).
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowToolbar>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Long Tab Name a").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let toolbar = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("toolbar"))
+        .expect("the toolbar");
+    // The view the toolbar is rendered in: the slot the bar gives it.
+    let slot = nodes
+        .iter()
+        .find(|n| n.id == toolbar.parent)
+        .unwrap()
+        .bounds;
+    let strip = nodes
+        .iter()
+        .find(|n| n.scroll.is_some() && n.bounds.origin.y.0 < 36.0)
+        .expect("the tab strip")
+        .bounds;
+    let toolbar = toolbar.bounds;
+    assert!(
+        slot.size.width.0 >= toolbar.size.width.0 - 0.5,
+        "slot {slot:?} holds the toolbar {toolbar:?}"
+    );
+    assert!(
+        (toolbar.origin.x.0 + toolbar.size.width.0 - 300.0).abs() <= 0.5,
+        "toolbar {toolbar:?} ends the bar"
+    );
+    assert!(
+        strip.origin.x.0 + strip.size.width.0 <= toolbar.origin.x.0 + 0.5,
+        "the tabs {strip:?} end before the toolbar {toolbar:?}"
+    );
 }
 
 #[test]
@@ -1261,4 +2016,182 @@ fn a_tab_bar_ends_with_the_toolbar_of_its_displayed_tab() {
     app.press("id:tab-c").unwrap();
     app.wait_for("Toolbar c of 0").unwrap();
     assert_eq!(app.screen().count("text:Toolbar a of 0"), Ok(0));
+}
+
+/// A sidebar 200 wide beside a compact dock area 300 wide, which has a left
+/// dock of `files`. A press on `open-files` presents it; a press on
+/// `sidebar` is counted.
+#[component]
+fn Beside() -> impl IntoElement {
+    let area = component_ref::<DockArea>();
+    let presses = signal(0);
+    view()
+        .child(
+            view()
+                .test_id("open-files")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.toggle_dock(DockPlacement::Left);
+                    }
+                }),
+        )
+        .child(text(move || format!("Sidebar pressed {}", presses.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("sidebar")
+                        .w(px(200.0))
+                        .h(px(300.0))
+                        .on_press(move || presses.update(|n| *n += 1)),
+                )
+                .child(
+                    view().w(px(300.0)).h(px(300.0)).child(
+                        dock_area()
+                            .default_layout(two_groups().with_dock(
+                                DockPlacement::Left,
+                                DockRegion::new(DockLayout::tabs().panel("files")),
+                            ))
+                            .compact(true)
+                            .tab_bar_class("flex-row h-6")
+                            .render_tab(|tab: &DockTab| {
+                                view()
+                                    .w(px(80.0))
+                                    .h(px(24.0))
+                                    .child(text(format!("Tab {}", tab.panel)))
+                            })
+                            .render_panel(|panel: &DockPanel| text(format!("Panel {}", panel.id)))
+                            .component_ref(&area)
+                            .size_full(),
+                    ),
+                ),
+        )
+}
+
+#[test]
+fn a_compact_drawer_and_its_backdrop_stay_inside_the_area_beside_a_sidebar() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Beside>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app.press("id:open-files").unwrap();
+    app.run_for(std::time::Duration::from_millis(600)).unwrap();
+    app.wait_for("Panel files").unwrap();
+    // The drawer is at the area's left edge, not the window's.
+    let label = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text == "Panel files")
+        })
+        .expect("the files panel's text")
+        .bounds;
+    assert!(
+        label.origin.x >= px(200.0),
+        "the drawer starts at the area's edge, past the sidebar: {label:?}"
+    );
+    // The backdrop leaves the sidebar alone: a press reaches it, and the
+    // drawer stays presented.
+    app.press("id:sidebar").unwrap();
+    assert!(app.shows("Sidebar pressed 1"));
+    assert!(app.shows("Panel files"));
+}
+
+/// An area whose `compact` the app turns on only while its left dock is
+/// open (a narrow pane that collapses into a drawer), with a button that
+/// toggles that dock and one that narrows it without opening it.
+#[component]
+fn CompactWhileOpen() -> impl IntoElement {
+    let mut files = DockRegion::new(DockLayout::tabs().panel("files"));
+    files.open = Some(false);
+    let layout = signal(two_groups().with_dock(DockPlacement::Left, files));
+    let narrow = signal(false);
+    let area = component_ref::<DockArea>();
+    let left_open = move || {
+        layout.with(|l| {
+            l.dock(DockPlacement::Left)
+                .is_some_and(|d| d.open.unwrap_or(true))
+        })
+    };
+    view()
+        .child(
+            view().w(px(800.0)).h(px(600.0)).child(
+                dock_area()
+                    .layout(move || layout.get())
+                    .compact(move || Some(narrow.get() || left_open()))
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .w(px(80.0))
+                            .h(px(24.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .render_panel(|panel: &DockPanel| text(format!("Panel {}", panel.id)))
+                    .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
+                    .component_ref(&area)
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("open-left")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.set_dock_open(DockPlacement::Left, true);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("narrow")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || narrow.set(true)),
+        )
+}
+
+fn start_compact_while_open() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CompactWhileOpen>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app
+}
+
+#[test]
+fn a_dock_opened_in_the_turn_the_area_becomes_compact_is_presented() {
+    let mut app = start_compact_while_open();
+    assert!(!app.shows("Panel files"));
+    // The open makes the app's `compact` true in the same turn: the
+    // first press presents the drawer.
+    app.press("id:open-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+}
+
+#[test]
+fn an_area_that_only_becomes_compact_presents_no_dock() {
+    let mut app = start_compact_while_open();
+    app.wait_for("Panel c").unwrap();
+    // Compact: the center shows one group, and no dock is presented.
+    app.press("id:narrow").unwrap();
+    app.wait_for_gone("Panel c", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.settle();
+    assert!(!app.shows("Panel files"));
 }

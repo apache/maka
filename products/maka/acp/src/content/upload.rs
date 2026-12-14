@@ -25,22 +25,31 @@ use maka_plugin_core::contract::{ResourceType, binary_resource_type};
 use serde_json::{Value, json};
 use std::{ops::Range, sync::Arc};
 use tokio_util::sync::CancellationToken;
-struct Payload(Vec<u8>);
+enum Payload {
+    Bytes(Vec<u8>),
+    File(super::io::ValidatedFile),
+}
 impl ReadResource for Payload {
     fn resource_type(&self) -> ResourceType {
         binary_resource_type()
     }
     fn bytes(&self) -> usize {
-        self.0.len()
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::File(file) => file.bytes,
+        }
     }
     fn metadata(&self) -> Value {
         json!({})
     }
     fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
-        self.0
-            .get(range)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| "Attachment read exceeds immutable payload".into())
+        match self {
+            Self::Bytes(bytes) => bytes
+                .get(range)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "Attachment read exceeds immutable payload".into()),
+            Self::File(file) => file.read_range(range),
+        }
     }
 }
 pub(super) async fn publish(
@@ -50,12 +59,21 @@ pub(super) async fn publish(
     cancel: &CancellationToken,
 ) -> Result<String, crate::Error> {
     active(cancel)?;
-    let input = json!({"sessionId":session,"name":item.name,"bytes":item.bytes.len(),"digest":artifact::content_digest(&item.bytes)});
-    let resources: Attachments = [(
-        "file".into(),
-        Arc::new(Payload(item.bytes)) as Arc<dyn ReadResource>,
-    )]
-    .into();
+    let (bytes, digest, payload) = match item.data {
+        super::PreparedData::Bytes(bytes) => {
+            let len = bytes.len();
+            let digest = artifact::content_digest(&bytes);
+            (len, digest, Payload::Bytes(bytes))
+        }
+        super::PreparedData::File(file) => {
+            let len = file.bytes;
+            let digest = file.digest.clone();
+            (len, digest, Payload::File(file))
+        }
+    };
+    let input = json!({"sessionId":session,"name":item.name,"bytes":bytes,"digest":digest});
+    let resources: Attachments =
+        [("file".into(), Arc::new(payload) as Arc<dyn ReadResource>)].into();
     // Await the original confirmation even if ACP cancellation arrives during upload.
     match client
         .mutate("agent", "uploadAttachment", input, resources)

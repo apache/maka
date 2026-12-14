@@ -37,32 +37,40 @@ nsh-base.workspace = true
 nsh-core.workspace = true
 nsh-engine = { workspace = true, features = ["crypto", "js-core"] }
 nsh-system-controls.workspace = true
+nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
 
 [build-dependencies]
+cc = "1"
 maka-ui-build.workspace = true
 nsh-system-controls.workspace = true
+nsh-extra = { path = "../../../third-party/nsh/crates/nsh-extra", features = ["speech"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "AVAsset", "AVAssetExportSession", "AVAssetImageGenerator", "AVMetadataItem",
     "AVAnimation", "AVCaptureDevice", "AVCaptureInput", "AVCaptureMetadataOutput",
     "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureVideoPreviewLayer",
     "AVMediaFormat", "AVMetadataObject", "block2", "dispatch2", "objc2-quartz-core",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSItemProvider", "NSProgress", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["UIResponder", "UIView", "objc2-quartz-core"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
+    "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
+    "UIPopoverPresentationController", "UIResponder", "UIView", "UIViewController", "UIWindowScene", "block2", "objc2-quartz-core",
+] }
 core-foundation = "0.10.1"
 security-framework = "3.7.0"
 security-framework-sys = "2.17.0"
@@ -86,4 +94,3 @@ maka-web-api.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
 maka-remote-pairing.workspace = true
 futures-util.workspace = true
-tokio-tungstenite.workspace = true

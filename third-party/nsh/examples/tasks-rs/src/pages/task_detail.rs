@@ -2,11 +2,14 @@
 //! cannot be undone.
 
 use nsh_base::{alert_dialog, button, nav_page, switch, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::{element::NavPage, prelude::*};
 
-use crate::{components::header, nav, store};
+use crate::{
+    components::{TaskNotes, header},
+    nav, store,
+};
 
-pub(crate) fn task_detail(id: u32) -> Screen {
+pub(crate) fn task_detail(id: u32) -> NavPage {
     // A closure, so the task is read where it is used and follows the store.
     let task = move || store::task_by_id(id);
     nav_page().title("Task").header(header("Task")).child(
@@ -20,13 +23,9 @@ pub(crate) fn task_detail(id: u32) -> Screen {
                     .text_lg()
                     .text_color(move || theme().foreground),
             )
-            // Made by name: the web build loads its code when the page opens.
-            .child(
-                ComponentElement::<nsh_base::rich_editor::view::RichEditor>::by_name(
-                    Default::default(),
-                )
-                .flex_1(),
-            )
+            // Made by name: the web build loads its code, and the editor's,
+            // the first time a task opens.
+            .child(ComponentElement::<TaskNotes>::by_name(()).flex_1())
             .child(
                 switch()
                     .checked(move || task().is_some_and(|task| task.done))

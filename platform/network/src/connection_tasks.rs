@@ -39,17 +39,22 @@ impl ConnectionTasks {
     pub fn client_builder(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         let state = self.state.clone();
         let tracker = self.tracker.clone();
-        builder.connection_executor(move |future| {
-            let mut state = state.lock().unwrap();
-            if state.sealed {
-                // Even recursively spawned tasks are rejected after sealing.
-                drop(state);
-                drop(future);
-                return;
-            }
-            state.tasks.retain(|task| !task.is_finished());
-            state.tasks.push(tracker.spawn(future).abort_handle());
-        })
+        // Dedicated single-request clients drop before the response body finishes
+        // streaming, leaving hyper's ping recorder at strong_count == 2 (which
+        // hyper treats as idle unless while_idle is enabled).
+        builder
+            .http2_keep_alive_while_idle(true)
+            .connection_executor(move |future| {
+                let mut state = state.lock().unwrap();
+                if state.sealed {
+                    // Even recursively spawned tasks are rejected after sealing.
+                    drop(state);
+                    drop(future);
+                    return;
+                }
+                state.tasks.retain(|task| !task.is_finished());
+                state.tasks.push(tracker.spawn(future).abort_handle());
+            })
     }
     fn abort(&self) {
         let mut state = self.state.lock().unwrap();

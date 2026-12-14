@@ -91,6 +91,7 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 **原始按键事件。** 与桌面一致，获得焦点的自定义视图也能直接听到按键：`onKeyDown` / `onKeyUp`（Rust 视图的
 `on_key_down` / `on_key_up`）收到 `KeyEvent`，其中 `key` 是终端报告的逻辑按键（`a`、`A`、`ArrowLeft`、`Enter`），
 并带有终端报告的 `modifiers` 和 `repeat`。`code` 始终为空：终端不报告硬件按键身份，宿主也绝不根据按键输入的字符推断。
+`timestamp` 是宿主读到按键的时间，与触摸使用同一时钟：终端不随输入发送时间，因此宿主读到之前的延迟仍包含在内。
 `defaultPrevented` 是捕获规则（`capture_keys`）的决定，与应用 keymap 使用同一套规范快捷键匹配；被捕获的按键会被标记，
 不执行终端的默认行为，但监听者仍能听到。应用自己的快捷键保持优先，文本框和 Minibuffer 保留自己的按键。dialog（`Modal`）是
 键盘边界；sheet 是同一窗口内的浮层，其中的按键跟随声明它的视图，门户（overlay）同理，与桌面一致。
@@ -187,7 +188,7 @@ nsh run App.tsx --target tui --points-per-cell 10x20
 | `Switch` | 开为 `[✓]`，关为 `[ ]`，与复选框相同 |
 | `Slider` | 一行 `─`，到当前值为止用 `━` 填充，每个滑块一个 `●` |
 | `Progress` | 指示色的粗线 `━`，其后为线条色的细线 `─` |
-| `Select`、`Combobox`、`DatePicker` | 当前值（`Select` 未选中时是 `placeholder`，或应用的 `trigger`），色带右端是 `▾`，它后面留一个空白 Cell，与文字前的一格对称，有值可清除时它前面是 `×`；标识为 muted 色，聚焦或打开时为强调色；列表在它下方展开。应用自己的 `trigger` 在色带末尾留出三个 Cell 给标识（带 `×` 时六个） |
+| `Select`、`Combobox`、`DatePicker` | 当前值（`Select` 未选中时是 `placeholder`，或应用的 `trigger`），色带右端是 `▾`，它后面留一个空白 Cell，与文字前的一格对称，有值可清除时它前面是 `×`；标识为 muted 色，聚焦或打开时为强调色；列表在它下方展开。`Select` 的触发框与 select 同宽，给 select 设的宽会到达应用的色带；应用自己的 `trigger` 在色带末尾留出三个 Cell 给标识（带 `×` 时六个） |
 | `Tabs` | 标签页排成一行，选中的为粗体 |
 | `Calendar`、`DatePicker` | 像 `cal` 的月历：日期数字按列右对齐，今天为粗体，选中的日期显示为色带；选择月份和年份的视图在月历宽度内居中 |
 | `OtpInput` | 各格排成一行，终端光标位于下一个数字所在格的中间；空格显示暗淡的 `·`，遮盖的数字显示 `●`；有边框、无填充的格是一个线框（`┌───┐`），数字居中，下一个格的边线为强调色 |
@@ -285,6 +286,18 @@ nsh test --target tui
 `open(entry, { width, height })` 以 point 设置视口（默认 390 × 844），向上取整为完整 Cell。`app.screenshot("cells.json")`
 以 UTF-8 JSON 返回屏幕内容，每个 Cell 一项，包含字符、颜色和修饰符，测试可以逐字节比较渲染结果
 （[测试](./testing-and-trace.md#在真实平台上运行)）。
+
+## 打包
+
+```sh
+nsh package my-app --target tui
+```
+
+为当前机器的系统和处理器生成终端应用：`.nsh/out/<Name>/` 中有可执行文件（应用名的小写，Windows 上为 `<name>.exe`），
+旁边的 `nsh/` 中有 bundle、资源和 `app.json`；同样内容的 `<Name>.tar.gz` 用于分发。可执行文件就是终端宿主：带 Rust
+crate 的应用（`nsh.json` `"rust"` 或 `"root"`）得到自己的宿主，与这些 crate 一起以优化模式构建，和 `nsh run --target tui`
+运行的一样；TSX 应用使用预构建的宿主。它运行旁边的 bundle（通过符号链接运行，比如放在 `~/.local/bin`，也能找到），
+命令行参数留给应用；`nsh.json` 的 `tui.pointsPerCell` 和 `"dataDir"` 生效。要分发到哪些系统和处理器，就在对应机器上各打一次包。
 
 ## 运行 bundle
 

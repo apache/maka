@@ -24,7 +24,7 @@ use super::{
 };
 use crate::application::{
     Result,
-    transport::{HostEndpoint, NativeGrant, wire},
+    transport::{HostEndpoint, wire},
 };
 use crate::ipc;
 use maka_event_log::root::RootNamespaces;
@@ -53,7 +53,6 @@ pub struct Request {
     pub state_domain: Option<String>,
     pub deployment: Uuid,
     pub endpoints: BTreeMap<String, HostEndpoint>,
-    pub native: Vec<NativeGrant>,
 }
 impl Request {
     pub fn validate(&self) -> Result<()> {
@@ -72,9 +71,6 @@ impl Request {
                 return Err("invalid Host endpoint name".into());
             }
             endpoint.validate()?;
-        }
-        for grant in &self.native {
-            grant.validate()?;
         }
         Ok(())
     }
@@ -124,24 +120,58 @@ impl<'a> Target<'a> {
     }
 }
 
-async fn connect_target(executable: &Path, target: Target<'_>) -> Result<Client> {
-    tokio::time::timeout(Duration::from_secs(40), async {
-        let namespaces =
-            RootNamespaces::for_current_account().map_err(|error| error.to_string())?;
-        let prepared = prepare_target(executable, target, &namespaces).await?;
-        let client = Client::connect(
-            &prepared.discovery.endpoint,
-            Some(prepared.discovery.host_epoch),
-        )
-        .await?;
-        if client.source() != &prepared.discovery.source {
-            return Err("local Host source changed during admission".into());
+const STARTUP_STALL_TIMEOUT: Duration = Duration::from_secs(40);
+const MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+async fn wait_with_migration_liveness<T, F>(
+    root: &Path,
+    stall_timeout: Duration,
+    poll_interval: Duration,
+    future: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    tokio::pin!(future);
+    let mut deadline = tokio::time::Instant::now() + stall_timeout;
+    loop {
+        let wake = deadline.min(tokio::time::Instant::now() + poll_interval);
+        tokio::select! {
+            result = &mut future => return result,
+            _ = tokio::time::sleep_until(wake) => {
+                if maka_event_log::migration_status::StartupMigrationStatus::read_active(root).is_some() {
+                    deadline = tokio::time::Instant::now() + stall_timeout;
+                } else if tokio::time::Instant::now() >= deadline {
+                    return Err("local Host connection/startup deadline elapsed".into());
+                }
+            }
         }
-        drop(prepared);
-        Ok(client)
-    })
+    }
+}
+
+async fn connect_target(executable: &Path, target: Target<'_>) -> Result<Client> {
+    let root = target.root().to_path_buf();
+    wait_with_migration_liveness(
+        &root,
+        STARTUP_STALL_TIMEOUT,
+        MIGRATION_POLL_INTERVAL,
+        async {
+            let namespaces =
+                RootNamespaces::for_current_account().map_err(|error| error.to_string())?;
+            let prepared = prepare_target(executable, target, &namespaces).await?;
+            let client = Client::connect(
+                &prepared.discovery.endpoint,
+                Some(prepared.discovery.host_epoch),
+            )
+            .await?;
+            if client.source() != &prepared.discovery.source {
+                return Err("local Host source changed during admission".into());
+            }
+            drop(prepared);
+            Ok(client)
+        },
+    )
     .await
-    .map_err(|_| "local Host connection/startup deadline elapsed".to_owned())?
 }
 
 pub struct Prepared {
@@ -265,4 +295,55 @@ async fn launch(executable: &Path, target: Target<'_>) -> Result<(Anchor, Ready)
         },
         ready,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::migration_status::StartupMigrationStatus;
+
+    #[tokio::test]
+    async fn startup_timeout_extends_while_migration_is_active_and_fires_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Without an active migration status file, stall timeout fires promptly.
+        let err = wait_with_migration_liveness(
+            dir.path(),
+            Duration::from_millis(60),
+            Duration::from_millis(15),
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<(), String>(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("deadline elapsed"), "{err}");
+
+        // 2. While a live PID publishes StartupMigrationStatus, startup does not time out.
+        let status_path = StartupMigrationStatus::path_for_root(dir.path());
+        let active = StartupMigrationStatus {
+            pid: std::process::id(),
+            completed: 1,
+            total: 5,
+            version: 89,
+            description: "compress recall".into(),
+            started_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        std::fs::write(&status_path, serde_json::to_vec(&active).unwrap()).unwrap();
+        let value = wait_with_migration_liveness(
+            dir.path(),
+            Duration::from_millis(50),
+            Duration::from_millis(15),
+            async {
+                tokio::time::sleep(Duration::from_millis(140)).await;
+                Ok::<_, String>(42u32)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, 42);
+        let _ = std::fs::remove_file(&status_path);
+    }
 }

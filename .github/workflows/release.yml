@@ -52,13 +52,13 @@ defaults:
 jobs:
   prepare:
     runs-on: ubuntu-latest
-    environment: release
     timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       commit: ${{ steps.meta.outputs.commit }}
       build_date: ${{ steps.meta.outputs.build_date }}
+      update_public_key: ${{ steps.updater-key.outputs.public_key }}
       v8_linux_arm64_key: ${{ steps.v8.outputs.key }}
       v8_linux_arm64_pinned: ${{ steps.v8.outputs.pinned }}
     steps:
@@ -132,21 +132,22 @@ jobs:
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "build_date=${build_date}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify updater signing keypair before building or publishing
+      - id: updater-key
+        name: Validate release updater public key before building
         env:
-          MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
-          MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
+          MAKA_RELEASE_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_RELEASE_UPDATE_PUBLIC_KEY }}
         run: |
           node --input-type=module -e '
-            import { derivePublicKey } from "./scripts/rust/nightly-manifest.mjs";
-            const secret = (process.env.MAKA_UPDATE_SIGNING_KEY ?? "").trim();
-            const pub = (process.env.MAKA_UPDATE_PUBLIC_KEY ?? "").trim();
-            if (!secret || !pub) {
-              throw new Error("Both MAKA_UPDATE_SIGNING_KEY secret and MAKA_UPDATE_PUBLIC_KEY variable must be configured in the release environment");
+            import { appendFileSync } from "node:fs";
+            const pub = (process.env.MAKA_RELEASE_UPDATE_PUBLIC_KEY ?? "").trim();
+            if (!pub) {
+              throw new Error("Repository variable MAKA_RELEASE_UPDATE_PUBLIC_KEY must be configured");
             }
-            if (derivePublicKey(secret) !== pub) {
-              throw new Error("MAKA_UPDATE_SIGNING_KEY does not match MAKA_UPDATE_PUBLIC_KEY");
+            const bytes = Buffer.from(pub, "base64");
+            if (bytes.length !== 32 || bytes.toString("base64") !== pub) {
+              throw new Error("MAKA_RELEASE_UPDATE_PUBLIC_KEY must be 32 raw Ed25519 bytes encoded as base64");
             }
+            appendFileSync(process.env.GITHUB_OUTPUT, `public_key=${pub}\n`);
           '
 
       - id: v8
@@ -165,23 +166,25 @@ jobs:
       pack_npm: ${{ inputs.publish_npm }}
       version: ${{ needs.prepare.outputs.version }}
       commit: ${{ needs.prepare.outputs.commit }}
-      environment: release
+      update_public_key: ${{ needs.prepare.outputs.update_public_key }}
       v8_linux_arm64_key: ${{ needs.prepare.outputs.v8_linux_arm64_key }}
       v8_linux_arm64_pinned: ${{ needs.prepare.outputs.v8_linux_arm64_pinned }}
-    secrets: inherit
 
-  publish-npm:
+  # GitHub Actions triggers a separate environment approval for every sequential
+  # job referencing a protected environment. Keep all release-environment side
+  # effects in this single job so a normal release requires exactly one approval.
+  publish:
     needs: [prepare, artifacts]
     if: >-
-      inputs.publish_npm &&
+      (inputs.publish_npm || inputs.publish_release) &&
       !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.artifacts.result == 'success'
     runs-on: ubuntu-latest
     environment: release
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v7
@@ -194,10 +197,35 @@ jobs:
           node-version: "26"
           registry-url: "https://registry.npmjs.org"
 
+      - id: verify-updater-key
+        name: Verify updater signing keypair matches built artifacts
+        env:
+          MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
+          MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
+          BUILT_UPDATE_PUBLIC_KEY: ${{ needs.prepare.outputs.update_public_key }}
+        run: |
+          node --input-type=module -e '
+            import { derivePublicKey } from "./scripts/rust/nightly-manifest.mjs";
+            const secret = (process.env.MAKA_UPDATE_SIGNING_KEY ?? "").trim();
+            const envPub = (process.env.MAKA_UPDATE_PUBLIC_KEY ?? "").trim();
+            const builtPub = (process.env.BUILT_UPDATE_PUBLIC_KEY ?? "").trim();
+            if (!secret || !envPub || !builtPub) {
+              throw new Error("MAKA_UPDATE_SIGNING_KEY, MAKA_UPDATE_PUBLIC_KEY, and MAKA_RELEASE_UPDATE_PUBLIC_KEY must all be configured");
+            }
+            if (derivePublicKey(secret) !== envPub) {
+              throw new Error("MAKA_UPDATE_SIGNING_KEY does not match MAKA_UPDATE_PUBLIC_KEY in the release environment");
+            }
+            if (envPub !== builtPub) {
+              throw new Error("MAKA_RELEASE_UPDATE_PUBLIC_KEY does not match MAKA_UPDATE_PUBLIC_KEY in the release environment");
+            }
+          '
+
       - name: Upgrade npm for OIDC Trusted Publishing
+        if: inputs.publish_npm
         run: npm install --global --no-audit --no-fund npm@latest
 
       - name: Download release npm platform packages
+        if: inputs.publish_npm
         uses: actions/download-artifact@v8
         with:
           pattern: release-npm-*
@@ -205,6 +233,7 @@ jobs:
           merge-multiple: true
 
       - name: Pack @maka-agent/cli launcher and maka-agent alias
+        if: inputs.publish_npm
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -214,7 +243,9 @@ jobs:
             --output npm-dist \
             --tag latest
 
-      - name: Publish packages under the @latest tag via npm Trusted Publishing (OIDC)
+      - id: publish-npm
+        name: Publish packages under the @latest tag via npm Trusted Publishing (OIDC)
+        if: inputs.publish_npm
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
@@ -224,40 +255,46 @@ jobs:
             --tag latest \
             --provenance
 
-  release:
-    needs: [prepare, artifacts, publish-npm]
-    if: >-
-      inputs.publish_release &&
-      !cancelled() &&
-      needs.prepare.result == 'success' &&
-      needs.artifacts.result == 'success' &&
-      (needs.publish-npm.result == 'success' || needs.publish-npm.result == 'skipped')
-    runs-on: ubuntu-latest
-    environment: release
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          persist-credentials: false
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "26"
-
       - name: Download release platform artifacts
+        if: inputs.publish_release
         uses: actions/download-artifact@v8
         with:
           pattern: release-pkg-*
           path: dist
           merge-multiple: true
 
-      - name: Include ASF DISCLAIMER
-        run: cp DISCLAIMER dist/DISCLAIMER
+      - name: Include installer script and ASF DISCLAIMER
+        if: inputs.publish_release
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          node scripts/rust/package-nightly.mjs render-install-script \
+            --channel release \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --output dist/install.sh
+          cp DISCLAIMER dist/DISCLAIMER
+
+      - name: Generate automated release notes
+        if: inputs.publish_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          node scripts/rust/release-notes.mjs \
+            --channel release \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --head-commit "$COMMIT" \
+            --notes-env RELEASE_NOTES \
+            --output auto-notes.md
 
       - name: Generate checksums, signed updater manifest, and release notes
+        if: inputs.publish_release
         env:
           MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
           MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
@@ -266,7 +303,7 @@ jobs:
           COMMIT: ${{ needs.prepare.outputs.commit }}
           BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
           RELEASE_NOTES: ${{ inputs.notes }}
-          NPM_PUBLISHED: ${{ needs.publish-npm.result == 'success' }}
+          NPM_PUBLISHED: ${{ steps.publish-npm.outcome == 'success' }}
         run: |
           args=(
             --channel release
@@ -281,7 +318,10 @@ jobs:
             --expected-public-key "$MAKA_UPDATE_PUBLIC_KEY"
           )
           if [[ -n "$RELEASE_NOTES" ]]; then
-            args+=(--notes "$RELEASE_NOTES")
+            args+=(--notes-env RELEASE_NOTES)
+          fi
+          if [[ -s auto-notes.md ]]; then
+            args+=(--notes-file auto-notes.md)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)
@@ -289,6 +329,7 @@ jobs:
           node scripts/rust/nightly-manifest.mjs generate "${args[@]}"
 
       - name: Publish GitHub Release
+        if: inputs.publish_release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -304,13 +345,12 @@ jobs:
             --notes-file release-notes.md
 
   seal-capsule:
-    needs: [prepare, artifacts, release]
+    needs: [prepare, publish]
     if: >-
       inputs.publish_release &&
       !cancelled() &&
-      needs.release.result == 'success'
+      needs.publish.result == 'success'
     runs-on: ubuntu-latest
-    environment: release
     timeout-minutes: 15
     permissions:
       contents: write

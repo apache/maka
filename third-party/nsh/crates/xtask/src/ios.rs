@@ -165,8 +165,7 @@ pub(crate) fn xcframeworks(out: &Path, work: &Path, options: Options) -> anyhow:
                     ],
                     &format!("the runtime of {name} for {}", arch.rust),
                 )?;
-                let rust_lib = root
-                    .join("target")
+                let rust_lib = crate::cargo::target_dir()?
                     .join(arch.rust)
                     .join("release/libnsh_platform_ios.a");
                 let dir = work.join(name).join(arch.rust);
@@ -427,6 +426,7 @@ fn info_plist(platform: &Platform) -> String {
 pub(crate) fn build(options: Options) -> anyhow::Result<PathBuf> {
     let root = android::root();
     let out = root.join("dist/nsh/embed/ios");
+    // Its own intermediate files, not a cargo build's: in the checkout.
     let work = root.join("target/ios-embed");
     xcframeworks(&out, &work, options)?;
     Ok(out)

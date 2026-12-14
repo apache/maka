@@ -430,6 +430,33 @@ fn dialogs_in_a_scroll_view_open_with_content_culling() {
     assert!(text_id(&batch, "far down").is_some());
 }
 
+const BUTTON_STRINGS: &str = r#"import { mount, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <View>
+    <Button testID="plain">Apply</Button>
+    <Button testID="wrapped">
+      <Text>Wrapped</Text>
+    </Button>
+  </View>
+));
+"#;
+
+/// A string in a `Button` (`<Button>Apply</Button>`, issue #3982) shows,
+/// as a text the button wraps it in, beside a `Text` child, which the
+/// button places as it is.
+#[test]
+fn a_string_in_a_button_shows() {
+    let (_engine, rx) = start_app(BUTTON_STRINGS);
+    let batch = next(&rx, |b| text_id(b, "Wrapped").is_some());
+    let shown = texts(&batch);
+    assert!(shown.contains(&"Apply".to_string()), "{shown:?}");
+    // The app's `Text` is its own node (JS's ids are even), not a span in
+    // a text of the button's.
+    assert_eq!(text_id(&batch, "Wrapped").map(|id| id % 2), Some(0));
+}
+
 const SLIDING_CARDS: &str = r#"import { createAnimatedValue, mount, Scroll, Text, View } from "nsh";
 
 // A page of sections that fade and slide 14pt up into place as they appear.
@@ -849,6 +876,170 @@ fn a_branch_expression_stays_when_a_sibling_changes() {
     assert!(remade.is_empty(), "{remade:#?}");
 }
 
+/// The inputs `batch` makes.
+fn inputs_made(batch: &MountBatch) -> Vec<u32> {
+    batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: nsh_core::ViewKind::Input,
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The views `batch` removes or deletes.
+fn views_let_go(batch: &MountBatch) -> Vec<u32> {
+    batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Remove { id } | MountItem::Delete { id } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+const ROW_BRANCH_EXPRESSIONS: &str = r#"
+import { mount, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+
+const ready = signal(true);
+function Shown(props: { children?: any }) {
+  return <If when={ready()}>{props.children}</If>;
+}
+
+const ids = signal([0]);
+const saved = signal(false);
+mount(() => (
+  <View>
+    <View>
+      <Each of={ids()} key={(id) => id}>
+        {(id) => <If when={ready()}>{<Input testID={`alone ${id()}`} />}</If>}
+      </Each>
+    </View>
+    <Each of={ids()} key={(id) => id}>
+      {(id) => <If when={ready()}>{<Input testID={`expression ${id()}`} />}</If>}
+    </Each>
+    <Each of={ids()} key={(id) => id}>
+      {(id) => <Shown><Input testID={`children ${id()}`} /></Shown>}
+    </Each>
+    <Each of={ids()} key={(id) => id}>
+      {(id) => (
+        <>
+          <Text>{`fragment ${id()}`}</Text>
+          <If when={ready()}>{<Input testID={`fragment ${id()}`} />}</If>
+        </>
+      )}
+    </Each>
+    {saved() ? <Text>saved</Text> : null}
+    <Text onPress={() => saved.set(true)}>save</Text>
+    <Text onPress={() => ids.set([0, 1])}>add</Text>
+    <Text onPress={() => ids.set([0])}>remove</Text>
+  </View>
+));
+"#;
+
+/// An `<Each>` row whose `<If>` branch is an expression (`{<X />}`, a
+/// component's `children`, one inside a fragment) keeps its nodes when a
+/// sibling beside the list changes and when other rows come and go: the
+/// row's own memo calls the expression, not the effect that shows the list
+/// with its siblings or a memo made again for each change of the rows (a
+/// comment's row, and the effects in it, made again whenever a comment was
+/// added).
+#[test]
+fn an_each_rows_branch_expression_stays_when_rows_or_siblings_change() {
+    let (engine, rx) = start_app(ROW_BRANCH_EXPRESSIONS);
+    let control = engine.control();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let rows = inputs_made(&first);
+    assert_eq!(rows.len(), 4, "{:#?}", first.items);
+    let (save, add, remove) = (
+        text_id(&first, "save").expect("save"),
+        text_id(&first, "add").expect("add"),
+        text_id(&first, "remove").expect("remove"),
+    );
+    let press = |id| control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    let kept = |batch: &MountBatch| {
+        let gone = views_let_go(batch);
+        assert!(
+            rows.iter().all(|id| !gone.contains(id)),
+            "{:#?}",
+            batch.items
+        );
+    };
+
+    press(save);
+    let batch = next(&rx, |b| texts(b).iter().any(|t| t == "saved"));
+    assert!(inputs_made(&batch).is_empty(), "{:#?}", batch.items);
+    kept(&batch);
+
+    press(add);
+    let batch = next(&rx, |b| !inputs_made(b).is_empty());
+    assert_eq!(inputs_made(&batch).len(), 4, "{:#?}", batch.items);
+    kept(&batch);
+
+    press(remove);
+    let batch = next(&rx, |b| !views_let_go(b).is_empty());
+    assert!(inputs_made(&batch).is_empty(), "{:#?}", batch.items);
+    kept(&batch);
+}
+
+const ROWS_AFTER_MOUNT: &str = r#"
+import { mount, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+
+const ready = signal(true);
+const ids = signal<number[]>([]);
+const saved = signal(false);
+mount(() => (
+  <View>
+    <Each of={ids()} key={(id) => id}>
+      {(id) => <If when={ready()}>{<Input testID={`row ${id()}`} />}</If>}
+    </Each>
+    {saved() ? <Text>saved</Text> : null}
+    <Text onPress={() => saved.set(true)}>save</Text>
+    <Text onPress={() => ids.set([...ids(), ids().length])}>add</Text>
+  </View>
+));
+"#;
+
+/// The same for rows of a list that had none when it was first shown,
+/// which the effect showing the list resolved itself.
+#[test]
+fn an_each_rows_branch_expression_stays_when_its_rows_came_after_mount() {
+    let (engine, rx) = start_app(ROWS_AFTER_MOUNT);
+    let control = engine.control();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    assert!(inputs_made(&first).is_empty(), "{:#?}", first.items);
+    let (save, add) = (
+        text_id(&first, "save").expect("save"),
+        text_id(&first, "add").expect("add"),
+    );
+    let press = |id| control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        press(add);
+        let batch = next(&rx, |b| !inputs_made(b).is_empty());
+        assert_eq!(inputs_made(&batch).len(), 1, "{:#?}", batch.items);
+        let gone = views_let_go(&batch);
+        assert!(rows.iter().all(|id| !gone.contains(id)), "{gone:?}");
+        rows.extend(inputs_made(&batch));
+    }
+    press(save);
+    let batch = next(&rx, |b| texts(b).iter().any(|t| t == "saved"));
+    assert!(inputs_made(&batch).is_empty(), "{:#?}", batch.items);
+    let gone = views_let_go(&batch);
+    assert!(rows.iter().all(|id| !gone.contains(id)), "{gone:?}");
+}
+
 const NESTED_CHILDREN: &str = r#"
 import { mount, signal, Text, View } from "nsh";
 
@@ -1103,7 +1294,7 @@ mount(() => (
     <Input
       placeholder="A much longer placeholder"
       style={{ width: 300, height: 40 }}
-      onContentSizeChange={({ size: e }) => size.set(`${e.width}x${e.height}`)}
+      onContentSizeChange={({ size: e }) => size.set(`${e.width}x${Math.round(e.height * 100) / 100}`)}
     />
     <Text>{`size ${size()}`}</Text>
   </View>
@@ -1140,14 +1331,15 @@ fn inputs_report_their_text_size_as_it_changes() {
         }
     };
     let (input, empty) = wait("");
-    // An empty line (ApproxTextEngine gives its zero-width space a width).
-    assert_eq!(empty, "size 8x17");
+    // An empty line (ApproxTextEngine gives its zero-width space a width),
+    // its height exact rather than rounded up to a pixel (#4717).
+    assert_eq!(empty, "size 8x16.8");
     let control = engine.control();
     let mut last = empty;
     for (count, (text, want)) in [
-        ("ab", "size 16x17"),
-        ("abc", "size 24x17"),
-        ("", "size 8x17"),
+        ("ab", "size 16x16.8"),
+        ("abc", "size 24x16.8"),
+        ("", "size 8x16.8"),
     ]
     .into_iter()
     .enumerate()
@@ -1486,6 +1678,15 @@ fn dialogs_render_their_parts_and_close_from_the_backdrop() {
         i,
         MountItem::Insert { parent, child, before: Some(b) } if *parent == modal && *child == backdrop && *b == parts[0]
     )));
+    // Its presses are the pointer's: assistive technologies don't get an
+    // unnamed button (Escape and the dialog's controls close it).
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::ViewProps { id, props } if *id == backdrop && props.accessibility.hidden
+        )),
+        "the backdrop is hidden from assistive technologies"
+    );
     // Pressing it closes the dialog although `open` stays true.
     control.dispatch_event(backdrop, EventKind::Press, EventPayload::None);
     let batch = next(&rx, |b| {
@@ -1626,6 +1827,7 @@ mount(() => (
               {
                 key: "more",
                 symbol: "ellipsis.circle",
+                badge: "",
                 menu: [
                   {
                     label: suspended() ? "Reinstate" : "Suspend",
@@ -1644,7 +1846,12 @@ mount(() => (
                   },
                 ],
               },
-              { key: "add", systemItem: "add", onPress: () => log.update((l) => [...l, "press add"]) },
+              {
+                key: "add",
+                systemItem: "add",
+                badge: "99+",
+                onPress: () => log.update((l) => [...l, "press add"]),
+              },
             ],
           }}
         >
@@ -1687,6 +1894,10 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
     );
+    // No badge; `""`, a dot; a text, shown as given.
+    assert_eq!(config.right_items[0].badge, None);
+    assert_eq!(config.right_items[1].badge.as_deref(), Some(""));
+    assert_eq!(config.right_items[2].badge.as_deref(), Some("99+"));
     let menu = config.right_items[1].menu.as_ref().expect("more menu");
     assert_eq!(menu.len(), 2);
     let suspend_id = match &menu[0] {
@@ -1730,7 +1941,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         })
         .expect("updated page");
     assert!(
-        nsh_core::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+        nsh_core::element::header::same_buttons(&config.right_items, &updated.right_items),
         "same keys keep the UIBarButtonItems"
     );
     let new_edit_id = updated.right_items[0].press_id;
@@ -2130,6 +2341,49 @@ fn set_routes_keeps_the_pages_of_routes_of_every_kind() {
         last.map(String::as_str),
         Some("made a a 1 page NaN b 1 NaN"),
         "{all:?}"
+    );
+}
+
+const HEADER_ITEM_BADGES: &str = r#"
+import { mount, Text } from "nsh";
+import { NavPage } from "nsh/base";
+
+function attempt(badge: unknown) {
+  try {
+    <NavPage title="page" ios={{ headerRightItems: [{ symbol: "bell", badge: badge as never }] }} />;
+    return "rendered";
+  } catch (e) {
+    const error = e as Error;
+    return `${error.name}(${error.message})`;
+  }
+}
+const results = [
+  `text:${attempt("3")}`,
+  `dot:${attempt("")}`,
+  `none:${attempt(undefined)}`,
+  `number:${attempt(3)}`,
+  `object:${attempt({ count: 3 })}`,
+];
+mount(() => <Text>{results.join(" ")}</Text>);
+"#;
+
+/// A header item's `badge` is a string; any other value (a number, an
+/// object) throws a `TypeError` naming the prop.
+#[test]
+fn header_item_badges_other_than_strings_throw() {
+    let (_engine, rx) = start_app(HEADER_ITEM_BADGES);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let wrong = "TypeError(nsh: ios.headerRightItems: a header item's badge is a string \
+                 (`\"\"`: a dot))";
+    assert_eq!(
+        texts(&first),
+        [format!(
+            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong}"
+        )],
+        "{:?}",
+        texts(&first)
     );
 }
 

@@ -93,7 +93,8 @@ fn start_mixed_doc(doc: Value) -> Headless {
     app
 }
 
-/// The paragraph's laid-out text (padding placeholders included) and its
+/// The paragraph's laid-out text (padding placeholders and their word
+/// joiners included) and its
 /// headless layout (characters at `0.55 × font_size`, attachments at their
 /// own widths).
 fn laid(app: &Headless) -> (String, Arc<nsh_core::AttributedText>, nsh_core::TextLayout) {
@@ -103,8 +104,12 @@ fn laid(app: &Headless) -> (String, Arc<nsh_core::AttributedText>, nsh_core::Tex
         .layout_nodes()
         .into_iter()
         .find_map(|node| {
-            node.text
-                .filter(|t| t.text.text.replace(nsh_core::ATTACHMENT_CHAR, "") == "abcdef")
+            node.text.filter(|t| {
+                t.text
+                    .text
+                    .replace([nsh_core::ATTACHMENT_CHAR, '\u{2060}'], "")
+                    == "abcdef"
+            })
         })
         .expect("the paragraph's text");
     let engine = nsh_core::ApproxTextEngine;
@@ -135,20 +140,26 @@ fn presses_in_a_padded_larger_mark_land_on_character_edges() {
     let mut app = start_mixed_doc(mixed_doc());
     let (text, attributed, layout) = laid(&app);
     let ph = nsh_core::ATTACHMENT_CHAR;
-    // The core pads the code span with a placeholder on each side.
-    assert_eq!(text, format!("ab{ph}cd{ph}ef"), "{attributed:?}");
-    // Laid-out index → document position: each placeholder before it is
-    // no offset of the text.
-    for (k, pos) in [(0, 1), (1, 2), (3, 3), (4, 4), (6, 5), (7, 6), (8, 7)] {
+    // The core pads the code span with a placeholder on each side, glued to
+    // its characters by a word joiner.
+    assert_eq!(
+        text,
+        format!("ab{ph}\u{2060}cd\u{2060}{ph}ef"),
+        "{attributed:?}"
+    );
+    // Laid-out index → document position: each placeholder and joiner
+    // before it is no offset of the text.
+    for (k, pos) in [(0, 1), (1, 2), (4, 3), (5, 4), (8, 5), (9, 6), (10, 7)] {
         press(&mut app, "text:abcdef", edge(&layout, k));
         see(&mut app, &format!("Sel {pos}-{pos}"));
     }
-    // "d" (laid 4, after a placeholder) to "f" (laid 7, after both: position 6): a
-    // shift-press extends to the character edge, not past the padding.
-    press(&mut app, "text:abcdef", edge(&layout, 4));
+    // "d" (laid 5, after a placeholder and a joiner) to "f" (laid 9, after
+    // both pads: position 6): a shift-press extends to the character edge,
+    // not past the padding.
+    press(&mut app, "text:abcdef", edge(&layout, 5));
     see(&mut app, "Sel 4-4");
     app.hold_keys("shift", true).unwrap();
-    press(&mut app, "text:abcdef", edge(&layout, 7));
+    press(&mut app, "text:abcdef", edge(&layout, 9));
     app.hold_keys("shift", false).unwrap();
     see(&mut app, "Sel 4-6");
 }
@@ -162,21 +173,106 @@ fn presses_and_carets_stay_aligned_with_an_inline_image_and_padded_mark() {
     let mut app = start_mixed_doc(mixed_with_image_doc());
     let (text, attributed, layout) = laid(&app);
     let ph = nsh_core::ATTACHMENT_CHAR;
-    // `ab` + image attachment + left pad + `cd` + right pad + `ef`.
-    assert_eq!(text, format!("ab{ph}{ph}cd{ph}ef"), "{attributed:?}");
+    // `ab` + image attachment + left pad + `cd` + right pad + `ef`, the
+    // pads glued to `cd` by word joiners.
+    assert_eq!(
+        text,
+        format!("ab{ph}{ph}\u{2060}cd\u{2060}{ph}ef"),
+        "{attributed:?}"
+    );
     app.press("text:Measure").unwrap();
     // Image's own box is 80pt; caret after it steps past both the 80pt image
     // and the 8pt `px-2` left spacer before `cd`.
     see(&mut app, "Img Some(80.0) gap 88");
     let selector = format!("text:ab{ph}cdef");
-    for (k, pos) in [(0, 1), (1, 2), (4, 4), (5, 5), (7, 6), (8, 7), (9, 8)] {
+    for (k, pos) in [(0, 1), (1, 2), (5, 4), (6, 5), (9, 6), (10, 7), (11, 8)] {
         press(&mut app, &selector, edge(&layout, k));
         see(&mut app, &format!("Sel {pos}-{pos}"));
     }
-    press(&mut app, &selector, edge(&layout, 5));
+    press(&mut app, &selector, edge(&layout, 6));
     see(&mut app, "Sel 5-5");
     app.hold_keys("shift", true).unwrap();
-    press(&mut app, &selector, edge(&layout, 8));
+    press(&mut app, &selector, edge(&layout, 10));
     app.hold_keys("shift", false).unwrap();
     see(&mut app, "Sel 5-7");
+}
+
+/// A padded `details` frames its summary line inside views of its own (the
+/// marker's row, then the content): the caret at the summary's start is
+/// where its text is drawn, padding and holder included.
+#[component]
+fn PaddedDetails(props: MixedProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let asked = session.clone();
+    let measured = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .classes({
+                        let mut classes = RichEditorClasses::default();
+                        classes.nodes =
+                            Some([("details".into(), "pl-[40px] pt-[30px]".into())].into());
+                        classes
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    let at = asked.coords_at_pos(2).map(|b| b.origin);
+                    measured.set(format!("At {:?}", at.map(|p| (p.x.0, p.y.0))));
+                })
+                .child(text("Measure")),
+        )
+        .child(text(move || measured.get()))
+        .child(text("Ready"))
+}
+
+/// A padded `details` frames its summary inside its padding: the caret's
+/// place at the summary's start is where its text is drawn.
+#[test]
+fn a_padded_details_summary_has_its_caret_on_its_text() {
+    let doc = json!({"type": "doc", "content": [{"type": "details", "attrs": {"open": true}, "content": [
+        {"type": "detailsSummary", "content": [{"type": "text", "text": "ab"}]},
+        {"type": "detailsContent", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "cd"}]}
+        ]}
+    ]}]});
+    let session = session(doc);
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PaddedDetails>(
+            move || MixedProps {
+                session: Some(session.clone()),
+            },
+        ))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let (text_at, editor_at) = {
+        let s = app.screen();
+        let text_at = s
+            .layout_nodes()
+            .into_iter()
+            .find_map(|n| {
+                n.text
+                    .filter(|t| t.text.text.as_str() == "ab")
+                    .map(|t| t.content.origin)
+            })
+            .expect("the summary's text");
+        (
+            text_at,
+            s.layout("id:editor").unwrap().unwrap().bounds.origin,
+        )
+    };
+    app.press("text:Measure").unwrap();
+    let want = format!(
+        "At Some(({:?}, {:?}))",
+        (text_at.x - editor_at.x).0,
+        (text_at.y - editor_at.y).0
+    );
+    app.wait_for(&format!("text:{want}")).unwrap();
 }

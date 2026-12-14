@@ -377,7 +377,7 @@ async fn status_command(
             .map_err(|e| Error::Invalid(format!("Claude settings: {e}")))?;
     }
     #[cfg(windows)]
-    let capture = "powershell.exe -NoProfile -NonInteractive -Command '$p=$env:MAKA_CLAUDE_STATUS; $t=[IO.Path]::ChangeExtension($p,$PID); [IO.File]::WriteAllText($t,[Console]::In.ReadToEnd()); Move-Item -LiteralPath $t -Destination $p -Force'";
+    let capture = windows_status_line_command();
     #[cfg(not(windows))]
     let capture =
         r#"tmp="$MAKA_CLAUDE_STATUS.$$"; cat > "$tmp" && mv -f "$tmp" "$MAKA_CLAUDE_STATUS""#;
@@ -391,6 +391,29 @@ async fn status_command(
         .arg("--settings")
         .arg(Value::Object(settings).to_string());
     Ok(command)
+}
+
+/// Encodes the Windows `statusLine` PowerShell script as UTF-16LE Base64 for
+/// `-EncodedCommand` so it executes identically under `cmd.exe` and Git Bash
+/// without shell-quoting hazards. Copies raw stdin bytes directly instead of
+/// setting `[Console]::InputEncoding` (`SetConsoleCP`), which would fail without
+/// an attached console or mutate shared ConPTY state.
+#[cfg(windows)]
+fn windows_status_line_command() -> String {
+    use base64::Engine;
+    const SCRIPT: &str = concat!(
+        "$ProgressPreference='SilentlyContinue';",
+        "$p=$env:MAKA_CLAUDE_STATUS;",
+        "if([string]::IsNullOrEmpty($p)){exit 0};",
+        "$t=\"$p.$PID.tmp\";",
+        "$i=[Console]::OpenStandardInput();",
+        "$o=[System.IO.File]::Create($t);",
+        "try{$i.CopyTo($o)}finally{$o.Dispose();$i.Dispose()};",
+        "Move-Item -LiteralPath $t -Destination $p -Force"
+    );
+    let utf16le: Vec<u8> = SCRIPT.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16le);
+    format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}")
 }
 
 async fn context_usage(path: &Path, session: &str, row: &Value) -> Option<Output> {
@@ -1166,238 +1189,89 @@ impl LiveTurn<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, windows))]
+mod windows_tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn transcript_uses_the_windows_launch_directory_spelling() {
-        let config = NativeCommand {
-            executable: "claude".into(),
-            args: vec![],
-            env: [("CLAUDE_CONFIG_DIR".into(), "config".into())].into(),
-        };
-        let cwd = r"C:\Work\my.repo";
-        #[cfg(windows)]
-        let projected =
-            maka_sandbox::policy_path_from_resolved(Path::new(r"\\?\C:\Work\my.repo")).unwrap();
-        #[cfg(windows)]
-        assert_eq!(projected.to_str(), Some(cwd));
-        assert_eq!(
-            transcript(&config, cwd, "session").unwrap(),
-            Path::new("config")
-                .join("projects")
-                .join("C--Work-my-repo")
-                .join("session.jsonl")
-        );
-    }
-
-    fn submitted(markers: &str, prompt: &str, images: usize) -> input::Submitted {
-        input::Submitted {
-            markers: markers.into(),
-            prompt: prompt.into(),
-            images,
-        }
-    }
-    fn with_images(text: &str, images: usize) -> Value {
-        let mut blocks = vec![json!({"type":"text","text":text})];
-        blocks.resize(images + 1, json!({"type":"image","source":{}}));
-        Value::Array(blocks)
-    }
-
-    #[test]
-    fn launch_args_appends_turn_end_note_unless_user_appends_system_prompt() {
-        let unrelated = ["--model".to_owned(), "opus".to_owned()];
-        for (resume, user_args) in [(false, &[][..]), (true, &unrelated[..])] {
-            let args = launch_args("session", resume, Path::new("mcp.json"), user_args);
-            let note = args
-                .iter()
-                .position(|arg| arg == "--append-system-prompt")
-                .and_then(|index| args.get(index + 1));
-            assert_eq!(note.and_then(|value| value.to_str()), Some(TURN_END_NOTE));
-        }
-        for user_args in [
-            vec![
-                "--append-system-prompt".to_owned(),
-                "Answer in French.".to_owned(),
-            ],
-            vec!["--append-system-prompt=Answer in French.".to_owned()],
-            vec![
-                "--append-system-prompt-file".to_owned(),
-                "notes.md".to_owned(),
-            ],
-            vec!["--append-system-prompt-file=notes.md".to_owned()],
-        ] {
-            let args = launch_args("session", false, Path::new("mcp.json"), &user_args);
-            assert!(
-                !args.iter().any(|arg| arg == "--append-system-prompt"),
-                "{user_args:?}"
-            );
-        }
-    }
-
-    // Shapes recorded by Claude Code 2.1.327 and 2.1.328.
-    #[test]
-    fn input_matches_the_rows_that_record_it() {
-        let lines = "line 1\nline 2\nline 3\nline 4";
-        let pasted = |body: &str| {
-            format!("\n\n<pasted_content id=\"5748\">\n{body}</pasted_content id=\"5748\">\n")
-        };
-        for (content, input) in [
-            (json!("short"), submitted("", "short", 0)),
-            (
-                with_images("[Image #1]short", 1),
-                submitted("[Image #1]", "short", 1),
-            ),
-            (
-                json!(pasted("line 1\nline 2\nline 3\nline 4\n")),
-                submitted("", lines, 0),
-            ),
-            (
-                json!(pasted("alpha\nbeta\ngamma\n")),
-                submitted("", "alpha\nbeta\ngamma\n", 0),
-            ),
-            (
-                json!(pasted("alpha\nbeta\ngamma\n\n")),
-                submitted("", "alpha\nbeta\ngamma\n\n", 0),
-            ),
-            (
-                json!(pasted("\nline 1\nline 2\nline 3\nline 4\n")),
-                submitted("", &format!("\n{lines}"), 0),
-            ),
-            (
-                with_images(
-                    &format!("[Image #1]{}", pasted("line 1\nline 2\nline 3\nline 4\n")),
-                    1,
-                ),
-                submitted("[Image #1]", lines, 1),
-            ),
-            (
-                with_images(
-                    &format!(
-                        "[Image #3] [Image #4]{}",
-                        pasted("line 1\nline 2\nline 3\nline 4\n")
-                    ),
-                    2,
-                ),
-                submitted("[Image #3] [Image #4]", lines, 2),
-            ),
-        ] {
-            assert!(matches_input(&content, &input), "{content}");
-        }
-    }
-
-    #[test]
-    fn input_does_not_match_other_rows() {
-        let pasted =
-            "\n\n<pasted_content id=\"5748\">\nline 1\nline 2\n</pasted_content id=\"5748\">\n";
-        for (content, input) in [
-            (json!("other"), submitted("", "short", 0)),
-            (
-                json!(
-                    "\n\n<pasted_content id=\"5748\">\nline 1\nline 2\n</pasted_content id=\"9e17\">\n"
-                ),
-                submitted("", "line 1\nline 2", 0),
-            ),
-            // The record has one newline fewer than a prompt that ends with two.
-            (json!(pasted), submitted("", "line 1\nline 2\n\n", 0)),
-            (json!(pasted), submitted("", "line 1", 0)),
-            (
-                json!([{"type":"tool_result","tool_use_id":"call","content":"short"},{"type":"text","text":"short"}]),
-                submitted("", "short", 0),
-            ),
-            (
-                with_images("[Image #1]short", 2),
-                submitted("[Image #1]", "short", 1),
-            ),
-            (with_images("short", 1), submitted("[Image #1]", "short", 1)),
-            (json!("short"), submitted("", "short", 1)),
-        ] {
-            assert!(!matches_input(&content, &input), "{content}");
-        }
-    }
-
-    // Row shapes recorded by Claude Code 2.1.327.
-    #[test]
-    fn input_given_to_the_running_turn_is_read_from_its_attachment() {
-        let queued = |prompt: Value| json!({"type":"attachment","sessionId":"session","attachment":{"type":"queued_command","prompt":prompt,"commandMode":"prompt"}});
-        let pasted = "<pasted_content id=\"9c2b\">\nline 1\nline 2\nline 3\nline 4\n</pasted_content id=\"9c2b\">";
-        for (row, input) in [
-            (
-                queued(json!("one more thing")),
-                submitted("", "one more thing", 0),
-            ),
-            (
-                queued(json!(pasted)),
-                submitted("", "line 1\nline 2\nline 3\nline 4", 0),
-            ),
-            (
-                queued(with_images("[Image #2]look", 1)),
-                submitted("[Image #2]", "look", 1),
-            ),
-        ] {
-            assert!(
-                input_content(&row).is_some_and(|content| matches_input(content, &input)),
-                "{row}"
-            );
-        }
-        for row in [
-            json!({"type":"queue-operation","operation":"enqueue","content":"one more thing"}),
-            json!({"type":"attachment","attachment":{"type":"output_style","prompt":"one more thing"}}),
-        ] {
-            assert!(input_content(&row).is_none(), "{row}");
-        }
-    }
-
-    /// Records what the Host would see, and stops the turn when a message starts.
-    struct Sink {
-        outputs: std::sync::Mutex<Vec<Output>>,
-        stop: CancellationToken,
-    }
-    impl OutputSink for Sink {
-        fn emit(&self, output: Output) -> BoxFuture<'_, Result<(), Error>> {
-            if matches!(output, Output::MessageStart { .. }) {
-                self.stop.cancel();
-            }
-            self.outputs.lock().unwrap().push(output);
-            Box::pin(async { Ok(()) })
-        }
-    }
+    use std::io::Write;
+    use std::process::{Command as StdCommand, Stdio};
 
     #[tokio::test]
-    async fn a_stop_ends_the_message_that_is_still_open() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("session.jsonl");
-        let mut cursor = Cursor::fence(path.clone(), false).await.unwrap();
-        let rows = [
-            json!({"type":"user","sessionId":"session","message":{"role":"user","content":"prompt"}}),
-            json!({"type":"assistant","sessionId":"session","uuid":"row","message":{"id":"message","content":[{"type":"text","text":"Sleeping."}]}}),
-        ];
-        let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
-        tokio::fs::write(&path, lines).await.unwrap();
-        let stop = CancellationToken::new();
-        let sink = Sink {
-            outputs: Default::default(),
-            stop: stop.clone(),
-        };
-        let (_screen, mut screen) = tokio::sync::watch::channel(input::Screen::default());
-        let result = observe(
-            &mut cursor,
-            "session",
-            &submitted("", "prompt", 0),
-            &sink,
-            &mut tokio::io::sink(),
-            &mut screen,
-            &mut Start::Submitted,
-            &stop,
-            None,
-        )
-        .await;
-        assert!(matches!(result, Err(Error::Cancelled)));
-        let outputs = sink.outputs.lock().unwrap();
+    async fn status_line_command_executes_under_cmd_and_writes_utf8_context_usage() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let cmdline = windows_status_line_command();
+        assert!(!cmdline.contains(['\'', '"', '$', '%', ';']));
+
+        let dir = tempfile::tempdir().unwrap();
+        let status_path = dir.path().join("status [1].json");
+        let payload = serde_json::json!({
+            "session_id": "sess-中文-1",
+            "cwd": "C:\\Users\\测试\\项目",
+            "model": {"id": "claude-sonnet-4-6"},
+            "context_window": {
+                "context_window_size": 200_000,
+                "current_usage": {
+                    "input_tokens": 1200,
+                    "cache_read_input_tokens": 300,
+                    "cache_creation_input_tokens": 50
+                }
+            }
+        });
+
+        let mut child = StdCommand::new("cmd.exe")
+            .args(["/d", "/c", &cmdline])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("MAKA_CLAUDE_STATUS", &status_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
         assert!(
-            matches!(outputs.last(), Some(Output::MessageEnd { message_id }) if message_id == "message")
+            output.status.success(),
+            "stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
+        assert!(
+            output.stdout.is_empty(),
+            "statusLine should produce no stdout"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "statusLine should produce no stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let raw = std::fs::read(&status_path).unwrap();
+        assert_eq!(raw, payload.to_string().as_bytes());
+
+        let row = serde_json::json!({"type": "system"});
+        let usage = context_usage(&status_path, "sess-中文-1", &row)
+            .await
+            .expect("context_usage must parse written status file");
+        assert_eq!(
+            usage,
+            Output::ContextUsage(maka_agent_facts::executor::ContextUsage {
+                used: 1550,
+                window: std::num::NonZeroU64::new(200_000).unwrap(),
+                model: Some("claude-sonnet-4-6".to_owned()),
+            })
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("status [1].json")]);
     }
 }

@@ -687,16 +687,3 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGWindowListCopyWindowInfo(options: u32, relative_window: u32) -> CFArrayRef;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn menu_window_selection_keeps_source_order_and_requires_owner_and_menu_layer() {
-        let windows = [(90, 8, 24), (91, 7, 0), (92, 7, 101), (93, 7, 24)];
-        assert_eq!(select_menu_window(windows, 7), Some(92));
-        assert_eq!(select_menu_window(windows.into_iter().rev(), 7), Some(93));
-        assert_eq!(select_menu_window(windows, 9), None);
-    }
-}

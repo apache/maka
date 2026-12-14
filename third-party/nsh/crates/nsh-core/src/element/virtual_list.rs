@@ -1,4 +1,4 @@
-//! Lists of a component's own rows ([`virtual_list`]): virtualized and
+//! Lists of a component's own rows ([`list`]): virtualized and
 //! recycled like `List`, the rows rendered in Rust. The core binds the
 //! cells itself (no JS), within the commit that needs them. The layout
 //! methods both kinds of list share are [`ListLayout`], how they scroll
@@ -20,13 +20,13 @@ use super::{
 use crate::{
     CellSlot, Command, EventKind, EventPayload, ListContentStyle, ListViewport, PayloadValue, Prop,
     Tag, Viewability,
-    geometry::{Percentage, Points},
+    geometry::{Percentage, Points, Size},
 };
 
 crate::static_reactive!(ListContentStyle: ListContentStyle);
 
 /// How a list lays out its rows: [`super::ListElement`] (the app's rows)
-/// and [`VirtualList`] (the component's).
+/// and [`List`] (the component's).
 pub trait ListLayout: Sized {
     #[doc(hidden)]
     fn config(&mut self) -> &mut ListConfig;
@@ -189,6 +189,26 @@ pub(crate) type SeparatorFn = Rc<dyn Fn() -> AnyElement>;
 /// The rows' identities, hashed, read in a binding.
 pub(crate) type KeysFn = Rc<dyn Fn() -> Rc<[u64]>>;
 
+/// One row's identity, hashed, read in place by index without cloning or
+/// hashing every row up front ([`List::key_at`]).
+pub(crate) type KeyAtFn = Rc<dyn Fn(usize) -> u64>;
+
+/// How a component's own list identifies its rows.
+#[derive(Clone)]
+pub(crate) enum ListKeys {
+    /// Every row's key hashed up front ([`List::keys`]).
+    All(KeysFn),
+    /// One row's key hashed on demand by index ([`List::key_at`]).
+    At(KeyAtFn),
+}
+
+#[inline]
+fn hash_key<K: Hash>(key: K) -> u64 {
+    let mut h = rustc_hash::FxHasher::default();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// A list of the component's own rows, as a view makes it.
 #[derive(Clone)]
 pub(crate) struct VirtualListEl {
@@ -198,7 +218,7 @@ pub(crate) struct VirtualListEl {
     pub(crate) row: RowFn,
     /// The rows' identities, for splices (rows keep their cells and sizes
     /// when rows are added or removed before them).
-    pub(crate) keys: Option<KeysFn>,
+    pub(crate) keys: Option<ListKeys>,
     /// Between rows (after each row but the last; before it, inverted).
     pub(crate) separator: Option<SeparatorFn>,
     /// Where the list scrolls before the first frame.
@@ -219,17 +239,17 @@ pub(crate) struct VirtualListEl {
 /// position changes, and only the bindings that read it run again
 /// (`text(move || rows.with(|r| r[at.index()].name.clone()))`). `count`
 /// can be a signal or a closure: the list grows and shrinks in place. Give
-/// the rows' identities with [`VirtualList::keys`] when rows come and go
+/// the rows' identities with [`List::keys`] when rows come and go
 /// other than at the end.
 ///
 /// The rows are made under the owner of the code that called
-/// `virtual_list` (the component's view, or the run of a [`super::when`],
+/// `list` (the component's view, or the run of a [`super::when`],
 /// [`super::dynamic`] or [`super::each`] row it is in): they see what it
 /// provides ([`super::use_context`]) and are disposed with it.
-pub fn virtual_list<R: IntoElement>(
+pub fn list<R: IntoElement>(
     count: impl IntoReactive<usize>,
     row: impl Fn(Position) -> R + 'static,
-) -> VirtualList {
+) -> List {
     let count = count.into_reactive().map(|n| n as u32);
     let mut node = ElNode::new(Tag::List);
     node.kind = ElKind::VirtualList(Box::new(VirtualListEl {
@@ -242,7 +262,7 @@ pub fn virtual_list<R: IntoElement>(
         min_view_time: None,
         scope: Some(super::Owner::current_or_detached()).filter(|o| *o != super::Owner::detached()),
     }));
-    VirtualList(node)
+    List(node)
 }
 
 /// One of a list's own cells (header, footer, empty) holding `content`.
@@ -254,15 +274,15 @@ fn extra_cell(slot: CellSlot, key: &'static str, content: AnyElement) -> ElNode 
     cell
 }
 
-/// A list of the component's own rows ([`virtual_list`]).
+/// A list of the component's own rows ([`list`]).
 #[derive(Clone)]
-pub struct VirtualList(ElNode);
+pub struct List(ElNode);
 
-impl VirtualList {
+impl List {
     fn list(&mut self) -> &mut VirtualListEl {
         match &mut self.0.kind {
             ElKind::VirtualList(list) => list,
-            _ => unreachable!("a VirtualList is a virtual list"),
+            _ => unreachable!("a List is a virtual list"),
         }
     }
 
@@ -290,20 +310,28 @@ impl VirtualList {
     /// The rows' identities, in order (any hashable id per row), read in a
     /// binding:
     /// `.keys(move || rows.with(|r| r.iter().map(|r| r.id).collect::<Vec<_>>()))`.
+    ///
+    /// Replaces any earlier [`Self::keys`] or [`Self::key_at`]. For large
+    /// lists, prefer [`Self::key_at`] to avoid cloning and hashing every row.
     pub fn keys<K: Hash, I: IntoIterator<Item = K>>(
         mut self,
         keys: impl Fn() -> I + 'static,
     ) -> Self {
-        self.list().keys = Some(Rc::new(move || {
-            keys()
-                .into_iter()
-                .map(|k| {
-                    let mut h = rustc_hash::FxHasher::default();
-                    k.hash(&mut h);
-                    h.finish()
-                })
-                .collect()
-        }));
+        self.list().keys = Some(ListKeys::All(Rc::new(move || {
+            keys().into_iter().map(hash_key).collect()
+        })));
+        self
+    }
+
+    /// The identity of row `index` (any hashable id), read in place without
+    /// cloning or hashing every row up front:
+    /// `.key_at(move |i| rows.with(|r| r[i].id))`.
+    ///
+    /// Prefer this over [`Self::keys`] for large lists: only the live rows
+    /// and the rows around them are read when the list changes. Replaces any
+    /// earlier [`Self::keys`] or [`Self::key_at`].
+    pub fn key_at<K: Hash>(mut self, key: impl Fn(usize) -> K + 'static) -> Self {
+        self.list().keys = Some(ListKeys::At(Rc::new(move |i| hash_key(key(i)))));
         self
     }
 
@@ -423,6 +451,16 @@ impl VirtualList {
         )
     }
 
+    /// The list's laid-out content size changed (in points; TS:
+    /// `onContentSizeChange`): reported at most once per commit without
+    /// requiring a scroll, after visible rows finish measuring.
+    pub fn on_content_size_change<M>(self, listener: impl IntoListener<Size<Points>, M>) -> Self {
+        self.on(
+            EventKind::ContentSizeChange,
+            events::typed(listener.into_listener(), events::size),
+        )
+    }
+
     /// Scrolled close to the end (load more).
     pub fn on_load_more<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.on(
@@ -457,6 +495,18 @@ impl VirtualList {
         self
     }
 
+    /// Rows came within a few rows past those the list renders, in the
+    /// direction it scrolls (TS: `onPrefetch`): the items in `range` are
+    /// next, so warm their images or parse their text now. Each row once as
+    /// it enters the lookahead; one that leaves and comes back is reported
+    /// again, and a change of the rows starts over.
+    pub fn on_prefetch<M>(self, listener: impl IntoListener<RangeInclusive<usize>, M>) -> Self {
+        self.on(
+            EventKind::Prefetch,
+            events::typed(listener.into_listener(), prefetched),
+        )
+    }
+
     /// This list as the rows of a component's `Items` prop named `name`
     /// ([`super::ComponentElement::items`]): the slot's node, laid out and
     /// styled by the component that places it.
@@ -469,7 +519,7 @@ impl VirtualList {
     }
 }
 
-/// The rows a list shows ([`VirtualList::on_viewable_items_change`]), by
+/// The rows a list shows ([`List::on_viewable_items_change`]), by
 /// index, and the ones it showed at the report before.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViewableItems {
@@ -545,7 +595,12 @@ fn viewable(p: &EventPayload) -> Option<Cow<'_, ViewableItems>> {
     }))
 }
 
-impl ListLayout for VirtualList {
+/// The items of an `onPrefetch` payload.
+fn prefetched(p: &EventPayload) -> Option<Cow<'_, RangeInclusive<usize>>> {
+    viewable_range(p, "first", "last").map(|(f, l)| Cow::Owned(f as usize..=l as usize))
+}
+
+impl ListLayout for List {
     fn config(&mut self) -> &mut ListConfig {
         &mut self.list().config
     }
@@ -555,21 +610,21 @@ impl ListLayout for VirtualList {
     }
 }
 
-impl Element for VirtualList {
+impl Element for List {
     fn node(&mut self) -> &mut ElNode {
         &mut self.0
     }
 }
 
-impl IntoElement for VirtualList {
+impl IntoElement for List {
     fn into_element(self) -> AnyElement {
         AnyElement(self.0)
     }
 }
 
-impl Accessible for VirtualList {}
-impl Interactive for VirtualList {}
-impl super::Scrollable for VirtualList {}
+impl Accessible for List {}
+impl Interactive for List {}
+impl super::Scrollable for List {}
 
 #[cfg(test)]
 mod tests {

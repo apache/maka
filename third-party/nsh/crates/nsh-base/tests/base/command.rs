@@ -479,6 +479,14 @@ fn without_a_search_field_the_command_is_one_stop_with_typeahead() {
     see(&mut app, "highlighted:new");
     key(&mut app, "p");
     see(&mut app, "highlighted:profile");
+    // Typed right after a letter, Space goes on the typeahead string
+    // (`p ` matches nothing): the highlight stays and nothing is chosen.
+    key(&mut app, "space");
+    app.wait(Duration::from_millis(50)).unwrap();
+    see(&mut app, "highlighted:profile");
+    assert!(!log(&app).contains("select="), "the log: {}", log(&app));
+    // After typeahead's pause Space chooses.
+    app.wait(Duration::from_millis(1100)).unwrap();
     key(&mut app, "space");
     log_ends(&mut app, "select=profile");
     // One Tab leaves it.
@@ -752,4 +760,63 @@ fn a_large_list_makes_only_the_rows_in_view_and_a_query_filters_it_natively() {
     app.wait_for("role:option[File 0]").unwrap();
     let after = options(&app);
     assert!(after < 60, "{after} rows made");
+}
+
+const LONG: &str = "A very long option label that runs well past the width of the list it sits in, so it must be cut";
+
+#[derive(Clone, PartialEq, Props)]
+struct NarrowProps {}
+
+/// A 300 pt command whose rows are `flex-row px-3`, an item far longer
+/// than that, drawn by `renderItem` as a shrinking row around a one-line
+/// text.
+#[component]
+fn Narrow(_props: NarrowProps) -> impl IntoElement {
+    view().child(
+        command()
+            .items(vec![
+                CommandItem::new("long", LONG),
+                CommandItem::new("short", "Short"),
+            ])
+            .searchable(false)
+            .item_class("flex-row px-3 py-2")
+            .render_item(|e: &CommandEntry| {
+                view()
+                    .test_id(&format!("content-{}", e.id))
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        text(e.label.clone())
+                            .test_id(&format!("text-{}", e.id))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1),
+                    )
+            })
+            .w(px(300.0))
+            .h(px(200.0)),
+    )
+}
+
+#[test]
+fn render_item_content_is_held_to_its_row() {
+    let mut app = launch(nsh_testing::windowed_root_with::<Narrow>(|| NarrowProps {}));
+    app.wait_for("role:option[Short]").unwrap();
+    let screen = app.screen();
+    let row = screen
+        .layout(&format!("role:option[{LONG}]"))
+        .unwrap()
+        .unwrap()
+        .bounds;
+    for id in ["id:content-long", "id:text-long"] {
+        let inner = screen.layout(id).unwrap().unwrap().bounds;
+        // Inside the row's padding box (px-3 = 12 pt a side), not as wide
+        // as its content.
+        assert!(inner.origin.x >= row.origin.x, "{id}: {inner:?} in {row:?}");
+        assert!(
+            inner.origin.x.0 + inner.size.width.0 <= row.origin.x.0 + row.size.width.0 - 12.0 + 0.5,
+            "{id}: {inner:?} in {row:?}"
+        );
+    }
 }

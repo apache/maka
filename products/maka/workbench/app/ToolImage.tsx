@@ -23,12 +23,21 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { HistoryTool, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
 import { ImageThumbnail } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
 import { tr } from './locale';
-import { C, captionTextStyle, textTooltip } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
+import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle } from './toolActivityPresentation';
 import type { ImagePreview } from './ImageThumbnail';
 export type { ImagePreview } from './ImageThumbnail';
@@ -58,7 +67,7 @@ export function ToolImage(props: {
   );
 }
 
-function toolImageRead(
+export function toolImageRead(
   sessionId: string,
   through: number,
   ref: { position: HistoryRowAddress; image?: number },
@@ -134,6 +143,7 @@ export function ToolImageStrip(props: {
   // Terminal cells are too coarse for thumbnails; expanded tools still show each image.
   if (platform.idiom === 'terminal') return <View />;
   const host = useHost();
+  const plugins = viewRuntimeContext();
   let alive = true;
   let more: ViewRef | undefined;
   cleanup(() => {
@@ -178,7 +188,7 @@ export function ToolImageStrip(props: {
         if (!alive || pending?.task !== task) return false;
         const result = new Map<string, Item>();
         for (const tool of tools) {
-          const title = activityTitle(tool.call);
+          const title = activityTitle(tool.call, plugins);
           for (const ref of toolImages(tool)) result.set(address(ref), { ref, title });
         }
         if (!result.size) return false;
@@ -234,9 +244,13 @@ export function ToolImageStrip(props: {
           accessibilityLabel={tr('Show all {count} images', { count: String(count()) })}
           tooltip={textTooltip(() => tr('Show all {count} images', { count: String(count()) }))}
           onPress={() => void open()}
-          style={{ height: 24, paddingHorizontal: 4, justifyContent: 'center', borderRadius: 4 }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          style={{
+            height: 24,
+            paddingHorizontal: 4,
+            justifyContent: 'center',
+            borderRadius: radius(PILL),
+          }}
+          focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>{`+${hidden()}`}</Text>
         </Button>

@@ -541,19 +541,34 @@ impl Composite {
 
     /// The value nodes it animates.
     pub fn nodes(&self, out: &mut Vec<NodeId>) {
-        match self {
-            Composite::Run { node, .. } => {
-                if !out.contains(node) {
-                    out.push(*node);
+        fn collect(
+            spec: &Composite,
+            out: &mut Vec<NodeId>,
+            seen: &mut Option<rustc_hash::FxHashSet<NodeId>>,
+        ) {
+            match spec {
+                Composite::Run { node, .. } => {
+                    if let Some(set) = seen {
+                        if set.insert(*node) {
+                            out.push(*node);
+                        }
+                    } else if !out.contains(node) {
+                        out.push(*node);
+                        if out.len() >= 16 {
+                            *seen = Some(out.iter().copied().collect());
+                        }
+                    }
                 }
-            }
-            Composite::Sequence(children) | Composite::Parallel { children, .. } => {
-                for c in children {
-                    c.nodes(out);
+                Composite::Sequence(children) | Composite::Parallel { children, .. } => {
+                    for c in children {
+                        collect(c, out, seen);
+                    }
                 }
+                Composite::Delay(_) => {}
+                Composite::Loop { child, .. } => collect(child, out, seen),
             }
-            Composite::Delay(_) => {}
-            Composite::Loop { child, .. } => child.nodes(out),
         }
+        let mut seen = None;
+        collect(self, out, &mut seen);
     }
 }

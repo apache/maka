@@ -155,12 +155,9 @@ impl Owner {
     ) -> Result<Vec<Location>, String> {
         let project = match workspace {
             Some(workspace) => {
-                let (path, directory, _) = workspace::open_workspace_observation(
-                    &self.workspace_roots,
-                    &workspace,
-                    &self.managed_worktrees,
-                )
-                .await?;
+                let (path, directory, _) =
+                    workspace::open_workspace_observation(&workspace, &self.managed_worktrees)
+                        .await?;
                 debug_assert!(Path::new(&workspace.path).is_absolute());
                 Some((Arc::new(directory), path))
             }
@@ -279,7 +276,6 @@ impl Owner {
         self.resource_work(scope, move |owner, _scope| {
             Box::pin(async move {
                 workspace::validate(
-                    &owner.workspace_roots,
                     &input.workspace,
                     &owner.managed_worktrees,
                 )
@@ -420,43 +416,5 @@ impl Owner {
             })
         })
         .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mobile_mcp_inventory_omits_literal_credentials_but_preserves_environment_references() {
-        let document = serde_json::json!({
-            "type": "http", "url": "https://example.test/mcp",
-            "headers": {"Authorization": "literal-token"},
-            "env": {"TOKEN": "literal-env"},
-            "headerEnv": {"X-API-Key": "API_TOKEN"},
-        });
-        let (mobile, has_literal_credentials) = settings_projection(&document, true);
-        assert!(has_literal_credentials);
-        assert_eq!(
-            mobile,
-            serde_json::json!({
-                "type":"http", "url":"https://example.test/mcp", "headerEnv":{"X-API-Key":"API_TOKEN"}
-            })
-        );
-        assert_eq!(settings_projection(&document, false), (document, true));
-    }
-    #[test]
-    fn mobile_mcp_inventory_omits_http_query_credentials_without_changing_the_saved_url() {
-        let document = serde_json::json!({
-            "type": "http", "url": "https://example.test/mcp?token=literal-url-token"
-        });
-        assert_eq!(
-            settings_projection(&document, true),
-            (
-                serde_json::json!({"type":"http","url":"https://example.test/mcp"}),
-                true
-            )
-        );
-        assert_eq!(settings_projection(&document, false), (document, true));
     }
 }

@@ -48,25 +48,31 @@ const QUEUE: usize = 1024;
 /// otherwise AWS-LC for these sockets alone. rustls only picks a provider by
 /// itself when exactly one provider feature is on, which a runner without
 /// the `websocket` feature (the app never imports `websocket`) lacks.
-fn tls() -> tokio_tungstenite::Connector {
-    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
-        std::sync::OnceLock::new();
+///
+/// Certificates verify against the system trust store, as `fetch`'s and the
+/// `websocket` module's do (`nsh_core::runtime::websocket`): a root the OS
+/// or an administrator trusts, such as a corporate proxy's, verifies here
+/// too. On Android the host initializes the verifier over JNI first.
+fn tls() -> std::result::Result<tokio_tungstenite::Connector, String> {
+    static CONFIG: std::sync::OnceLock<
+        std::result::Result<std::sync::Arc<rustls::ClientConfig>, String>,
+    > = std::sync::OnceLock::new();
     let config = CONFIG.get_or_init(|| {
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
             .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        std::sync::Arc::new(
+        let failed = |error: rustls::Error| format!("WebSocket TLS configuration failed: {error}");
+        let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).map_err(failed)?;
+        Ok(std::sync::Arc::new(
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
-                .expect("AWS-LC supports the default protocol versions")
-                .with_root_certificates(roots)
+                .map_err(failed)?
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
                 .with_no_client_auth(),
-        )
+        ))
     });
-    tokio_tungstenite::Connector::Rustls(config.clone())
+    config.clone().map(tokio_tungstenite::Connector::Rustls)
 }
 
 /// Whether the app may open a WebSocket to `url`, checked before any DNS
@@ -277,7 +283,7 @@ fn open<'js>(
         let _abort_lifetime = abort;
         let operation = async {
             let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
-            let handshake = tokio::time::timeout(std::time::Duration::from_secs(30), tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, Some(tls())));
+            let handshake = tokio::time::timeout(std::time::Duration::from_secs(30), tokio_tungstenite::connect_async_tls_with_config(request, Some(config), false, Some(tls()?)));
             let (mut socket, response) = tokio::select! {
                 result = handshake => result.map_err(|_| "WebSocket handshake timed out".to_string())?.map_err(|e| e.to_string())?,
                 command = rx.recv() => {

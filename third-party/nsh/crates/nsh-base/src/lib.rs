@@ -92,9 +92,10 @@ pub use crate::emoji_picker::EMOJI_DATA;
 /// zstd-compressed (about 230 kB of 500 kB; license in
 /// `fonts/katex.LICENSE.txt`). The native runtimes embed them; `nsh` publishes
 /// them next to a web runtime, which fetches them for its first formula.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "math", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
+mod menu_bar;
 mod theme;
 mod time_field;
 mod title_bar;
@@ -142,8 +143,8 @@ pub use crate::{
     },
     button::{Button, ButtonElement, ButtonEvent, ButtonProps, button},
     calendar::{
-        Calendar, CalendarElement, CalendarEntry, CalendarEvent, CalendarItemKind, CalendarProps,
-        CalendarValue, Date, Matcher, YearRange, calendar,
+        Calendar, CalendarElement, CalendarEntry, CalendarEvent, CalendarItemKind, CalendarMonth,
+        CalendarProps, CalendarValue, Date, Matcher, YearRange, calendar,
     },
     carousel::{
         Carousel, CarouselContent, CarouselContentElement, CarouselContentProps,
@@ -164,7 +165,7 @@ pub use crate::{
         ColorSpace, ColorSwatch, ColorSwatchElement, ColorSwatchEvent, ColorSwatchProps,
         color_area, color_eye_dropper, color_field, color_picker, color_slider, color_swatch,
     },
-    combobox::{Combobox, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
+    combobox::{Combobox, ComboboxApi, ComboboxElement, ComboboxEvent, ComboboxProps, combobox},
     command::{
         Command, CommandApi, CommandElement, CommandEntry, CommandEvent, CommandGroup, CommandItem,
         CommandProps, command,
@@ -187,10 +188,11 @@ pub use crate::{
     menu::{
         ContextMenu, ContextMenuElement, ContextMenuEvents, ContextMenuProps, Menu, MenuElement,
         MenuEvent, MenuItem, MenuItemElement, MenuItemEvent, MenuItemProps, MenuList,
-        MenuListElement, MenuListEntry, MenuListProps, MenuProps, MenuSeparator,
+        MenuListElement, MenuListEntry, MenuListProps, MenuPresentation, MenuProps, MenuSeparator,
         MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
         SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
     },
+    menu_bar::{MenuBar, MenuBarElement, MenuBarProps, menu_bar},
     menu_button::{
         MenuButton, MenuButtonElement, MenuButtonEvent, MenuButtonItem, MenuButtonProps,
         menu_button,
@@ -234,11 +236,12 @@ pub use crate::{
     },
     sheet::{Sheet, SheetDetent, SheetElement, SheetEvent, SheetProps, sheet},
     slider::{
-        Slider, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumbContext,
-        SliderValue, slider,
+        Slider, SliderApi, SliderElement, SliderEvent, SliderProps, SliderScale, SliderThumb,
+        SliderThumbContext, SliderValue, slider,
     },
     split_view::{
-        ColumnVisibility, SplitView, SplitViewElement, SplitViewEvent, SplitViewProps, split_view,
+        ColumnVisibility, SplitColumnWidth, SplitView, SplitViewElement, SplitViewEvent,
+        SplitViewProps, split_view,
     },
     switch::{Switch, SwitchElement, SwitchEvent, SwitchProps, switch},
     table::{
@@ -252,11 +255,12 @@ pub use crate::{
     text_view::{
         CodeHighlighter, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
         TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewClasses,
-        TextViewCodeAction, TextViewCodeActionEvent, TextViewElement, TextViewEvent,
-        TextViewHeading, TextViewHeadingsEvent, TextViewImageContext, TextViewImageFlow,
-        TextViewImageLink, TextViewLabels, TextViewLinkPressEvent, TextViewLinkTarget,
-        TextViewLinks, TextViewMark, TextViewMarkPressEvent, TextViewMarksMatchEvent, TextViewMath,
-        TextViewPart, TextViewParts, TextViewProps, TextViewScrollToBlockOptions,
+        TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
+        TextViewElement, TextViewEvent, TextViewHeading, TextViewHeadingsEvent,
+        TextViewImageContext, TextViewImageFlow, TextViewImageLink, TextViewLabels,
+        TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMark,
+        TextViewMarkPressEvent, TextViewMarksMatchEvent, TextViewMath, TextViewMenuItem,
+        TextViewPart, TextViewParts, TextViewProps, TextViewRange, TextViewScrollToBlockOptions,
         TextViewSelectionEvent, TextViewStyles, TextViewTaskPressEvent, TextViewVisibleBlocksEvent,
         text_view,
     },
@@ -288,18 +292,19 @@ pub use crate::{
     diff::{
         DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffFileStatus, DiffHunk, DiffHunkBounds,
         DiffIndicators, DiffInline, DiffLayout, DiffLine, DiffLineRange, DiffSeparator, DiffSide,
-        DiffStats, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement, DiffViewEvent,
-        DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
+        DiffStats, DiffStatsOptions, DiffView, DiffViewApi, DiffViewClasses, DiffViewElement,
+        DiffViewEvent, DiffViewPart, DiffViewProps, DiffViewStyles, diff_view,
     },
     editor::{
-        Editor, EditorApi, EditorBounds, EditorClasses, EditorCommand, EditorContextMenuEvent,
-        EditorDecoration, EditorDiagnostic, EditorDiagnosticCodeDescription,
-        EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity, EditorDiagnosticTag,
-        EditorElement, EditorEvent, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
-        EditorHoverEvent, EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark,
-        EditorPart, EditorPosition, EditorProps, EditorRange, EditorRect, EditorReplaceAll,
-        EditorScrollBeyond, EditorSearch, EditorSearchResult, EditorSelection, EditorStyles,
-        EditorTextPressEvent, EditorToken, editor,
+        Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
+        EditorCommand, EditorContextMenuEvent, EditorDecoration, EditorDiagnostic,
+        EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation,
+        EditorDiagnosticSeverity, EditorDiagnosticTag, EditorElement, EditorEvent, EditorFoldRange,
+        EditorGutterMark, EditorGutterPlacement, EditorHoverEvent, EditorLocation,
+        EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPart, EditorPosition, EditorProps,
+        EditorRange, EditorRect, EditorReplaceAll, EditorScrollBeyond, EditorSearch,
+        EditorSearchResult, EditorSelection, EditorStyles, EditorTextPressEvent, EditorToken,
+        editor,
     },
 };
 
@@ -439,6 +444,7 @@ pub mod parts {
         registry
             .register::<ContextMenu>()
             .register::<Menu>()
+            .register::<crate::MenuBar>()
             .register::<MenuButton>()
             .register::<MenuItem>()
             .register::<MenuSeparator>()
@@ -546,7 +552,7 @@ pub mod parts {
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.register::<DiffView>();
+        registry.register::<DiffView>().module::<DiffView>();
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its
@@ -608,6 +614,21 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
+    /// keys and no orientation: the generated declaration says so.
+    #[test]
+    fn a_toggle_group_declares_an_optional_axis() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let props = declarations
+            .split_once("export interface ToggleGroupProps")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(props.contains("axis?: Axis | null;"), "{props}");
+    }
+
     #[test]
     fn press_controls_declare_optional_accessibility_hints() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);
@@ -678,6 +699,7 @@ mod tests {
                 "HoverCard",
                 "Link",
                 "Menu",
+                "MenuBar",
                 "MenuButton",
                 "MenuItem",
                 "MenuSeparator",
@@ -728,6 +750,7 @@ mod tests {
             modules,
             [
                 "AlertDialog",
+                "DiffView",
                 "RichEditorApi",
                 "RichExtensionApi",
                 "RichTableApi",
@@ -824,6 +847,7 @@ mod tests {
 pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("ContextMenu", "menu"),
     ("Menu", "menu"),
+    ("MenuBar", "menu"),
     ("MenuButton", "menu"),
     ("MenuItem", "menu"),
     ("MenuSeparator", "menu"),

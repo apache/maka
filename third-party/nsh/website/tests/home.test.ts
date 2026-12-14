@@ -3,7 +3,7 @@ import en from '../src/home/en.json';
 import zh from '../src/home/zh-CN.json';
 
 // The home page's words: Chinese is written beside the English, and the
-// machine translations (longbridge/nsh-website-translates) take `en.json`'s
+// machine translations (native-shell/nsh-website-translates) take `en.json`'s
 // shape, so both hold the same keys and lists of the same length.
 const shape = (value: unknown): unknown =>
   typeof value === 'string'

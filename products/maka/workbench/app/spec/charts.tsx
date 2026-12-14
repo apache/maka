@@ -36,8 +36,8 @@ import {
   captionTextStyle,
   chartColors,
   lineWidth,
-  radius,
   secondaryTextStyle,
+  sheetStyle,
   fontSizes,
   fontWeights,
 } from '../ui';
@@ -150,10 +150,14 @@ function ChartFrame(props: {
         width: '100%',
         gap: 8,
         padding: platform.idiom === 'terminal' ? 8 : 12,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: platform.idiom === 'terminal' ? 0 : radius(10),
+        ...(platform.idiom === 'terminal'
+          ? {
+              backgroundColor: C.card,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: 0,
+            }
+          : sheetStyle(10)),
       }}
     >
       <If when={props.title()}>

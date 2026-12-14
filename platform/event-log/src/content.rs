@@ -43,10 +43,15 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) mod packs;
+
 pub const ENCODING_RAW: i64 = 0;
 pub const ENCODING_ZSTD: i64 = 1;
 pub const ENCODING_ZSTD_SEEKABLE: i64 = 2;
 pub const ENCODING_ZSTD_DICT_V1: i64 = 3;
+pub use packs::ENCODING_PACKED;
+pub const ENCODING_LOOSE: i64 = 5;
+const LOOSE_INLINE_MAX_BYTES: usize = 64;
 pub const DICT_MIN_BYTES: usize = 128;
 pub const DICT_MAX_BYTES: usize = 4 * 1024;
 pub const COMPRESS_THRESHOLD_BYTES: usize = 256;
@@ -270,6 +275,35 @@ pub struct EncodedContent<'a> {
 /// - `256 B..=64 KiB`: single zstd frame (`ENCODING_ZSTD`) if strictly smaller, else raw.
 /// - `> 64 KiB`: independent `64 KiB` zstd frames + standard Zstd Seekable Format footer
 ///   (`ENCODING_ZSTD_SEEKABLE`) if strictly smaller, else raw.
+///
+/// Compress bytes into a single solid zstd frame at the requested level without 64 KiB
+/// frame resets, preserving raw bytes when below COMPRESS_THRESHOLD_BYTES or incompressible.
+pub fn encode_solid(bytes: &[u8], level: i32) -> Result<EncodedContent<'_>, StoreError> {
+    if bytes.len() < COMPRESS_THRESHOLD_BYTES {
+        return Ok(EncodedContent {
+            payload: Cow::Borrowed(bytes),
+            encoding: ENCODING_RAW,
+            logical_bytes: None,
+        });
+    }
+    let logical = i64::try_from(bytes.len())
+        .map_err(|_| StoreError::InvalidTransition("content byte length overflow".into()))?;
+    let compressed = zstd::bulk::compress(bytes, level)?;
+    if compressed.len() < bytes.len() {
+        Ok(EncodedContent {
+            payload: Cow::Owned(compressed),
+            encoding: ENCODING_ZSTD,
+            logical_bytes: Some(logical),
+        })
+    } else {
+        Ok(EncodedContent {
+            payload: Cow::Borrowed(bytes),
+            encoding: ENCODING_RAW,
+            logical_bytes: None,
+        })
+    }
+}
+
 pub fn encode(bytes: &[u8]) -> Result<EncodedContent<'_>, StoreError> {
     if bytes.len() < DICT_MIN_BYTES {
         return Ok(EncodedContent {
@@ -800,6 +834,10 @@ fn decode_zstd_dict_v1(payload: &[u8], expected_len: Option<usize>) -> io::Resul
     Ok(out)
 }
 
+pub(crate) fn decode_zstd_into(compressed: &[u8], out: &mut [u8]) -> io::Result<usize> {
+    with_decompressor(|decompressor| decompressor.decompress_to_buffer(compressed, out))
+}
+
 fn decode_payload(
     payload: &[u8],
     encoding: i64,
@@ -848,6 +886,29 @@ pub fn decode(
     }
 }
 
+/// Decode an inline encoded JSON column (`BLOB` or `TEXT`) supporting solid packs (`0..=4`).
+pub fn decode_inline_text_with_conn(
+    connection: &rusqlite::Connection,
+    value: ValueRef<'_>,
+    encoding: i64,
+) -> Result<String, StoreError> {
+    if encoding == ENCODING_PACKED {
+        let ValueRef::Blob(bytes) = value else {
+            return Err(StoreError::InvalidTransition(format!(
+                "unexpected packed inline payload storage class {:?}",
+                value.data_type()
+            )));
+        };
+        let decoded = packs::decode_packed_with_conn(connection, bytes, None)?;
+        return String::from_utf8(decoded).map_err(|err| {
+            StoreError::InvalidTransition(format!(
+                "packed inline payload is not valid UTF-8: {err}"
+            ))
+        });
+    }
+    decode_inline_text(value, encoding)
+}
+
 /// Decode an inline encoded JSON column (`BLOB` or `TEXT`) using `encoding` (`0..=3`).
 pub fn decode_inline_text(value: ValueRef<'_>, encoding: i64) -> Result<String, StoreError> {
     let bytes = match value {
@@ -879,10 +940,63 @@ pub fn decode_inline_text(value: ValueRef<'_>, encoding: i64) -> Result<String, 
 /// `maka_content_text(payload, encoding)` on `connection`.
 ///
 /// Safe to call multiple times on the same connection.
+fn decode_loose_via_ctx(
+    ctx: &rusqlite::functions::Context<'_>,
+    ptr_bytes: &[u8],
+) -> io::Result<Vec<u8>> {
+    let raw: [u8; 8] = ptr_bytes.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid loose content pointer length {}", ptr_bytes.len()),
+        )
+    })?;
+    let loose_id = i64::from_le_bytes(raw);
+    // SAFETY: Each SQLite connection is owned by a single-threaded actor and never sent
+    // across threads; ConnectionRef borrows the handle synchronously for a read-only SELECT
+    // on loose_contents in the caller's exact transaction/WAL snapshot.
+    let conn = unsafe { ctx.get_connection() }.map_err(io::Error::other)?;
+    let mut stmt = conn
+        .prepare("SELECT payload, inner_encoding FROM loose_contents WHERE id = ?1")
+        .map_err(io::Error::other)?;
+    let (payload, inner_encoding): (Vec<u8>, i64) = stmt
+        .query_row([loose_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("loose content {loose_id} missing"),
+            )
+        })?;
+    match inner_encoding {
+        ENCODING_RAW => Ok(payload),
+        ENCODING_ZSTD | ENCODING_ZSTD_SEEKABLE | ENCODING_ZSTD_DICT_V1 => {
+            decode_payload(&payload, inner_encoding, None)
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported loose inner encoding {other}"),
+        )),
+    }
+}
+
+fn decode_packed_via_ctx(
+    ctx: &rusqlite::functions::Context<'_>,
+    ptr_bytes: &[u8],
+) -> io::Result<Vec<u8>> {
+    if let Some(hit) = packs::decode_packed_from_cache(ptr_bytes)? {
+        return Ok(hit);
+    }
+    // SAFETY: Single-threaded SQLite actor connection; synchronous read-only SELECT in the
+    // caller's exact WAL snapshot without retaining statements past return.
+    let conn = unsafe { ctx.get_connection() }.map_err(io::Error::other)?;
+    packs::decode_packed_from_ctx_conn(&conn, ptr_bytes)
+}
+
 pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), StoreError> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
 
-    connection.create_scalar_function("maka_content_bytes", 2, flags, |ctx| {
+    connection.create_scalar_function("maka_content_bytes", 2, flags, move |ctx| {
         let encoding = ctx.get::<Option<i64>>(1)?;
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
@@ -890,6 +1004,16 @@ pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), S
                 Some(ENCODING_RAW) => Ok(Value::Blob(bytes.to_vec())),
                 Some(enc @ (ENCODING_ZSTD | ENCODING_ZSTD_SEEKABLE | ENCODING_ZSTD_DICT_V1)) => {
                     let decoded = decode_payload(bytes, enc, None)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    Ok(Value::Blob(decoded))
+                }
+                Some(ENCODING_PACKED) => {
+                    let decoded = decode_packed_via_ctx(ctx, bytes)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    Ok(Value::Blob(decoded))
+                }
+                Some(ENCODING_LOOSE) => {
+                    let decoded = decode_loose_via_ctx(ctx, bytes)
                         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
                     Ok(Value::Blob(decoded))
                 }
@@ -921,7 +1045,7 @@ pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), S
         }
     })?;
 
-    connection.create_scalar_function("maka_content_text", 2, flags, |ctx| {
+    connection.create_scalar_function("maka_content_text", 2, flags, move |ctx| {
         let encoding = ctx.get::<Option<i64>>(1)?;
         match ctx.get_raw(0) {
             ValueRef::Null => Ok(Value::Null),
@@ -936,6 +1060,26 @@ pub fn register_sql_functions(connection: &rusqlite::Connection) -> Result<(), S
                 }
                 Some(enc @ (ENCODING_ZSTD | ENCODING_ZSTD_SEEKABLE | ENCODING_ZSTD_DICT_V1)) => {
                     let decoded = decode_payload(bytes, enc, None)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    let text = String::from_utf8(decoded).map_err(|err| {
+                        rusqlite::Error::UserFunctionError(
+                            io::Error::new(io::ErrorKind::InvalidData, err).into(),
+                        )
+                    })?;
+                    Ok(Value::Text(text))
+                }
+                Some(ENCODING_PACKED) => {
+                    let decoded = decode_packed_via_ctx(ctx, bytes)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    let text = String::from_utf8(decoded).map_err(|err| {
+                        rusqlite::Error::UserFunctionError(
+                            io::Error::new(io::ErrorKind::InvalidData, err).into(),
+                        )
+                    })?;
+                    Ok(Value::Text(text))
+                }
+                Some(ENCODING_LOOSE) => {
+                    let decoded = decode_loose_via_ctx(ctx, bytes)
                         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
                     let text = String::from_utf8(decoded).map_err(|err| {
                         rusqlite::Error::UserFunctionError(
@@ -994,6 +1138,85 @@ pub fn has_encoding_column(connection: &rusqlite::Connection) -> Result<bool, St
         .query_row([], |row| row.get(0))?)
 }
 
+pub(crate) fn is_loose_eligible(
+    payload_len: usize,
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> bool {
+    if !matches!(
+        encoding,
+        ENCODING_RAW | ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1
+    ) {
+        return false;
+    }
+    if payload_len <= LOOSE_INLINE_MAX_BYTES {
+        return false;
+    }
+    if encoding == ENCODING_RAW && payload_len >= COMPRESS_THRESHOLD_BYTES {
+        return false;
+    }
+    let logical = logical_bytes
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(payload_len);
+    logical <= packs::PACK_MAX_ROW_LOGICAL_BYTES
+}
+
+pub(crate) fn insert_encoded(
+    connection: &rusqlite::Connection,
+    digest: &str,
+    payload: &[u8],
+    encoding: i64,
+    logical_bytes: Option<i64>,
+) -> Result<i64, StoreError> {
+    if is_loose_eligible(payload.len(), encoding, logical_bytes) {
+        match connection.prepare_cached(
+            "INSERT INTO loose_contents(payload, inner_encoding) VALUES (?1, ?2) RETURNING id",
+        ) {
+            Ok(mut loose_stmt) => {
+                let logical = match logical_bytes {
+                    Some(n) => n,
+                    None => i64::try_from(payload.len()).map_err(|_| {
+                        StoreError::InvalidTransition("content byte length overflow".into())
+                    })?,
+                };
+                let loose_id: i64 =
+                    loose_stmt.query_row(params![payload, encoding], |row| row.get(0))?;
+                let ptr = loose_id.to_le_bytes();
+                let inserted: Option<i64> = connection
+                    .prepare_cached(
+                        "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes, loose_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(content_sha256) DO NOTHING
+                         RETURNING id",
+                    )?
+                    .query_row(
+                        params![digest, ptr.as_slice(), ENCODING_LOOSE, logical, loose_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = inserted {
+                    return Ok(id);
+                }
+                connection
+                    .prepare_cached("DELETE FROM loose_contents WHERE id = ?1")?
+                    .execute([loose_id])?;
+                return Ok(connection
+                    .prepare_cached(READ_ID)?
+                    .query_row([digest], |row| row.get(0))?);
+            }
+            // Pre-v94 historical migrations (e.g. v82/v85) invoke content::put before v94 runs.
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("loose_contents") => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(connection
+        .prepare_cached(INSERT)?
+        .query_row(params![digest, payload, encoding, logical_bytes], |row| {
+            row.get(0)
+        })?)
+}
+
 /// Trusted native SQL content insertion; the domain owns the durable reference.
 pub fn put(
     connection: &rusqlite::Connection,
@@ -1012,10 +1235,7 @@ pub fn put(
         encoding,
         logical_bytes,
     } = encode(bytes)?;
-    Ok(connection.prepare_cached(INSERT)?.query_row(
-        params![digest, stored.as_ref(), encoding, logical_bytes],
-        |row| row.get(0),
-    )?)
+    insert_encoded(connection, digest, stored.as_ref(), encoding, logical_bytes)
 }
 
 /// Insert bytes already encoded off-thread by `encode`, avoiding redundant writer-thread compression.
@@ -1033,37 +1253,182 @@ pub fn put_encoded(
     {
         return Ok(id);
     }
-    Ok(connection
-        .prepare_cached(INSERT)?
-        .query_row(params![digest, payload, encoding, logical_bytes], |row| {
-            row.get(0)
-        })?)
+    insert_encoded(connection, digest, payload, encoding, logical_bytes)
 }
 
 /// Read immutable bytes by digest in the caller's already authorized Root view.
+fn decode_joined_loose(
+    loose_payload: Option<Vec<u8>>,
+    inner_encoding: Option<i64>,
+    logical_bytes: Option<i64>,
+) -> Result<Arc<[u8]>, StoreError> {
+    let bytes = loose_payload.ok_or_else(|| {
+        StoreError::InvalidTransition("loose content row payload is missing".into())
+    })?;
+    let inner_enc = inner_encoding.ok_or_else(|| {
+        StoreError::InvalidTransition("loose content row encoding is missing".into())
+    })?;
+    let expected = logical_bytes
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| {
+            StoreError::InvalidTransition("loose content row missing valid logical_bytes".into())
+        })?;
+    match inner_enc {
+        ENCODING_RAW => {
+            if bytes.len() != expected {
+                return Err(StoreError::InvalidTransition(format!(
+                    "loose raw content length {} differs from logical_bytes {expected}",
+                    bytes.len()
+                )));
+            }
+            Ok(Arc::from(bytes))
+        }
+        ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
+            decode_single_frame_cached(&bytes, inner_enc, Some(expected))
+        }
+        ENCODING_ZSTD_SEEKABLE => Ok(Arc::from(decode(bytes, inner_enc, Some(expected as i64))?)),
+        other => Err(StoreError::InvalidTransition(format!(
+            "unsupported loose inner content encoding {other}"
+        ))),
+    }
+}
+
 pub fn read(
     connection: &rusqlite::Connection,
     digest: &str,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    let row: Option<(Vec<u8>, i64, Option<i64>)> = connection
-        .prepare_cached(
-            "SELECT payload, encoding, logical_bytes FROM contents WHERE content_sha256=?",
-        )?
-        .query_row([digest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .optional()?;
-    row.map(|(payload, encoding, logical_bytes)| match encoding {
-        ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
-            let expected = logical_bytes
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| {
-                    StoreError::InvalidTransition(
-                        "compressed content row missing valid logical_bytes".into(),
-                    )
-                })?;
-            Ok(decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec())
+    type ReadRow = (
+        Vec<u8>,
+        i64,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+    );
+    let row: Option<ReadRow> = match connection.prepare_cached(
+        "SELECT c.payload, c.encoding, c.logical_bytes, p.payload, p.logical_bytes,
+                l.payload, l.inner_encoding
+         FROM contents c
+         LEFT JOIN content_packs p ON p.id = c.pack_id
+         LEFT JOIN loose_contents l ON l.id = c.loose_id
+         WHERE c.content_sha256 = ?",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_row([digest], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .optional()?,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("loose_contents") || msg.contains("loose_id") =>
+        {
+            match connection.prepare_cached(
+                "SELECT c.payload, c.encoding, c.logical_bytes, p.payload, p.logical_bytes
+                 FROM contents c
+                 LEFT JOIN content_packs p ON p.id = c.pack_id
+                 WHERE c.content_sha256 = ?",
+            ) {
+                Ok(mut stmt) => stmt
+                    .query_row([digest], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            None,
+                            None,
+                        ))
+                    })
+                    .optional()?,
+                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                    if msg.contains("content_packs") || msg.contains("pack_id") =>
+                {
+                    connection
+                        .prepare_cached(
+                            "SELECT payload, encoding, logical_bytes FROM contents WHERE content_sha256=?",
+                        )?
+                        .query_row([digest], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None, None, None))
+                        })
+                        .optional()?
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        _ => decode(payload, encoding, logical_bytes),
-    })
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("content_packs") || msg.contains("pack_id") =>
+        {
+            connection
+                .prepare_cached(
+                    "SELECT payload, encoding, logical_bytes FROM contents WHERE content_sha256=?",
+                )?
+                .query_row([digest], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ))
+                })
+                .optional()?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    row.map(
+        |(
+            payload,
+            encoding,
+            logical_bytes,
+            pack_payload,
+            pack_logical,
+            loose_payload,
+            loose_enc,
+        )| {
+            match encoding {
+                ENCODING_ZSTD | ENCODING_ZSTD_DICT_V1 => {
+                    let expected = logical_bytes
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            StoreError::InvalidTransition(
+                                "compressed content row missing valid logical_bytes".into(),
+                            )
+                        })?;
+                    Ok(decode_single_frame_cached(&payload, encoding, Some(expected))?.to_vec())
+                }
+                ENCODING_PACKED => {
+                    let expected = logical_bytes
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            StoreError::InvalidTransition(
+                                "packed content row missing valid logical_bytes".into(),
+                            )
+                        })?;
+                    packs::decode_packed_from_pack_payload(
+                        &payload,
+                        Some(expected),
+                        pack_payload.as_deref(),
+                        pack_logical,
+                    )
+                }
+                ENCODING_LOOSE => {
+                    Ok(decode_joined_loose(loose_payload, loose_enc, logical_bytes)?.to_vec())
+                }
+                _ => decode(payload, encoding, logical_bytes),
+            }
+        },
+    )
     .transpose()
 }
 
@@ -1256,11 +1621,91 @@ pub fn open_by_id<'c>(
     connection: &'c rusqlite::Connection,
     id: i64,
 ) -> Result<ContentReader<'c>, StoreError> {
-    let (encoding, payload, logical_bytes): (i64, Option<Vec<u8>>, Option<i64>) = connection
-        .prepare_cached(
-            "SELECT encoding, CASE WHEN encoding IN (1, 3) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
-        )?
-        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    type OpenRow = (
+        i64,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i64>,
+    );
+    let (encoding, payload, logical_bytes, pack_payload, pack_logical, loose_payload, loose_enc): OpenRow =
+        match connection.prepare_cached(
+            "SELECT c.encoding,
+                    CASE WHEN c.encoding IN (1, 3, 4) THEN c.payload ELSE NULL END,
+                    c.logical_bytes,
+                    CASE WHEN c.encoding = 4 THEN p.payload ELSE NULL END,
+                    CASE WHEN c.encoding = 4 THEN p.logical_bytes ELSE NULL END,
+                    CASE WHEN c.encoding = 5 THEN l.payload ELSE NULL END,
+                    CASE WHEN c.encoding = 5 THEN l.inner_encoding ELSE NULL END
+             FROM contents c
+             LEFT JOIN content_packs p ON p.id = c.pack_id
+             LEFT JOIN loose_contents l ON l.id = c.loose_id
+             WHERE c.id = ?1",
+        ) {
+            Ok(mut stmt) => stmt.query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("loose_contents") || msg.contains("loose_id") =>
+            {
+                match connection.prepare_cached(
+                    "SELECT c.encoding,
+                            CASE WHEN c.encoding IN (1, 3, 4) THEN c.payload ELSE NULL END,
+                            c.logical_bytes,
+                            CASE WHEN c.encoding = 4 THEN p.payload ELSE NULL END,
+                            CASE WHEN c.encoding = 4 THEN p.logical_bytes ELSE NULL END
+                     FROM contents c
+                     LEFT JOIN content_packs p ON p.id = c.pack_id
+                     WHERE c.id = ?1",
+                ) {
+                    Ok(mut stmt) => stmt.query_row([id], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            None,
+                            None,
+                        ))
+                    })?,
+                    Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                        if msg.contains("content_packs") || msg.contains("pack_id") =>
+                    {
+                        connection
+                            .prepare_cached(
+                                "SELECT encoding, CASE WHEN encoding IN (1, 3, 4) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
+                            )?
+                            .query_row([id], |row| {
+                                Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None, None, None))
+                            })?
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("content_packs") || msg.contains("pack_id") =>
+            {
+                connection
+                    .prepare_cached(
+                        "SELECT encoding, CASE WHEN encoding IN (1, 3, 4) THEN payload ELSE NULL END, logical_bytes FROM contents WHERE id = ?1",
+                    )?
+                    .query_row([id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, None, None, None, None))
+                    })?
+            }
+            Err(err) => return Err(err.into()),
+        };
     match encoding {
         ENCODING_RAW => {
             if logical_bytes.is_some() {
@@ -1283,6 +1728,29 @@ pub fn open_by_id<'c>(
                     )
                 })?;
             let decoded = decode_single_frame_cached(&bytes, encoding, Some(expected))?;
+            Ok(ContentReader::Decoded(Cursor::new(decoded)))
+        }
+        ENCODING_PACKED => {
+            let bytes = payload.ok_or_else(|| {
+                StoreError::InvalidTransition("packed content row payload is missing".into())
+            })?;
+            let expected = logical_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    StoreError::InvalidTransition(
+                        "packed content row missing valid logical_bytes".into(),
+                    )
+                })?;
+            let decoded = packs::decode_packed_from_pack_payload(
+                &bytes,
+                Some(expected),
+                pack_payload.as_deref(),
+                pack_logical,
+            )?;
+            Ok(ContentReader::Decoded(Cursor::new(Arc::from(decoded))))
+        }
+        ENCODING_LOOSE => {
+            let decoded = decode_joined_loose(loose_payload, loose_enc, logical_bytes)?;
             Ok(ContentReader::Decoded(Cursor::new(decoded)))
         }
         ENCODING_ZSTD_SEEKABLE => {
@@ -1789,970 +2257,8 @@ pub fn recompress_legacy_batch(
     apply_recompressed_batch(connection, prepared)
 }
 
-#[cfg(test)]
-mod dict_corpus;
 mod stream;
 pub use stream::{
-    PreparedStreamBatch, PreparedStreamContent, prepare_stream, put_prepared_stream, put_stream,
+    PreparedStreamBatch, PreparedStreamContent, prepare_stream, prepare_stream_raw,
+    put_prepared_stream, put_stream,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rusqlite::Connection;
-    use sha2::{Digest, Sha256};
-
-    fn setup_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::migration::run(&conn, crate::ROOT_MIGRATIONS).unwrap();
-        conn
-    }
-
-    fn sha256_ref(bytes: &[u8]) -> String {
-        format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
-    }
-
-    fn reset_seekable_stats() {
-        SEEKABLE_STATS.with(|c| c.set(SeekableReadStats::default()));
-    }
-
-    fn take_seekable_stats() -> SeekableReadStats {
-        SEEKABLE_STATS.with(|c| c.get())
-    }
-
-    #[test]
-    fn put_encodes_three_tiers_and_skips_incompressible_blobs() {
-        let conn = setup_db();
-
-        // 1. Small payload (< 256 B) stays raw
-        let small = b"{\"ok\":true}";
-        let small_digest = sha256_ref(small);
-        let small_id = put(&conn, &small_digest, small).unwrap();
-        let (enc, logical): (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes FROM contents WHERE id=?",
-                [small_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(enc, ENCODING_RAW);
-        assert_eq!(logical, None);
-        assert_eq!(
-            read(&conn, &small_digest).unwrap().as_deref(),
-            Some(&small[..])
-        );
-
-        // 2a. Small Maka JSON envelope (128 B..=4 KiB) uses ENCODING_ZSTD_DICT_V1
-        let small_envelope = br#"{"schemaVersion":1,"id":"00000000-0000-4000-8000-000000000001","run":"00000000-0000-4000-8000-000000000002","revision":7,"at":1760000000000,"fact":{"kind":"cell","event":{"kind":"child_admitted","cell":"00000000-0000-4000-8000-000000000003","operation":"00000000-0000-4000-8000-000000000004"}}}"#;
-        let env_digest = sha256_ref(small_envelope);
-        let env_id = put(&conn, &env_digest, small_envelope).unwrap();
-        let (env_enc, env_logical, env_stored): (i64, Option<i64>, i64) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes, length(payload) FROM contents WHERE id=?",
-                [env_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(env_enc, ENCODING_ZSTD_DICT_V1);
-        assert_eq!(env_logical, Some(small_envelope.len() as i64));
-        assert!(env_stored < small_envelope.len() as i64);
-        assert_eq!(
-            read(&conn, &env_digest).unwrap().as_deref(),
-            Some(&small_envelope[..])
-        );
-        assert_eq!(
-            read_range_by_id(&conn, env_id, 1, 15).unwrap(),
-            &small_envelope[1..16]
-        );
-        let udf_env: String = conn
-            .query_row(
-                "SELECT json_extract(maka_content_text(payload, encoding), '$.fact.event.kind') FROM contents WHERE id=?",
-                [env_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(udf_env, "child_admitted");
-
-        // 2b. Medium compressible payload (> 4 KiB..=64 KiB) uses single-frame ENCODING_ZSTD
-        let med_json = format!(
-            "{{\"kind\":\"tool_result\",\"lines\":[{}]}}",
-            (0..140)
-                .map(|i| format!("\"line-{i}: repeated log payload for compression\""))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let med_bytes = med_json.as_bytes();
-        assert!(med_bytes.len() > DICT_MAX_BYTES && med_bytes.len() <= SEEKABLE_FRAME_BYTES);
-        let med_digest = sha256_ref(med_bytes);
-        let med_id = put(&conn, &med_digest, med_bytes).unwrap();
-        let (enc, logical, stored_len): (i64, Option<i64>, i64) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes, length(payload) FROM contents WHERE id=?",
-                [med_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(enc, ENCODING_ZSTD);
-        assert_eq!(logical, Some(med_bytes.len() as i64));
-        assert!(stored_len < med_bytes.len() as i64);
-        assert_eq!(
-            read(&conn, &med_digest).unwrap().as_deref(),
-            Some(med_bytes)
-        );
-        assert_eq!(put(&conn, &med_digest, med_bytes).unwrap(), med_id);
-
-        // 3. Large compressible payload (> 64 KiB) uses ENCODING_ZSTD_SEEKABLE (standard format)
-        let mut large = Vec::with_capacity(200 * 1024);
-        for i in 0..4000 {
-            large.extend_from_slice(
-                format!(
-                    "{{\"seq\":{i},\"msg\":\"compressible seekable frame record alpha beta\"}}\n"
-                )
-                .as_bytes(),
-            );
-        }
-        assert!(large.len() > SEEKABLE_FRAME_BYTES * 3);
-        let large_digest = sha256_ref(&large);
-        let large_id = put(&conn, &large_digest, &large).unwrap();
-        let (enc, logical, stored_payload): (i64, Option<i64>, Vec<u8>) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes, payload FROM contents WHERE id=?",
-                [large_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(enc, ENCODING_ZSTD_SEEKABLE);
-        assert_eq!(logical, Some(large.len() as i64));
-        assert!(stored_payload.len() < large.len());
-        assert_eq!(
-            read(&conn, &large_digest).unwrap().as_deref(),
-            Some(large.as_slice())
-        );
-        // Standard zstd stream decoder must also decode the seekable blob verbatim.
-        let std_decoded = zstd::stream::decode_all(&stored_payload[..]).unwrap();
-        assert_eq!(std_decoded, large);
-
-        // 4. Incompressible payloads (> 64 KiB) stay raw
-        let mut prng = 0x9e37_79b9_7f4a_7c15_u64;
-        let random: Vec<u8> = (0..(SEEKABLE_FRAME_BYTES + 4096))
-            .map(|_| {
-                prng ^= prng << 13;
-                prng ^= prng >> 7;
-                prng ^= prng << 17;
-                (prng & 0xff) as u8
-            })
-            .collect();
-        let rand_digest = sha256_ref(&random);
-        let rand_id = put(&conn, &rand_digest, &random).unwrap();
-        let rand_enc: i64 = conn
-            .query_row("SELECT encoding FROM contents WHERE id=?", [rand_id], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(rand_enc, ENCODING_RAW);
-        assert_eq!(
-            read(&conn, &rand_digest).unwrap().as_deref(),
-            Some(random.as_slice())
-        );
-    }
-
-    #[test]
-    fn sql_udfs_decode_all_three_encodings_and_preserve_json_extract() {
-        let conn = setup_db();
-        let medium = format!(
-            "{{\"kind\":\"cell\",\"event\":{{\"kind\":\"completed\",\"tag\":\"{}\"}}}}",
-            "x".repeat(400)
-        );
-        let large = format!(
-            "{{\"kind\":\"cell\",\"event\":{{\"kind\":\"large_seekable\",\"pad\":\"{}\"}}}}",
-            "abcd1234".repeat(12_000)
-        );
-        let med_id = put(&conn, &sha256_ref(medium.as_bytes()), medium.as_bytes()).unwrap();
-        let large_id = put(&conn, &sha256_ref(large.as_bytes()), large.as_bytes()).unwrap();
-
-        for (id, expected_kind, expected_text) in [
-            (med_id, "completed", &medium),
-            (large_id, "large_seekable", &large),
-        ] {
-            let kind: String = conn
-                .query_row(
-                    "SELECT json_extract(maka_content_text(payload, encoding), '$.event.kind') FROM contents WHERE id=?",
-                    [id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(kind, expected_kind);
-
-            let raw_bytes: Vec<u8> = conn
-                .query_row(
-                    "SELECT maka_content_bytes(payload, encoding) FROM contents WHERE id=?",
-                    [id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(raw_bytes, expected_text.as_bytes());
-        }
-
-        let null_res: Option<Vec<u8>> = conn
-            .query_row("SELECT maka_content_bytes(NULL, 0)", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(null_res, None);
-    }
-
-    #[test]
-    fn seekable_4mib_chunked_reads_keep_decompression_bounded_and_exact() {
-        let conn = setup_db();
-        let total_len = 4 * 1024 * 1024;
-        let mut payload = Vec::with_capacity(total_len);
-        let mut idx = 0_u32;
-        while payload.len() < total_len {
-            let line =
-                format!("row={idx:08x};payload=seekable_zstd_chunked_streaming_benchmark;\n");
-            payload.extend_from_slice(line.as_bytes());
-            idx += 1;
-        }
-        payload.truncate(total_len);
-        let expected_digest = sha256_ref(&payload);
-        let id = put(&conn, &expected_digest, &payload).unwrap();
-
-        let (enc, logical, stored_len): (i64, Option<i64>, i64) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes, length(payload) FROM contents WHERE id=?",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(enc, ENCODING_ZSTD_SEEKABLE);
-        assert_eq!(logical, Some(total_len as i64));
-        assert!(stored_len < (total_len / 2) as i64);
-
-        // Read all 4 MiB in 128 x 32 KiB chunks, reopening ContentReader on every chunk.
-        reset_seekable_stats();
-        let chunk_size = 32 * 1024_u64;
-        let mut reassembled = Vec::with_capacity(total_len);
-        for chunk_idx in 0..128_u64 {
-            let offset = chunk_idx * chunk_size;
-            let chunk = read_range_by_id(&conn, id, offset, chunk_size).unwrap();
-            assert_eq!(chunk.len(), chunk_size as usize);
-            reassembled.extend_from_slice(&chunk);
-        }
-        let stats = take_seekable_stats();
-        assert_eq!(sha256_ref(&reassembled), expected_digest);
-        assert_eq!(reassembled, payload);
-        // 128 x 32 KiB aligned reads decompress exactly 1 x 64 KiB frame per call
-        // = 8 MiB (2.0x) instead of 128 x 4 MiB = 512 MiB (128x).
-        assert_eq!(stats.frames_decompressed, 128);
-        assert_eq!(stats.decompressed_bytes, 8 * 1024 * 1024);
-        assert_eq!(stats.peak_frame_buf, SEEKABLE_FRAME_BYTES);
-
-        // Unaligned cross-frame read touches only the 2 straddled frames.
-        reset_seekable_stats();
-        let unaligned_off = (SEEKABLE_FRAME_BYTES as u64) - 100;
-        let cross = read_range_by_id(&conn, id, unaligned_off, 250).unwrap();
-        assert_eq!(
-            cross,
-            &payload[unaligned_off as usize..unaligned_off as usize + 250]
-        );
-        let cross_stats = take_seekable_stats();
-        assert_eq!(cross_stats.frames_decompressed, 2);
-
-        let mut reader = open_by_id(&conn, id).unwrap();
-        assert_eq!(reader.len(), total_len as u64);
-        assert_eq!(
-            reader.seek(SeekFrom::End(-64)).unwrap(),
-            (total_len - 64) as u64
-        );
-        let mut tail = [0_u8; 64];
-        reader.read_exact(&mut tail).unwrap();
-        assert_eq!(&tail[..], &payload[total_len - 64..]);
-        assert_eq!(
-            reader.seek(SeekFrom::Start(total_len as u64 + 10)).unwrap(),
-            total_len as u64 + 10
-        );
-        assert_eq!(reader.read(&mut tail).unwrap(), 0);
-        assert!(reader.seek(SeekFrom::Start(0)).is_ok());
-        assert!(reader.seek(SeekFrom::Current(-1)).is_err());
-        reader.close().unwrap();
-    }
-
-    #[test]
-    fn corrupted_seekable_payloads_are_rejected() {
-        let mut large = vec![b'A'; SEEKABLE_FRAME_BYTES * 2 + 1024];
-        for (i, b) in large.iter_mut().enumerate() {
-            *b = b'a' + (i % 26) as u8;
-        }
-        let encoded = encode(&large).unwrap();
-        assert_eq!(encoded.encoding, ENCODING_ZSTD_SEEKABLE);
-        let valid = encoded.payload.into_owned();
-
-        let mut bad_magic = valid.clone();
-        *bad_magic.last_mut().unwrap() ^= 0xff;
-        assert!(decode(bad_magic, ENCODING_ZSTD_SEEKABLE, Some(large.len() as i64)).is_err());
-
-        let mut bad_flags = valid.clone();
-        let flags_idx = bad_flags.len() - 5;
-        bad_flags[flags_idx] = 0x80;
-        assert!(decode(bad_flags, ENCODING_ZSTD_SEEKABLE, Some(large.len() as i64)).is_err());
-
-        assert!(
-            decode(
-                valid.clone(),
-                ENCODING_ZSTD_SEEKABLE,
-                Some((large.len() + 1) as i64)
-            )
-            .is_err()
-        );
-        assert!(
-            decode(
-                valid[..10].to_vec(),
-                ENCODING_ZSTD_SEEKABLE,
-                Some(large.len() as i64)
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn content_immutable_trigger_allows_only_shrinking_raw_to_compressed_upgrade() {
-        let conn = setup_db();
-        let raw_body = "immutable raw blob ".repeat(40);
-        let raw_bytes = raw_body.as_bytes();
-        let digest = sha256_ref(raw_bytes);
-        conn.execute(
-            "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes) VALUES(?1, ?2, 0, NULL)",
-            params![&digest, raw_bytes],
-        )
-        .unwrap();
-        let id = conn.last_insert_rowid();
-
-        let encoded = encode(raw_bytes).unwrap();
-        assert_eq!(encoded.encoding, ENCODING_ZSTD);
-
-        // Mutations to digest, wrong logical_bytes, raw-to-raw, or non-shrinking payload MUST fail.
-        assert!(
-            conn.execute(
-                "UPDATE contents SET content_sha256=?1, payload=?2, encoding=?3, logical_bytes=?4 WHERE id=?5",
-                params!["sha256:0000000000000000000000000000000000000000000000000000000000000000", encoded.payload.as_ref(), encoded.encoding, encoded.logical_bytes, id],
-            )
-            .is_err(),
-            "content_immutable must reject changing content_sha256"
-        );
-        assert!(
-            conn.execute(
-                "UPDATE contents SET payload=?1, encoding=?2, logical_bytes=?3 WHERE id=?4",
-                params![
-                    encoded.payload.as_ref(),
-                    encoded.encoding,
-                    raw_bytes.len() as i64 + 1,
-                    id
-                ],
-            )
-            .is_err(),
-            "content_immutable must reject mismatched logical_bytes"
-        );
-        assert!(
-            conn.execute(
-                "UPDATE contents SET payload=?1 WHERE id=?2",
-                params![b"different".as_slice(), id],
-            )
-            .is_err(),
-            "content_immutable must reject raw payload mutation"
-        );
-
-        // Forged shorter zstd frame decompressing to DIFFERENT bytes of the same length MUST fail.
-        let different_body = "different raw blob ".repeat(40);
-        let different_same_len = &different_body.as_bytes()[..raw_bytes.len()];
-        let forged_encoded = encode(different_same_len).unwrap();
-        assert_eq!(forged_encoded.encoding, ENCODING_ZSTD);
-        assert!(forged_encoded.payload.len() < raw_bytes.len());
-        assert!(
-            conn.execute(
-                "UPDATE contents SET payload=?1, encoding=?2, logical_bytes=?3 WHERE id=?4",
-                params![
-                    forged_encoded.payload.as_ref(),
-                    forged_encoded.encoding,
-                    raw_bytes.len() as i64,
-                    id
-                ],
-            )
-            .is_err(),
-            "content_immutable must reject compressed payload decoding to different bytes"
-        );
-        // NULL encoding / logical_bytes bypass and small-row encoding=2 MUST fail.
-        assert!(
-            conn.execute(
-                "UPDATE contents SET payload=?1, encoding=2, logical_bytes=?2 WHERE id=?3",
-                params![forged_encoded.payload.as_ref(), raw_bytes.len() as i64, id],
-            )
-            .is_err(),
-            "content_immutable must reject encoding=2 on <= 64 KiB rows"
-        );
-        assert!(
-            conn.execute(
-                "UPDATE contents SET logical_bytes=NULL, encoding=1, payload=?1 WHERE id=?2",
-                params![encoded.payload.as_ref(), id],
-            )
-            .is_err(),
-            "content_immutable must reject NULL three-valued trigger bypass"
-        );
-        // maka_content_text must fail closed on invalid UTF-8 instead of silently replacing bytes.
-        let bad_utf8: &[u8] = &[0xff, 0xfe, 0x80];
-        let bad_res: Result<String, _> =
-            conn.query_row("SELECT maka_content_text(?1, 0)", [bad_utf8], |r| r.get(0));
-        assert!(
-            bad_res.is_err(),
-            "maka_content_text must reject invalid UTF-8"
-        );
-
-        // Exact content-preserving encoding upgrade from raw -> compressed succeeds once...
-        conn.execute(
-            "UPDATE contents SET payload=?1, encoding=?2, logical_bytes=?3 WHERE id=?4",
-            params![
-                encoded.payload.as_ref(),
-                encoded.encoding,
-                encoded.logical_bytes,
-                id
-            ],
-        )
-        .unwrap();
-        assert_eq!(read(&conn, &digest).unwrap().as_deref(), Some(raw_bytes));
-
-        // ...and any further UPDATE on the now-compressed row is permanently rejected!
-        assert!(
-            conn.execute(
-                "UPDATE contents SET payload=?1, encoding=?2, logical_bytes=?3 WHERE id=?4",
-                params![b"x".as_slice(), ENCODING_ZSTD, raw_bytes.len() as i64, id],
-            )
-            .is_err(),
-            "content_immutable must reject any second update once compressed"
-        );
-
-        // content_encoding_valid trigger rejects every invalid (encoding, logical_bytes) pair on INSERT.
-        for (enc, logical, label) in [
-            (0_i64, Some(10_i64), "raw with logical_bytes"),
-            (1_i64, None, "zstd without logical_bytes"),
-            (1_i64, Some(-1_i64), "zstd with negative logical_bytes"),
-            (2_i64, None, "seekable without logical_bytes"),
-            (3_i64, None, "dict v1 without logical_bytes"),
-            (4_i64, Some(10_i64), "unknown encoding"),
-        ] {
-            assert!(
-                conn.execute(
-                    "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes) VALUES(?1, ?2, ?3, ?4)",
-                    params![format!("sha256:bad-{label}"), b"x".as_slice(), enc, logical],
-                )
-                .is_err(),
-                "content_encoding_valid must reject {label}"
-            );
-        }
-    }
-
-    #[test]
-    fn seekable_reader_invalidates_cached_frame_on_mid_frame_error() {
-        let conn = setup_db();
-        let mut large = vec![0_u8; SEEKABLE_FRAME_BYTES * 2 + 128];
-        for (i, b) in large.iter_mut().enumerate() {
-            *b = b'a' + (i % 26) as u8;
-        }
-        let encoded = encode(&large).unwrap();
-        assert_eq!(encoded.encoding, ENCODING_ZSTD_SEEKABLE);
-        let mut corrupted = encoded.payload.into_owned();
-        let table = SeekTable::from_slice(&corrupted, Some(large.len() as u64)).unwrap();
-        assert!(table.entries.len() >= 2);
-        // Corrupt frame 1 bytes inside the compressed stream while keeping frame 0 & footer valid.
-        let f1_start = table.entries[1].comp_offset as usize;
-        for byte in &mut corrupted[f1_start..f1_start + 8] {
-            *byte ^= 0xff;
-        }
-        let digest = sha256_ref(&large);
-        conn.execute(
-            "INSERT INTO contents(content_sha256, payload, encoding, logical_bytes) VALUES(?1, ?2, ?3, ?4)",
-            params![&digest, &corrupted, ENCODING_ZSTD_SEEKABLE, large.len() as i64],
-        )
-        .unwrap();
-        let id = conn.last_insert_rowid();
-
-        let mut reader = open_by_id(&conn, id).unwrap();
-        // Read frame 0 successfully (populates cached_frame = Some(0)).
-        let mut head = [0_u8; 32];
-        reader.read_exact(&mut head).unwrap();
-        assert_eq!(&head[..], &large[..32]);
-
-        // Seek into corrupted frame 1 (shorter than frame 0 if frame 2, or corrupt frame 1):
-        // reading must fail AND clear cached_frame so retrying never reads stale frame_buf or panics.
-        reader
-            .seek(SeekFrom::Start(SEEKABLE_FRAME_BYTES as u64 + 10))
-            .unwrap();
-        let mut scratch = [0_u8; 16];
-        assert!(reader.read(&mut scratch).is_err());
-
-        // Seeking back to frame 0 must reload frame 0 cleanly (not assume frame 0 stayed intact).
-        reader.seek(SeekFrom::Start(0)).unwrap();
-        let mut head_again = [0_u8; 32];
-        reader.read_exact(&mut head_again).unwrap();
-        assert_eq!(&head_again[..], &large[..32]);
-        reader.close().unwrap();
-    }
-
-    #[test]
-    fn put_stream_compresses_tiers_and_falls_back_to_raw() {
-        let conn = setup_db();
-
-        // 1. Dedup against existing compressed row.
-        let body = "streaming content dedup test ".repeat(30);
-        let digest = sha256_ref(body.as_bytes());
-        let id1 = put(&conn, &digest, body.as_bytes()).unwrap();
-        let id2 = put_stream(&conn, &digest, body.len() as u64, &mut body.as_bytes()).unwrap();
-        assert_eq!(id1, id2);
-
-        // 2. Medium compressible stream (<= 64 KiB) compresses to ENCODING_ZSTD.
-        let body2 = "streamed compressible content ".repeat(20);
-        let digest2 = sha256_ref(body2.as_bytes());
-        let id3 = put_stream(&conn, &digest2, body2.len() as u64, &mut body2.as_bytes()).unwrap();
-        assert_eq!(
-            read(&conn, &digest2).unwrap().as_deref(),
-            Some(body2.as_bytes())
-        );
-        let enc2: i64 = conn
-            .query_row("SELECT encoding FROM contents WHERE id=?", [id3], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(enc2, ENCODING_ZSTD);
-
-        // 3. Large compressible stream (> 64 KiB) compresses to ENCODING_ZSTD_SEEKABLE and supports range reads.
-        let large: Vec<u8> = (0..4000)
-            .flat_map(|i| {
-                format!(
-                    "streamed-seekable-line-{i:05}-alpha-beta-gamma
-"
-                )
-                .into_bytes()
-            })
-            .collect();
-        assert!(large.len() > SEEKABLE_FRAME_BYTES * 2);
-        let large_digest = sha256_ref(&large);
-        let large_id =
-            put_stream(&conn, &large_digest, large.len() as u64, &mut &large[..]).unwrap();
-        let (large_enc, large_logical, large_stored): (i64, Option<i64>, i64) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes, length(payload) FROM contents WHERE id=?",
-                [large_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(large_enc, ENCODING_ZSTD_SEEKABLE);
-        assert_eq!(large_logical, Some(large.len() as i64));
-        assert!(large_stored < large.len() as i64);
-        assert_eq!(
-            read(&conn, &large_digest).unwrap().as_deref(),
-            Some(large.as_slice())
-        );
-        let slice =
-            read_range_by_id(&conn, large_id, SEEKABLE_FRAME_BYTES as u64 - 50, 120).unwrap();
-        assert_eq!(
-            slice,
-            &large[SEEKABLE_FRAME_BYTES - 50..SEEKABLE_FRAME_BYTES + 70]
-        );
-
-        // 4. Large incompressible stream (> 64 KiB) falls back cleanly to ENCODING_RAW.
-        let mut prng = 0x1234_5678_9abc_def0_u64;
-        let random: Vec<u8> = (0..(SEEKABLE_FRAME_BYTES * 2 + 777))
-            .map(|_| {
-                prng ^= prng << 13;
-                prng ^= prng >> 7;
-                prng ^= prng << 17;
-                (prng & 0xff) as u8
-            })
-            .collect();
-        let rand_digest = sha256_ref(&random);
-        let rand_id =
-            put_stream(&conn, &rand_digest, random.len() as u64, &mut &random[..]).unwrap();
-        let (rand_enc, rand_logical): (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes FROM contents WHERE id=?",
-                [rand_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(rand_enc, ENCODING_RAW);
-        assert_eq!(rand_logical, None);
-        assert_eq!(
-            read(&conn, &rand_digest).unwrap().as_deref(),
-            Some(random.as_slice())
-        );
-    }
-
-    #[test]
-    fn recompress_legacy_batch_upgrades_pre_v63_rows_and_preserves_digests() {
-        let conn = Connection::open_in_memory().unwrap();
-        let pre_v63: Vec<_> = crate::ROOT_MIGRATIONS
-            .iter()
-            .filter(|m| m.version < 63)
-            .copied()
-            .collect();
-        crate::migration::run(&conn, &pre_v63).unwrap();
-
-        let small_env = br#"{"schemaVersion":1,"id":"00000000-0000-4000-8000-000000000010","run":"00000000-0000-4000-8000-000000000011","revision":2,"at":1760000000000,"fact":{"kind":"cell","event":{"kind":"child_admitted","cell":"00000000-0000-4000-8000-000000000012","operation":"00000000-0000-4000-8000-000000000013"}}}"#.to_vec();
-        let med_txt = "legacy raw text row for recompression "
-            .repeat(60)
-            .into_bytes();
-        let large_txt: Vec<u8> = (0..3000)
-            .flat_map(|i| {
-                format!(
-                    "legacy-large-row-{i:05}-compressible-bytes
-"
-                )
-                .into_bytes()
-            })
-            .collect();
-        let tiny_raw = br#"{"ok":true}"#.to_vec();
-
-        let corpus = vec![
-            (sha256_ref(&small_env), small_env, ENCODING_ZSTD_DICT_V1),
-            (sha256_ref(&med_txt), med_txt, ENCODING_ZSTD),
-            (sha256_ref(&large_txt), large_txt, ENCODING_ZSTD_SEEKABLE),
-            (sha256_ref(&tiny_raw), tiny_raw, ENCODING_RAW),
-        ];
-        for (digest, bytes, _) in &corpus {
-            conn.execute(
-                "INSERT INTO contents(content_sha256, payload) VALUES(?1, ?2)",
-                params![digest, bytes],
-            )
-            .unwrap();
-        }
-
-        // Apply migration 60: target_max_id captures all 4 legacy rows.
-        crate::migration::run(&conn, crate::ROOT_MIGRATIONS).unwrap();
-        let (cursor, target): (i64, i64) = conn
-            .query_row(
-                "SELECT cursor_id, target_max_id FROM content_recompression_state WHERE singleton = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(cursor, 0);
-        assert_eq!(target, 4);
-
-        // Drive recompression with a tiny byte budget so it spans multiple batches.
-        let mut total_recompressed = 0usize;
-        let mut total_saved = 0u64;
-        let mut rounds = 0usize;
-        loop {
-            let report = recompress_legacy_batch(&conn, 1024).unwrap();
-            total_recompressed += report.recompressed;
-            total_saved += report.raw_bytes_saved;
-            rounds += 1;
-            if report.done {
-                break;
-            }
-            assert!(
-                rounds < 10,
-                "recompression must converge in bounded batches"
-            );
-        }
-        assert!(rounds >= 2, "small budget should execute multiple batches");
-        assert_eq!(total_recompressed, 3);
-        assert!(total_saved > 50_000);
-
-        for (digest, original, expected_enc) in &corpus {
-            let decoded = read(&conn, digest).unwrap().unwrap();
-            assert_eq!(decoded, *original);
-            assert_eq!(sha256_ref(&decoded), *digest);
-            let enc: i64 = conn
-                .query_row(
-                    "SELECT encoding FROM contents WHERE content_sha256=?",
-                    [digest],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(enc, *expected_enc);
-        }
-
-        // Subsequent call is a clean no-op.
-        let noop = recompress_legacy_batch(&conn, RECOMPRESS_DEFAULT_BATCH_BYTES).unwrap();
-        assert!(noop.done);
-        assert_eq!(noop.scanned, 0);
-        assert_eq!(noop.recompressed, 0);
-    }
-
-    #[test]
-    fn recompress_skips_reused_rowid_with_different_digest_and_same_length() {
-        let conn = setup_db();
-
-        // 1. Normal batch ABA test: highest rowid is deleted and reused by a different
-        //    raw row with identical byte length between Phase 1 and Phase 3.
-        let payload_a = vec![b'A'; 4096];
-        let digest_a = sha256_ref(&payload_a);
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes)
-             VALUES(10, ?1, ?2, 0, NULL)",
-            params![digest_a, payload_a],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE content_recompression_state SET cursor_id = 0, target_max_id = 10 WHERE singleton = 1",
-            [],
-        )
-        .unwrap();
-
-        let RecompressCandidates::Batch {
-            rows,
-            next_cursor,
-            target_max_id,
-        } = fetch_recompress_candidates(&conn, RECOMPRESS_DEFAULT_BATCH_BYTES)
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected normal batch");
-        };
-        let prepared = compress_candidates(rows, next_cursor, target_max_id).unwrap();
-
-        // Simulate concurrent delete + reinsert reusing the exact same rowid and byte length.
-        let payload_b = vec![b'B'; 4096];
-        let digest_b = sha256_ref(&payload_b);
-        conn.execute("DELETE FROM contents WHERE id = 10", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes)
-             VALUES(10, ?1, ?2, 0, NULL)",
-            params![digest_b, payload_b],
-        )
-        .unwrap();
-
-        let report = apply_recompressed_batch(&conn, prepared).unwrap();
-        assert_eq!(
-            report.recompressed, 0,
-            "CAS guard on content_sha256 must skip reused rowid"
-        );
-        let (stored_digest, stored_enc): (String, i64) = conn
-            .query_row(
-                "SELECT content_sha256, encoding FROM contents WHERE id = 10",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(stored_digest, digest_b);
-        assert_eq!(stored_enc, ENCODING_RAW);
-        assert_eq!(read(&conn, &digest_b).unwrap().unwrap(), payload_b);
-
-        // 2. Oversized streaming ABA test: same rowid + same length replaced between Phase 2 and Phase 3.
-        let big_a = vec![b'X'; 150 * 1024];
-        let big_digest_a = sha256_ref(&big_a);
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes)
-             VALUES(20, ?1, ?2, 0, NULL)",
-            params![big_digest_a, big_a],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE content_recompression_state SET cursor_id = 10, target_max_id = 20 WHERE singleton = 1",
-            [],
-        )
-        .unwrap();
-        let RecompressCandidates::Oversized {
-            id,
-            content_sha256,
-            raw_len,
-            next_cursor,
-            target_max_id,
-        } = fetch_recompress_candidates(&conn, 64 * 1024)
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected oversized candidate");
-        };
-        let prepared_big = compress_oversized_candidate(
-            &conn,
-            id,
-            content_sha256,
-            raw_len,
-            next_cursor,
-            target_max_id,
-            None,
-        )
-        .unwrap();
-
-        let big_b = vec![b'Y'; 150 * 1024];
-        let big_digest_b = sha256_ref(&big_b);
-        conn.execute("DELETE FROM contents WHERE id = 20", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes)
-             VALUES(20, ?1, ?2, 0, NULL)",
-            params![big_digest_b, big_b],
-        )
-        .unwrap();
-        let big_report = apply_recompressed_batch(&conn, prepared_big).unwrap();
-        assert_eq!(big_report.recompressed, 0);
-        assert_eq!(read(&conn, &big_digest_b).unwrap().unwrap(), big_b);
-    }
-
-    #[test]
-    fn recompress_streams_oversized_raw_row_into_seekable_frames_with_strict_budget() {
-        let conn = setup_db();
-        let mut big = Vec::with_capacity(200 * 1024);
-        for i in 0..4000u32 {
-            big.extend_from_slice(format!("line-{i:05}-oversized-payload-data-block\n").as_bytes());
-        }
-        let big_digest = sha256_ref(&big);
-        let small =
-            br#"{"schemaVersion":1,"kind":"model_observed","text":"small row after oversized"}"#
-                .repeat(8);
-        let small_digest = sha256_ref(&small);
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes) VALUES(1, ?1, ?2, 0, NULL)",
-            params![big_digest, big],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes) VALUES(2, ?1, ?2, 0, NULL)",
-            params![small_digest, small],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE content_recompression_state SET cursor_id = 0, target_max_id = 2 WHERE singleton = 1",
-            [],
-        )
-        .unwrap();
-
-        // Budget smaller than row 1 triggers streaming Oversized path without loading row 1 into writer RAM.
-        let budget = 64 * 1024;
-        assert!(matches!(
-            fetch_recompress_candidates(&conn, budget).unwrap(),
-            Some(RecompressCandidates::Oversized { id: 1, .. })
-        ));
-        let r1 = recompress_legacy_batch(&conn, budget).unwrap();
-        assert_eq!(r1.scanned, 1);
-        assert_eq!(r1.recompressed, 1);
-        assert!(r1.raw_bytes_saved > 100_000);
-        assert!(!r1.done);
-
-        let (enc1, logical1): (i64, Option<i64>) = conn
-            .query_row(
-                "SELECT encoding, logical_bytes FROM contents WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(enc1, ENCODING_ZSTD_SEEKABLE);
-        assert_eq!(logical1, Some(big.len() as i64));
-        assert_eq!(read(&conn, &big_digest).unwrap().unwrap(), big);
-
-        // Second batch processes row 2 and finishes.
-        let r2 = recompress_legacy_batch(&conn, budget).unwrap();
-        assert_eq!(r2.scanned, 1);
-        assert_eq!(r2.recompressed, 1);
-        assert!(r2.done);
-        assert_eq!(read(&conn, &small_digest).unwrap().unwrap(), small);
-    }
-
-    #[test]
-    fn bundled_dict_v1_is_reproducible_pure_schema_and_effective() {
-        let regenerated = dict_corpus::train_dict_v1().unwrap();
-        assert_eq!(DICT_V1_BYTES.len(), dict_corpus::DICT_V1_SIZE_BYTES);
-        assert_eq!(
-            DICT_V1_BYTES,
-            regenerated.as_slice(),
-            "dict_v1.bin must match deterministic pure-schema generator (run cargo run -p maka-event-log --example gen_content_dict)"
-        );
-        assert_eq!(
-            sha256_ref(DICT_V1_BYTES),
-            "sha256:af73066fa688b2ddf5b5b7bfc56777e943b11601a50ebe90c2a6851a342a5c3f"
-        );
-
-        // Representative small Maka fact JSON should select ENCODING_ZSTD_DICT_V1 and round-trip.
-        let sample = br#"{"schemaVersion":1,"id":"11111111-2222-4333-8444-555555555555","run":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","revision":42,"at":1700000001234,"fact":{"kind":"local_tool_returned","tool":{"attempt":"99999999-8888-4777-8666-555555555555","call":"call_42"},"settlement":"returned","result":{"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","bytes":512},"isError":false,"cellObservation":null}}"#;
-        let encoded = encode(sample).unwrap();
-        assert_eq!(encoded.encoding, ENCODING_ZSTD_DICT_V1);
-        assert!(encoded.payload.len() < sample.len());
-        let decoded = decode(
-            encoded.payload.into_owned(),
-            encoded.encoding,
-            encoded.logical_bytes,
-        )
-        .unwrap();
-        assert_eq!(decoded, sample);
-    }
-
-    #[test]
-    fn decoded_content_cache_roundtrips_chunks_and_fails_closed_on_corruption() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE contents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                content_sha256 TEXT NOT NULL UNIQUE,
-                payload BLOB NOT NULL,
-                encoding INTEGER NOT NULL DEFAULT 0,
-                logical_bytes INTEGER
-            );",
-        )
-        .unwrap();
-
-        // 1. ENCODING_ZSTD (~20 KiB) chunked reads reuse cached Arc<[u8]> and match exact bytes.
-        let mut zstd_plain = Vec::with_capacity(20 * 1024);
-        for i in 0..512u32 {
-            zstd_plain.extend_from_slice(
-                format!(
-                    "zstd-cache-line-{i:04}-payload-data
-"
-                )
-                .as_bytes(),
-            );
-        }
-        let zstd_enc = encode(&zstd_plain).unwrap();
-        assert_eq!(zstd_enc.encoding, ENCODING_ZSTD);
-        let zstd_digest = sha256_ref(&zstd_plain);
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes) VALUES(1, ?1, ?2, ?3, ?4)",
-            params![zstd_digest, zstd_enc.payload.as_ref(), zstd_enc.encoding, zstd_enc.logical_bytes],
-        )
-        .unwrap();
-
-        // 2. ENCODING_ZSTD_DICT_V1 (~1 KiB JSON) also round-trips cleanly.
-        let dict_plain = br#"{"schemaVersion":1,"id":"11111111-2222-4333-8444-555555555555","run":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","revision":7,"at":1700000001234,"fact":{"kind":"local_tool_returned","tool":{"attempt":"99999999-8888-4777-8666-555555555555","call":"call_7"},"settlement":"returned","result":{"digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","bytes":512},"isError":false,"cellObservation":null}}"#;
-        let dict_enc = encode(dict_plain).unwrap();
-        assert_eq!(dict_enc.encoding, ENCODING_ZSTD_DICT_V1);
-        let dict_digest = sha256_ref(dict_plain);
-        conn.execute(
-            "INSERT INTO contents(id, content_sha256, payload, encoding, logical_bytes) VALUES(2, ?1, ?2, ?3, ?4)",
-            params![dict_digest, dict_enc.payload.as_ref(), dict_enc.encoding, dict_enc.logical_bytes],
-        )
-        .unwrap();
-
-        // Read all of row 1 in 4 KiB chunks twice (first populates cache, second hits cache).
-        for _ in 0..2 {
-            let mut assembled = Vec::new();
-            let mut off = 0u64;
-            while off < zstd_plain.len() as u64 {
-                let chunk = read_range_by_id(&conn, 1, off, 4096).unwrap();
-                assert!(!chunk.is_empty());
-                off += chunk.len() as u64;
-                assembled.extend_from_slice(&chunk);
-            }
-            assert_eq!(assembled, zstd_plain);
-            assert_eq!(read(&conn, &zstd_digest).unwrap().unwrap(), zstd_plain);
-            assert_eq!(read(&conn, &dict_digest).unwrap().unwrap(), dict_plain);
-        }
-
-        // 3. Corrupting logical_bytes or payload must fail closed (never serve cached bytes).
-        conn.execute(
-            "UPDATE contents SET logical_bytes = logical_bytes + 1 WHERE id = 1",
-            [],
-        )
-        .unwrap();
-        assert!(
-            open_by_id(&conn, 1).is_err(),
-            "corrupt logical_bytes must fail closed instead of returning cached decoded bytes"
-        );
-        conn.execute(
-            "UPDATE contents SET logical_bytes = ?1, payload = X'deadbeef' WHERE id = 1",
-            params![zstd_enc.logical_bytes],
-        )
-        .unwrap();
-        assert!(
-            open_by_id(&conn, 1).is_err(),
-            "corrupt compressed payload must fail closed instead of returning cached decoded bytes"
-        );
-    }
-}

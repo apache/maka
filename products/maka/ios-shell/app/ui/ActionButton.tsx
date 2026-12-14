@@ -18,9 +18,10 @@
  */
 
 import { Text, View, token } from 'nsh';
-import { Button } from 'nsh/base';
 import { spacing, type } from '../theme/tokens';
 import { Icon, type IconName } from './Icon';
+
+import { Button } from './Button';
 
 export type ButtonVariant =
   | 'primary'

@@ -121,8 +121,11 @@ impl PreparedModelFetch {
                 if row.models.is_empty()
                     && row.enabled_model_ids.is_empty()
                     && selected_default.is_none_or(str::is_empty)
+                    && let Some(first_chat) = models
+                        .iter()
+                        .find(|model| crate::model_catalog::is_chat_capable(&row, model))
                 {
-                    row.enabled_model_ids.push(models[0].id.clone());
+                    row.enabled_model_ids.push(first_chat.id.clone());
                 }
                 row.models = models;
                 row.model_source = Some(ModelDiscoverySource::Fetched);

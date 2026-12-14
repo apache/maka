@@ -122,6 +122,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -399,6 +414,9 @@ impl AppView {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         container.addSubview(root);
+        // Its launch appearance, which the app's first `MountItem::Appearance`
+        // (the same) does not apply again.
+        crate::system::apply_appearance(&surface);
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
         if options.notifications {
@@ -530,6 +548,29 @@ impl AppView {
             crate::image::AssetSource::engine(config.assets.clone());
         self.surface.native.set_app(&config.app);
         self.surface.start(config);
+        self.resume_input();
+    }
+
+    /// Refuses physical input and drains already admitted native edits before
+    /// acknowledging the host's reload transaction.
+    pub fn pause_input(&self, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        if self.surface.input_paused.replace(true) {
+            done(Err("input is already paused".into()));
+            return;
+        }
+        crate::input::cancel_active(&self.surface);
+        self.surface.input_barrier(done);
+    }
+
+    /// Restores input after a cancelled or completed reload.
+    pub fn resume_input(&self) {
+        self.surface.input_paused.set(false);
+        self.surface.blurring_for_pause.set(false);
+        if let Some(id) = self.surface.paused_focus.borrow_mut().take()
+            && let Some(view) = self.surface.mounter.borrow().views.get(&id).cloned()
+        {
+            crate::text_input::focus(&view);
+        }
     }
 
     /// Asks the user for one folder, in a sheet of the view's window: `done`
@@ -578,6 +619,33 @@ impl AppView {
         }
     }
 
+    /// A test hook, only with the `dev` feature: how many views the surface
+    /// tracks for hover and how many for native gestures, by node id. The
+    /// native checks read it to see what a deleted view leaves behind
+    /// (`tests/native/deleted_tracking.rs`).
+    #[cfg(feature = "dev")]
+    pub fn input_tracking(&self) -> (usize, usize) {
+        crate::input::tracked_counts(&self.surface)
+    }
+
+    /// A test hook, only with the `dev` feature: how many times the surface
+    /// looked a sticky cell up by walking its scroll view's subtree rather
+    /// than by node id. The native checks read it to see that the items a
+    /// batch applies to a scroll view find its cells by id
+    /// (`tests/native/sticky_lookup.rs`).
+    #[cfg(feature = "dev")]
+    pub fn sticky_cell_walks(&self) -> usize {
+        self.surface.cell_walks.get()
+    }
+
+    /// A test hook, only with the `dev` feature: whether the surface's display
+    /// link is currently running (not paused). Used by native checks to verify
+    /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
+    #[cfg(feature = "dev")]
+    pub fn display_link_running(&self) -> bool {
+        self.surface.display_link_running()
+    }
+
     /// What the performance monitor measured, while it shows
     /// ([`AppView::set_fps_monitor`]): [`nsh_engine::perf::PerfMonitor::snapshot`]
     /// reads it.
@@ -606,6 +674,17 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// The embedding app's text weight offset (-200..=200; 0 is the default):
+    /// every text and input is laid out again with each span's weight shifted
+    /// and clamped to 100..=900, at once and for every app loaded later.
+    /// `None` resets to the default (0).
+    pub fn set_font_weight_offset(&self, offset: Option<i16>) {
+        let mut host = self.surface.host_environment.get();
+        host.font_weight_offset = offset;
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -651,8 +730,6 @@ fn initial_environment() -> Environment {
         clipboard_write_result: true,
         canvas_render: true,
         file_requests: true,
-        native_focus_scopes: true,
-        fallback_key_bindings: true,
         notifications: true,
         audio: true,
         web_input: true,
@@ -714,18 +791,30 @@ impl QuitRequests {
 /// Shows the standalone app's window as it launches: key, the app active,
 /// or, in the background, in front without activating the app.
 fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
+    crate::window::ensure_main_chrome(surface, window);
     if background {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
         window.orderFrontRegardless();
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         // The window that would be key: its state says it has the
         // keyboard, which the test agent's keys go to.
         crate::window::became_key(surface, window);
     } else {
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(surface.root.ns()));
-        NSApplication::sharedApplication(surface.mtm).activate();
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
+        // Launch Services brings the app front itself unless the launch
+        // asked it not to (`open -g`, #5491); a process that ran the app
+        // directly leaves it to the app.
+        let app = NSApplication::sharedApplication(surface.mtm);
+        if !crate::window::launch_left_to_system(app.isActive()) {
+            app.activate();
+        }
+        if !app.isActive() {
+            // Shown without the app coming front, as `order_front` shows a
+            // window of an inactive app.
+            window.orderFrontRegardless();
+        }
     }
     crate::box_none::shown(window);
 }
@@ -894,8 +983,11 @@ define_class!(
             }
             // A link opened while the app runs brings it forward. The host
             // stays hidden: the app's `reopen` listeners open or focus the
-            // window they want.
-            app.activate();
+            // window they want. One that launched the app leaves it to
+            // Launch Services (`open -g <url>`, #5491).
+            if !crate::window::launch_left_to_system(app.isActive()) {
+                app.activate();
+            }
             let surface = RUNNING.with(|running| {
                 running
                     .borrow()
@@ -963,18 +1055,9 @@ define_class!(
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((window, surface)) = running {
+            if let Some((_window, surface)) = running {
                 // The app opens or focuses the window it wants: there is no
-                // privileged main window to show. Clear the native minimum
-                // before the listener can request `show()` / `focus()`; the
-                // Dock restore transaction begins after this callback.
-                if window.isMiniaturized() {
-                    crate::window_state::suspend_min_size(
-                        &surface,
-                        crate::window_state::Target::Main,
-                        &window,
-                    );
-                }
+                // privileged main window to show.
                 surface.event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::Window,
@@ -1000,7 +1083,22 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
-            dispatch2::DispatchQueue::main().exec_async(sync_running_active);
+            let main_press = RUNNING.with(|running| {
+                running.borrow().as_ref().and_then(|running| {
+                    let surface = running.view.surface();
+                    crate::input::pointer_id_for_root(surface, nsh_core::ROOT_ID)
+                        .map(|pointer_id| (surface.key(), pointer_id))
+                })
+            });
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                crate::popup::resign_key_unfocused();
+                if let Some((key, pointer_id)) = main_press
+                    && let Some(surface) = crate::surface::Surface::with_key(key)
+                {
+                    crate::input::cancel_resigned_pointer(&surface, nsh_core::ROOT_ID, pointer_id);
+                }
+                sync_running_active();
+            });
         }
 
         // The user's close press: the app's `closeOnPress` says whether it
@@ -1502,6 +1600,36 @@ fn name_app(name: &str) {
     }
 }
 
+/// Whether this app bundle's `Info.plist` declares URL schemes, document
+/// types, or user activity types that macOS may deliver to the delegate during
+/// launch (`application:openURLs:` / `application:continueUserActivity:`).
+/// Apps declaring none cannot receive launch links, so their engine can start
+/// immediately in parallel with `NSApplication::finishLaunching`.
+fn declares_launch_links() -> bool {
+    let Some(info) = objc2_foundation::NSBundle::mainBundle().infoDictionary() else {
+        return false;
+    };
+    for key in [
+        objc2_foundation::ns_string!("CFBundleURLTypes"),
+        objc2_foundation::ns_string!("CFBundleDocumentTypes"),
+        objc2_foundation::ns_string!("NSUserActivityTypes"),
+    ] {
+        // SAFETY: `objectForKey:` on an `NSDictionary` with an `NSString` key
+        // returns an `Option<Retained<AnyObject>>`.
+        let value: Option<Retained<AnyObject>> = unsafe { msg_send![&*info, objectForKey: key] };
+        let Some(value) = value else { continue };
+        // Non-empty array (or any non-nil non-array entry) counts as declared.
+        if let Ok(array) = value.downcast::<NSArray<AnyObject>>() {
+            if !array.is_empty() {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs `source` in a window until it is closed. Must be called on the
 /// main thread. By default closing the window stops the engine and returns;
 /// `keep_alive_on_close` retains the same engine until Quit or [`quit_app`].
@@ -1542,13 +1670,17 @@ fn run_window(
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    crate::window::note_launch();
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(activation_policy(&options));
+    let policy = activation_policy(&options);
+    app.setActivationPolicy(policy);
+    crate::window::set_activation_policy(policy);
     if let Some(icon) = &options.icon {
         set_app_icon(&app, icon);
     }
     name_app(&options.title);
     crate::chrome::set_app_name(&options.title);
+    crate::text::register_services(&app);
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     // A later run finds the app launched already.
@@ -1556,6 +1688,7 @@ fn run_window(
 
     // nsh.json `window`: known before the window is made, so its first
     // frame has it. A dev server's app comes later (its window options with it).
+    let dev_host = matches!(&start, Start::Source(source) if source.is_dev_server());
     let loaded = match start {
         Start::Source(AppSource::Rust(root)) => Loaded::App(App::Rust(root)),
         Start::Source(AppSource::Bundle(bundle)) => Loaded::App(App::Js(bundle)),
@@ -1601,11 +1734,28 @@ fn run_window(
             )
         },
     );
+    // A development host's window waits for its app, which brings the
+    // window's options (`dev_app_came`).
+    let held = match &loaded {
+        #[cfg(feature = "dev")]
+        Loaded::DevServer(_) => true,
+        _ => false,
+    };
+    // The host never shows: the app opens the windows it declares.
+    let shown = !held && launch.visible_at_launch();
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
+    // An unshown host window starts borderless and deferred so AppKit does not
+    // build `NSThemeFrame` / Liquid Glass titlebar chrome or a WindowServer
+    // backing for a window that never shows; `ensure_main_chrome` upgrades it
+    // if anything ever shows or configures its chrome.
+    let style = if shown {
+        NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+    } else {
+        NSWindowStyleMask::Borderless
+    };
     let window = crate::window::new_window(
         mtm,
         frame,
@@ -1613,15 +1763,19 @@ fn run_window(
         true,
         options.keep_size,
         options.background,
+        !shown,
     );
     // SAFETY: the window is kept in `RUNNING` until it closes.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&options.title));
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    crate::system::open_window(&window, options.appearance);
     let view = AppView::new(mtm, options.clone());
-    crate::chrome::show_standard_menu(view.surface());
     view.surface().standalone.set(true);
+    // The application takes the app's appearance from its launch on.
+    crate::system::apply_appearance(view.surface());
+    if !shown {
+        view.surface().main_window.deferred_chrome.set(true);
+    }
     // The standalone window's attributes own its live transparency state;
     // the surface-only flag remains for embedded AppViews.
     view.surface().transparent.set(false);
@@ -1646,14 +1800,10 @@ fn run_window(
         window.setFrameUsingName(&name);
         window.setFrameAutosaveName(&name);
     }
-    let held = match &loaded {
-        #[cfg(feature = "dev")]
-        Loaded::DevServer(_) => true,
-        _ => false,
-    };
+    // The app starts once launching finished (`start_pending`) when it may
+    // receive launch links, or immediately before `app.run()` otherwise so the
+    // engine boots in parallel with `NSApplication::finishLaunching`.
     PENDING.with(|p| *p.borrow_mut() = Some(loaded));
-    // The host never shows: the app opens the windows it declares.
-    let shown = !held && launch.visible_at_launch();
     if shown {
         show_launched(&window, view.surface(), options.background);
     }
@@ -1681,6 +1831,10 @@ fn run_window(
         kept.map(|p| p.mode).or(launch.default_mode),
         shown,
     );
+    if !dev_host && !declares_launch_links() {
+        start_pending();
+    }
+    crate::chrome::show_standard_menu(&view_surface);
     app.run();
     stop_running();
     handle_quit_events(None);
@@ -1692,7 +1846,7 @@ fn run_window(
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -1749,7 +1903,7 @@ mod tests {
     use objc2_app_kit::NSApplicationActivationPolicy;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    use super::{ActivationPolicy, AppOptions, activation_policy, secondary};
+    use super::{ActivationPolicy, AppOptions, AppSource, Bundle, activation_policy, secondary};
 
     /// The app's policy, unless it runs in the background, which never
     /// activates it.
@@ -1791,5 +1945,12 @@ mod tests {
         assert_eq!(secondary(&[primary, built_in]), Some(1));
         assert_eq!(secondary(&[primary, primary, built_in]), Some(2));
         assert_eq!(secondary(&[primary, primary]), None);
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }

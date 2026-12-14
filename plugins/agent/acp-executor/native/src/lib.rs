@@ -464,6 +464,9 @@ async fn execute(owner: Arc<Owner>, value: Value, context: Arc<Context>) -> Hand
         .await
 }
 impl NativeOwner for Service {
+    fn execution_basis(&self) -> Option<Value> {
+        self.0.storage.execution_basis()
+    }
     fn prepare_retirement(
         &self,
     ) -> Option<Box<dyn maka_host_runtime::application::NativeRetirement>> {

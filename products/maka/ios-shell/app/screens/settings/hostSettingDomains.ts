@@ -23,7 +23,8 @@ import type { IconName } from '../../ui';
 export type HostSettingDomain =
   | 'general'
   | 'models'
-  | 'subagents'
+  | 'roles'
+  | 'channels'
   | 'plugins'
   | 'mcp'
   | 'skills'
@@ -47,10 +48,15 @@ export const HOST_SETTING_DOMAINS: Record<HostSettingDomain, DomainMeta> = {
     icon: 'sparkles',
     endpoint: 'settings',
   },
-  subagents: {
-    title: () => tr('Subagents'),
+  roles: {
+    title: () => tr('Roles'),
     icon: 'users',
     endpoint: 'agent',
+  },
+  channels: {
+    title: () => tr('Channels'),
+    icon: 'chat',
+    endpoint: 'settings',
   },
   plugins: {
     title: () => tr('Plugins'),

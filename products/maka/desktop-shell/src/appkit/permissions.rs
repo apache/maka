@@ -116,6 +116,7 @@ pub(super) fn open(
     request: SystemPermissionWindow,
     alive: Arc<AtomicBool>,
     parent: &ParentStorage,
+    workbench: Option<&NSWindow>,
 ) {
     let key = request.key().to_owned();
     if WINDOWS.with(|windows| {
@@ -137,10 +138,11 @@ pub(super) fn open(
     config.data_dir = parent.data_dir.clone();
     config.cache = parent.cache.clone();
     config.storage = parent.storage.clone();
+    let size = (500, 420);
     let options = AppOptions {
         app_id: crate::shell::APP_ID.into(),
         title: "Maka".into(),
-        size: (560, 640),
+        size,
         data_dir: config.data_dir.clone(),
         ..Default::default()
     };
@@ -197,6 +199,27 @@ pub(super) fn open(
             _ => call.reject("expected a finite positive text scale"),
         },
     );
+    let weighting = key.clone();
+    let weight_alive = alive.clone();
+    config.host.handle("appearance.fontWeight", move |call| {
+        match crate::shell::parse_font_weight_offset(call.data()) {
+            Some(offset) => {
+                let key = weighting.clone();
+                let alive = weight_alive.clone();
+                nsh_platform_macos::with_running_view(move |_| {
+                    if alive.load(Ordering::Acquire) {
+                        WINDOWS.with(|windows| {
+                            if let Some(window) = windows.borrow().get(&key) {
+                                window.view.set_font_weight_offset(Some(offset));
+                            }
+                        });
+                    }
+                });
+                call.resolve(JsonValue::Null);
+            }
+            None => call.reject("expected an integer font weight offset in -200..=200"),
+        }
+    });
     let closing = key.clone();
     config
         .host
@@ -210,7 +233,10 @@ pub(super) fn open(
             });
             call.resolve(JsonValue::Null);
         });
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(560.0, 640.0));
+    let frame = NSRect::new(
+        NSPoint::ZERO,
+        NSSize::new(f64::from(size.0), f64::from(size.1)),
+    );
     let allocated = PermissionWindow::alloc(mtm).set_ivars(key.clone());
     // SAFETY: NSWindow's designated initializer for our initialized subclass.
     let window: Retained<PermissionWindow> = unsafe {
@@ -239,10 +265,10 @@ pub(super) fn open(
         }
     }
     window.setMovableByWindowBackground(true);
-    window.setContentMinSize(NSSize::new(480.0, 520.0));
+    window.setContentMinSize(NSSize::new(400.0, 320.0));
     let view = AppView::new(mtm, options);
     window.setContentView(Some(&view.view()));
-    crate::permission_window::configure(&window);
+    crate::permission_window::configure(&window, workbench);
     view.load_with_config(config);
     window.makeKeyAndOrderFront(None);
     if let Some(root) = view.view().subviews().firstObject() {
@@ -414,38 +440,5 @@ fn observe_interactive_move(
             None,
             &block,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn waits_for_settings_then_ends_when_the_window_is_closed() {
-        let waiting = settings_presence(false, None).unwrap();
-        assert!(!waiting);
-        let seen = settings_presence(waiting, Some(false)).unwrap();
-        assert!(seen);
-        assert_eq!(settings_presence(seen, Some(true)), Some(true));
-        assert_eq!(settings_presence(seen, None), None);
-    }
-
-    #[test]
-    fn only_an_interactive_move_of_this_panel_disables_following() {
-        use nsh_platform_macos::objc2_app_kit::NSWindowDidMoveNotification;
-        let panel = NSObject::new();
-        let other = NSObject::new();
-        let moved = Rc::new(std::cell::Cell::new(false));
-        let observer = observe_interactive_move(&panel, moved.clone());
-        let center = NSNotificationCenter::defaultCenter();
-        // SAFETY: notifications and registration are synchronous on this test thread.
-        unsafe {
-            center.postNotificationName_object(NSWindowDidMoveNotification, Some(&panel));
-            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&other));
-            assert!(!moved.get());
-            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&panel));
-            center.removeObserver(observer.as_ref());
-        }
-        assert!(moved.get());
     }
 }

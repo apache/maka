@@ -18,7 +18,7 @@
  */
 
 import { Clipboard, keyboardFrame, effect, Scroll, signal, Text, View, token } from 'nsh';
-import { Button, Input, Sheet, type SheetDetent } from 'nsh/base';
+import { Input, Sheet, type SheetDetent } from 'nsh/base';
 import { tr } from '../../locale';
 import {
   closeAdvancedConnectSheet,
@@ -31,10 +31,10 @@ import {
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
+import { Button, ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
-export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {
+export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?: () => boolean }) {
   const layout = sheetInsets();
   const uri = signal('');
   const relayUrl = signal('');
@@ -105,8 +105,9 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {
   };
 
   return (
+    // Wait until a parent full-screen modal finishes presenting so UIKit does not race nested modal order.
     <Sheet
-      open={isAdvancedSheetOpen()}
+      open={isAdvancedSheetOpen() && (props.ready?.() ?? true)}
       accessibilityLabel={tr('Pair with Link')}
       detents={['medium', 'large']}
       detent={detent()}

@@ -31,7 +31,7 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly},
     objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent,
-        NSEventModifierFlags, NSEventType, NSWindow, NSWindowStyleMask,
+        NSEventModifierFlags, NSEventType, NSTextView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -39,21 +39,13 @@ use serde_json::json;
 
 pub(super) fn run() {
     const SOURCE: &str = r#"
-        import { View, host, keymap, mount, signal } from "nsh";
+        import { View, effect, host, keymap, mount, signal } from "nsh";
         import { Input } from "nsh/base";
         import { Window } from "nsh/desktop";
         function App() {
             const page = signal(0);
             const hint = signal("First hint");
             const text = signal("");
-            let unbind = () => {};
-            const bindScoped = (input: any) => {
-                unbind();
-                unbind = input
-                    ? keymap.bind("down", () => host.post("report", ["down", page()]),
-                        {when: "always", within: input})
-                    : () => {};
-            };
             keymap.bind("f6", () => {
                 hint.set("Updated hint");
                 text.set("");
@@ -62,22 +54,34 @@ pub(super) fn run() {
                 {when: "notEditing"});
             const launcher = Window.open(() => <View style={{flex: 1}}>
                 <Each of={[page()]} key={value => value}>
-                    {() => <View style={{pointerEvents: page() === 2 ? "none" : "auto"}}>
-                        <Input autoFocus submitBehavior="submit"
-                            placeholder={hint()}
-                            value={text()}
-                            style={{height: 36}}
-                            onFocus={() => host.post("report", ["focused", page()])}
-                            onChange={({value}) => {
-                                text.set(value);
-                                host.post("report", ["typed", page(), value]);
-                            }}
-                            onSubmit={() => {
-                                text.set("");
-                                page.set(page() + 1);
-                            }}
-                            ref={bindScoped} />
-                    </View>}
+                    {() => {
+                        const inputFocused = signal(false);
+                        effect(() => {
+                            if (inputFocused()) {
+                                return keymap.bind("down", () => host.post("report", ["down", page()]),
+                                    {when: "always"});
+                            }
+                        });
+                        return <View style={{pointerEvents: page() === 2 ? "none" : "auto"}}>
+                            <Input autoFocus submitBehavior="submit"
+                                placeholder={hint()}
+                                value={text()}
+                                style={{height: 36}}
+                                onFocus={() => {
+                                    inputFocused.set(true);
+                                    host.post("report", ["focused", page()]);
+                                }}
+                                onBlur={() => inputFocused.set(false)}
+                                onChange={({value}) => {
+                                    text.set(value);
+                                    host.post("report", ["typed", page(), value]);
+                                }}
+                                onSubmit={() => {
+                                    text.set("");
+                                    page.set(page() + 1);
+                                }} />
+                        </View>;
+                    }}
                 </Each>
             </View>, {
                 id: "queue-probe", title: "NSH queued input probe", kind: "popup", activate: false,
@@ -93,7 +97,7 @@ pub(super) fn run() {
     }
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
     // SAFETY: the main thread retains the window until it closes.
     let main = unsafe {
@@ -130,15 +134,20 @@ pub(super) fn run() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let popup = loop {
         pump();
-        if let Some(popup) = app
-            .windows()
-            .iter()
-            .find(|w| w.title().to_string() == "NSH queued input probe" && w.isVisible())
-            && reports.lock().unwrap().contains(&json!(["focused", 0]))
+        if let Some(popup) = app.windows().iter().find(|w| {
+            w.title().to_string() == "NSH queued input probe"
+                && w.isVisible()
+                && w.isKeyWindow()
+                && w.firstResponder()
+                    .is_some_and(|r| r.downcast_ref::<NSTextView>().is_some())
+        }) && reports.lock().unwrap().contains(&json!(["focused", 0]))
         {
             break popup;
         }
-        assert!(Instant::now() < deadline, "popup input never focused");
+        assert!(
+            Instant::now() < deadline,
+            "popup never acquired a native text editor"
+        );
     };
     let send = |code, characters: &str| {
         let characters = NSString::from_str(characters);

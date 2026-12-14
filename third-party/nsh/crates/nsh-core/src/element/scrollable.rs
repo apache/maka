@@ -12,7 +12,7 @@ use crate::{
     geometry::{Point, Points},
 };
 
-/// How an element scrolls: [`super::Scroll`], [`super::VirtualList`] and
+/// How an element scrolls: [`super::Scroll`], [`super::List`] and
 /// [`super::ListElement`] (the app's rows a component places). The
 /// direction and the indicator are [`super::Scroll::horizontal`] /
 /// [`super::ListLayout::horizontal`] and their `scrollbar`.

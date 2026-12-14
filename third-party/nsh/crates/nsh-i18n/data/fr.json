@@ -5,11 +5,18 @@
     "minGrouping": 1,
     "indian": false,
     "minus": "-",
-    "percent": " %",
+    "percent": " %",
     "currencyBefore": false,
     "currencySpace": " ",
     "compactShort": [[3, " k"], [6, " M"], [9, " Md"], [12, " Bn"]],
     "compactLong": [[3, " mille"], [6, " millions"], [9, " milliards"], [12, " billions"]]
+  },
+  "currencies": {"AFN": ["AFN", "؋"], "ARS": ["$AR", "$"], "AUD": ["$AU", "$"], "BRL": "R$", "CAD": ["$CA", "$"], "CHF": ["CHF", "fr."], "CLP": ["$CL", "$"], "CNY": ["CNY", "¥"], "COP": ["$CO", "$"], "DKK": ["DKK", "kr"], "EUR": "€", "GBP": ["£GB", "£"], "HKD": ["HKD", "$"], "IDR": ["IDR", "Rp"], "ILS": "₪", "INR": "₹", "JPY": ["JPY", "¥"], "KRW": "₩", "MXN": ["$MX", "$"], "MYR": ["MYR", "RM"], "NGN": ["NGN", "₦"], "NOK": ["NOK", "kr"], "NZD": ["$NZ", "$"], "PHP": ["PHP", "₱"], "PLN": ["PLN", "zł"], "RUB": ["RUB", "₽"], "SEK": ["SEK", "kr"], "SGD": ["$SG", "$"], "THB": ["THB", "฿"], "TRY": ["TRY", "₺"], "TWD": ["TWD", "NT$"], "UAH": ["UAH", "₴"], "USD": ["$US", "$"], "VND": "₫", "ZAR": ["ZAR", "R"]},
+  "currencyRegions": {
+    "CA": {"ARS": ["ARS", "$"], "AUD": ["$ AU", "$"], "CAD": "$", "CLP": ["CLP", "$"], "CNY": ["CN¥", "¥"], "COP": ["COP", "$"], "GBP": "£", "HKD": ["$ HK", "$"], "ILS": ["ILS", "₪"], "INR": ["INR", "₹"], "JPY": "¥", "KRW": ["KRW", "₩"], "MXN": ["MXN", "$"], "NZD": ["$ NZ", "$"], "SGD": ["$ SG", "$"], "USD": ["$ US", "$"], "VND": ["VND", "₫"]}
+  },
+  "numberingSystems": {
+    "arab": {"plus": "‏+"}
   },
   "dates": {
     "hour12": false,
@@ -60,8 +67,167 @@
     },
     "cjk": false
   },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} et {1}", "pair": "{0} et {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} et {1}", "pair": "{0} et {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} ou {1}", "pair": "{0} ou {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} ou {1}", "pair": "{0} ou {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} ou {1}", "pair": "{0} ou {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} et {1}", "pair": "{0} et {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} et {1}", "pair": "{0} et {1}"},
+      "narrow": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"}
+    }
+  },
+  "units": {
+    "long": {
+      "percent": {"other": "{0} pour cent"},
+      "bit": {"one": "{0} bit", "other": "{0} bits"},
+      "byte": {"one": "{0} octet", "other": "{0} octets"},
+      "kilobyte": {"one": "{0} kilooctet", "other": "{0} kilooctets"},
+      "megabyte": {"one": "{0} mégaoctet", "other": "{0} mégaoctets"},
+      "gigabyte": {"one": "{0} gigaoctet", "other": "{0} gigaoctets"},
+      "terabyte": {"one": "{0} téraoctet", "other": "{0} téraoctets"},
+      "millisecond": {"one": "{0} milliseconde", "other": "{0} millisecondes"},
+      "second": {"one": "{0} seconde", "other": "{0} secondes"},
+      "minute": {"one": "{0} minute", "other": "{0} minutes"},
+      "hour": {"one": "{0} heure", "other": "{0} heures"},
+      "day": {"one": "{0} jour", "other": "{0} jours"},
+      "week": {"one": "{0} semaine", "other": "{0} semaines"},
+      "month": {"other": "{0} mois"},
+      "year": {"one": "{0} an", "other": "{0} ans"},
+      "millimeter": {"one": "{0} millimètre", "other": "{0} millimètres"},
+      "centimeter": {"one": "{0} centimètre", "other": "{0} centimètres"},
+      "meter": {"one": "{0} mètre", "other": "{0} mètres"},
+      "kilometer": {"one": "{0} kilomètre", "other": "{0} kilomètres"},
+      "inch": {"one": "{0} pouce", "other": "{0} pouces"},
+      "foot": {"one": "{0} pied", "other": "{0} pieds"},
+      "mile": {"one": "{0} mile", "other": "{0} miles"},
+      "gram": {"one": "{0} gramme", "other": "{0} grammes"},
+      "kilogram": {"one": "{0} kilogramme", "other": "{0} kilogrammes"},
+      "pound": {"one": "{0} livre", "other": "{0} livres"},
+      "liter": {"one": "{0} litre", "other": "{0} litres"},
+      "milliliter": {"one": "{0} millilitre", "other": "{0} millilitres"},
+      "celsius": {"one": "{0} degré Celsius", "other": "{0} degrés Celsius"},
+      "fahrenheit": {"one": "{0} degré Fahrenheit", "other": "{0} degrés Fahrenheit"},
+      "degree": {"one": "{0} degré", "other": "{0} degrés"},
+      "kilometer-per-hour": {"one": "{0} kilomètre par heure", "other": "{0} kilomètres par heure"},
+      "mile-per-hour": {"one": "{0} mile par heure", "other": "{0} miles par heure"},
+      "meter-per-second": {"one": "{0} mètre par seconde", "other": "{0} mètres par seconde"}
+    },
+    "short": {
+      "percent": {"other": "{0} %"},
+      "bit": {"other": "{0} bit"},
+      "byte": {"other": "{0} o"},
+      "kilobyte": {"other": "{0} ko"},
+      "megabyte": {"other": "{0} Mo"},
+      "gigabyte": {"other": "{0} Go"},
+      "terabyte": {"other": "{0} To"},
+      "millisecond": {"other": "{0} ms"},
+      "second": {"other": "{0} s"},
+      "minute": {"other": "{0} min"},
+      "hour": {"other": "{0} h"},
+      "day": {"other": "{0} j"},
+      "week": {"other": "{0} sem."},
+      "month": {"other": "{0} m."},
+      "year": {"one": "{0} an", "other": "{0} ans"},
+      "millimeter": {"other": "{0} mm"},
+      "centimeter": {"other": "{0} cm"},
+      "meter": {"other": "{0} m"},
+      "kilometer": {"other": "{0} km"},
+      "inch": {"other": "{0} po"},
+      "foot": {"other": "{0} pi"},
+      "mile": {"other": "{0} mi"},
+      "gram": {"other": "{0} g"},
+      "kilogram": {"other": "{0} kg"},
+      "pound": {"other": "{0} lb"},
+      "liter": {"other": "{0} l"},
+      "milliliter": {"other": "{0} ml"},
+      "celsius": {"other": "{0} °C"},
+      "fahrenheit": {"other": "{0} °F"},
+      "degree": {"other": "{0}°"},
+      "kilometer-per-hour": {"other": "{0} km/h"},
+      "mile-per-hour": {"other": "{0} mi/h"},
+      "meter-per-second": {"other": "{0} m/s"}
+    },
+    "narrow": {
+      "percent": {"other": "{0} %"},
+      "bit": {"other": "{0}bit"},
+      "byte": {"other": "{0}o"},
+      "kilobyte": {"other": "{0}ko"},
+      "megabyte": {"other": "{0}Mo"},
+      "gigabyte": {"other": "{0}Go"},
+      "terabyte": {"other": "{0}To"},
+      "millisecond": {"other": "{0}ms"},
+      "second": {"other": "{0}s"},
+      "minute": {"other": "{0}min"},
+      "hour": {"other": "{0}h"},
+      "day": {"other": "{0}j"},
+      "week": {"other": "{0}sem."},
+      "month": {"other": "{0}m."},
+      "year": {"other": "{0}a"},
+      "millimeter": {"other": "{0}mm"},
+      "centimeter": {"other": "{0}cm"},
+      "meter": {"other": "{0}m"},
+      "kilometer": {"other": "{0}km"},
+      "inch": {"other": "{0}″"},
+      "foot": {"other": "{0}′"},
+      "mile": {"other": "{0}mi"},
+      "gram": {"other": "{0}g"},
+      "kilogram": {"other": "{0}kg"},
+      "pound": {"other": "{0}lb"},
+      "liter": {"other": "{0}l"},
+      "milliliter": {"other": "{0}ml"},
+      "celsius": {"other": "{0}°C"},
+      "fahrenheit": {"other": "{0}°F"},
+      "degree": {"other": "{0}°"},
+      "kilometer-per-hour": {"other": "{0}km/h"},
+      "mile-per-hour": {"other": "{0} mi/h"},
+      "meter-per-second": {"one": "{0} m/s", "other": "{0}m/s"}
+    }
+  },
+  "unitRegions": {
+    "CA": {"long": {"second": {"one": "{0} seconde", "other": "{0} secondes"}, "minute": {"one": "{0} minute", "other": "{0} minutes"}, "year": {"one": "{0} an", "other": "{0} ans"}, "foot": {"one": "{0} pied", "other": "{0} pieds"}, "mile": {"one": "{0} mille", "other": "{0} milles"}, "gram": {"one": "{0} gramme", "other": "{0} grammes"}, "milliliter": {"one": "{0} millilitre", "other": "{0} millilitres"}, "kilometer-per-hour": {"one": "{0} kilomètre par heure", "other": "{0} kilomètres par heure"}, "mile-per-hour": {"one": "{0} mille à l’heure", "other": "{0} milles à l’heure"}, "meter-per-second": {"one": "{0} mètre par seconde", "other": "{0} mètres par seconde"}}, "short": {"percent": {"other": "{0} %"}, "bit": {"other": "{0} bit"}, "byte": {"other": "{0} o"}, "kilobyte": {"other": "{0} ko"}, "megabyte": {"other": "{0} Mo"}, "gigabyte": {"other": "{0} Go"}, "terabyte": {"other": "{0} To"}, "millisecond": {"other": "{0} ms"}, "second": {"other": "{0} s"}, "hour": {"other": "{0} h"}, "day": {"other": "{0} j"}, "week": {"other": "{0} sem."}, "month": {"other": "{0} m."}, "millimeter": {"other": "{0} mm"}, "centimeter": {"other": "{0} cm"}, "meter": {"other": "{0} m"}, "kilometer": {"other": "{0} km"}, "inch": {"other": "{0} po"}, "foot": {"other": "{0} pi"}, "mile": {"other": "{0} mi"}, "gram": {"other": "{0} g"}, "kilogram": {"other": "{0} kg"}, "pound": {"other": "{0} lb"}, "liter": {"other": "{0} l"}, "milliliter": {"other": "{0} ml"}, "celsius": {"other": "{0} °C"}, "fahrenheit": {"other": "{0} °F"}, "kilometer-per-hour": {"other": "{0} km/h"}, "mile-per-hour": {"other": "{0} mi/h"}, "meter-per-second": {"other": "{0} m/s"}}, "narrow": {"percent": {"other": "{0}%"}, "minute": {"other": "{0}m"}, "week": {"other": "{0}sem"}, "month": {"other": "{0}m"}, "inch": {"other": "{0}po"}, "foot": {"other": "{0}pi"}, "mile-per-hour": {"other": "{0} mi/h"}}}
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"one": "il y a {0} seconde", "other": "il y a {0} secondes"}, "future": {"one": "dans {0} seconde", "other": "dans {0} secondes"}, "relative": {"0": "maintenant"}},
+      "minute": {"past": {"one": "il y a {0} minute", "other": "il y a {0} minutes"}, "future": {"one": "dans {0} minute", "other": "dans {0} minutes"}, "relative": {"0": "cette minute-ci"}},
+      "hour": {"past": {"one": "il y a {0} heure", "other": "il y a {0} heures"}, "future": {"one": "dans {0} heure", "other": "dans {0} heures"}, "relative": {"0": "cette heure-ci"}},
+      "day": {"past": {"one": "il y a {0} jour", "other": "il y a {0} jours"}, "future": {"one": "dans {0} jour", "other": "dans {0} jours"}, "relative": {"0": "aujourd’hui", "1": "demain", "2": "après-demain", "-2": "avant-hier", "-1": "hier"}},
+      "week": {"past": {"one": "il y a {0} semaine", "other": "il y a {0} semaines"}, "future": {"one": "dans {0} semaine", "other": "dans {0} semaines"}, "relative": {"0": "cette semaine", "1": "la semaine prochaine", "-1": "la semaine dernière"}},
+      "month": {"past": {"other": "il y a {0} mois"}, "future": {"other": "dans {0} mois"}, "relative": {"0": "ce mois-ci", "1": "le mois prochain", "-1": "le mois dernier"}},
+      "quarter": {"past": {"one": "il y a {0} trimestre", "other": "il y a {0} trimestres"}, "future": {"one": "dans {0} trimestre", "other": "dans {0} trimestres"}, "relative": {"0": "ce trimestre", "1": "le trimestre prochain", "-1": "le trimestre dernier"}},
+      "year": {"past": {"one": "il y a {0} an", "other": "il y a {0} ans"}, "future": {"one": "dans {0} an", "other": "dans {0} ans"}, "relative": {"0": "cette année", "1": "l’année prochaine", "-1": "l’année dernière"}}
+    },
+    "short": {
+      "second": {"past": {"other": "il y a {0} s"}, "future": {"other": "dans {0} s"}, "relative": {"0": "maintenant"}},
+      "minute": {"past": {"other": "il y a {0} min"}, "future": {"other": "dans {0} min"}, "relative": {"0": "cette minute-ci"}},
+      "hour": {"past": {"other": "il y a {0} h"}, "future": {"other": "dans {0} h"}, "relative": {"0": "cette heure-ci"}},
+      "day": {"past": {"other": "il y a {0} j"}, "future": {"other": "dans {0} j"}, "relative": {"0": "aujourd’hui", "1": "demain", "2": "après-demain", "-2": "avant-hier", "-1": "hier"}},
+      "week": {"past": {"other": "il y a {0} sem."}, "future": {"other": "dans {0} sem."}, "relative": {"0": "cette semaine", "1": "la semaine prochaine", "-1": "la semaine dernière"}},
+      "month": {"past": {"other": "il y a {0} m."}, "future": {"other": "dans {0} m."}, "relative": {"0": "ce mois-ci", "1": "le mois prochain", "-1": "le mois dernier"}},
+      "quarter": {"past": {"other": "il y a {0} trim."}, "future": {"other": "dans {0} trim."}, "relative": {"0": "ce trimestre", "1": "le trimestre prochain", "-1": "le trimestre dernier"}},
+      "year": {"past": {"other": "il y a {0} a"}, "future": {"other": "dans {0} a"}, "relative": {"0": "cette année", "1": "l’an prochain", "-1": "l’an dernier"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "-{0} s"}, "future": {"other": "+{0} s"}, "relative": {"0": "maintenant"}},
+      "minute": {"past": {"other": "-{0} min"}, "future": {"other": "+{0} min"}, "relative": {"0": "cette minute-ci"}},
+      "hour": {"past": {"other": "-{0} h"}, "future": {"other": "+{0} h"}, "relative": {"0": "cette heure-ci"}},
+      "day": {"past": {"other": "-{0} j"}, "future": {"other": "+{0} j"}, "relative": {"0": "aujourd’hui", "1": "demain", "2": "après-demain", "-2": "avant-hier", "-1": "hier"}},
+      "week": {"past": {"other": "-{0} sem."}, "future": {"other": "+{0} sem."}, "relative": {"0": "cette semaine", "1": "la semaine prochaine", "-1": "la semaine dernière"}},
+      "month": {"past": {"other": "-{0} m."}, "future": {"other": "+{0} m."}, "relative": {"0": "ce mois-ci", "1": "le mois prochain", "-1": "le mois dernier"}},
+      "quarter": {"past": {"other": "-{0} trim."}, "future": {"other": "+{0} trim."}, "relative": {"0": "ce trimestre", "1": "le trimestre prochain", "-1": "le trimestre dernier"}},
+      "year": {"past": {"other": "-{0} a"}, "future": {"other": "+{0} a"}, "relative": {"0": "cette année", "1": "l’an prochain", "-1": "l’an dernier"}}
+    }
+  },
   "regions": {
-    "CH": {"numbers": {"decimal": ",", "group": " "}},
-    "CA": {"dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
+    "CH": {"numbers": {"decimal": ",", "group": "'", "percent": "%", "currencyDecimal": "."}},
+    "CA": {"numbers": {"group": " "}, "dates": {"numeric": [["year", "-"], ["month", "-"], ["day", ""]]}}
   }
 }

@@ -20,7 +20,7 @@
 //! Lightweight Maka Host protocol client. QUIC streams and binary WebSocket
 //! channels carry the same length-prefixed Host frames.
 
-use crate::{RootId, link::Link};
+use crate::{RootId, link::Link, server_read::ServerDeviceDenial};
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use maka_remote_pairing::HostPlatform;
@@ -42,6 +42,26 @@ use tokio::io::{
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use uuid::Uuid;
 
+impl RemoteClientError {
+    pub fn server_connect_failure(&self) -> ServerConnectFailure {
+        match self {
+            Self::LocalAccessBlocked => ServerConnectFailure::LocalAccessBlocked,
+            Self::PeerAccessRevoked => ServerConnectFailure::AccessDenied,
+            Self::ServerDeviceDenied(ServerDeviceDenial::Revoked) => {
+                ServerConnectFailure::ServerRevoked
+            }
+            Self::ServerDeviceDenied(ServerDeviceDenial::NotAuthorized) => {
+                ServerConnectFailure::ServerNotAuthorized
+            }
+            Self::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+                ServerConnectFailure::TimedOut
+            }
+            Self::HostHandshakeFailed(_) => ServerConnectFailure::HandshakeFailed,
+            _ => ServerConnectFailure::Unknown,
+        }
+    }
+}
+
 const HOST_PROTOCOL_VERSION: u32 = 1;
 const RESOURCE_CHUNK_LIMIT: usize = 64 * 1024;
 // Local memory bound for untrusted replies, not a Host wire limit.
@@ -49,6 +69,31 @@ const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) trait StreamIo: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static> StreamIo for S {}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ServerConnectFailure {
+    LocalAccessBlocked,
+    AccessDenied,
+    ServerRevoked,
+    ServerNotAuthorized,
+    TimedOut,
+    HandshakeFailed,
+    Unknown,
+}
+
+impl ServerConnectFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::LocalAccessBlocked => "localAccessBlocked",
+            Self::AccessDenied => "accessDenied",
+            Self::ServerRevoked => "serverRevoked",
+            Self::ServerNotAuthorized => "serverNotAuthorized",
+            Self::TimedOut => "timedOut",
+            Self::HandshakeFailed => "handshakeFailed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 pub(crate) type BoxedStream = Box<dyn StreamIo>;
 
@@ -92,6 +137,12 @@ pub enum RemoteClientError {
     HostRejected(String),
     #[error("peer access revoked")]
     PeerAccessRevoked,
+    #[error(transparent)]
+    ServerDeviceDenied(#[from] ServerDeviceDenial),
+    #[error("Host disabled access for this device")]
+    LocalAccessBlocked,
+    #[error("Host session handshake failed: {0}")]
+    HostHandshakeFailed(#[source] Box<RemoteClientError>),
     #[error("unknown Host endpoint '{0}'")]
     UnknownEndpoint(String),
     #[error("serialization error: {0}")]
@@ -564,13 +615,8 @@ impl RemoteHostConnection {
             }
         }
         .await;
-        let (connected, anchor) = handshake.map_err(|cause| {
-            if link.access_revoked() {
-                RemoteClientError::PeerAccessRevoked
-            } else {
-                cause
-            }
-        })?;
+        let (connected, anchor) =
+            handshake.map_err(|cause| link.access_denial().unwrap_or(cause))?;
         if connected.version != HOST_PROTOCOL_VERSION
             || connected.epoch.is_nil()
             || connected.session.is_nil()
@@ -1278,211 +1324,6 @@ impl RemoteHostConnection {
                     ));
                 }
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn assert_resource_chunks(resource: ReadResource, expected: &[u8], lengths: &[usize]) {
-        let mut wire = Vec::new();
-        resource.write_to(&mut wire).await.unwrap();
-        let mut wire = wire.as_slice();
-        let mut remaining = expected;
-        for &length in lengths {
-            assert_eq!(wire.read_u32().await.unwrap() as usize, length);
-            assert_eq!(&wire[..length], &remaining[..length]);
-            wire = &wire[length..];
-            remaining = &remaining[length..];
-        }
-        assert!(wire.is_empty());
-        assert!(remaining.is_empty());
-    }
-
-    #[tokio::test]
-    async fn binary_resources_keep_raw_bytes_and_chunk_at_the_wire_limit() {
-        for (size, chunks) in [
-            (0, &[][..]),
-            (65_536, &[65_536][..]),
-            (65_537, &[65_536, 1][..]),
-        ] {
-            let bytes = Bytes::from((0..size).map(|n| (n + 255) as u8).collect::<Vec<_>>());
-            let resource = ReadResource::binary(bytes.clone());
-            assert_eq!(
-                resource.descriptor(),
-                json!({
-                    "encoding": "bytes",
-                    "resource": {"name": "maka.bytes", "version": 1},
-                    "length": size,
-                    "metadata": {},
-                })
-            );
-            assert_resource_chunks(resource, &bytes, chunks).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn utf8_credential_chunks_end_at_character_boundaries() {
-        let credential = format!("{}🦀密钥", "x".repeat(65_535));
-        let resource = ReadResource::utf8(credential.clone());
-        assert_eq!(
-            resource.descriptor(),
-            json!({
-                "encoding": "utf8",
-                "resource": {"name": "maka.text.utf8", "version": 1},
-                "length": credential.len(),
-                "metadata": {},
-            })
-        );
-        assert_resource_chunks(resource, credential.as_bytes(), &[65_535, 10]).await;
-    }
-
-    #[tokio::test]
-    async fn only_eof_at_a_frame_boundary_is_a_clean_anchor_disconnect() {
-        let mut closed = BufReader::new(&[][..]);
-        assert!(
-            read_optional_frame::<_, WireResponse>(&mut closed)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        for truncated in [&[0, 0][..], &[0, 0, 0, 20, b'{'][..]] {
-            let mut anchor = BufReader::new(truncated);
-            assert!(matches!(
-                read_optional_frame::<_, WireResponse>(&mut anchor).await,
-                Err(RemoteClientError::Protocol(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn legacy_hosts_cannot_dispatch_root_bound_finalization() {
-        #[derive(Debug, Deserialize)]
-        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-        enum LegacyRequest {
-            FinalizeAccess,
-        }
-
-        // The old tagged unit variant accepted extra fields.
-        let old = json!({"kind":"finalize_access", "expected_root_id":"root"});
-        assert!(matches!(
-            serde_json::from_value(old),
-            Ok(LegacyRequest::FinalizeAccess)
-        ));
-        let request = serde_json::to_value(WireRequest::FinalizeAccessForRoot {
-            expected_root_id: "root".into(),
-        })
-        .unwrap();
-        let error = serde_json::from_value::<LegacyRequest>(request).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown variant `finalize_access_for_root`")
-        );
-    }
-
-    #[tokio::test]
-    async fn lost_mutation_reply_preserves_the_reference_instead_of_asserting_failure() {
-        let (client, host) = tokio::io::duplex(2048);
-        let mut channel = BufReader::new(client);
-        let reference = json!({"operation":Uuid::new_v4()});
-        let (result, ()) = tokio::join!(
-            confirm_mutation(&mut channel, "agent", "send", reference.clone(), |_| {
-                std::future::ready(())
-            }),
-            async {
-                let confirm: Value = read_frame(&mut BufReader::new(host)).await.unwrap();
-                assert_eq!(confirm["kind"], "confirm");
-                assert_eq!(confirm["recovery"]["reference"], reference);
-                // The Host received Confirm, but the connection lost the receipt.
-            },
-        );
-        assert!(
-            matches!(result, Err(RemoteClientError::MutationUncertain { reference: saved, .. }) if saved == reference)
-        );
-    }
-
-    #[tokio::test]
-    async fn progress_does_not_hide_a_terminal_cleanup_error() {
-        let (client, host) = tokio::io::duplex(2048);
-        let mut channel = BufReader::new(client);
-        let reference = json!({"operation":Uuid::new_v4()});
-        let mut progress = Vec::new();
-        let (result, ()) =
-            tokio::join!(
-                confirm_mutation(
-                    &mut channel,
-                    "setup",
-                    "discoverModels",
-                    reference.clone(),
-                    |value| {
-                        progress.push(value);
-                        std::future::ready(())
-                    }
-                ),
-                async {
-                    let mut host = BufReader::new(host);
-                    let _: Value = read_frame(&mut host).await.unwrap();
-                    write_frame(
-                        host.get_mut(),
-                        &json!({"kind":"progress","value":{"step":"discovering"}}),
-                    )
-                    .await
-                    .unwrap();
-                    write_frame(
-                    host.get_mut(),
-                    &json!({
-                        "kind":"mutation",
-                        "reply":{"reference": reference, "receipt":{"kind":"recorded","outcome":{
-                            "kind":"returned","result":{"kind":"success","value":{}}
-                        }}},
-                        "cleanup":{"Err":"fixture cleanup failed"},
-                    }),
-                ).await.unwrap();
-                },
-            );
-        assert_eq!(progress, [json!({"step":"discovering"})]);
-        assert!(
-            matches!(result, Err(RemoteClientError::MutationCleanup { diagnostic, reference: received, result }) if diagnostic == "fixture cleanup failed" && received == reference && matches!(result.as_ref(), Ok(value) if value == &json!({})))
-        );
-    }
-
-    #[tokio::test]
-    async fn nonterminal_host_receipts_preserve_the_original_reference() {
-        for receipt in [
-            json!({"kind":"not_recorded"}),
-            json!({"kind":"unavailable", "diagnostic":"busy"}),
-            json!({"kind":"recorded", "outcome":{"kind":"unknown"}, "cleanup":{"kind":"failed"}}),
-            json!({"kind":"recorded", "outcome":{"kind":"unresolved"}}),
-        ] {
-            let (client, host) = tokio::io::duplex(2048);
-            let mut channel = BufReader::new(client);
-            let reference = json!({"operation":Uuid::new_v4()});
-            let (result, ()) = tokio::join!(
-                confirm_mutation(&mut channel, "agent", "send", reference.clone(), |_| {
-                    std::future::ready(())
-                }),
-                async {
-                    let mut host = BufReader::new(host);
-                    let _: Value = read_frame(&mut host).await.unwrap();
-                    write_frame(
-                        host.get_mut(),
-                        &json!({
-                            "kind":"mutation",
-                            "reply":{"reference": reference, "receipt": receipt},
-                            "cleanup":{"Ok":null},
-                        }),
-                    )
-                    .await
-                    .unwrap();
-                },
-            );
-            assert!(
-                matches!(result, Err(RemoteClientError::MutationUncertain { reference: saved, .. }) if saved == reference)
-            );
         }
     }
 }

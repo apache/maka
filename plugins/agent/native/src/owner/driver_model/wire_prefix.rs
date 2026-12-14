@@ -19,10 +19,10 @@
 
 //! Scope a detached Chat wire prefix to the exact predecessor publication.
 use super::{DriverModel, RunError};
-use maka_agent_engine::preparation::{self, FrozenPromptLayout, RequestSource, SharedSnapshot};
+use maka_agent_engine::preparation::{self, RequestSource, SharedSnapshot};
 use maka_agent_facts::{
     accounting::Outcome,
-    durable::{ContentRef, ModelAttemptId, RequestSpec, RunId, StepId},
+    durable::{ContentRef, ModelAttemptId, RequestSpec, RunId, RunOwner, StepId},
     history_snapshot::HistoryCut,
 };
 use maka_agent_state::{ContentBlob, fold::RunView};
@@ -59,7 +59,7 @@ impl Scope {
             provider: maka_agent_engine::digest(&(
                 preparation::route_identity(&model.provider)?,
                 &model.options,
-                model.allows_image_input(),
+                model.input_modalities(),
                 model.main_output_limit,
                 view.spec.language,
             ))?,
@@ -84,7 +84,7 @@ impl StepWirePrefix {
         wire: ChatWirePrefix,
         source: RequestSource,
         request: &RequestSpec,
-        layout: &FrozenPromptLayout,
+        logical_root: String,
     ) -> Result<Self, RunError> {
         Ok(Self {
             scope,
@@ -92,7 +92,7 @@ impl StepWirePrefix {
             step: request.step,
             publication: ContentBlob::json(request)?.reference().clone(),
             source,
-            logical_root: layout.identity.clone(),
+            logical_root,
         })
     }
 
@@ -167,6 +167,79 @@ impl StepWirePrefix {
                 .await?
                 .as_deref()
                 != Some(self.logical_root.as_str())
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.wire))
+    }
+
+    pub(super) fn into_handoff(self) -> WirePrefixHandoff {
+        WirePrefixHandoff {
+            owner: self.source.cut.owner,
+            session: self.source.cut.session,
+            wire: self.wire,
+            logical_root: self.logical_root,
+        }
+    }
+}
+
+pub(super) struct WirePrefixHandoff {
+    owner: RunOwner,
+    session: String,
+    wire: ChatWirePrefix,
+    logical_root: String,
+}
+
+impl WirePrefixHandoff {
+    #[cfg(test)]
+    pub(super) fn from_parts(
+        owner: RunOwner,
+        session: String,
+        wire: ChatWirePrefix,
+        logical_root: String,
+    ) -> Self {
+        Self {
+            owner,
+            session,
+            wire,
+            logical_root,
+        }
+    }
+
+    pub(super) fn owner(&self) -> &RunOwner {
+        &self.owner
+    }
+
+    pub(super) fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.owner.namespace.0.capacity() * size_of::<uuid::Uuid>()
+            + self.session.capacity()
+            + self.logical_root.capacity()
+    }
+
+    pub(super) async fn extend(
+        self,
+        owner: &RunOwner,
+        session: &str,
+        codec: &str,
+        snapshot: &SharedSnapshot,
+    ) -> Result<Option<ChatWirePrefix>, RunError> {
+        if &self.owner != owner
+            || self.session != session
+            || self.wire.codec() != codec
+            || self.wire.messages() == 0
+            || self.wire.messages() >= snapshot.layout().message_count
+        {
+            return Ok(None);
+        }
+        if snapshot
+            .prefix_identity(self.wire.messages())
+            .await?
+            .as_deref()
+            != Some(self.logical_root.as_str())
         {
             return Ok(None);
         }

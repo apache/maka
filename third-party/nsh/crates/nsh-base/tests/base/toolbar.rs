@@ -338,6 +338,16 @@ fn Palette() -> impl IntoElement {
 }
 
 #[test]
+fn a_vertical_toolbar_reports_its_axis_to_screen_readers() {
+    let app = start::<Palette>();
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:toolbar[Tools]"),
+        Ok(Some(Axis::Vertical))
+    );
+}
+
+#[test]
 fn down_and_up_move_along_a_column_and_left_and_right_are_left_to_the_items() {
     let mut app = start::<Palette>();
     app.press_key("tab").unwrap();
@@ -727,4 +737,54 @@ fn switching_a_toolbar_group_of_menus_updates_roving_focus_without_panicking() {
     app.press_key("left").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Zoom").unwrap();
+}
+
+/// A toolbar whose middle item disables itself when pressed (as Redo does
+/// once there is nothing left to redo), and one whose last item does.
+#[component]
+fn SelfDisabling() -> impl IntoElement {
+    let pressed = signal(SharedString::from("none"));
+    let used = signal([false, false]);
+    let item = move |name: &'static str, once: Option<usize>| {
+        button()
+            .disabled(move || once.is_some_and(|i| used.get()[i]))
+            .accessibility_label(name)
+            .on_press(move || {
+                if let Some(i) = once {
+                    used.update(|u| u[i] = true);
+                }
+                pressed.set(name.into());
+            })
+            .child(text(&name[..1]))
+    };
+    view()
+        .child(item("Before", None))
+        .child(
+            toolbar()
+                .accessibility_label("History")
+                .child(item("Undo", None))
+                .child(item("Redo", Some(0)))
+                .child(item("Clear", None))
+                .child(item("Last", Some(1))),
+        )
+        .child(text(move || format!("pressed:{}", pressed.get())))
+}
+
+#[test]
+fn an_item_that_disables_itself_gives_the_focus_to_the_next_enabled_one() {
+    let mut app = start::<SelfDisabling>();
+    enter(&mut app);
+    // Undo → Redo, which disables itself: the focus goes on to Clear, and
+    // the arrows still move it.
+    app.press_key("right").unwrap();
+    press_focused(&mut app, "Redo");
+    app.wait(Duration::from_millis(50)).unwrap();
+    press_focused(&mut app, "Clear");
+    // With no enabled item after it, the focus goes back to the one before.
+    app.press_key("right").unwrap();
+    press_focused(&mut app, "Last");
+    app.wait(Duration::from_millis(50)).unwrap();
+    press_focused(&mut app, "Clear");
+    app.press_key("home").unwrap();
+    press_focused(&mut app, "Undo");
 }

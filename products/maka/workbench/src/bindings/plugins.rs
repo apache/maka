@@ -62,11 +62,12 @@ impl CachedAssets {
             if let Some(ui) = application.ui.as_ref() {
                 skipped.insert(ui.module.as_str());
             }
-            if let Some(host) = application.host.as_ref()
-                && let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
+            for (_, host) in application.all_host_entries() {
+                if let maka_plugin_core::package::Implementation::JavaScript { module, .. } =
                     &host.implementation
-            {
-                skipped.insert(module.as_str());
+                {
+                    skipped.insert(module.as_str());
+                }
             }
         }
         let files = package
@@ -148,6 +149,63 @@ impl Packages {
             state.source.as_ref()?.clone(),
             state.instances.get(instance)?.clone(),
         ))
+    }
+
+    fn find_local_match<'a>(
+        state: &'a State,
+        remote_package: &PackageRef,
+    ) -> Option<Option<&'a Arc<UiInstance>>> {
+        if state
+            .instances
+            .values()
+            .any(|local| local.package == *remote_package)
+        {
+            return Some(None);
+        }
+        let mut candidate: Option<&Arc<UiInstance>> = None;
+        for local in state
+            .instances
+            .values()
+            .filter(|local| local.package.id == remote_package.id)
+        {
+            match candidate {
+                None => candidate = Some(local),
+                Some(prev) if prev.package.revision == local.package.revision => {}
+                Some(_) => return None,
+            }
+        }
+        candidate.map(Some)
+    }
+
+    pub(super) fn authorizes_remote_ui(&self, remote_package: &PackageRef) -> bool {
+        let state = self.0.lock().unwrap();
+        Self::find_local_match(&state, remote_package).is_some()
+    }
+
+    pub(super) fn resolve_remote_ui(&self, catalog: &mut UiCatalog) {
+        let state = self.0.lock().unwrap();
+        catalog.instances.retain_mut(|instance| {
+            let Some(replacement) = Self::find_local_match(&state, &instance.package) else {
+                return false;
+            };
+            if let Some(local) = replacement {
+                instance
+                    .package
+                    .revision
+                    .clone_from(&local.package.revision);
+                instance.module.clone_from(&local.module);
+                instance.contributions.clone_from(&local.contributions);
+            }
+            true
+        });
+        if let Some(ui) = catalog.ui.as_ref()
+            && !catalog
+                .instances
+                .iter()
+                .any(|instance| instance.instance == ui.instance)
+        {
+            catalog.ui = None;
+        }
     }
 
     fn module(&self, id: &str) -> Option<Module> {
@@ -363,60 +421,173 @@ async fn fetch_package(
 }
 
 #[cfg(test)]
-mod asset_url_tests {
+mod tests {
     use super::*;
+    use uuid::Uuid;
 
-    #[test]
-    fn imported_plugin_image_is_a_valid_bundled_asset() {
-        let module = Module {
-            source: serde_json::from_value(json!({
-                "stateDomain": "1ed344c4ccf82403a883813a21f3241b087fc867e8312ca24088fe6b24647316",
-                "deployment": "b0684512-e9cb-4806-8bf9-10480786b142",
-                "revision": 7
-            }))
-            .unwrap(),
-            package: serde_json::from_value(json!({
-                "id": "maka.composer",
-                "revision": format!("sha256-{}", "a".repeat(64))
-            }))
-            .unwrap(),
-            path: "ui/index.js".into(),
-        };
-        let uri = format!(
-            "{}products/maka/workbench/app/assets/maka.png",
-            asset_base(&module).unwrap()
-        );
-        assert!(nsh_core::access::is_inside_assets(&uri));
+    fn sample_instance(
+        instance: &str,
+        package_id: &str,
+        revision: &str,
+        module: &str,
+        contribution_keys: &[&str],
+    ) -> UiInstance {
+        let contributions = contribution_keys
+            .iter()
+            .map(|key| {
+                (
+                    (*key).to_owned(),
+                    maka_plugin_core::package::UiContribution::View {
+                        contract: (*key).to_owned(),
+                    },
+                )
+            })
+            .collect();
+        UiInstance {
+            instance: InstanceId(vec![Uuid::new_v4()]),
+            path: vec![instance.to_owned()],
+            package: PackageRef {
+                id: package_id.to_owned(),
+                revision: revision.to_owned(),
+            },
+            presentation: Default::default(),
+            configuration: serde_json::Value::Null,
+            module: module.to_owned(),
+            definition_basis: format!("def-{instance}-{revision}"),
+            binding_basis: format!("bind-{instance}-{revision}"),
+            imports: BTreeMap::new(),
+            contributions,
+            desktop_capabilities: Vec::new(),
+        }
     }
 
     #[test]
-    fn cached_assets_keeps_icons_and_drops_manifest_and_script_entries() {
-        let manifest = json!({
-            "schemaVersion": 1,
-            "id": "example.ui",
-            "application": {
-                "ui": {
-                    "module": "ui/index.js",
-                    "configuration": { "type": "object" },
-                    "contributions": { "root": { "kind": "root" } }
-                }
-            }
+    fn resolve_remote_ui_syncs_manifest_prefers_exact_match_and_filters_unenabled() {
+        let local_rev = format!("sha256-{}", "a".repeat(64));
+        let remote_rev = format!("sha256-{}", "b".repeat(64));
+        let unknown_rev = format!("sha256-{}", "c".repeat(64));
+        let multi_rev_a = format!("sha256-{}", "d".repeat(64));
+        let multi_rev_b = format!("sha256-{}", "e".repeat(64));
+        let multi_rev_remote = format!("sha256-{}", "f".repeat(64));
+
+        let desktop = Packages::default();
+        desktop.observe(UiCatalog {
+            source: DeploymentRef {
+                state_domain: "1".repeat(64),
+                deployment: Uuid::new_v4(),
+                revision: 1,
+            },
+            ui: None,
+            instances: vec![
+                sample_instance(
+                    "settings",
+                    "maka.agent.settings",
+                    &local_rev,
+                    "ui/local-settings.js",
+                    &["general", "channels"],
+                ),
+                sample_instance(
+                    "multi-a",
+                    "core.multi",
+                    &multi_rev_a,
+                    "ui/multi-a.js",
+                    &["a"],
+                ),
+                sample_instance(
+                    "multi-b",
+                    "core.multi",
+                    &multi_rev_b,
+                    "ui/multi-b.js",
+                    &["b"],
+                ),
+            ],
         });
-        let package = Package::new(BTreeMap::from([
-            (
-                maka_packages::MANIFEST_FILE.into(),
-                serde_json::to_vec(&manifest).unwrap(),
-            ),
-            (
-                "ui/index.js".into(),
-                b"export default function() {}".to_vec(),
-            ),
-            ("assets/icon.svg".into(), b"<svg/>".to_vec()),
-        ]))
-        .unwrap();
-        let cached = CachedAssets::from_package(&package);
-        assert!(cached.get(maka_packages::MANIFEST_FILE).is_none());
-        assert!(cached.get("ui/index.js").is_none());
-        assert_eq!(cached.get("assets/icon.svg"), Some(b"<svg/>".as_slice()));
+
+        let remote_source = DeploymentRef {
+            state_domain: "2".repeat(64),
+            deployment: Uuid::new_v4(),
+            revision: 9,
+        };
+        let mut remote_catalog = UiCatalog {
+            source: remote_source.clone(),
+            ui: None,
+            instances: vec![
+                // Cross-version match: remote lacks "channels" contribution and uses older module path.
+                sample_instance(
+                    "settings",
+                    "maka.agent.settings",
+                    &remote_rev,
+                    "ui/old-settings.js",
+                    &["general"],
+                ),
+                // Exact PackageRef match when local has two revisions of core.multi: must keep multi_rev_b.
+                sample_instance(
+                    "multi-exact",
+                    "core.multi",
+                    &multi_rev_b,
+                    "ui/multi-b.js",
+                    &["b"],
+                ),
+                // Ambiguous cross-version match (local has both multi_rev_a and multi_rev_b): omitted.
+                sample_instance(
+                    "multi-ambiguous",
+                    "core.multi",
+                    &multi_rev_remote,
+                    "ui/multi-remote.js",
+                    &["remote"],
+                ),
+                // Remote-only / locally disabled plugin: omitted so VM cache cannot revive it.
+                sample_instance(
+                    "third-party",
+                    "community.remote-only",
+                    &unknown_rev,
+                    "ui/third.js",
+                    &["third"],
+                ),
+            ],
+        };
+
+        let remote_observed = Packages::default();
+        remote_observed.observe(remote_catalog.clone());
+        desktop.resolve_remote_ui(&mut remote_catalog);
+
+        assert_eq!(remote_catalog.instances.len(), 2);
+
+        // 1. Cross-version package syncs revision, module, and contributions to match local bundle,
+        //    while remote_observed keeps remote metadata intact for bindUi.
+        let settings = &remote_catalog.instances[0];
+        assert_eq!(settings.package.revision, local_rev);
+        assert_eq!(settings.module, "ui/local-settings.js");
+        assert!(settings.contributions.contains_key("general"));
+        assert!(settings.contributions.contains_key("channels"));
+        assert_eq!(
+            settings.definition_basis,
+            format!("def-settings-{remote_rev}")
+        );
+        assert!(desktop.module(&module_id(&settings.package)).is_some());
+        let (bound_source, bound_meta) = remote_observed
+            .current_ui(&settings.instance)
+            .expect("remote instance observed");
+        assert_eq!(bound_source, remote_source);
+        assert_eq!(bound_meta.package.revision, remote_rev);
+
+        // 2. Exact PackageRef match is preserved even when another local revision of the same id exists.
+        let multi_exact = &remote_catalog.instances[1];
+        assert_eq!(multi_exact.package.revision, multi_rev_b);
+        assert_eq!(multi_exact.module, "ui/multi-b.js");
+
+        // 3. Disabling the plugin locally revokes bindUi authorization for an already-observed
+        //    remote Root even without a remote catalog refresh.
+        assert!(desktop.authorizes_remote_ui(&bound_meta.package));
+        desktop.observe(UiCatalog {
+            source: DeploymentRef {
+                state_domain: "1".repeat(64),
+                deployment: Uuid::new_v4(),
+                revision: 2,
+            },
+            ui: None,
+            instances: Vec::new(),
+        });
+        assert!(!desktop.authorizes_remote_ui(&bound_meta.package));
     }
 }

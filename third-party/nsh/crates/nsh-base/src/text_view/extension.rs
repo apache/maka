@@ -121,8 +121,10 @@ pub struct MarkdownOptions {
     /// then not read.
     #[prop(default)]
     pub mdx: bool,
-    /// Keep single line breaks in paragraphs instead of flowing them as
-    /// spaces (default false). Useful for messages with intentional lines.
+    /// Keep single line breaks in paragraphs (and literal inline fallbacks such
+    /// as unresolved references or raw HTML when `html: false`) as line breaks
+    /// instead of flowing them as spaces (default false). Multiline Setext
+    /// headings still fold single breaks into spaces so anchors stay stable.
     #[prop(default)]
     pub preserve_line_breaks: bool,
     /// The text is still arriving (a reply streamed by an AI model):
@@ -143,8 +145,8 @@ impl Default for MarkdownOptions {
             images: true,
             frontmatter: false,
             mdx: false,
-            streaming: false,
             preserve_line_breaks: false,
+            streaming: false,
         }
     }
 }

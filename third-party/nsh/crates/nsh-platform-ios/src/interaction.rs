@@ -92,7 +92,8 @@ fn keys(props: TransitionProps) -> Vec<&'static NSString> {
     keys
 }
 
-fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
+/// `layer`'s value for `key` (key-value coding).
+pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     // SAFETY: key-value coding of animatable CALayer properties.
     unsafe { msg_send![layer, valueForKey: key] }
 }

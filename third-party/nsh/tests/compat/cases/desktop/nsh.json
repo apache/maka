@@ -9,6 +9,7 @@
         "panel",
         "popup"
       ],
+      "levels": ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"],
       "max": 4
     },
     "application": true

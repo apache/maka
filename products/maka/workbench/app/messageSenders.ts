@@ -78,7 +78,15 @@ export function createMessageSenders(
             for (;;) {
               const page: AgentSessionPage | null = await stream.next();
               if (sources.get(id) !== entry) return;
-              if (page === null) throw new Error('Sender metadata updates ended.');
+              if (page === null) {
+                if (reconnects < 5) {
+                  reconnects += 1;
+                  if (reconnects > 1)
+                    await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                  break;
+                }
+                throw new Error('Sender metadata updates ended.');
+              }
               reconnects = 0;
               const session = page.sessions.find((session) => session.id === id);
               const next = session ? { title: session.title } : null;
@@ -88,7 +96,7 @@ export function createMessageSenders(
             }
           } catch (reason) {
             if (sources.get(id) !== entry) return;
-            if (isObservationCancelled(reason) && reconnects < 3) {
+            if (isObservationCancelled(reason) && reconnects < 5) {
               reconnects += 1;
               if (reconnects > 1)
                 await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));

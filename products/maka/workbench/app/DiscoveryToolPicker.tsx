@@ -28,6 +28,7 @@ import {
   controlDisabledStyle,
   controlFocusStyle,
   radius,
+  stateLayer,
 } from './ui';
 import {
   approvedDiscoveryNames,
@@ -145,7 +146,7 @@ export function DiscoveryToolPicker(props: {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: C.raised }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 focusStyle={controlFocusStyle()}
                 disabledStyle={controlDisabledStyle}
               >

@@ -147,7 +147,13 @@ function Detail(props: { owner: SkillSettingsOwner }) {
               <SettingsSection>
                 <SettingsRow
                   label={tr('Location')}
-                  description={entry.bundled ? tr('Built-in') : entry.path}
+                  description={
+                    entry.bundled
+                      ? tr('Built-in')
+                      : entry.reference.startsWith('plugin:')
+                        ? entry.source
+                        : entry.path
+                  }
                 />
                 <If when={entry.installation}>
                   <SettingsRow

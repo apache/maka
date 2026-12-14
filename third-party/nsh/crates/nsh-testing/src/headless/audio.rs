@@ -108,7 +108,10 @@ fn wav(bytes: &[u8]) -> Option<(Duration, u64)> {
             b"data" => {
                 let rate = u64::from(byte_rate.filter(|r| *r > 0)?);
                 let size = size as u64;
-                return Some((Duration::from_secs_f64(size as f64 / rate as f64), size));
+                return Some((
+                    Duration::try_from_secs_f64(size as f64 / rate as f64).ok()?,
+                    size,
+                ));
             }
             _ => {}
         }
@@ -232,6 +235,15 @@ impl AudioBackend for FakeAudio {
                 AudioCommand::Close { .. } => {
                     call.command = "close";
                     s.players.remove(&id);
+                }
+                // As the native platforms but Android: a URL (a MediaStore
+                // item) is not read here. Answered, so the load ends.
+                AudioCommand::LoadUrl { .. } => {
+                    events.send(AudioEvent::Failed {
+                        error: AudioError::NotSupported,
+                        message: "sounds are loaded from their bytes here".into(),
+                    });
+                    return;
                 }
                 other => {
                     log::warn!("the fake speaker does not know {other:?}");

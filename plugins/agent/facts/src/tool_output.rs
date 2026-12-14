@@ -42,7 +42,9 @@ pub use durable::{
     DURABLE_TOOL_PROJECTION_FAILURE_MESSAGE, DurableToolProjection, ProjectionPart,
     RawToolResultRef, decode_raw_tool_result,
 };
-pub use media::{NormalizedToolSuccess, ToolContent, ToolSuccess};
+pub use media::{
+    NormalizedToolSuccess, ToolContent, ToolSuccess, normalize_mime as normalize_image_mime,
+};
 
 /// Live successful output. Durable evidence and projection are encoded separately.
 /// JSON with MCP-looking fields is still JSON unless its executor says otherwise.
@@ -56,6 +58,8 @@ pub enum ToolOutput {
     Operation(Box<OperationReply>),
     Mcp(CallResult),
     Image(ImageOutput),
+    Audio(AudioOutput),
+    Video(VideoOutput),
     Text(String),
 }
 
@@ -71,9 +75,18 @@ pub struct ImageOutput {
 }
 
 /// Immutable audio evidence; byte materialization belongs to the model request.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AudioOutput {
+    pub mime_type: String,
+    #[serde(rename = "ref")]
+    pub reference: StorageRef,
+}
+
+/// Immutable video evidence; byte materialization belongs to the model request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VideoOutput {
     pub mime_type: String,
     #[serde(rename = "ref")]
     pub reference: StorageRef,
@@ -89,9 +102,25 @@ pub enum ImageDetail {
 }
 
 impl ImageOutput {
-    fn to_json(&self) -> Value {
+    pub fn to_json(&self) -> Value {
         let mut value = serde_json::to_value(self).expect("image evidence is JSON");
         value["kind"] = Value::String("image".into());
+        value
+    }
+}
+
+impl AudioOutput {
+    pub fn to_json(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("audio evidence is JSON");
+        value["kind"] = Value::String("audio".into());
+        value
+    }
+}
+
+impl VideoOutput {
+    pub fn to_json(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("video evidence is JSON");
+        value["kind"] = Value::String("video".into());
         value
     }
 }
@@ -143,6 +172,8 @@ impl ToolOutput {
                 serde_json::to_value(result).expect("MCP evidence contains only JSON values")
             }
             Self::Image(result) => result.to_json(),
+            Self::Audio(result) => result.to_json(),
+            Self::Video(result) => result.to_json(),
             Self::Text(text) => serde_json::json!({"kind":"text","text":text}),
         }
     }
@@ -157,6 +188,8 @@ impl ToolOutput {
                 serde_json::to_value(result).expect("MCP evidence contains only JSON values")
             }
             Self::Image(result) => result.to_json(),
+            Self::Audio(result) => result.to_json(),
+            Self::Video(result) => result.to_json(),
             Self::Text(text) => serde_json::json!({"kind":"text","text":text}),
         }
     }

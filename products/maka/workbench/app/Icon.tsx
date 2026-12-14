@@ -40,12 +40,16 @@ const icons = {
   code: { material: 'code', glyph: '⌘' },
   markdown: { material: 'markdown', glyph: 'M' },
   check: { material: 'check', glyph: '✓' },
+  // Drawn as double checkmarks below; the Material check is only its fallback.
+  doneAll: { material: 'check', glyph: '✓✓' },
   more: { material: 'more_horiz', glyph: '⋯' },
   latest: { material: 'arrow_downward', glyph: '↓' },
   paperclip: { material: 'attach_file', glyph: '📎' },
   queue: { material: 'playlist_add', glyph: '≡' },
   edit: { material: 'edit', glyph: '✎' },
   image: { material: 'image', glyph: '▧' },
+  audio: { material: 'mic', glyph: '♪' },
+  video: { material: 'play_arrow', glyph: '▶' },
   expand: { material: 'open_in_full', glyph: '⛶' },
   fork: { material: 'fork_right', glyph: '⑂' },
   goal: { material: 'flag', glyph: '◎' },
@@ -124,8 +128,8 @@ const icons = {
 /** Transport controls retain their filled affordance. */
 const alwaysFilled = new Set<string>(['play', 'stop', 'pause']);
 
-/** Stroke width matching Material Symbols weight 300 (about 45/960) on Lucide's 24-point grid. */
-const lucideLineWidth = 1.125;
+/** Stroke width matching Material Symbols weight 500 (about 68/960) on Lucide's 24-point grid. */
+const lucideLineWidth = 1.7;
 
 const paths = new Map<string, Path2D>();
 function path(d: string): Path2D {
@@ -188,8 +192,12 @@ function draw(cx: CanvasRenderingContext2D, el: LucideElement) {
 
 export type IconName = keyof typeof icons;
 
+export function isIconName(name: string): name is IconName {
+  return Object.hasOwn(icons, name);
+}
+
 /**
- * Material Symbols Rounded (weight 300) icon. `filled` draws the filled variant, used
+ * Material Symbols Rounded (weight 500) icon. `filled` draws the filled variant, used
  * for selected and active states.
  */
 export function Icon(props: { name: IconName; color: string; size?: number; filled?: boolean }) {
@@ -228,6 +236,15 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           cx.beginPath();
           cx.arc(12, 12, 3.75, 0, Math.PI * 2);
           cx.fill();
+          return;
+        }
+        if (props.name === 'doneAll') {
+          cx.scale(size / 24, size / 24);
+          cx.lineWidth = lucideLineWidth;
+          cx.lineCap = 'round';
+          cx.lineJoin = 'round';
+          cx.stroke(path('M18 6 7 17l-5-5'));
+          cx.stroke(path('m22 10-7.5 7.5L13 16'));
           return;
         }
         const spec = icons[props.name];

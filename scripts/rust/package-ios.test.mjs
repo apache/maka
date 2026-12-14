@@ -33,6 +33,7 @@ import {
   decodeIconPng,
   extractSigningLeaf,
   signSimulatorApp,
+  stageApp,
   stageLocalizations,
   options,
   validateIpa,
@@ -74,7 +75,18 @@ test('device and simulator use their own platform and deployment target', () => 
     assert.equal(info.CFBundleExecutable, 'maka-ios-shell');
     assert.equal(info.CFBundleShortVersionString, '1.2.3');
     assert.deepEqual(info.CFBundleURLTypes[0].CFBundleURLSchemes, ['maka']);
-    assert.equal(info.NSCameraUsageDescription, 'Scan a QR code to pair with your Maka Host.');
+    assert.equal(
+      info.NSCameraUsageDescription,
+      'Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.',
+    );
+    assert.equal(
+      info.NSMicrophoneUsageDescription,
+      'Dictate chat messages and record sound for videos you take in chat.',
+    );
+    assert.equal(
+      info.NSPhotoLibraryAddUsageDescription,
+      'Save photos and videos you choose to your photo library.',
+    );
     assert.deepEqual(info.NSAppTransportSecurity, {
       NSAllowsLocalNetworking: true,
     });
@@ -312,7 +324,47 @@ test('ad-hoc simulator signing produces no entitlements', {
   }
 });
 
-test('stages localized network and camera prompts for every Apple bundle localization', {
+test('the device launch screen resolves both canvas appearances and the Maka mark', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-ios-launch-'));
+  try {
+    const app = join(dir, 'Maka.app');
+    await stageApp(
+      app,
+      '/usr/bin/true',
+      options(['--target', 'ios', '--app-version', '1.2.3'], {}),
+    );
+    const { UIColorName, UIImageName } = JSON.parse(
+      execFileSync('plutil', [
+        '-extract',
+        'UILaunchScreen',
+        'json',
+        '-o',
+        '-',
+        join(app, 'Info.plist'),
+      ]),
+    );
+    const assets = JSON.parse(
+      execFileSync('xcrun', ['assetutil', '--info', join(app, 'Assets.car')]),
+    );
+    const colors = assets.filter((asset) => asset.Name === UIColorName);
+    assert.deepEqual(colors.find((c) => !c.Appearance)?.['Color components'], [1, 1, 1, 1]);
+    assert.deepEqual(
+      colors.find((c) => c.Appearance === 'UIAppearanceDark')?.['Color components'],
+      [0, 0, 0, 1],
+    );
+    for (const scale of [2, 3]) {
+      const mark = assets.find((asset) => asset.Name === UIImageName && asset.Scale === scale);
+      assert.equal(mark.PixelWidth, 80 * scale);
+      assert.equal(mark.PixelHeight, 80 * scale);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('stages localized privacy prompts for every Apple bundle localization', {
   skip: process.platform !== 'darwin',
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'maka-localized-plist-'));
@@ -325,7 +377,13 @@ test('stages localized network and camera prompts for every Apple bundle localiz
         ['-extract', field, 'raw', '-o', '-', join(dir, tag + '.lproj', 'InfoPlist.strings')],
         { encoding: 'utf8' },
       ).trim();
-    for (const field of ['NSLocalNetworkUsageDescription', 'NSCameraUsageDescription']) {
+    for (const field of [
+      'NSLocalNetworkUsageDescription',
+      'NSCameraUsageDescription',
+      'NSMicrophoneUsageDescription',
+      'NSSpeechRecognitionUsageDescription',
+      'NSPhotoLibraryAddUsageDescription',
+    ]) {
       assert.equal(localizedDescription('en', field), info[field]);
       for (const tag of info.CFBundleLocalizations.filter((tag) => tag !== 'en')) {
         const description = localizedDescription(tag, field);

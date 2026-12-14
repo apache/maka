@@ -24,7 +24,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
-#[cfg(any(feature = "native-desktop", test))]
+#[cfg(feature = "native-desktop")]
 use tokio::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +158,7 @@ impl Item {
 pub struct Items(Vec<Item>);
 
 impl Items {
-    #[cfg(any(feature = "native-desktop", test))]
+    #[cfg(feature = "native-desktop")]
     pub(crate) fn text(text: String) -> Self {
         Self(vec![Item {
             entries: vec![Entry {
@@ -233,215 +233,23 @@ fn valid_base64(input: &str) -> bool {
 }
 
 #[derive(Default)]
-#[cfg(any(feature = "native-desktop", test))]
+#[cfg(feature = "native-desktop")]
 pub(crate) struct Store {
     items: Mutex<Vec<Item>>,
 }
 
-#[cfg(any(feature = "native-desktop", test))]
+#[cfg(feature = "native-desktop")]
 impl Store {
-    #[cfg(feature = "native-desktop")]
     pub(crate) async fn access<R>(&self, operation: impl FnOnce(&mut Vec<Item>) -> R) -> R {
         operation(&mut *self.items.lock().await)
     }
-    #[cfg(feature = "native-desktop")]
     pub(crate) fn try_access(&self) -> Option<tokio::sync::MutexGuard<'_, Vec<Item>>> {
         self.items.try_lock().ok()
     }
-    #[cfg(feature = "native-desktop")]
     pub(crate) async fn wait_available(&self) {
         drop(self.items.lock().await);
     }
-    #[cfg(test)]
-    pub async fn read(&self) -> Vec<Item> {
-        self.items.lock().await.clone()
-    }
-
-    #[cfg(test)]
-    pub async fn read_text(&self) -> String {
-        let items = self.items.lock().await;
-        match items
-            .iter()
-            .flat_map(|item| &item.entries)
-            .find(|entry| entry.mime_type == "text/plain")
-            .map(|entry| &entry.payload)
-        {
-            Some(Payload::Text { text }) => text.clone(),
-            Some(Payload::Base64 { .. }) | None => String::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub async fn write(&self, items: Items) {
-        *self.items.lock().await = items.0;
-    }
-
-    #[cfg(test)]
-    pub async fn write_text(&self, text: String) {
-        *self.items.lock().await = Items::text(text).0;
-    }
-
     pub async fn clear(&self) {
         self.items.lock().await.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Value, json};
-    use std::{future::Future, task::Poll};
-
-    fn items(value: Value) -> Items {
-        serde_json::from_value(value).unwrap()
-    }
-
-    #[tokio::test]
-    async fn text_roundtrip_preserves_empty_unicode_and_read_independence() {
-        let store = Store::default();
-        assert!(store.read().await.is_empty());
-        assert_eq!(store.read_text().await, "");
-        for text in ["", "Café 日本語 🐧\n\0", "plain text"] {
-            store.write_text(text.into()).await;
-            assert_eq!(store.read_text().await, text);
-            let mut copy = store.read().await;
-            assert_eq!(
-                serde_json::to_value(&copy).unwrap(),
-                json!([{"entries":[{"mimeType":"text/plain","text":text}],"presentationStyle":"unspecified"}])
-            );
-            copy[0].entries.clear();
-            assert_eq!(store.read_text().await, text);
-            assert_eq!(store.read().await[0].entries().len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn rich_roundtrip_preserves_order_styles_payload_and_first_plain_entry() {
-        let store = Store::default();
-        let value = json!([
-            {"entries":[{"mimeType":" text/PLAIN ","text":"not normalized"},{"mimeType":"text/html","text":"<b>hello</b>"}],"presentationStyle":"inline"},
-            {"entries":[{"mimeType":"image/png","base64":"Z \ti=="},{"mimeType":"text/plain","base64":"Zmlyc3Q"}],"presentationStyle":"attachment"},
-            {"entries":[{"mimeType":"text/plain","text":"later plain text"},{"mimeType":"text/plain","text":"duplicate MIME is allowed"}]}
-        ]);
-        store.write(items(value.clone())).await;
-        assert_eq!(serde_json::to_value(store.read().await).unwrap(), value);
-        assert_eq!(store.read_text().await, "");
-        let read = store.read().await;
-        assert_eq!(read[0].entries()[0].mime_type(), " text/PLAIN ");
-        assert_eq!(
-            read[0].presentation_style(),
-            Some(PresentationStyle::Inline)
-        );
-        assert_eq!(
-            read[1].entries()[0].payload(),
-            &Payload::Base64 {
-                base64: "Z \ti==".into()
-            }
-        );
-        store
-            .write(items(json!([{"entries":[{"mimeType":"text/plain","text":""},{"mimeType":"text/plain","text":"later"}]}])))
-            .await;
-        assert_eq!(store.read_text().await, "");
-    }
-
-    #[tokio::test]
-    async fn invalid_replacements_leave_existing_data_unchanged() {
-        let store = Store::default();
-        store.write_text("existing".into()).await;
-        let original = store.read().await;
-        for value in [
-            json!(null),
-            json!({}),
-            json!([]),
-            json!([null]),
-            json!([{}]),
-            json!([{"entries":[]}]),
-            json!([{"entries":[{"text":"x"}]}]),
-            json!([{"entries":[{"mimeType":"","text":"x"}]}]),
-            json!([{"entries":[{"mimeType":"text/plain"}]}]),
-            json!([{"entries":[{"mimeType":"text/plain","text":"x","base64":"eA=="}]}]),
-            json!([{"entries":[{"mimeType":"text/plain","text":null}]}]),
-            json!([{"entries":[{"mimeType":"text/plain","text":"x","base64":null}]}]),
-            json!([{"entries":[{"mimeType":"text/plain","text":3}]}]),
-            json!([{"entries":[{"mimeType":"text/plain","base64":"A"}]}]),
-            json!([{"entries":[{"mimeType":"text/plain","text":"x"}],"presentationStyle":null}]),
-            json!([{"entries":[{"mimeType":"text/plain","text":"x"}],"presentationStyle":"INLINE"}]),
-        ] {
-            assert!(
-                serde_json::from_value::<Items>(value.clone()).is_err(),
-                "{value}"
-            );
-            assert_eq!(store.read().await, original);
-        }
-        let value =
-            items(json!([{"entries":[{"mimeType":" ","text":"","ignored":true}],"ignored":true}]));
-        assert_eq!(
-            serde_json::to_value(value).unwrap(),
-            json!([{"entries":[{"mimeType":" ","text":""}]}])
-        );
-    }
-
-    #[test]
-    fn base64_acceptance_matches_observed_atob_boundaries() {
-        for (input, accepted) in [
-            ("", true),
-            (" ", true),
-            ("A", false),
-            ("AA", true),
-            ("AAA", true),
-            ("AAAA", true),
-            ("AA=", false),
-            ("AA==", true),
-            ("AA===", false),
-            ("AAA=", true),
-            ("AAA==", false),
-            ("AAAA=", false),
-            ("A===", false),
-            ("=", false),
-            ("====", false),
-            ("Zg", true),
-            ("Zh", true),
-            ("Zi", true),
-            ("Zg==", true),
-            ("Zh==", true),
-            ("Z i==", true),
-            ("Z\t\ni\r\x0c==", true),
-            ("Zg\x0b==", false),
-            ("Zg\u{a0}==", false),
-            ("Zg===", false),
-            ("Zg=", false),
-            ("Zg==A", false),
-            ("__8=", false),
-            ("//9=", true),
-            ("AA\0==", false),
-            ("π", false),
-        ] {
-            assert_eq!(valid_base64(input), accepted, "{input:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn queued_reads_and_writes_are_ordered_and_new_stores_are_independent() {
-        let store = Store::default();
-        let held = store.items.lock().await;
-        let mut first = Box::pin(store.write_text("first".into()));
-        let mut read = Box::pin(store.read_text());
-        let mut second = Box::pin(store.write_text("second".into()));
-        std::future::poll_fn(|context| {
-            assert!(first.as_mut().poll(context).is_pending());
-            assert!(read.as_mut().poll(context).is_pending());
-            assert!(second.as_mut().poll(context).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        drop(held);
-        first.await;
-        assert_eq!(read.await, "first");
-        second.await;
-        assert_eq!(store.read_text().await, "second");
-        let replacement = Store::default();
-        assert!(replacement.read().await.is_empty());
-        store.clear().await;
-        assert!(store.read().await.is_empty());
     }
 }

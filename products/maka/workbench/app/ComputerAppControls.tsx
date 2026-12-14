@@ -18,13 +18,13 @@
  */
 
 import { cleanup, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { GrantScope } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ComposerComputerAccess } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { computerAppRiskMessage } from './interaction-computer-app';
 import { tr } from './locale';
 import { errorText, renderText, type UiText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -108,7 +108,6 @@ export function createComputerAppControls(access: ComposerComputerAccess, height
                     disabled={entry().stopped}
                     onPress={inputAction(stop, entry().activity.operationId)}
                     style={controlStyle()}
-                    hoverStyle={controlHoverStyle()}
                     focusStyle={controlFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >

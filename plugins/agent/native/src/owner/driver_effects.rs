@@ -89,27 +89,45 @@ impl OriginalBatch {
         key: &ToolKey,
         reply: OperationReply,
         at: UnixMillis,
+        record_host_return: bool,
     ) -> Result<Self, RunError> {
+        let classified_error = record_host_return
+            .then(|| crate::tools::workspace_operation_is_error(&reply))
+            .flatten();
         let (stored, content) = maka_agent_state::operation::prepare_reply(reply.clone()).await?;
-        let observed = Change::new(
-            Fact::OperationObserved {
-                tool: key.clone(),
-                reply: stored,
-            },
-            at,
-        );
+        let mut changes = vec![
+            Change::new(
+                Fact::ToolOriginalBound {
+                    tool: key.clone(),
+                    reference: reply.reference.clone(),
+                },
+                at,
+            ),
+            Change::new(
+                Fact::OperationObserved {
+                    tool: key.clone(),
+                    reply: stored.clone(),
+                },
+                at,
+            ),
+        ];
+        let mut contents: Vec<ContentBlob> = content.into_iter().collect();
+        if let Some(is_error) = classified_error {
+            let blob = maka_agent_state::operation::recovered_host_return(&stored, is_error)?;
+            changes.push(Change::new(
+                Fact::HostToolResultRecorded {
+                    tool: key.clone(),
+                    reference: stored.reference,
+                    result: blob.reference().clone(),
+                    is_error,
+                },
+                at,
+            ));
+            contents.push(blob);
+        }
         Ok(Self {
-            changes: vec![
-                Change::new(
-                    Fact::ToolOriginalBound {
-                        tool: key.clone(),
-                        reference: reply.reference.clone(),
-                    },
-                    at,
-                ),
-                observed,
-            ],
-            contents: content.into_iter().collect(),
+            changes,
+            contents,
             artifacts: vec![],
             observation: Some(reply),
             accepted: None,
@@ -889,21 +907,27 @@ impl OriginalEffects {
         ) && !matches!(material.physical, PhysicalCleanup::Confirmed)
             && let Some(reply) = material.observe(self).await?
         {
-            if cleanup_confirmed(&reply) {
-                material.physical = PhysicalCleanup::Confirmed;
-            }
             if material.observation.as_ref() != Some(&reply) {
                 // This is a new actual observation of the *same* Host
                 // operation, not replacement IDs for an uncertain batch.
+                let view = self.state.frontier(self.access.execution().run_id).await?;
+                let record_host_return = view
+                    .tools
+                    .get(&maka_agent_state::fold::tool_key(&material.key))
+                    .is_none_or(|tool| tool.host_returned.is_none());
                 let batch = OriginalBatch::operation(
                     &material.key,
                     reply.clone(),
                     UnixMillis(now().try_into().expect("Unix milliseconds")),
+                    record_host_return,
                 )
                 .await?;
                 material.batch = Some(batch);
                 material.acknowledged = false;
                 material.observation = Some(reply.clone());
+            }
+            if cleanup_confirmed(&reply) {
+                material.physical = PhysicalCleanup::Confirmed;
             }
             if let Some(batch) = &material.batch
                 && !material.acknowledged
@@ -1033,7 +1057,7 @@ async fn prepare_result(
         Err(
             ToolError::OperationUnknown { observation, .. }
             | ToolError::OperationCleanupUnconfirmed { observation, .. },
-        ) => return OriginalBatch::operation(key, *observation, at).await,
+        ) => return OriginalBatch::operation(key, *observation, at, true).await,
         Err(
             error @ (ToolError::OutcomeUnknown(_)
             | ToolError::CleanupUnconfirmed(_)
@@ -1045,30 +1069,6 @@ async fn prepare_result(
         ),
     };
     prepare_local_result(execution, key, result, settlement).await
-}
-
-#[cfg(test)]
-pub(super) async fn publish_return_for_test(
-    state: &maka_agent_state::Store,
-    access: &RunAccess,
-    key: &ToolKey,
-    result: ToolSuccess,
-    original_evidence: Option<ContentBlob>,
-) -> Result<Fact, RunError> {
-    let mut batch = prepare_local_result(
-        access.execution(),
-        key,
-        result,
-        maka_agent_facts::tool_call::ToolSettlement::Returned,
-    )
-    .await?;
-    batch.accepted = None;
-    batch
-        .coalesce_accepted
-        .store(false, std::sync::atomic::Ordering::Relaxed);
-    batch.contents.extend(original_evidence);
-    batch.publish(state, access).await?;
-    Ok(batch.changes.pop().expect("published return").fact)
 }
 
 async fn prepare_local_result(

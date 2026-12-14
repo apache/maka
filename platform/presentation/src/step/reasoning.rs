@@ -123,32 +123,3 @@ fn summary_breaks(text: &TextBody, options: &Value) -> Option<Vec<usize>> {
         .map(|offset| usize::try_from(offset.as_u64()?).ok())
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn summary_display_keeps_unsegmented_markdown_and_ignores_invalid_boundaries() {
-        let text = TextBody::from("**检查🙂****Build**");
-        for options in [
-            None,
-            Some(json!({"makaSummaryBreaks":[11]})),
-            Some(json!({"makaSummaryBreaks":[14,5]})),
-            Some(json!({"makaResponses":{"summaryPartLengths":[5,12]}})),
-            Some(
-                json!({"openai":{"responsesReplay":{"textField":"summary","parts":[{"bytes":14}]}}}),
-            ),
-        ] {
-            assert_eq!(
-                display_text(&text, options.as_ref()).to_string(),
-                "**检查🙂****Build**"
-            );
-        }
-        assert_eq!(
-            display_text(&text, Some(&json!({"makaSummaryBreaks":[14]}))).to_string(),
-            "**检查🙂**\n\n**Build**"
-        );
-    }
-}

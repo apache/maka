@@ -23,14 +23,12 @@ import { tr } from '../locale';
 import {
   activeHostInfo,
   connectSavedHost,
-  dismissDisconnectNotice,
-  hostConnectionProgress,
-  hostConnectionState,
-  hostDisconnectNotice,
+  hostConnectionErrorDetail,
+  isHostConnected,
+  manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
 import { BannerNotice } from './BannerNotice';
-import { ConnectionProgress } from './ConnectionProgress';
 import { ShimmerText } from './ThinkingMark';
 
 type SyncStatus = { kind: 'idle' | 'syncing' } | { kind: 'failed'; error?: string };
@@ -41,21 +39,17 @@ export function HostListNotices(props: {
   syncErrorTitle: string;
   onRetry: (rootId: string) => void;
   showSyncProgress: boolean;
-  showDisconnects?: boolean;
 }) {
   return (
     <Each of={props.hosts} key={(host) => host.rootId}>
       {(host) => {
         const rootId = host().rootId;
         const name = () => (props.hosts.length > 1 ? host().hostName : undefined);
-        const progress = () => hostConnectionProgress(rootId);
-        const state = () => hostConnectionState(rootId);
-        const disconnect = () => (props.showDisconnects ? hostDisconnectNotice(rootId) : undefined);
         const sync = () => props.sync(rootId);
         const error = () => {
-          const connection = state();
-          return connection.status === 'error' && connection.error !== disconnect()
-            ? connection.error
+          const connection = manualHostConnection(rootId);
+          return connection?.status === 'error'
+            ? hostConnectionErrorDetail(connection.error, connection.serverConnectFailure)
             : undefined;
         };
         const syncError = () => {
@@ -65,44 +59,16 @@ export function HostListNotices(props: {
         const reconnect = () => void connectSavedHost(rootId);
         return (
           <>
-            <If when={progress()}>
-              {(phase) => (
-                <SourceProgress hostName={name()}>
-                  <ConnectionProgress kind={phase()} />
-                </SourceProgress>
-              )}
-            </If>
-            <If when={disconnect()}>
-              {(reason) => (
-                <BannerNotice
-                  tone="warning"
-                  title={tr('Computer disconnected')}
-                  source={name()}
-                  detail={reason()}
-                  onDismiss={() => dismissDisconnectNotice(rootId)}
-                />
-              )}
-            </If>
-            <If
-              when={
-                !progress() &&
-                state().status !== 'connected' &&
-                !(
-                  host().mirrored &&
-                  state().status === 'offline' &&
-                  state().autoReconnect !== false
-                )
-              }
-            >
+            <If when={manualHostConnection(rootId)}>
               <BannerNotice
                 tone="warning"
                 title={tr('{name} is offline', { name: host().hostName })}
                 detail={error()}
-                actionLabel={tr('Reconnect')}
+                actionLabel={tr('Connect')}
                 onAction={reconnect}
               />
             </If>
-            <If when={state().status === 'connected' && !hasAgentEndpoint(activeHostInfo(rootId))}>
+            <If when={isHostConnected(rootId) && !hasAgentEndpoint(activeHostInfo(rootId))}>
               <BannerNotice
                 title={tr('{name} · Online', { name: host().hostName })}
                 detail={tr(

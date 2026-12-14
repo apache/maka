@@ -139,6 +139,14 @@ pub(super) async fn discover(
             if let Some(query) = query {
                 url.query_pairs_mut().extend_pairs(query);
             }
+            if provider.id == "openrouter"
+                && !query
+                    .as_ref()
+                    .is_some_and(|q| q.contains_key("output_modalities"))
+            {
+                url.query_pairs_mut()
+                    .append_pair("output_modalities", "text,image");
+            }
             let root = client.get(url).await?;
             let raw =
                 if matches!(response_shape, Some(ResponseShape::ArrayOrData)) && root.is_array() {

@@ -1,0 +1,156 @@
+name: Android
+
+# The Android backend's Java runtime (`javac` against the SDK's android.jar,
+# with the Java tests that run on the plain JDK), then clippy on the Rust
+# backend and nsh-extra's Android modules for `aarch64-linux-android`
+# (`cargo xtask clippy-android`, with the NDK). Both compile only for Android
+# (the Rust crate is empty elsewhere), so without this job a compile error in
+# them surfaced only in the release's and nightly's builds. The emulator's
+# tests (`crates/nsh-platform-android/tests/*/run.py`) stay by hand. Pull
+# requests run it only when they touch what it builds; main runs it every
+# three hours when it moved, which saves the dependencies' cache pull
+# requests restore.
+
+on:
+  schedule:
+    - cron: "40 */3 * * *"
+  pull_request:
+    # `closed` runs nothing, but it takes the pull request's concurrency group
+    # and so cancels its runs still queued or running once it merges or closes.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+    paths:
+      - "crates/nsh-base/**"
+      - "crates/nsh-bundler/**"
+      - "crates/nsh-core/**"
+      - "crates/nsh-dev/**"
+      - "crates/nsh-engine/**"
+      - "crates/nsh-extra/**"
+      - "crates/nsh-gpu/**"
+      - "crates/nsh-i18n/**"
+      - "crates/nsh-js/**"
+      - "crates/nsh-macros/**"
+      - "crates/nsh-package/**"
+      - "crates/nsh-platform-android/**"
+      - "crates/nsh-testing/**"
+      - "crates/nsh-updater/**"
+      - "crates/xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - ".github/actions/cargo/**"
+      - ".github/workflows/android.yml"
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CI builds each crate once: no incremental state and no debug info.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # The toolchain file's mobile targets are only the release's; this job
+  # adds the one it checks.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  # Scheduled runs: only when main moved since the last one.
+  changed:
+    if: github.event_name == 'schedule'
+    permissions:
+      actions: read
+    uses: ./.github/workflows/changed.yml
+
+  # The Java runtime and its tests in one compilation (Java 17 bytecode, as
+  # `cargo xtask android` builds it), so a test left behind by a change to
+  # the runtime fails here; then the tests that need no device (those not
+  # run through `Instrumentation`).
+  java:
+    needs: changed
+    # Nothing for drafts or a pull request being closed, nor for a scheduled
+    # run when main has not changed since the last one.
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
+    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
+    # push cancels this run before it takes one.
+    environment:
+      name: ci-debounce
+      deployment: false
+    # GitHub's image has the Android SDK and NDKs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      # `platforms;android-35`, which `cargo xtask android` compiles against.
+      - name: Install the Android platform
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ]]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager* | head -1)
+            yes | "$sdkmanager" "platforms;android-35" > /dev/null || true
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+      - name: Compile the Java runtime and run its JDK tests
+        run: |
+          java=crates/nsh-platform-android
+          out="$RUNNER_TEMP/java"
+          javac --release 17 -Xlint:-options -encoding UTF-8 \
+            -classpath "$ANDROID_HOME/platforms/android-35/android.jar" -d "$out" \
+            $(find "$java/java" "$java/tests/java" -name '*.java')
+          cd "$java/tests/java"
+          for test in $(grep -L Instrumentation $(find . -name '*Test.java')); do
+            class=${test#./}; class=${class%.java}; class=${class//\//.}
+            echo "::group::$class"
+            java -cp "$out" "$class"
+            echo "::endgroup::"
+          done
+
+  # The backend with every feature and as a Rust app's library (no JS), its
+  # tests, then nsh-extra's Android modules (`cargo xtask clippy-android`,
+  # with the NDK; `-D warnings`).
+  clippy:
+    needs: changed
+    # Nothing for drafts or a pull request being closed, nor for a scheduled
+    # run when main has not changed since the last one.
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
+    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
+    # push cancels this run before it takes one.
+    environment:
+      name: ci-debounce
+      deployment: false
+    # GitHub's image has the Android SDK and NDKs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      # QuickJS is C: bindgen needs libclang (the NDK's clang compiles it).
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      # `platforms;android-35`, which `cargo xtask android` compiles against.
+      - name: Install the Android platform
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ]]; then
+            sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager* | head -1)
+            yes | "$sdkmanager" "platforms;android-35" > /dev/null || true
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      # huacnlee/cargo, and the dependencies' builds: main's runs save
+      # them, pull requests restore them.
+      - name: Cargo
+        uses: ./.github/actions/cargo
+        with:
+          cache: android
+      - name: Clippy
+        run: cargo --locked xtask clippy-android

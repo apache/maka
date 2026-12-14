@@ -23,6 +23,7 @@ export default localizePackage({
   schemaVersion: 1,
   id: 'maka.agent.workspace-web',
   displayName: 'Web tools',
+  icon: 'globe',
   description: 'Search the web and read web pages for the assistant.',
   application: {
     host: native(sdk.nativeImplementations.workspaceWeb),

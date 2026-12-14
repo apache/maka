@@ -217,6 +217,7 @@ channel its space does not have is the space's first (a warning says so).
 | `placeholder` | `.placeholder(..)` | `string` | none | Shown while the field is empty. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No typing. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say for the field. |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the field (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
 | `class`, `style` | style methods | `string`, `StyleProp<TextStyle>` | none | The field, a text input. |
 
 A channel's field changes the color as a number is typed, held to the channel's range; the whole color's field changes

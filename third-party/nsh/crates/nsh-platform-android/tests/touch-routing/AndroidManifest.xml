@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.touchchecks">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+  <application android:debuggable="true" android:extractNativeLibs="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <activity android:name="com.longbridge.nsh.TouchRoutingRegression$HostActivity" android:exported="true" />
+  </application>
+  <instrumentation android:name="com.longbridge.nsh.TouchRoutingRegression" android:targetPackage="com.longbridge.nsh.touchchecks" />
+</manifest>

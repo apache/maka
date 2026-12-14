@@ -22,11 +22,12 @@ use crate::{
     SkillDocument,
     resources::{EmbeddedText, Resources},
 };
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(super) struct BundledSource {
     pub id: &'static str,
-    pub document: SkillDocument,
+    pub document: Arc<SkillDocument>,
     pub content_sha256: String,
     pub(crate) resources: Resources,
 }
@@ -48,7 +49,9 @@ pub(super) fn bundled() -> Result<Vec<BundledSource>, ScanError> {
                     let Bundled { id, content, files } = source;
                     Ok(BundledSource {
                         id,
-                        document: crate::parse(content).map_err(|_| ScanError::Unavailable)?,
+                        document: Arc::new(
+                            crate::parse(content).map_err(|_| ScanError::Unavailable)?,
+                        ),
                         content_sha256: maka_agent_facts::artifact::content_digest(
                             content.as_bytes(),
                         ),
@@ -66,29 +69,4 @@ pub fn safe_source_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_resources_preserve_original_bytes_and_revision_hashes() {
-        for &(id, path, bytes) in ORIGINALS {
-            let skill = BUNDLED.iter().find(|skill| skill.id == id).unwrap();
-            let (_, resource) = skill.files.iter().find(|(name, _)| *name == path).unwrap();
-            match (resource, std::str::from_utf8(bytes)) {
-                (Some(text), Ok(_)) => {
-                    assert_eq!(text.content().as_bytes(), bytes, "{path}");
-                    assert_eq!(
-                        text.hash,
-                        maka_agent_facts::artifact::content_digest(bytes),
-                        "{path}"
-                    );
-                }
-                (None, Err(_)) => {}
-                _ => panic!("incorrect UTF-8 classification for {path}"),
-            }
-        }
-    }
 }

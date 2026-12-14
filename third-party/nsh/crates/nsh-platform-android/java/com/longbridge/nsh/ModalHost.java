@@ -37,8 +37,9 @@ final class ModalHost {
     private boolean closing;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
-     * waits for its layout to start) at once: the dialog settles where it
-     * ends and its event goes out. Null while none does.
+     * waits for its layout to start), or the entrance waiting for the
+     * window's first frame, at once: the dialog settles where it ends and
+     * its event goes out. Null while none does.
      */
     private Runnable ending;
 
@@ -47,6 +48,8 @@ final class ModalHost {
         this.id = id;
         root = new Box(context, mounter, id);
         container = new Container(context);
+        // Its dialog takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+        AppFocus.watch(container);
         keys = new KeyDispatch(mounter, container, id);
         container.content.addView(root);
         mirror(mounter.rtl);
@@ -128,7 +131,34 @@ final class ModalHost {
         };
         if (shaderIn(dialog, animateIn)) return;
         container.setAlpha(animation == 1 ? 0 : 1);
-        container.post(animateIn);
+        enterOnFirstFrame(dialog, animateIn);
+    }
+
+    /**
+     * Starts the entrance as the new dialog window's first frame is about to draw: laid out by then, so a slide
+     * starts its height down, and the frame draws where the entrance starts. Posted, it ran after that frame, which
+     * showed the dialog at rest first (#5263). Ended before that frame (dismissed, or the activity going), the
+     * dialog shows at once and `onShow` goes out.
+     */
+    private void enterOnFirstFrame(Dialog d, Runnable animateIn) {
+        android.view.ViewTreeObserver.OnPreDrawListener[] pending = new android.view.ViewTreeObserver.OnPreDrawListener[1];
+        Runnable[] end = new Runnable[1];
+        pending[0] = () -> {
+            container.getViewTreeObserver().removeOnPreDrawListener(pending[0]);
+            if (ending != end[0] || dialog != d || closing) return true;
+            ending = null;
+            animateIn.run();
+            return true;
+        };
+        end[0] = () -> {
+            container.getViewTreeObserver().removeOnPreDrawListener(pending[0]);
+            container.setAlpha(1);
+            container.setTranslationY(0);
+            mounter.event(id, Native.SHOW);
+        };
+        ending = end[0];
+        // Not drawn yet, the window hands out a floating observer, merged into its own as it is attached.
+        container.getViewTreeObserver().addOnPreDrawListener(pending[0]);
     }
 
     /** Makes the dialog window and shows the content in it, without an animation. */
@@ -197,7 +227,7 @@ final class ModalHost {
     /**
      * The activity goes for a configuration change: the dialog window, which is the activity's, goes now, its content
      * kept as it is for the one made again ({@link #enterWindow}). A presentation or dismissal under way ends first,
-     * with its event.
+     * with its event. The view's destruction takes the window the same way ({@link Mounter#closeModals}), for good.
      */
     void leaveWindow() {
         if (dialog == null) return;
@@ -263,9 +293,10 @@ final class ModalHost {
         if (!throughShader()) return false;
         // Its first frame shows the dialog; until then the app shows alone.
         container.setAlpha(0);
+        // Laid out by then: started at once, the next frame draws where the entrance starts (#5263).
         Runnable own = () -> {
             container.setAlpha(animation == 1 ? 0 : 1);
-            container.post(animateIn);
+            animateIn.run();
         };
         Runnable presented = () -> {
             container.setAlpha(1);
@@ -368,6 +399,8 @@ final class ModalHost {
     void backPressed() {
         backKeyDown = false;
         if (closing) return;
+        // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
+        if (mounter.leaveWebFullScreen()) return;
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();
@@ -465,6 +498,12 @@ final class ModalHost {
                 }
             };
             addView(content);
+        }
+
+        /** An animated frame's report goes no further ({@link Mounter#animating}): the root's. */
+        @Override
+        public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+            if (!mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
         }
 
         @Override

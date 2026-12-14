@@ -359,7 +359,7 @@ define_class!(
             let current = field.text().unwrap_or_default();
             let fits = input::fits(&current, range, replacement, input::max_length(field));
             if fits && let Some(key) = input::key_of(range, replacement) {
-                self.key_press(field.tag() as NodeId, key);
+                self.key_press_in(field.tag() as NodeId, key, range);
             }
             fits
         }
@@ -383,14 +383,12 @@ define_class!(
         #[unsafe(method(textViewDidBeginEditing:))]
         fn text_view_did_begin(&self, view: &UITextView) {
             input::began_editing(view);
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, true));
+            input::text_view_focused(self, view, true);
         }
 
         #[unsafe(method(textViewDidEndEditing:))]
         fn text_view_did_end(&self, view: &UITextView) {
-            let id = view.tag() as NodeId;
-            self.with_mounter(move |m| m.input_focused(id, false));
+            input::text_view_focused(self, view, false);
         }
 
         #[unsafe(method(textView:shouldChangeTextInRange:replacementText:))]
@@ -405,7 +403,7 @@ define_class!(
             } else {
                 let fits = input::fits(&view.text(), range, replacement, input::max_length(view));
                 if fits && let Some(key) = input::key_of(range, replacement) {
-                    self.key_press(view.tag() as NodeId, key);
+                    self.key_press_in(view.tag() as NodeId, key, range);
                 }
                 fits
             }
@@ -729,6 +727,13 @@ impl EventTarget {
             .or_default() += 1;
     }
 
+    /// Reports that input `view` took or lost the focus without the
+    /// delegate's editing callbacks (a read-only text area, `Area`).
+    pub(crate) fn input_focus_changed(&self, view: &UIView, focused: bool) {
+        let id = view.tag() as NodeId;
+        self.with_mounter(move |m| m.input_focused(id, focused));
+    }
+
     /// Reports how far text area `view` scrolled, if a bar of the app's
     /// follows it and it changed (`input::report_scroll`).
     pub(crate) fn input_scrolled(&self, view: &UIView) {
@@ -971,6 +976,26 @@ impl EventTarget {
         });
     }
 
+    /// [`Self::key_press`] for an edit UIKit is about to make: with `start`
+    /// and `end`, the range of the input's text it replaces (UTF-16), so a
+    /// reader of the text after it need not guess where the edit was (a
+    /// deletion in "hello" reads "helo" whichever "l" went).
+    fn key_press_in(&self, id: NodeId, key: String, range: NSRange) {
+        let start = range.location as f64;
+        let end = (range.location + range.length) as f64;
+        self.with_mounter(move |m| {
+            m.input_event(
+                id,
+                EventKind::KeyPress,
+                EventPayload::Map(vec![
+                    ("key", nsh_core::PayloadValue::Str(key)),
+                    ("start", nsh_core::PayloadValue::Number(start)),
+                    ("end", nsh_core::PayloadValue::Number(end)),
+                ]),
+            )
+        });
+    }
+
     /// `onSelectionChange` of the input `view` belongs to.
     fn selection_changed(&self, view: &UIView) {
         let id = view.tag() as NodeId;
@@ -988,6 +1013,19 @@ impl EventTarget {
             )
         });
         self.caret_moved(view);
+    }
+
+    /// `onFloatingCursor` of input `id`: the keyboard's trackpad's `phase`,
+    /// and where it points in the input (`at`; none at the end).
+    pub(crate) fn floating_cursor(&self, id: NodeId, phase: &'static str, at: Option<CGPoint>) {
+        let mut fields = vec![("phase", nsh_core::PayloadValue::Str(phase.to_owned()))];
+        if let Some(at) = at {
+            let position = point(px(at.x as f32), px(at.y as f32));
+            fields.push(("position", nsh_core::PayloadValue::Point(position)));
+        }
+        self.with_mounter(move |m| {
+            m.input_event(id, EventKind::FloatingCursor, EventPayload::Map(fields))
+        });
     }
 
     /// `onPaste` of input `id`: what the user pasted.

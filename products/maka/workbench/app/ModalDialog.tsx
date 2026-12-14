@@ -19,7 +19,9 @@
 
 import {
   cleanup,
+  keyboardFrame,
   platform,
+  safeArea,
   signal,
   Text,
   untracked,
@@ -73,6 +75,8 @@ export function ModalDialog(props: {
   accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
+  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. */
+  dismissOnBackdrop?: boolean;
   onOpen?(): void;
   onCancel(): void;
   style?: ViewStyle;
@@ -80,6 +84,9 @@ export function ModalDialog(props: {
   outside?: JSX.Element;
   children: JSX.Element;
 }) {
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
+  const dismissOnBackdrop = props.dismissOnBackdrop ?? Boolean(props.launcher);
   return (
     <WindowDialog
       animation="none"
@@ -91,15 +98,19 @@ export function ModalDialog(props: {
       closeOnSwipe={false}
       onOpen={props.onOpen}
       onCancel={props.onCancel}
-      backdropStyle={props.launcher ? { backgroundColor: C.scrim } : undefined}
+      backdropStyle={dismissOnBackdrop ? { backgroundColor: C.scrim } : undefined}
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
         alignItems: 'center',
-        padding: 16,
+        paddingLeft: 16 + insets().left,
+        paddingRight: 16 + insets().right,
+        paddingBottom: 16 + bottomInset(),
         paddingTop:
-          props.launcher && windowSize().height >= 480 ? windowSize().height / 8 : dialogTop(16),
-        ...(props.launcher ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
+          (props.launcher && windowSize().height >= 480
+            ? Math.round(windowSize().height / 8)
+            : dialogTop(16)) + insets().top,
+        ...(dismissOnBackdrop ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
       }}
     >
       <View
@@ -124,26 +135,43 @@ export function ModalDialog(props: {
 
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => ({
-  backgroundColor: C.surface,
+  ...(platform.idiom === 'terminal'
+    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
+    : {
+        backgroundColor: C.floating,
+        borderColor: C.lineSoft,
+        borderRadius: radius(24),
+        boxShadow: dialogElevation(),
+      }),
   borderWidth: lineWidth(),
-  borderColor: C.line,
-  borderRadius: radius(12),
-  ...(platform.idiom === 'terminal' ? {} : { boxShadow: dialogElevation() }),
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
-export function DialogHeader(props: { title: string; detail?: string; wrapTitle?: boolean }) {
+export function DialogHeader(props: {
+  title: string;
+  icon?: JSX.Element;
+  detail?: string;
+  wrapTitle?: boolean;
+}) {
+  const title = (
+    <Text
+      role="header"
+      style={[
+        { ...textStyle, fontWeight: fontWeights.semibold, color: C.text, flexShrink: 1 },
+        props.wrapTitle ? undefined : { numberOfLines: 2 },
+      ]}
+    >
+      {props.title}
+    </Text>
+  );
   return (
     <View style={{ gap: 8 }}>
-      <Text
-        role="header"
-        style={[
-          { ...textStyle, fontWeight: fontWeights.semibold, color: C.text },
-          props.wrapTitle ? undefined : { numberOfLines: 2 },
-        ]}
-      >
-        {props.title}
-      </Text>
+      <If when={props.icon} else={title}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          {props.icon}
+          {title}
+        </View>
+      </If>
       <If when={props.detail}>
         <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
       </If>

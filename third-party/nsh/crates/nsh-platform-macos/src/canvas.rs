@@ -47,19 +47,21 @@ use nsh_core::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasOp, CanvasTextAlign, CanvasTextBaseline, Composite,
         Damage, DamageScan, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint,
-        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed,
+        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed, tiles::pan_zoom,
     },
     geometry::{Corners, Points, Radians, size},
 };
+use nsh_platform_apple::canvas_colors::{DrawingColors, srgb};
 use objc2_core_foundation::{CFRetained, CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBlendMode, CGContext, CGGradient, CGGradientDrawingOptions, CGImage, CGLayer, CGLineCap,
-    CGLineJoin, CGMutablePath, CGPath, CGTextDrawingMode,
+    CGBlendMode, CGColor, CGContext, CGGradient, CGGradientDrawingOptions, CGImage, CGLayer,
+    CGLineCap, CGLineJoin, CGMutablePath, CGPath, CGTextDrawingMode,
 };
 use rustc_hash::FxHashMap;
 
 mod lines;
 mod offscreen;
+pub(crate) mod tiles;
 
 pub(crate) use offscreen::render as render_offscreen;
 
@@ -93,6 +95,8 @@ pub(crate) struct CanvasState {
     parts: RefCell<ImageParts>,
     /// The lines of its texts ([`lines`]).
     text: RefCell<lines::TextCache>,
+    /// The colors the drawing names, made when it is set.
+    colors: Arc<DrawingColors>,
     /// Finds what a change of slots redraws ([`set_args`]).
     scan: DamageScan,
     /// The slots that changed (scratch space of [`set_args`]).
@@ -116,7 +120,7 @@ pub(crate) struct CanvasState {
     layer_scan: RefCell<DamageScan>,
     /// Cached painted bounds when no operation reads an animated slot.
     static_bounds: Cell<Option<Damage>>,
-    /// The slots of a `translate` that pans the whole drawing ([`pan_op`]).
+    /// The slots of a `translate` that pans the whole drawing ([`pan_zoom`]).
     pan: Option<(Num, Num)>,
     /// The pan its content layer was placed for ([`CanvasState::pan_shift`]).
     pan_origin: Cell<(f64, f64)>,
@@ -126,9 +130,11 @@ pub(crate) struct CanvasState {
     /// The margin its content layer was last sized with ([`pan_margin`]);
     /// 0: drawn as other canvases.
     margin: Cell<f64>,
+    /// A long panned drawing, shown as tiles instead ([`tiles`]).
+    tiled: Option<Box<tiles::TiledCanvas>>,
 }
 
-/// How far a panned canvas ([`pan_op`]) draws past each side of its view,
+/// How far a panned canvas ([`pan_zoom`]) draws past each side of its view,
 /// at most, in points. A pan moves that picture (Core Animation composites
 /// it) until it nears its edge, when it is drawn again around the new pan.
 pub(crate) const PAN_MARGIN: f64 = 256.0;
@@ -219,56 +225,13 @@ pub(crate) fn has_drawing(view: &NshView) -> bool {
 
 /// A new drawing: loads the images it names that are new.
 pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) {
-    let mut load = Vec::new();
-    {
+    let load = {
         let mut state = view.state_mut();
         let Some(c) = state.canvas.as_mut() else {
             return;
         };
-        // Images no longer drawn are let go, with their parts.
-        c.images
-            .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
-        let images = &c.images;
-        c.parts.get_mut().retain(|whole| {
-            images
-                .values()
-                .flatten()
-                .any(|b| std::ptr::eq::<CGImage>(&*b.image, whole))
-        });
-        for image in drawing.images() {
-            if !c.images.contains_key(&image.uri) {
-                c.images.insert(image.uri.clone(), None);
-                load.push(image.uri.clone());
-            }
-        }
-        c.split = first_animated(&drawing.ops);
-        c.pan = pan_op(&drawing.ops, c.split).and_then(|i| match drawing.ops[i] {
-            CanvasOp::Translate(x, y) => Some((x, y)),
-            _ => None,
-        });
-        c.pan_margin_stale.set(false);
-        let animated = c.split < drawing.ops.len();
-        c.layer_split = layer_split(&drawing.ops, c.split);
-        // Short static parts replay faster than a layer draws.
-        if c.split < MIN_PREFIX || !drawing.ops[..c.split].iter().any(CanvasOp::paints) {
-            c.split = 0;
-        }
-        c.split_path = prefix_path_needed(&drawing.ops, c.split);
-        c.static_bounds.set(if animated {
-            None
-        } else {
-            Some(
-                c.layer_scan
-                    .borrow_mut()
-                    .painted_after(&drawing.ops, 0, |_| 0.0),
-            )
-        });
-        c.text.get_mut().trim();
-        c.redrawn.set(0);
-        c.painted.set(None);
-        c.drawing = Some(drawing);
-        c.pan_origin.set(c.pan_now().unwrap_or_default());
-    }
+        c.set_drawing(drawing)
+    };
     // An SVG is rasterized for the screen it shows on.
     let scale = view.ns().window().map_or(2.0, |w| w.backingScaleFactor()) as f32;
     for uri in load {
@@ -292,6 +255,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
                 };
                 *slot = Some(image);
                 c.painted.set(None);
+                c.tiled_images_changed();
             }
             view.changed();
             #[cfg(feature = "terminal")]
@@ -314,60 +278,19 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) -> Dama
     let Some(c) = state.canvas.as_deref_mut() else {
         return Damage::None;
     };
+    if c.tiled.is_some() {
+        // The tiles move, or are rasterized again later: nothing is
+        // replayed here.
+        if c.set_tiled_args(values) {
+            drop(state);
+            tiles::update(view, false);
+        }
+        return Damage::None;
+    }
     if dropped {
         c.clear_painted();
     }
     c.set_args(values, target)
-}
-
-/// Whether the drawing is panned as a whole by a `translate` at `split`
-/// (its first operation reading a slot), and the translate's index: nothing
-/// before it paints, transforms or clips, and nothing after it reads the
-/// translate's slots, sets the transform or paints outside its `save`.
-/// Other slots (an animated zoom `scale`) may still be read. A pan of such
-/// a drawing moves all of it by the pan's change, in the view's points.
-fn pan_op(ops: &[CanvasOp], split: usize) -> Option<usize> {
-    let CanvasOp::Translate(x, y) = ops.get(split)? else {
-        return None;
-    };
-    if !matches!(x, Num::Slot(_)) && !matches!(y, Num::Slot(_)) {
-        return None;
-    }
-    let mut depth = 0i32;
-    for op in &ops[..split] {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => depth -= 1,
-            CanvasOp::Translate(..)
-            | CanvasOp::Scale(..)
-            | CanvasOp::Rotate(_)
-            | CanvasOp::Transform(_)
-            | CanvasOp::SetTransform(_)
-            | CanvasOp::Clip(..) => return None,
-            op if op.paints() => return None,
-            _ => {}
-        }
-    }
-    let rest = &ops[split + 1..];
-    let own = |k: u16| [x, y].iter().any(|v| matches!(v, Num::Slot(s) if *s == k));
-    if DamageScan::default().damage(rest, |_| 0.0, own) != Damage::None {
-        return None;
-    }
-    let pan_depth = depth;
-    let mut below = false;
-    for op in rest {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => {
-                depth -= 1;
-                below |= depth < pan_depth;
-            }
-            CanvasOp::SetTransform(_) => return None,
-            op if below && op.paints() => return None,
-            _ => {}
-        }
-    }
-    Some(split)
 }
 
 /// Stores animated `values` in their slots.
@@ -478,6 +401,55 @@ pub(crate) fn draw(
 }
 
 impl CanvasState {
+    /// Takes a new drawing: the images it names that are new, to load.
+    fn set_drawing(&mut self, drawing: Arc<Drawing>) -> Vec<Arc<str>> {
+        let mut load = Vec::new();
+        // Images no longer drawn are let go, with their parts.
+        self.images
+            .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
+        let images = &self.images;
+        self.parts.get_mut().retain(|whole| {
+            images
+                .values()
+                .flatten()
+                .any(|b| std::ptr::eq::<CGImage>(&*b.image, whole))
+        });
+        for image in drawing.images() {
+            if !self.images.contains_key(&image.uri) {
+                self.images.insert(image.uri.clone(), None);
+                load.push(image.uri.clone());
+            }
+        }
+        self.split = first_animated(&drawing.ops);
+        let pz = pan_zoom(&drawing.ops, self.split);
+        self.pan = pz.map(|p| (p.x, p.y));
+        self.pan_margin_stale.set(false);
+        let animated = self.split < drawing.ops.len();
+        self.layer_split = layer_split(&drawing.ops, self.split);
+        // Short static parts replay faster than a layer draws.
+        if self.split < MIN_PREFIX || !drawing.ops[..self.split].iter().any(CanvasOp::paints) {
+            self.split = 0;
+        }
+        self.split_path = prefix_path_needed(&drawing.ops, self.split);
+        self.static_bounds.set(if animated {
+            None
+        } else {
+            Some(
+                self.layer_scan
+                    .borrow_mut()
+                    .painted_after(&drawing.ops, 0, |_| 0.0),
+            )
+        });
+        self.text.get_mut().trim();
+        self.colors = Arc::new(DrawingColors::new(&drawing.ops));
+        self.redrawn.set(0);
+        self.painted.set(None);
+        self.set_tiled(&drawing, pz);
+        self.drawing = Some(drawing);
+        self.pan_origin.set(self.pan_now().unwrap_or_default());
+        load
+    }
+
     /// Forgets what the content layer painted (called when the whole layer
     /// is invalidated or its draw was skipped).
     pub(crate) fn clear_painted(&self) {
@@ -488,9 +460,12 @@ impl CanvasState {
         self.layer_split.is_some()
     }
 
-    /// Whether the drawing is panned as a whole ([`pan_op`]).
+    /// Whether the drawing is panned as a whole ([`pan_zoom`]).
     pub(crate) fn is_panned(&self) -> bool {
-        self.pan.is_some() && self.drawing.is_some() && 0.0 < self.margin.get()
+        self.pan.is_some()
+            && self.tiled.is_none()
+            && self.drawing.is_some()
+            && 0.0 < self.margin.get()
     }
 
     /// The pan now, for a panned canvas.
@@ -509,6 +484,10 @@ impl CanvasState {
     }
 
     fn set_args(&mut self, values: &[(u16, AnimationValue)], target: Option<Painted>) -> Damage {
+        if self.tiled.is_some() {
+            self.set_tiled_args(values);
+            return Damage::None;
+        }
         let whole_ready = match (target, self.painted.get()) {
             // A panned canvas's layer moves with the pan: only its size and
             // density say it holds the whole picture.
@@ -608,7 +587,8 @@ impl CanvasState {
             return None;
         }
         let drawing = self.drawing.as_ref()?;
-        if drawing.ops.is_empty() {
+        // Tiles show it, in layers of their own.
+        if drawing.ops.is_empty() || self.tiled.is_some() {
             return None;
         }
         let m = if self.pan.is_some() {
@@ -1018,14 +998,35 @@ impl Default for State {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many replays started on this thread (tests count them, jobs'
+    /// included: tests run those on their own thread).
+    pub(super) static REPLAYS: Cell<u32> = const { Cell::new(0) };
+    /// How many Core Graphics colors replays made on this thread (the
+    /// drawing's own are made when it is set).
+    pub(super) static COLORS_MADE: Cell<u32> = const { Cell::new(0) };
+    /// How many paths replays made for `fillRect`, `strokeRect` and
+    /// `clearRect` on this thread.
+    pub(super) static RECT_PATHS: Cell<u32> = const { Cell::new(0) };
+}
+
 struct Replay<'a> {
     c: &'a CGContext,
     args: &'a [Option<AnimationValue>],
     images: &'a FxHashMap<Arc<str>, Option<CanvasBitmap>>,
     parts: &'a RefCell<ImageParts>,
     text: &'a RefCell<lines::TextCache>,
+    colors: &'a DrawingColors,
     state: State,
-    stack: Vec<State>,
+    /// The states `save` saved, each with whether the context's graphics
+    /// state was saved with it: only a clip changes that state for later
+    /// operations (paints save and restore around what they set), so a
+    /// `save` saves it only once a clip follows in it. Saving it for every
+    /// `save` costs much (a sprite's `save` / `restore` around its
+    /// transform, thousands of them) and contends between the threads
+    /// rasterizing tiles.
+    stack: Vec<(State, bool)>,
     /// The current path, in the view's space.
     path: CFRetained<CGMutablePath>,
     /// The view's space in the context's base space ([`draw`]).
@@ -1039,14 +1040,52 @@ enum Mode {
     Stroke,
 }
 
+/// What a paint fills or strokes.
+#[derive(Clone, Copy)]
+enum Shape<'p> {
+    /// A path in the view's space.
+    Path(&'p CGPath),
+    /// A rectangle in user space (`fillRect`, `strokeRect`): painted under
+    /// the state's transform, without making a path for it.
+    Rect(CGRect),
+}
+
 impl<'a> Replay<'a> {
     fn new(c: &'a CGContext, canvas: &'a CanvasState, base: CGAffineTransform) -> Self {
+        Self::with(
+            c,
+            &canvas.args,
+            &canvas.images,
+            &canvas.parts,
+            &canvas.text,
+            &canvas.colors,
+            base,
+        )
+    }
+
+    /// A replay with slot values `args`, the images `images` and the
+    /// drawing's `colors`, keeping image parts and text lines in `parts` and
+    /// `text` (a tile's job keeps them across tiles, [`tiles`]).
+    fn with(
+        c: &'a CGContext,
+        args: &'a [Option<AnimationValue>],
+        images: &'a FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+        parts: &'a RefCell<ImageParts>,
+        text: &'a RefCell<lines::TextCache>,
+        colors: &'a DrawingColors,
+        base: CGAffineTransform,
+    ) -> Self {
+        #[cfg(test)]
+        REPLAYS.with(|n| n.set(n.get() + 1));
+        // Shadow images a drawing stopped using go, shadows drawn here or not.
+        nsh_platform_apple::canvas_shadow::sweep();
         Replay {
             c,
-            args: &canvas.args,
-            images: &canvas.images,
-            parts: &canvas.parts,
-            text: &canvas.text,
+            args,
+            images,
+            parts,
+            text,
+            colors,
             state: State::default(),
             stack: Vec::new(),
             path: CGMutablePath::new(),
@@ -1076,14 +1115,13 @@ impl<'a> Replay<'a> {
     fn op(&mut self, op: &CanvasOp) {
         let c = self.cx();
         match op {
-            CanvasOp::Save => {
-                self.stack.push(self.state.clone());
-                CGContext::save_g_state(c);
-            }
+            CanvasOp::Save => self.stack.push((self.state.clone(), false)),
             CanvasOp::Restore => {
-                if let Some(s) = self.stack.pop() {
+                if let Some((s, saved)) = self.stack.pop() {
                     self.state = s;
-                    CGContext::restore_g_state(c);
+                    if saved {
+                        CGContext::restore_g_state(c);
+                    }
                 }
             }
             CanvasOp::Translate(x, y) => {
@@ -1112,13 +1150,22 @@ impl<'a> Replay<'a> {
             }
             CanvasOp::Fill(path, rule) => {
                 let path = self.resolve(path.as_deref());
-                self.paint(&path, Mode::Fill(*rule));
+                self.paint(Shape::Path(&path), Mode::Fill(*rule));
             }
             CanvasOp::Stroke(path) => {
                 let path = self.resolve(path.as_deref());
-                self.paint(&path, Mode::Stroke);
+                self.paint(Shape::Path(&path), Mode::Stroke);
             }
             CanvasOp::Clip(path, rule) => {
+                // The clip ends at the innermost `save`'s `restore`: the
+                // context's state is the same as when that `save` ran (no
+                // clip since, or it saved already).
+                if let Some((_, saved)) = self.stack.last_mut()
+                    && !*saved
+                {
+                    *saved = true;
+                    CGContext::save_g_state(c);
+                }
                 let path = self.resolve(path.as_deref());
                 CGContext::add_path(c, Some(&path));
                 match rule {
@@ -1127,15 +1174,11 @@ impl<'a> Replay<'a> {
                 }
             }
             CanvasOp::FillRect(r) => {
-                let path = self.rect_path(r);
-                self.paint(&path, Mode::Fill(FillRule::NonZero));
+                self.paint(Shape::Rect(self.rect(r)), Mode::Fill(FillRule::NonZero));
             }
-            CanvasOp::StrokeRect(r) => {
-                let path = self.rect_path(r);
-                self.paint(&path, Mode::Stroke);
-            }
+            CanvasOp::StrokeRect(r) => self.paint(Shape::Rect(self.rect(r)), Mode::Stroke),
             CanvasOp::ClearRect(r) => {
-                let path = self.rect_path(r);
+                let path = self.rect_path(self.rect(r));
                 CGContext::save_g_state(c);
                 CGContext::add_path(c, Some(&path));
                 CGContext::clip(c);
@@ -1213,19 +1256,32 @@ impl<'a> Replay<'a> {
         }
     }
 
-    fn rect_path(&self, r: &[Num; 4]) -> CFRetained<CGMutablePath> {
+    /// The rectangle of a `fillRect`, `strokeRect` or `clearRect`, in user
+    /// space.
+    fn rect(&self, r: &[Num; 4]) -> CGRect {
+        let [x, y, w, h] = r.map(|v| self.n(v));
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    /// `r` (in user space) as a path in the view's space.
+    fn rect_path(&self, r: CGRect) -> CFRetained<CGMutablePath> {
+        #[cfg(test)]
+        RECT_PATHS.with(|n| n.set(n.get() + 1));
         let p = CGMutablePath::new();
         let m = self.state.ctm.cg();
-        let [x, y, w, h] = r.map(|v| self.n(v));
         // SAFETY: a valid path and transform.
-        unsafe {
-            CGMutablePath::add_rect(
-                Some(&p),
-                &m,
-                CGRect::new(CGPoint::new(x, y), CGSize::new(w, h)),
-            )
-        };
+        unsafe { CGMutablePath::add_rect(Some(&p), &m, r) };
         p
+    }
+
+    /// `color` as a Core Graphics color: the drawing's own when it names
+    /// it ([`DrawingColors`]), else (a slot's) made now.
+    fn cg_color(&self, color: Color) -> CFRetained<CGColor> {
+        self.colors.get(color).unwrap_or_else(|| {
+            #[cfg(test)]
+            COLORS_MADE.with(|n| n.set(n.get() + 1));
+            srgb(color)
+        })
     }
 
     /// Adds `op` to `path`, transformed by `ctm`.
@@ -1359,28 +1415,66 @@ impl<'a> Replay<'a> {
 
     /// Alpha, blend mode and shadow of the current state, for one draw.
     fn compositing(&self) {
+        self.compositing_with(None);
+    }
+
+    /// [`Self::compositing`], the shadow drawn at once from the cached
+    /// image of `fill`'s (a path in the view's space and its rule) when it
+    /// can be ([`nsh_platform_apple::canvas_shadow`]): a solid fill, drawn
+    /// over (or added to) what is there.
+    fn compositing_with(&self, fill: Option<(&CGPath, FillRule)>) {
         let c = self.cx();
         let s = &self.state;
         CGContext::set_alpha(c, s.alpha);
         CGContext::set_blend_mode(c, blend(s.composite));
         let (color, blur, x, y) = s.shadow;
         if self.shadowed() {
-            let color = crate::text::cg_color(color);
+            let cg = self.cg_color(color);
             // Shadow offsets and blurs are in the context's base space, which
             // no transform reaches: taken there from the view's space.
             let m = self.base;
             let offset = CGSize::new(m.a * x + m.c * y, m.b * x + m.d * y);
             let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
-            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&color));
+            if let (Some((path, rule)), Some(cx), Some(shape)) = (fill, c, self.color(&s.fill))
+                && blur > 0.0
+                && matches!(s.composite, Composite::SourceOver | Composite::Lighter)
+                && nsh_platform_apple::canvas_shadow::fill_shadow(
+                    cx,
+                    path,
+                    m,
+                    rule == FillRule::EvenOdd,
+                    &cg,
+                    (shape.0 & 0xff) as u8,
+                    blur * scale,
+                    offset,
+                )
+            {
+                return;
+            }
+            CGContext::set_shadow_with_color(c, offset, blur * scale, Some(&cg));
         }
     }
 
-    /// Fills or strokes `path` (in the view's space) with the state's paint.
-    fn paint(&self, path: &CGMutablePath, mode: Mode) {
+    /// Fills or strokes `shape` with the state's paint.
+    fn paint(&self, shape: Shape<'_>, mode: Mode) {
+        // A shadowed fill draws its shadow from the shape's path in the
+        // view's space ([`Self::compositing_with`]); a rectangle needs one
+        // only then.
+        let rect_path;
+        let shape = match (shape, mode) {
+            (Shape::Rect(r), Mode::Fill(_)) if self.shadowed() => {
+                rect_path = self.rect_path(r);
+                Shape::Path(&rect_path)
+            }
+            _ => shape,
+        };
         let c = self.cx();
         let s = &self.state;
         CGContext::save_g_state(c);
-        self.compositing();
+        match (mode, shape) {
+            (Mode::Fill(rule), Shape::Path(path)) => self.compositing_with(Some((path, rule))),
+            _ => self.compositing(),
+        }
         let paint = match mode {
             Mode::Fill(_) => &s.fill,
             Mode::Stroke => &s.stroke,
@@ -1396,13 +1490,16 @@ impl<'a> Replay<'a> {
         }
         match mode {
             Mode::Fill(rule) => {
-                CGContext::add_path(c, Some(path));
+                match shape {
+                    Shape::Path(path) => CGContext::add_path(c, Some(path)),
+                    Shape::Rect(r) => {
+                        CGContext::concat_ctm(c, s.ctm.cg());
+                        CGContext::add_rect(c, r);
+                    }
+                }
                 match self.color(paint) {
                     Some(color) => {
-                        CGContext::set_fill_color_with_color(
-                            c,
-                            Some(&crate::text::cg_color(color)),
-                        );
+                        CGContext::set_fill_color_with_color(c, Some(&self.cg_color(color)));
                         match rule {
                             FillRule::NonZero => CGContext::fill_path(c),
                             FillRule::EvenOdd => CGContext::eo_fill_path(c),
@@ -1413,7 +1510,9 @@ impl<'a> Replay<'a> {
                             FillRule::NonZero => CGContext::clip(c),
                             FillRule::EvenOdd => CGContext::eo_clip(c),
                         }
-                        CGContext::concat_ctm(c, s.ctm.cg());
+                        if let Shape::Path(_) = shape {
+                            CGContext::concat_ctm(c, s.ctm.cg());
+                        }
                         self.gradient(paint);
                     }
                 }
@@ -1426,10 +1525,16 @@ impl<'a> Replay<'a> {
                     return;
                 };
                 CGContext::concat_ctm(c, s.ctm.cg());
-                let m = inverse.cg();
-                // SAFETY: a valid path and transform.
-                let local = unsafe { CGPath::new_copy_by_transforming_path(Some(path), &m) };
-                CGContext::add_path(c, local.as_deref());
+                match shape {
+                    Shape::Path(path) => {
+                        let m = inverse.cg();
+                        // SAFETY: a valid path and transform.
+                        let local =
+                            unsafe { CGPath::new_copy_by_transforming_path(Some(path), &m) };
+                        CGContext::add_path(c, local.as_deref());
+                    }
+                    Shape::Rect(r) => CGContext::add_rect(c, r),
+                }
                 CGContext::set_line_width(c, s.line_width);
                 CGContext::set_line_cap(
                     c,
@@ -1457,10 +1562,7 @@ impl<'a> Replay<'a> {
                 }
                 match self.color(paint) {
                     Some(color) => {
-                        CGContext::set_stroke_color_with_color(
-                            c,
-                            Some(&crate::text::cg_color(color)),
-                        );
+                        CGContext::set_stroke_color_with_color(c, Some(&self.cg_color(color)));
                         CGContext::stroke_path(c);
                     }
                     None => {
@@ -1580,10 +1682,10 @@ impl<'a> Replay<'a> {
             CGContext::set_line_width(c, s.line_width);
             CGContext::set_text_drawing_mode(c, CGTextDrawingMode::Stroke);
             if let Some(color) = color {
-                CGContext::set_stroke_color_with_color(c, Some(&crate::text::cg_color(color)));
+                CGContext::set_stroke_color_with_color(c, Some(&self.cg_color(color)));
             }
         } else if let Some(color) = color {
-            CGContext::set_fill_color_with_color(c, Some(&crate::text::cg_color(color)));
+            CGContext::set_fill_color_with_color(c, Some(&self.cg_color(color)));
         }
         match color {
             // SAFETY: a valid line and context.
@@ -2153,6 +2255,174 @@ mod tests {
         [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
     }
 
+    /// Falling notes with a glow, as a piano player draws them: `notes`
+    /// rounded rectangles, each casting a blurred shadow of its own color,
+    /// moved down by `t` points.
+    fn glowing_notes(notes: usize, t: f32) -> CanvasState {
+        let c = Num::Const;
+        let colors = [0x4f8cffff_u32, 0xff5c8aff, 0x3ddc97ff, 0xffb84dff];
+        let mut ops = vec![
+            CanvasOp::FillStyle(Paint::Color(Color(0x101018ff))),
+            CanvasOp::FillRect([c(0.0), c(0.0), c(800.0), c(500.0)]),
+            CanvasOp::ShadowBlur(Points(16.0)),
+        ];
+        for i in 0..notes {
+            let color = Color(colors[i % colors.len()]);
+            let x = 12.0 + (i % 30) as f32 * 26.0;
+            let y = ((i * 97) % 420) as f32 + t * (1.0 + (i % 3) as f32 * 0.37);
+            let h = 30.0 + ((i * 53) % 4) as f32 * 20.0;
+            ops.extend([
+                CanvasOp::ShadowColor(color),
+                CanvasOp::FillStyle(Paint::Color(color)),
+                CanvasOp::BeginPath,
+                CanvasOp::Path(PathOp::RoundRect(
+                    [c(x), c(y % 480.0), c(20.0), c(h)],
+                    [c(5.0); 4],
+                )),
+                CanvasOp::Fill(None, FillRule::NonZero),
+            ]);
+        }
+        CanvasState {
+            drawing: Some(Arc::new(Drawing {
+                ops,
+                ..Drawing::default()
+            })),
+            ..CanvasState::default()
+        }
+    }
+
+    /// `canvas` painted into a fresh 800 × 500 point bitmap at scale 2.
+    fn paint_large(canvas: &CanvasState) -> Vec<u8> {
+        let (w, h, scale) = (800.0, 500.0, 2.0);
+        let (pw, ph) = (1600usize, 1000usize);
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        // SAFETY: a context with pixels of its own, read after drawing.
+        unsafe {
+            let cx = CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                pw,
+                ph,
+                8,
+                pw * 4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0,
+            )
+            .unwrap();
+            CGContext::translate_ctm(Some(&cx), 0.0, ph as CGFloat);
+            CGContext::scale_ctm(Some(&cx), scale, -scale);
+            let base = CGContext::ctm(Some(&cx));
+            let r = CGRect::new(CGPoint::ZERO, CGSize::new(w, h));
+            canvas.paint_in(&cx, r, r, scale, false, base);
+            let data = CGBitmapContextGetData(Some(&cx)) as *const u8;
+            std::slice::from_raw_parts(data, pw * ph * 4).to_vec()
+        }
+    }
+
+    #[test]
+    fn cached_glows_match_blurred_ones() {
+        for t in [0.0, 0.3, 7.6] {
+            let canvas = glowing_notes(60, t);
+            nsh_platform_apple::canvas_shadow::set_enabled(false);
+            let blurred = paint_large(&canvas);
+            nsh_platform_apple::canvas_shadow::set_enabled(true);
+            // Twice: from an empty cache, then from cached images.
+            for _ in 0..2 {
+                let cached = paint_large(&canvas);
+                let worst = blurred
+                    .iter()
+                    .zip(&cached)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                let off = blurred
+                    .iter()
+                    .zip(&cached)
+                    .filter(|(a, b)| a.abs_diff(**b) > 2)
+                    .count();
+                assert!(
+                    worst <= 8 && off * 1000 < blurred.len(),
+                    "t {t}: worst {worst}, {off} off"
+                );
+            }
+        }
+    }
+
+    /// `cargo test -p nsh-platform-macos --lib glow_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a benchmark"]
+    fn glow_bench() {
+        for (label, cache, blur) in [
+            ("no glow", false, 0.0),
+            ("glow, CG blur", false, 16.0),
+            ("glow, cached", true, 16.0),
+        ] {
+            // NSH_GLOW_BENCH=<label> runs one (for a profiler).
+            if std::env::var("NSH_GLOW_BENCH").is_ok_and(|only| only != label) {
+                continue;
+            }
+            nsh_platform_apple::canvas_shadow::set_enabled(cache);
+            let frames = 120;
+            let mut times = Vec::new();
+            for f in 0..frames {
+                let mut canvas = glowing_notes(60, f as f32 * 0.7);
+                let drawing = Arc::make_mut(canvas.drawing.as_mut().unwrap());
+                drawing.ops[2] = CanvasOp::ShadowBlur(Points(blur));
+                let start = Instant::now();
+                std::hint::black_box(paint_large(&canvas));
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{label}: p50 {:.2} ms, p90 {:.2} ms, mean {:.2} ms",
+                times[frames / 2],
+                times[frames * 9 / 10],
+                times.iter().sum::<f64>() / frames as f64
+            );
+        }
+    }
+
+    #[test]
+    fn a_clip_ends_with_the_save_it_is_in() {
+        let c = Num::Const;
+        let clip = |w: f32| {
+            let path: nsh_core::canvas::Path =
+                Arc::from([PathOp::Rect([c(0.0), c(0.0), c(w), c(40.0)])]);
+            CanvasOp::Clip(Some(path), FillRule::NonZero)
+        };
+        let fill = |color: u32, y: f32| {
+            [
+                CanvasOp::FillStyle(Paint::Color(Color(color))),
+                CanvasOp::FillRect([c(0.0), c(y), c(100.0), c(20.0)]),
+            ]
+        };
+        let mut ops = vec![
+            CanvasOp::Save,
+            clip(60.0),
+            // A clip two saves in, the outer one clipping nothing.
+            CanvasOp::Save,
+            CanvasOp::Save,
+            clip(30.0),
+            CanvasOp::Restore,
+            CanvasOp::Restore,
+        ];
+        ops.extend(fill(0x0000ffff, 0.0));
+        ops.push(CanvasOp::Restore);
+        ops.extend(fill(0xff0000ff, 20.0));
+        let canvas = CanvasState {
+            drawing: Some(Arc::new(Drawing {
+                ops,
+                ..Drawing::default()
+            })),
+            ..CanvasState::default()
+        };
+        let bytes = pixels(&canvas);
+        // BGRA: blue to the first clip's edge, not only the second's.
+        assert_eq!(pixel(&bytes, true, 45.0, 10.0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&bytes, true, 75.0, 10.0)[3], 0);
+        // Red past both clips, after their `restore`s.
+        assert_eq!(pixel(&bytes, true, 90.0, 30.0), [0, 0, 255, 255]);
+    }
+
     #[test]
     fn a_shadow_falls_by_its_offset_in_the_views_points_in_any_context() {
         // A black square at (10, 10), 10 points wide, casting a hard red
@@ -2675,13 +2945,13 @@ mod tests {
     #[test]
     fn a_leading_slot_translate_pans_the_whole_drawing() {
         let ops = &panned_tree(4).ops;
-        assert_eq!(pan_op(ops, first_animated(ops)), Some(1));
+        assert_eq!(pan_zoom(ops, first_animated(ops)).map(|p| p.index), Some(1));
         let c = Num::Const;
         let dot = CanvasOp::FillRect([c(0.0), c(0.0), c(4.0), c(4.0)]);
         let pan = CanvasOp::Translate(Num::Slot(0), Num::Slot(1));
         // Something painted before the pan stays put.
         let ops = [dot.clone(), pan.clone(), dot.clone()];
-        assert_eq!(pan_op(&ops, first_animated(&ops)), None);
+        assert_eq!(pan_zoom(&ops, first_animated(&ops)).map(|p| p.index), None);
         // So does what is painted after the pan's `restore`.
         let ops = [
             CanvasOp::Save,
@@ -2690,15 +2960,15 @@ mod tests {
             CanvasOp::Restore,
             dot.clone(),
         ];
-        assert_eq!(pan_op(&ops, first_animated(&ops)), None);
+        assert_eq!(pan_zoom(&ops, first_animated(&ops)).map(|p| p.index), None);
         // A constant translate is no pan; a slot read again is not one pan.
         let ops = [CanvasOp::Translate(c(1.0), c(2.0)), dot.clone()];
-        assert_eq!(pan_op(&ops, 0), None);
+        assert_eq!(pan_zoom(&ops, 0).map(|p| p.index), None);
         let ops = [
             pan.clone(),
             CanvasOp::FillRect([Num::Slot(0), c(0.0), c(4.0), c(4.0)]),
         ];
-        assert_eq!(pan_op(&ops, first_animated(&ops)), None);
+        assert_eq!(pan_zoom(&ops, first_animated(&ops)).map(|p| p.index), None);
         // Large canvases draw a smaller margin, the largest none.
         assert_eq!(pan_margin(CGSize::new(1200.0, 800.0)), PAN_MARGIN);
         assert_eq!(pan_margin(CGSize::new(1728.0, 1000.0)), 160.0);
@@ -2946,5 +3216,187 @@ mod tests {
         println!(
             "canvas text, 320 texts: same texts {same:?}/paint, all changed {changed:?}/paint"
         );
+    }
+
+    /// `fillRect` and `strokeRect` ops in the states that change how they
+    /// paint (transforms with rotation and skew, a negative size, dashes,
+    /// gradients, shadows with and without blur, alpha and blend modes), or
+    /// (`as_paths`) the same rectangles filled and stroked as paths.
+    fn rects_in_states(as_paths: bool) -> Arc<Drawing> {
+        let c = Num::Const;
+        let rect = |x: f32, y: f32, w: f32, h: f32, stroke: bool| {
+            let r = [c(x), c(y), c(w), c(h)];
+            match (as_paths, stroke) {
+                (false, false) => CanvasOp::FillRect(r),
+                (false, true) => CanvasOp::StrokeRect(r),
+                (true, false) => {
+                    CanvasOp::Fill(Some(Arc::new([PathOp::Rect(r)])), FillRule::NonZero)
+                }
+                (true, true) => CanvasOp::Stroke(Some(Arc::new([PathOp::Rect(r)]))),
+            }
+        };
+        let gradient = CanvasGradient::linear(
+            Point::new(Points(0.0), Points(0.0)),
+            Point::new(Points(20.0), Points(10.0)),
+        )
+        .add_color_stop(Percentage(0.0), Color(0xe5484dff))
+        .add_color_stop(Percentage(1.0), Color(0x0090ff80));
+        let mut ops = Vec::new();
+        for stroke in [false, true] {
+            ops.extend([
+                CanvasOp::Save,
+                CanvasOp::FillStyle(Paint::Color(Color(0x30a46cff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color(0x6e56cfff))),
+                CanvasOp::LineWidth(c(3.0)),
+                rect(4.0, 4.0, 12.0, 8.0, stroke),
+                // Rotated and skewed.
+                CanvasOp::Translate(c(30.0), c(6.0)),
+                CanvasOp::Rotate(c(0.4)),
+                CanvasOp::Transform([c(1.0), c(0.2), c(0.5), c(1.0), c(0.0), c(0.0)]),
+                rect(0.0, 0.0, 14.0, 9.0, stroke),
+                // A negative size spans the other way.
+                rect(10.0, 12.0, -8.0, -6.0, stroke),
+                CanvasOp::LineDash(Arc::new([Points(3.0), Points(2.0)])),
+                CanvasOp::LineDashOffset(c(1.0)),
+                rect(2.0, 14.0, 12.0, 6.0, stroke),
+                CanvasOp::Restore,
+                CanvasOp::Save,
+                CanvasOp::Translate(c(54.0), c(4.0)),
+                CanvasOp::Scale(c(1.5), c(0.75)),
+                CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient.clone()))),
+                CanvasOp::StrokeStyle(Paint::Gradient(Arc::new(gradient.clone()))),
+                CanvasOp::LineWidth(c(2.0)),
+                rect(0.0, 0.0, 20.0, 10.0, stroke),
+                // Shadows: an offset one, then a blurred one (drawn from
+                // the cached image of a fill's path).
+                CanvasOp::ShadowColor(Color(0x000000aa)),
+                CanvasOp::ShadowOffset(Point::new(Points(2.0), Points(3.0))),
+                rect(0.0, 14.0, 10.0, 8.0, stroke),
+                CanvasOp::FillStyle(Paint::Color(Color(0xffb224ff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color(0xffb224ff))),
+                CanvasOp::ShadowBlur(Points(4.0)),
+                rect(14.0, 14.0, 10.0, 8.0, stroke),
+                CanvasOp::Restore,
+                CanvasOp::Save,
+                CanvasOp::GlobalAlpha(c(0.5)),
+                CanvasOp::Composite(Composite::Xor),
+                CanvasOp::FillStyle(Paint::Color(Color(0x0090ffff))),
+                CanvasOp::StrokeStyle(Paint::Color(Color(0x0090ffff))),
+                rect(84.0, 4.0, 12.0, 30.0, stroke),
+                CanvasOp::Restore,
+            ]);
+            // Strokes go on the bitmap's lower half.
+            if !stroke {
+                ops.push(CanvasOp::Translate(c(0.0), c(20.0)));
+            }
+        }
+        Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        })
+    }
+
+    #[test]
+    fn rects_paint_as_their_paths_without_making_paths() {
+        let mut rects = CanvasState::default();
+        rects.set_drawing(rects_in_states(false));
+        let mut paths = CanvasState::default();
+        paths.set_drawing(rects_in_states(true));
+        RECT_PATHS.with(|n| n.set(0));
+        let a = pixels(&rects);
+        // Only the two shadowed fills need their rectangle's path.
+        assert_eq!(RECT_PATHS.with(Cell::get), 2);
+        let b = pixels(&paths);
+        assert!(a.iter().any(|&v| v != 0), "the rectangles show");
+        let worst = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 1, "rectangles differ from their paths by {worst}");
+    }
+
+    #[test]
+    fn replays_reuse_the_drawings_colors() {
+        let c = Num::Const;
+        let mut ops = vec![CanvasOp::Font(CanvasFont::parse("10px system-ui").unwrap())];
+        for i in 0..500 {
+            let color = if i % 2 == 0 { 0xe5484dff } else { 0x30a46cff };
+            let (x, y) = ((i % 25) as f32 * 4.0, (i / 25) as f32 * 2.0);
+            ops.extend([
+                CanvasOp::FillStyle(Paint::Color(Color(color))),
+                CanvasOp::StrokeStyle(Paint::Color(Color(color))),
+                CanvasOp::FillRect([c(x), c(y), c(3.0), c(1.5)]),
+                CanvasOp::StrokeRect([c(x), c(y), c(3.0), c(1.5)]),
+            ]);
+        }
+        ops.extend([
+            CanvasOp::ShadowColor(Color(0x00000080)),
+            CanvasOp::ShadowOffset(Point::new(Points(1.0), Points(1.0))),
+            CanvasOp::FillText {
+                text: "42".into(),
+                x: c(4.0),
+                y: c(30.0),
+                max_width: None,
+            },
+            // An animated color is made when drawn.
+            CanvasOp::FillStyle(Paint::Slot(0)),
+            CanvasOp::FillRect([c(60.0), c(30.0), c(10.0), c(8.0)]),
+        ]);
+        let mut canvas = CanvasState::default();
+        canvas.set_drawing(Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        }));
+        canvas.args = vec![Some(AnimationValue::Color(0x0090ffff))];
+        assert_eq!(canvas.colors.len(), 4, "two colors, the shadow's and black");
+        COLORS_MADE.with(|n| n.set(0));
+        RECT_PATHS.with(|n| n.set(0));
+        pixels(&canvas);
+        let second = pixels(&canvas);
+        // BGRA, premultiplied: the slot's color.
+        assert_eq!(pixel(&second, true, 65.0, 34.0), [0xff, 0x90, 0x00, 0xff]);
+        // Two paints: only the slot's color, once each; before, every
+        // fill, stroke, shadow and text made its own (1003 per replay), and
+        // each rectangle a path. The shadowed slot fill makes its path, for
+        // its shadow, once per paint.
+        assert_eq!(COLORS_MADE.with(Cell::get), 2);
+        assert_eq!(RECT_PATHS.with(Cell::get), 2);
+    }
+
+    /// Replays 5000 colored `fillRect`s and `strokeRect`s under a rotation:
+    /// `cargo test -p nsh-platform-macos --release bench_canvas_rects --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_canvas_rects() {
+        let c = Num::Const;
+        let mut ops = vec![CanvasOp::Rotate(c(0.05))];
+        for i in 0..5000 {
+            let color = [0xe5484dff, 0x30a46cff, 0x0090ffff][i % 3];
+            let (x, y) = ((i % 100) as f32, (i / 100) as f32 * 0.8);
+            ops.extend([
+                CanvasOp::FillStyle(Paint::Color(Color(color))),
+                CanvasOp::StrokeStyle(Paint::Color(Color(color))),
+                if i % 2 == 0 {
+                    CanvasOp::FillRect([c(x), c(y), c(0.8), c(0.6)])
+                } else {
+                    CanvasOp::StrokeRect([c(x), c(y), c(0.8), c(0.6)])
+                },
+            ]);
+        }
+        let mut canvas = CanvasState::default();
+        canvas.set_drawing(Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        }));
+        pixels(&canvas);
+        let rounds = 50;
+        let t = Instant::now();
+        for _ in 0..rounds {
+            pixels(&canvas);
+        }
+        println!("canvas rects, 5000 rects: {:?}/paint", t.elapsed() / rounds);
     }
 }

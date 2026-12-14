@@ -47,12 +47,13 @@ impl Manifest {
         let cargo = dir.join("Cargo.toml");
         let cargo = cargo.is_file().then_some(cargo);
         let config: Option<serde_json::Value> =
-            match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
-                Ok(text) => Some(
+            match nsh_bundler::app_dir::read_optional(&dir.join("nsh.json")) {
+                Ok(Some(text)) => Some(
                     serde_json::from_str(&text)
                         .with_context(|| format!("{what}: nsh.json is not JSON"))?,
                 ),
-                Err(_) => None,
+                Ok(None) => None,
+                Err(e) => return Err(e).with_context(|| format!("{what}: read nsh.json")),
             };
         let config = config.filter(|c| {
             cargo.is_none() || c.get("exports").is_some() || c.get("platform").is_some()
@@ -69,8 +70,16 @@ impl Manifest {
             // A platform nshm's crate builds the platform's binary and may
             // give the app no module of its own.
             let platform = config.as_ref().is_some_and(|c| c.get("platform").is_some());
-            module = rust_app::specifier_of(dir);
-            if module.is_none() && !platform {
+            // A crate that only carries TSX `"exports"` to a registry (no
+            // `#[native_module]`, or an entry that registers nothing) is a
+            // TSX nshm: linking it would build a host for nothing.
+            let exports = config
+                .as_ref()
+                .and_then(|c| c.get("exports")?.as_object())
+                .is_some_and(|e| !e.is_empty());
+            module = rust_app::specifier_of(dir)
+                .filter(|_| !(exports && !platform && rust_app::registers_nothing(dir)));
+            if module.is_none() && !platform && !exports {
                 bail!("{what}: no #[native_module(\"...\")] at the crate's root: is this an nshm?");
             }
             let req = match nsh_core_requirement(&text, "dependencies") {
@@ -79,7 +88,7 @@ impl Manifest {
                 req => req,
             };
             if let Some(Requirement::Version(req)) = req {
-                check_nsh(&req, &format!("{what}: Cargo.toml: nsh-core"))?;
+                check_nsh_core(&req, &format!("{what}: Cargo.toml: nsh-core"))?;
             }
         }
         let Some(config) = config else {
@@ -209,6 +218,44 @@ fn check_nsh(req: &str, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks this NSH can build an nshm whose crate asks for `nsh-core` `req`:
+/// one written for this version or an earlier one. An earlier one is
+/// retargeted to this version when it builds (`rust_app::write_retargeted`),
+/// so an nshm keeps working across NSH releases without a release of its
+/// own; only one that needs a later NSH than this is refused.
+fn check_nsh_core(req: &str, what: &str) -> anyhow::Result<()> {
+    let parsed = semver::VersionReq::parse(req)
+        .with_context(|| format!("{what}: {req:?} is not a version requirement"))?;
+    let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    version.pre = semver::Prerelease::EMPTY;
+    if parsed.matches(&version) || !needs_later(&parsed, &version) {
+        return Ok(());
+    }
+    bail!("{what} requires nsh {req}; this is nsh {version}: update nsh")
+}
+
+/// Whether every version `req` accepts is later than `version`: its lower
+/// bound (`^`, `~`, `=`, `>`, `>=`, or a bare version) is above it.
+pub(crate) fn needs_later(req: &semver::VersionReq, version: &semver::Version) -> bool {
+    use semver::Op;
+    req.comparators.iter().any(|c| {
+        let floor = semver::Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+        match c.op {
+            Op::Greater => {
+                // `>0.8` is `>=0.9.0` and `>0.8.1` is `>=0.8.2`; so with an
+                // exact version it is later when the floor is not below.
+                match (c.minor, c.patch) {
+                    (Some(_), Some(_)) => floor >= *version,
+                    (Some(m), None) => semver::Version::new(c.major, m + 1, 0) > *version,
+                    _ => semver::Version::new(c.major + 1, 0, 0) > *version,
+                }
+            }
+            Op::Exact | Op::GreaterEq | Op::Tilde | Op::Caret | Op::Wildcard => floor > *version,
+            _ => false,
+        }
+    })
+}
+
 /// The `[package]` version of the manifest `text`.
 pub(crate) fn package_version(text: &str) -> Option<String> {
     let mut in_package = false;
@@ -273,7 +320,25 @@ pub(crate) enum Requirement {
 /// workspace with `nsh-core.workspace = true` or `{ workspace = true, .. }`.
 /// `None` when it names no version (`{ path = ".." }`) or is not there.
 pub(crate) fn nsh_core_requirement(text: &str, table: &str) -> Option<Requirement> {
+    // `[dependencies.nsh-core]`, as cargo publishes it (crates.io's
+    // normalised manifests), or as written by hand.
+    let sub = format!("{table}.nsh-core");
     for (in_table, line) in rust_app::toml_tables(text) {
+        if in_table == sub {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.split(" #").next()?.trim();
+            match key.trim() {
+                "workspace" if value == "true" => return Some(Requirement::Workspace),
+                "version" => {
+                    return Some(Requirement::Version(
+                        value.trim_matches(['"', '\'']).to_owned(),
+                    ));
+                }
+                _ => continue,
+            }
+        }
         if in_table != table {
             continue;
         }
@@ -308,6 +373,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("src")).unwrap();
         d
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_an_error() {
+        let d = dir("unreadable");
+        fs::write(d.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = Manifest::read(&d, "acme-gauge").unwrap_err();
+        assert!(format!("{error:#}").contains("invalid utf-8"), "{error:#}");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -448,6 +522,71 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A crate that only carries TSX to crates.io (nsmetry 0.1.1: an entry
+    /// that registers nothing, or no `#[native_module]` at all) is a TSX
+    /// nshm: no module, so the app links no Rust for it.
+    #[test]
+    fn a_crate_carrying_only_tsx_is_a_tsx_nshm() {
+        let d = dir("carrier");
+        fs::create_dir_all(d.join("native/src")).unwrap();
+        fs::write(
+            d.join("Cargo.toml"),
+            "[package]\nname = \"acme-stats\"\nversion = \"0.1.1\"\n\n[lib]\npath = \"native/src/lib.rs\"\n\n[dependencies]\nnsh-core = \">=0.7\"\n",
+        )
+        .unwrap();
+        fs::write(d.join("src/index.ts"), "export const track = () => {};\n").unwrap();
+        fs::write(
+            d.join("nsh.json"),
+            r#"{ "name": "acme-stats", "version": "0.1.1", "exports": { "acme-stats": "src/index.ts" } }"#,
+        )
+        .unwrap();
+        let lib = d.join("native/src/lib.rs");
+        for root in [
+            "use nsh_core::prelude::*;\n\n#[native_module(\"acme-stats/native\")]\nfn native(_registry: &mut Registry) {}\n",
+            "//! Only the carrier of the TSX.\n",
+        ] {
+            fs::write(&lib, root).unwrap();
+            let m = Manifest::read(&d, "acme-stats").unwrap();
+            assert_eq!(m.module, None, "{root}");
+            assert_eq!(m.exports["acme-stats"], "src/index.ts");
+        }
+        // An entry that registers something keeps it a Rust nshm.
+        fs::write(
+            &lib,
+            "#[native_module(\"acme-stats/native\")]\nfn native(r: &mut Registry) { r.module::<Stats>(); }\n",
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "acme-stats").unwrap();
+        assert_eq!(m.module.as_deref(), Some("acme-stats/native"));
+        // Without exports, an empty entry is all it has: still its module.
+        fs::remove_file(d.join("nsh.json")).unwrap();
+        fs::write(
+            &lib,
+            "#[native_module(\"acme-stats/native\")]\nfn native(_r: &mut Registry) {}\n",
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "acme-stats").unwrap();
+        assert_eq!(m.module.as_deref(), Some("acme-stats/native"));
+        // And with neither, it is no nshm.
+        fs::write(&lib, "pub fn x() {}\n").unwrap();
+        assert!(Manifest::read(&d, "acme-stats").is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn an_nshm_for_an_earlier_nsh_is_accepted_and_a_later_one_refused() {
+        let v = semver::Version::new(0, 8, 0);
+        let later = |r: &str| needs_later(&semver::VersionReq::parse(r).unwrap(), &v);
+        for r in [
+            "0.7.0", "^0.7", "~0.6.1", "=0.7.2", ">=0.5", ">0.6", "<0.8", "0.8", "*",
+        ] {
+            assert!(!later(r), "{r}");
+        }
+        for r in ["0.9", "^1", "=0.8.1", ">=0.9", ">0.8", ">0.8.0", "~0.9.0"] {
+            assert!(later(r), "{r}");
+        }
+    }
+
     #[test]
     fn nsh_core_requirement_is_read() {
         let req = |t: &str| nsh_core_requirement(t, "dependencies");
@@ -458,6 +597,19 @@ mod tests {
             version(">=0.6, <0.8")
         );
         assert_eq!(req("[dev-dependencies]\nnsh-core = \"0.6\"\n"), None);
+        // As cargo publishes it to crates.io.
+        assert_eq!(
+            req("[dependencies.nsh-core]\nversion = \"0.7.0\"\nfeatures = [\"x\"]\n"),
+            version("0.7.0")
+        );
+        assert_eq!(
+            req("[dependencies.nsh-core]\nworkspace = true\n"),
+            Some(Requirement::Workspace)
+        );
+        assert_eq!(
+            req("[dev-dependencies.nsh-core]\nversion = \"0.6\"\n"),
+            None
+        );
         assert_eq!(
             req("[dependencies]\nnsh-core = { path = \"../core\" }\n"),
             None
@@ -505,9 +657,16 @@ mod tests {
         let m = Manifest::read(&d, "acme-gauge").unwrap();
         assert_eq!(m.version, semver::Version::new(0, 3, 0));
 
-        fs::write(d.join("Cargo.toml"), manifest("<0.1")).unwrap();
+        // Written for an earlier NSH: retargeted when it builds.
+        fs::write(d.join("Cargo.toml"), manifest("0.1")).unwrap();
+        assert!(Manifest::read(&d, "acme-gauge").is_ok());
+
+        fs::write(d.join("Cargo.toml"), manifest(">=99")).unwrap();
         let err = Manifest::read(&d, "acme-gauge").unwrap_err().to_string();
-        assert!(err.contains("nsh-core"), "{err}");
+        assert!(
+            err.contains("nsh-core") && err.contains("update nsh"),
+            "{err}"
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 }

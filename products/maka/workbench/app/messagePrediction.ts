@@ -26,31 +26,92 @@ import {
 export { predictionTrigger } from '../../../../packages/plugin-sdk/src/message-prediction.ts';
 import type { OriginalMutation } from './host';
 
+const DEFAULT_ROOT_KEY = '__default__';
+
+type PreferencesOwner = ReturnType<typeof createPreferencesOwner>;
+
 // Settings and conversations are separate bundles in the same window VM.
 const OWNER = Symbol.for('maka.prediction-preferences');
+const INFLIGHT = Symbol.for('maka.prediction-preferences-inflight');
 const shared = globalThis as {
-  [OWNER]?: ReturnType<typeof createPreferencesOwner>;
+  [OWNER]?: Map<string, PreferencesOwner>;
+  [INFLIGHT]?: Map<string, Promise<SettingsAssistantPreferences>>;
 };
-const preferences = (shared[OWNER] ??= createPreferencesOwner());
+const owners = (shared[OWNER] ??= new Map<string, PreferencesOwner>());
+const inflightReads = (shared[INFLIGHT] ??= new Map<
+  string,
+  Promise<SettingsAssistantPreferences>
+>());
 
-/** Share observed settings, so a saved change immediately retires old suggestions. */
-export function observePredictionPreferences(value: SettingsAssistantPreferences): void {
-  preferences.observe(value);
+function rootKey(rootId?: string | null): string {
+  return typeof rootId === 'string' && rootId.length > 0 ? rootId : DEFAULT_ROOT_KEY;
 }
 
-export function invalidatePredictionPreferences(revision: number): void {
-  preferences.invalidate(revision);
+function preferencesFor(rootId?: string | null): PreferencesOwner {
+  const key = rootKey(rootId);
+  let owner = owners.get(key);
+  if (!owner) {
+    owner = createPreferencesOwner();
+    owners.set(key, owner);
+  }
+  return owner;
+}
+
+/** Share observed settings, so a saved change immediately retires old suggestions. */
+export function observePredictionPreferences(
+  value: SettingsAssistantPreferences,
+  rootId?: string | null,
+): void {
+  preferencesFor(rootId).observe(value);
+}
+
+export function invalidatePredictionPreferences(revision: number, rootId?: string | null): void {
+  inflightReads.delete(rootKey(rootId));
+  preferencesFor(rootId).invalidate(revision);
+}
+
+export function predictionPreferences(rootId?: string | null): SettingsAssistantPreferences | null {
+  return preferencesFor(rootId).value();
+}
+
+export function subscribePredictionPreferences(
+  listener: () => void,
+  rootId?: string | null,
+): () => void {
+  return preferencesFor(rootId).subscribe(listener);
+}
+
+/** Deduplicate concurrent assistantPreferences reads per root across surfaces and controllers. */
+export function ensurePredictionPreferences(
+  read: () => Promise<SettingsAssistantPreferences>,
+  rootId?: string | null,
+): Promise<SettingsAssistantPreferences> {
+  const key = rootKey(rootId);
+  const existing = inflightReads.get(key);
+  if (existing) return existing;
+  const task = read()
+    .then((value) => {
+      if (value?.predictions) preferencesFor(rootId).observe(value);
+      return value;
+    })
+    .finally(() => {
+      if (inflightReads.get(key) === task) inflightReads.delete(key);
+    });
+  inflightReads.set(key, task);
+  return task;
 }
 
 /** One resident conversation retains only its current source and its original request. */
 export function createMessagePrediction(
   options: Omit<PredictionOptions, 'generate'> & {
+    rootId?: string | null;
     begin(input: Parameters<PredictionOptions['generate']>[0]): Promise<OriginalMutation>;
   },
 ) {
   return createPredictionController(
     {
       ...options,
+      preferences: () => ensurePredictionPreferences(options.preferences, options.rootId),
       async generate(input, onCancel) {
         const original = await options.begin(input);
         onCancel(() => original.cancel());
@@ -69,6 +130,6 @@ export function createMessagePrediction(
         }
       },
     },
-    preferences,
+    preferencesFor(options.rootId),
   );
 }

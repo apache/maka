@@ -32,8 +32,6 @@ fn eligible_input(
     kind: &str,
     original: bool,
     queue: Option<&QueueEntry>,
-    digest: &str,
-    indexed: Option<&str>,
     basis: Option<PermissionBasis>,
 ) -> bool {
     use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
@@ -46,17 +44,13 @@ fn eligible_input(
         return false;
     }
     let Some(entry) = queue else {
-        return original && admitted && spec.input.digest == digest;
+        return original && admitted;
     };
     let queued = &entry.request.spec;
     let bound = basis == Some(spec.permission_basis)
         && spec.permission_basis == queued.permission_basis
-        && spec.workspace == queued.workspace
-        && spec.allowed_tools.is_none()
-        && queued.allowed_tools.is_none();
-    matches!(queued.memory_admission, Enabled | Disabled)
-        && (original || steering && bound)
-        && (indexed == Some(digest) || admitted && indexed == Some(spec.input.digest.as_str()))
+        && spec.workspace == queued.workspace;
+    matches!(queued.memory_admission, Enabled | Disabled) && (original || steering && bound)
 }
 
 // Ignore attachments, quotes and preparation receipts when reading the original text.
@@ -108,28 +102,122 @@ pub struct Guard {
     pub cut: HistoryCut,
     pub after: u64,
     pub background_steering_basis: Option<maka_sandbox::workspace::PermissionBasis>,
+    pub automatic: Option<AutomaticSource>,
 }
 
-impl Guard {
-    pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
-        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)?;
-        let backend: Option<Option<String>> = c.query_row(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomaticSource {
+    pub(super) permission_basis: PermissionBasis,
+    pub(super) epoch: u64,
+    pub(super) checkpoint: Option<super::automatic::Checkpoint>,
+}
+
+impl AutomaticSource {
+    fn permits(&self, admitted: &RunSpec, queued: Option<&QueueEntry>, kind: &str) -> bool {
+        use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
+        let Some(entry) = queued else {
+            return false;
+        };
+        let queued = &entry.request.spec;
+        // A steering message freezes its own grant, even when its ordinary host Run predates it.
+        let ordinary = matches!(admitted.memory_admission, Enabled | Disabled);
+        ordinary
+            && (kind == "step_prepared" || admitted.automatic_memory_epoch == Some(self.epoch))
+            && entry.request.enqueue_memory_epoch == Some(self.epoch)
+            && queued.automatic_memory_epoch == Some(self.epoch)
+            && admitted.permission_basis == self.permission_basis
+            && queued.permission_basis == self.permission_basis
+            && admitted.workspace == queued.workspace
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SessionBackend {
+    Current,
+    IncomingModel,
+}
+
+pub(super) fn eligible_session(
+    c: &Connection,
+    owner: &maka_agent_facts::durable::RunOwner,
+    session: &str,
+    backend: SessionBackend,
+) -> Result<bool, StoreError> {
+    let configured: Option<Option<String>> = c.query_row(
             "SELECT s.configuration->>'$.backend.kind' FROM session_control s JOIN session_creations r ON r.session_id=s.id
              WHERE s.id=?1 AND r.ready=1 AND r.visible=1 AND s.archived=0
              AND coalesce(s.configuration->>'incognito',0)=0
              AND s.configuration->>'parentSessionId' IS NULL AND s.configuration->>'tools' IS NULL
              AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?2 AND r.session=s.id)
              AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=s.id AND remove_session=1)",
-            params![self.cut.session, serde_json::to_string(&self.cut.owner)?], |r| r.get(0)).optional()?;
-        let model = match backend {
-            None => false,
-            Some(Some(kind)) => kind == "model",
-            Some(None) => matches!(
-                crate::store::latest_message_backend(c, &self.cut.owner, &self.cut.session)?,
-                None | Some((_, maka_agent_facts::durable::BackendSpec::Model { .. }))
-            ),
-        };
-        if !model || self.after > self.cut.through_sequence {
+            params![session, serde_json::to_string(owner)?], |r| r.get(0)).optional()?;
+    Ok(match configured {
+        None => false,
+        Some(Some(kind)) => kind == "model",
+        Some(None) if matches!(backend, SessionBackend::IncomingModel) => true,
+        Some(None) => matches!(
+            crate::store::latest_message_backend(c, owner, session)?,
+            None | Some((_, BackendSpec::Model { .. }))
+        ),
+    })
+}
+
+pub const AUTOMATIC_SOURCE_UNAVAILABLE: &str =
+    "automatic memory original user evidence is unavailable";
+
+pub fn automatic_source_cause(error: &StoreError) -> Option<&StoreError> {
+    match error {
+        StoreError::Shared(cause) => automatic_source_cause(cause),
+        StoreError::StatementRejected { diagnostic, cause }
+            if diagnostic == AUTOMATIC_SOURCE_UNAVAILABLE =>
+        {
+            Some(cause.as_ref())
+        }
+        _ => None,
+    }
+}
+
+impl Guard {
+    fn source_error(&self, cause: StoreError) -> StoreError {
+        match cause {
+            StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_) => {
+                self.unavailable(cause)
+            }
+            other => other,
+        }
+    }
+
+    fn unavailable(&self, cause: StoreError) -> StoreError {
+        if self.automatic.is_some() {
+            StoreError::StatementRejected {
+                diagnostic: AUTOMATIC_SOURCE_UNAVAILABLE.into(),
+                cause: cause.into(),
+            }
+        } else {
+            cause
+        }
+    }
+
+    pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
+        if let Some(checkpoint) = self
+            .automatic
+            .as_ref()
+            .and_then(|source| source.checkpoint.as_ref())
+        {
+            checkpoint
+                .check(c, &self.cut)
+                .map_err(|e| self.source_error(e))?;
+        }
+        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after, |e| {
+            self.source_error(e)
+        })?;
+        if !eligible_session(
+            c,
+            &self.cut.owner,
+            &self.cut.session,
+            SessionBackend::Current,
+        )? || self.after > self.cut.through_sequence
+        {
             return Err(invalid("memory extraction source changed"));
         }
         Ok(())
@@ -154,11 +242,12 @@ impl Guard {
                 .pop()
             && source.reference(&self.cut.session, &r.quote).as_ref() == Some(r)
         {
-            return evidence_time(c, &r.session_id, source.request.as_deref(), source.at);
+            return evidence_time(c, &r.session_id, source.request.as_deref(), source.at)
+                .map_err(|e| self.source_error(e));
         }
-        Err(invalid(
+        Err(self.source_error(invalid(
             "memory extraction evidence does not match the authorized user text",
-        ))
+        )))
     }
 
     fn sources(
@@ -170,7 +259,7 @@ impl Guard {
     ) -> Result<SourcePage, StoreError> {
         let mut page = SourcePage {
             sources: Vec::with_capacity(positions.len()),
-            excluded_by_window: false,
+            excluded_sequences: Vec::new(),
             next,
         };
         if positions.is_empty() {
@@ -180,18 +269,19 @@ impl Guard {
         // Only the unprepared user text is evidence. The Recall body can append attachment
         // names or contain a plugin-prepared display string; it only supplies span coordinates.
         let mut stmt = c.prepare_cached(
-            "SELECT d.body,h.fact_id,d.at,d.fields_json->>'$[0].end',d.sequence,d.ordinal,
+            "SELECT maka_content_text(d.body,d.body_encoding),h.fact_id,d.at,maka_content_text(d.fields_json,d.fields_encoding)->>'$[0].end',d.sequence,d.ordinal,
                     d.message,q.request,d.body_ref_sequence,d.body_ref_start,d.body_ref_end,
-                    h.kind,run.original_user_run,maka_content_bytes(spec.payload,spec.encoding),
-                    q.entry_json,d.references_json->>'$[0].digest'
+                    h.kind,run.original_user_run,maka_content_text(spec.payload,spec.encoding),
+                    q.entry_json,maka_content_text(d.references_json,d.references_encoding)->>'$[0].digest',
+                    q.state='delivered' AND q.owner=run.owner AND q.accepted_run=h.run,0,
+                    d.block_id,d.block_slot
              FROM json_each(?3) k CROSS JOIN agent_recall_messages d
              JOIN agent_session_history h ON h.sequence=d.sequence AND h.namespace_id=d.namespace_id AND h.run=d.run
              JOIN agent_run_specs run ON run.run=h.run JOIN contents spec ON spec.id=run.spec_content_id
              LEFT JOIN agent_queue_items q ON q.session=?2 AND q.message=d.message
              WHERE d.namespace_id=?1 AND d.sequence=k.value->>0 AND d.ordinal=k.value->>1
              AND h.historical=0 AND h.kind IN ('run_admitted','step_prepared','external_task_prepared')
-             AND d.role='\"user\"' AND d.origin_json IS NULL AND d.internal=0
-             AND (q.request IS NULL OR q.state='delivered' AND q.owner=run.owner AND q.accepted_run=h.run)")?;
+             AND d.role='\"user\"' AND d.origin_json IS NULL AND d.internal=0")?;
         let ns_id = crate::namespace::find_owner_id(c, &self.cut.owner, &self.cut.session)?
             .ok_or_else(|| invalid("memory extraction namespace missing"))?;
         let mut rows = stmt.query(params![
@@ -200,66 +290,149 @@ impl Guard {
             serde_json::to_string(positions)?
         ])?;
         let mut content = c.prepare_cached(
-            "SELECT maka_content_bytes(payload,encoding) FROM contents WHERE content_sha256=?",
+            "SELECT maka_content_text(b.payload,b.encoding),0 FROM contents b WHERE b.content_sha256=?1
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM agent_queue_content_pins p
+                 WHERE p.session=?3 AND p.request=?2 AND p.content_id=b.id))",
         )?;
         while let Some(row) = rows.next()? {
             let kind: String = row.get(11)?;
-            let spec: RunSpec =
-                serde_json::from_slice(row.get_ref(13)?.as_blob().map_err(rusqlite::Error::from)?)?;
+            let decode = |value, encoding| {
+                maka_event_log::content::decode_inline_text(value, encoding)
+                    .map_err(|error| self.unavailable(error))
+            };
+            let spec: RunSpec = serde_json::from_str(&decode(row.get_ref(13)?, row.get(17)?)?)
+                .map_err(|e| self.unavailable(e.into()))?;
             let queue: Option<QueueEntry> = row
                 .get_ref(14)?
                 .as_str_or_null()
                 .map_err(rusqlite::Error::from)?
                 .map(serde_json::from_str)
-                .transpose()?;
-            let indexed_digest = row
-                .get_ref(15)?
-                .as_str_or_null()
-                .map_err(rusqlite::Error::from)?;
-            let Some(digest) = queue
+                .transpose()
+                .map_err(|e| self.unavailable(e.into()))?;
+            if self.automatic.is_some()
+                && queue.is_none()
+                && c.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM agent_queue_events WHERE session=? AND id=?)",
+                )?
+                .query_row(
+                    params![
+                        self.cut.session,
+                        row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(
+                    self.unavailable(invalid("automatic memory consumed message is unavailable"))
+                );
+            }
+            if self
+                .automatic
                 .as_ref()
-                .map(|entry| entry.request.source.digest.as_str())
-                .or(indexed_digest)
-            else {
+                .is_some_and(|authorization| !authorization.permits(&spec, queue.as_ref(), &kind))
+            {
                 continue;
-            };
+            }
+            if queue.is_some() && !row.get::<_, bool>(16)? {
+                if self.automatic.is_some() {
+                    return Err(self.unavailable(invalid(
+                        "automatic memory consumed message no longer matches its Run",
+                    )));
+                }
+                continue;
+            }
             if !eligible_input(
                 &spec,
                 &kind,
                 row.get(12)?,
                 queue.as_ref(),
-                digest,
-                indexed_digest,
                 self.background_steering_basis,
             ) {
                 continue;
             }
-            let end = usize::try_from(row.get::<_, i64>(3)?)
-                .map_err(|_| invalid("invalid memory display span"))?;
+            let digest = queue.as_ref().map_or(spec.input.digest.as_str(), |entry| {
+                entry.request.source.digest.as_str()
+            });
+            let slot = if let (Some(bid), Some(bslot)) = (
+                row.get::<_, Option<i64>>(18)?,
+                row.get::<_, Option<i64>>(19)?,
+            ) {
+                Some(crate::recall::blocks::load_slot(c, bid, bslot)?)
+            } else {
+                None
+            };
+            let indexed_owned: Option<String> = if let Some(slot) = &slot {
+                serde_json::from_str::<serde_json::Value>(&slot.references_json)?
+                    .get(0)
+                    .and_then(|v| v.get("digest"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                row.get_ref(15)?
+                    .as_str_or_null()
+                    .map_err(rusqlite::Error::from)?
+                    .map(str::to_owned)
+            };
+            let indexed = indexed_owned.as_deref();
+            if indexed != Some(digest)
+                && !(kind == "run_admitted" && indexed == Some(&spec.input.digest))
+            {
+                if self.automatic.is_some() {
+                    return Err(self.unavailable(invalid(
+                        "automatic memory original source reference is unavailable",
+                    )));
+                }
+                continue;
+            }
+            let end_i64: i64 = if let Some(slot) = &slot {
+                serde_json::from_str::<serde_json::Value>(&slot.fields_json)?
+                    .get(0)
+                    .and_then(|v| v.get("end"))
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| invalid("invalid memory display span"))?
+            } else {
+                row.get(3)?
+            };
+            let end =
+                usize::try_from(end_i64).map_err(|_| invalid("invalid memory display span"))?;
             if end > max_text_bytes {
-                page.excluded_by_window = true;
+                page.excluded_sequences.push(unsigned(row.get(4)?)?);
                 continue;
             }
             let ordinal = unsigned(row.get(5)?)?;
-            let mut payload = content.query([digest])?;
-            let row_content = payload
-                .next()?
-                .ok_or_else(|| invalid("memory extraction evidence content missing"))?;
-            let envelope: InputEnvelope = serde_json::from_slice(
-                row_content
-                    .get_ref(0)?
-                    .as_blob()
-                    .map_err(rusqlite::Error::from)?,
-            )?;
+            let retained_request = self
+                .automatic
+                .as_ref()
+                .and(queue.as_ref())
+                .map(|entry| entry.request.id.0.as_str());
+            let mut payload = content.query(params![digest, retained_request, self.cut.session])?;
+            let row_content = payload.next()?.ok_or_else(|| {
+                self.unavailable(invalid("memory extraction evidence content missing"))
+            })?;
+            let text = decode(row_content.get_ref(0)?, row_content.get(1)?)?;
+            if self.automatic.is_some() {
+                crate::session_history::check_bytes(text.as_bytes(), digest)
+                    .map_err(|e| self.unavailable(e))?;
+            }
+            let envelope: InputEnvelope =
+                serde_json::from_str(&text).map_err(|e| self.unavailable(e.into()))?;
             let Some(original) = envelope.user_text(
                 queue.is_some(),
                 row.get_ref(6)?.as_str().map_err(rusqlite::Error::from)?,
                 ordinal,
             ) else {
+                if self.automatic.is_some() {
+                    return Err(self.unavailable(invalid(
+                        "automatic memory original user message is unavailable",
+                    )));
+                }
                 continue;
             };
             let sequence = unsigned(row.get(4)?)?;
-            let mut text: String = row.get(0)?;
+            let mut text: String = match slot {
+                Some(slot) => slot.body,
+                None => row.get(0)?,
+            };
             if let Some(target) = row.get::<_, Option<i64>>(8)? {
                 text = crate::recall::index::resolve_body_ref(
                     c,
@@ -316,6 +489,12 @@ pub struct Source {
 }
 
 impl Source {
+    /// Escaped JSON string and its array separator in the proposal prompt.
+    pub fn proposal_bytes(&self) -> usize {
+        usize::try_from(maka_agent_facts::context::measure::json_bytes(&self.text))
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+    }
     pub fn position(&self) -> (u64, u64) {
         (self.sequence, self.ordinal)
     }
@@ -342,6 +521,7 @@ impl Source {
     }
 }
 
+pub const MAX_PAGES: usize = 8;
 pub const PAGE_SIZE: usize = 16;
 pub struct Page {
     pub guard: Guard,
@@ -349,7 +529,7 @@ pub struct Page {
     pub before: Option<(u64, u64)>,
 }
 pub struct SourcePage {
-    pub excluded_by_window: bool,
+    pub excluded_sequences: Vec<u64>,
     pub sources: Vec<Source>,
     pub next: Option<(u64, u64)>,
 }
@@ -395,169 +575,5 @@ impl Query for Page {
         }
         drop(rows);
         self.guard.sources(c, &positions, next, self.max_text_bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frozen_range_rechecks_the_effective_message_backend() {
-        use maka_agent_facts::durable::{BackendSpec, RunId, Trigger};
-        let db = Connection::open_in_memory().unwrap();
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &migrations).unwrap();
-        db.execute_batch("INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration)
-            VALUES('chat','k',1,0,0,0,'{}');
-            INSERT INTO session_creations(session_id,creation_id,fingerprint,ready,visible) VALUES('chat','initial','k',1,1)").unwrap();
-        let (mut spec, blobs) = crate::store::stop_tests::spec();
-        spec.session_id = "chat".into();
-        let owner = spec.owner.clone();
-        let model = spec.backend.clone();
-        let executor = BackendSpec::Executor {
-            selection: maka_agent_facts::executor::Selection {
-                executor: "external".into(),
-                settings: Default::default(),
-            },
-            descriptor: spec.input.clone(),
-        };
-        let message = |name: &str| Trigger::Message {
-            message_id: name.into(),
-        };
-        let mut admit = |at, backend, trigger| {
-            let id = RunId::new();
-            spec.turn_id = id.to_string();
-            spec.trigger = trigger;
-            spec.backend = backend;
-            crate::sql::admit(
-                &db,
-                crate::store::Admission::with_identity(
-                    id,
-                    spec.clone(),
-                    maka_agent_facts::durable::UnixMillis(at),
-                    blobs.clone(),
-                ),
-            )
-            .unwrap();
-        };
-        admit(1, executor.clone(), message("first"));
-        let schedule = Trigger::Schedule {
-            schedule_id: "daily".into(),
-        };
-        admit(2, model.clone(), schedule.clone());
-        let guard = Guard {
-            cut: crate::session_history::capture_at(&db, &owner, "chat", Some(0)).unwrap(),
-            after: 0,
-            background_steering_basis: None,
-        };
-        assert!(guard.check(&db).is_err());
-        admit(3, model.clone(), message("second"));
-        assert!(guard.check(&db).is_ok());
-        admit(4, executor, message("third"));
-        assert!(guard.check(&db).is_err());
-        admit(5, model.clone(), schedule);
-        assert!(guard.check(&db).is_err());
-        admit(6, model, message("fourth"));
-        assert!(guard.check(&db).is_ok());
-    }
-
-    #[test]
-    fn original_text_in_a_large_envelope_is_verified_against_the_admitted_run() {
-        use maka_agent_facts::{
-            durable::UnixMillis,
-            input::{MessageInput, RunInput},
-            memory::MemoryAdmission,
-        };
-        let db = Connection::open_in_memory().unwrap();
-        let migrations = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect::<Vec<_>>();
-        maka_event_log::migration::run(&db, &migrations).unwrap();
-        db.execute_batch("INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration)
-            VALUES('chat','k',1,0,0,0,'{}');
-            INSERT INTO session_creations(session_id,creation_id,fingerprint,ready,visible) VALUES('chat','initial','k',1,1)").unwrap();
-        let (mut spec, mut blobs) = crate::store::stop_tests::spec();
-        let owner = spec.owner.clone();
-        spec.session_id = "chat".into();
-        spec.memory_admission = MemoryAdmission::Enabled;
-        let text = "Remember: use pnpm; max token: 8192";
-        let mut content = MessageInput::from(text);
-        content.quotes = Some(vec![maka_agent_facts::input::QuoteRef {
-            source_message_id: None,
-            source_turn_id: None,
-            label: None,
-            text: "quoted material".repeat(6000),
-            source: None,
-            note: None,
-        }]);
-        let blob = crate::store::ContentBlob::json(&RunInput::Message {
-            content,
-            request_fingerprint: None,
-            source_messages: vec![],
-        })
-        .unwrap();
-        spec.input = blob.reference().clone();
-        blobs.push(blob);
-        crate::sql::admit(
-            &db,
-            crate::store::Admission::new(spec, UnixMillis(25), blobs),
-        )
-        .unwrap();
-        crate::recall::index::catch_up_session(
-            &db,
-            &owner,
-            &serde_json::to_string(&owner).unwrap(),
-            "chat",
-        )
-        .unwrap();
-        let guard = Guard {
-            cut: crate::session_history::capture_at(&db, &owner, "chat", None).unwrap(),
-            after: 0,
-            background_steering_basis: None,
-        };
-        let page = Page {
-            max_text_bytes: 1024,
-            guard: guard.clone(),
-            before: None,
-        }
-        .execute(&db)
-        .unwrap();
-        assert_eq!(page.sources.len(), 1);
-        let source = &page.sources[0];
-        assert_eq!(source.text, text);
-        assert!(source.reference("chat", "quoted material").is_none());
-        let mut reference = source.reference("chat", "use pnpm").unwrap();
-        assert_eq!(guard.verify_evidence(&db, &reference).unwrap(), 25);
-        reference.start += 1;
-        assert!(guard.verify_evidence(&db, &reference).is_err());
-    }
-
-    #[test]
-    fn utf8_coordinates_and_overlapping_quotes_are_validated() {
-        let original = "隐私 私人 偏好简短。 ababa";
-        let source = Source {
-            text: original.into(),
-            sequence: 5,
-            ordinal: 1,
-            at: 17,
-            request: None,
-            fact: maka_agent_facts::durable::FactId::new(),
-            fingerprint: hex::encode(Sha256::digest(original.as_bytes())),
-        };
-        let valid = source.reference("s", "偏好简短").unwrap();
-        assert_eq!(
-            &original[valid.start as usize..valid.end as usize],
-            "偏好简短"
-        );
-        for forbidden in ["aba", ""] {
-            assert!(source.reference("s", forbidden).is_none(), "{forbidden}");
-        }
     }
 }

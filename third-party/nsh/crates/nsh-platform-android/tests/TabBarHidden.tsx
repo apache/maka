@@ -49,8 +49,10 @@ function App() {
           pointerEvents: "box-none",
         }}
       >
+        {/* A page's color on the element: out of sight, the bar takes it along and the strip shows the controls below. */}
         <TabBar
           items={[{ title: "Records" }, { title: "Stats" }]}
+          style={{ backgroundColor: "#FFD54F" }}
           selectedIndex={selected()}
           hidden={hidden()}
           onChange={({ index }) => selected.set(index)}

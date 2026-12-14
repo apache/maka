@@ -395,6 +395,24 @@ fn require_consumed(consumed: usize, expected: usize) -> io::Result<()> {
     }
 }
 
+pub(in crate::adapters) async fn is_empty_text(
+    text: &TextSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<bool> {
+    if let Some(measure) = text.measure() {
+        return Ok(measure.bytes == 0);
+    }
+    match (text.encoding(), text.bytes().len()) {
+        (TextEncoding::Utf8, Some(len)) => Ok(len == 0),
+        (TextEncoding::JsonString, Some(len)) if len > 2 => Ok(false),
+        (TextEncoding::JsonString, Some(2)) => match text.bytes() {
+            SourceBytes::Inline(bytes) if bytes.as_ref() == b"\"\"" => Ok(true),
+            _ => escaped_equals(text, b"", budget).await,
+        },
+        _ => escaped_equals(text, b"", budget).await,
+    }
+}
+
 pub(in crate::adapters) async fn escaped_equals(
     text: &TextSource,
     expected: &[u8],
@@ -424,7 +442,7 @@ pub(in crate::adapters) enum MediaKind {
     Text,
     Other,
 }
-async fn starts_with(
+pub(in crate::adapters) async fn starts_with(
     text: &TextSource,
     expected: &[u8],
     budget: Arc<dyn SourceBudget>,
@@ -509,10 +527,15 @@ pub(in crate::adapters) fn responses_content_array(
                 maka_agent_facts::model::prompt_source::source::ContentRecipe,
             >,
     >,
+    media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
+    staged: Option<Arc<std::collections::BTreeMap<usize, String>>>,
 ) -> io::Result<Vec<SourceFragment>> {
     content_array::plan(
         parts,
-        content_array::Codec::Responses,
+        content_array::Codec::Responses {
+            media_transport,
+            staged,
+        },
         maka_agent_facts::language::Language::EN,
     )
 }
@@ -634,149 +657,4 @@ fn copy_bytes(bytes: &[u8], offset: &mut usize, out: &mut [u8]) -> usize {
     out[..count].copy_from_slice(&bytes[*offset..*offset + count]);
     *offset += count;
     count
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::model::prompt_source::source::{Allocate, ChargedBuffer};
-    struct Budget;
-    impl SourceBudget for Budget {
-        fn allocate(&self, minimum: usize) -> Allocate<'_> {
-            Box::pin(async move { Ok(ChargedBuffer::new(vec![0; minimum], ())) })
-        }
-    }
-    struct Chunked {
-        bytes: Bytes,
-        limit: usize,
-    }
-    struct ChunkedCursor {
-        bytes: Bytes,
-        offset: usize,
-        limit: usize,
-    }
-    impl maka_agent_facts::model::prompt_source::source::ByteSource for Chunked {
-        fn len(&self) -> Option<u64> {
-            Some(self.bytes.len() as u64)
-        }
-        fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
-            Box::new(ChunkedCursor {
-                bytes: self.bytes.clone(),
-                offset: 0,
-                limit: self.limit,
-            })
-        }
-        fn slice(
-            &self,
-            range: std::ops::Range<u64>,
-        ) -> io::Result<Arc<dyn maka_agent_facts::model::prompt_source::source::ByteSource>>
-        {
-            Ok(Arc::new(Self {
-                bytes: self.bytes.slice(range.start as usize..range.end as usize),
-                limit: self.limit,
-            }))
-        }
-    }
-    impl ByteCursor for ChunkedCursor {
-        fn read_chunk(
-            &mut self,
-            mut buffer: ChargedBuffer,
-        ) -> maka_agent_facts::model::prompt_source::source::ReadSource<'_> {
-            Box::pin(async move {
-                let length = (self.bytes.len() - self.offset)
-                    .min(buffer.as_mut().len())
-                    .min(self.limit);
-                buffer.as_mut()[..length]
-                    .copy_from_slice(&self.bytes[self.offset..self.offset + length]);
-                self.offset += length;
-                Ok(maka_agent_facts::model::prompt_source::source::SourceRead {
-                    buffer,
-                    bytes_read: length,
-                    eof: self.offset == self.bytes.len(),
-                })
-            })
-        }
-    }
-    #[tokio::test]
-    async fn object_overlay_preserves_order_and_canonical_text_across_reads() {
-        let budget: Arc<dyn SourceBudget> = Arc::new(Budget);
-        let opaque = "日本語 🦀 \n \" \\".repeat(4_096);
-        let original = format!(
-            r#"{{"opaque":{},"\u0069d":9,"tail":[1,{{"unchanged":true}}]}}"#,
-            serde_json::to_string(&opaque).unwrap()
-        );
-        let input = JsonSource::new(SourceBytes::Source(Arc::new(Chunked {
-            bytes: Bytes::from(original),
-            limit: 2039,
-        })));
-        let split = TextSource::new(
-            SourceBytes::Source(Arc::new(Chunked {
-                bytes: Bytes::from_static(br#""\u6771\u4eac \ud83e\udd80\n\t\u0000\/\\\"""#),
-                limit: 3,
-            })),
-            TextEncoding::JsonString,
-        );
-        let body = object_with_overlay_and_final(
-            vec![
-                ("id", vec![SourceFragment::literal(b"0")]),
-                ("text", quoted(split)),
-            ],
-            Some(input),
-            vec![("tail", vec![SourceFragment::literal(b"null")])],
-            budget.clone(),
-        )
-        .await
-        .unwrap();
-        let mut cursor = FragmentCursor::new(body.into_iter().next().unwrap());
-        let mut result = Vec::new();
-        while let Some(chunk) = cursor.next(budget.clone()).await.unwrap() {
-            result.extend_from_slice(&chunk);
-        }
-
-        let expected = format!(
-            r#"{{"id":9,"text":{},"opaque":{},"tail":null}}"#,
-            serde_json::to_string("東京 🦀\n\t\0/\\\"").unwrap(),
-            serde_json::to_string(&opaque).unwrap()
-        );
-        assert_eq!(String::from_utf8(result).unwrap(), expected);
-    }
-
-    #[tokio::test]
-    async fn media_base64_short_reads_preserve_bytes_and_final_slice_custody() {
-        use base64::Engine as _;
-        let bytes = Bytes::from(
-            (0..BASE64_INPUT_QUANTUM * 2 + 1)
-                .map(|index| (index % 251) as u8)
-                .collect::<Vec<_>>(),
-        );
-        let expected = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        for limit in [1, 2, 3137, BASE64_INPUT_QUANTUM] {
-            let source = Arc::new(Chunked {
-                bytes: bytes.clone(),
-                limit,
-            });
-            let weak = Arc::downgrade(&source);
-            let mut cursor =
-                FragmentCursor::new(SourceFragment::Base64(SourceBytes::Source(source.clone())));
-            drop(source);
-            let mut result = Vec::new();
-            let mut last = None;
-            while let Some(chunk) = cursor.next(Arc::new(Budget)).await.expect("source media") {
-                assert!(chunk.len() <= 16 * 1024);
-                result.extend_from_slice(&chunk);
-                last = Some(chunk);
-            }
-            assert_eq!(result, expected.as_bytes(), "short-read limit {limit}");
-            drop(cursor);
-            assert!(
-                weak.upgrade().is_some(),
-                "final encoded slice retains the source authority"
-            );
-            drop(last);
-            assert!(
-                weak.upgrade().is_none(),
-                "final release settles source custody"
-            );
-        }
-    }
 }

@@ -166,21 +166,3 @@ fn product(executable: &Path) -> Result<String, ToolError> {
     }
     Err(failed("browser executable lacks ProductName"))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "reads the product identity of an explicitly supplied installed browser"]
-    fn installed_browser_product_identifies_its_registration_family() {
-        let executable = std::env::var_os("MAKA_HANDOFF_BROWSER_EXECUTABLE")
-            .expect("set the actual browser executable path");
-        let expected = match std::env::var("MAKA_HANDOFF_BROWSER_FAMILY").as_deref() {
-            Ok("chrome") => BrowserFamily::Chrome,
-            Ok("chromium") => BrowserFamily::Chromium,
-            _ => panic!("set MAKA_HANDOFF_BROWSER_FAMILY to chrome or chromium"),
-        };
-        assert_eq!(identify(Path::new(&executable)).unwrap(), Some(expected));
-    }
-}

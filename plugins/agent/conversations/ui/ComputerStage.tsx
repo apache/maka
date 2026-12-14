@@ -31,13 +31,15 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
+  Button,
   C,
-  controlFocusStyle,
   controlHoverStyle,
+  floatingElevation,
   floatingShadow,
+  lineWidth,
+  quietFocusStyle,
   radius,
   fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
@@ -296,7 +298,8 @@ export function ComputerStage(props: {
                           transitionTimingFunction: 'ease-out',
                         }}
                         hoverStyle={{ opacity: 0.95 }}
-                        focusStyle={controlFocusStyle()}
+                        activeStyle={{ opacity: 0.85 }}
+                        focusStyle={quietFocusStyle()}
                       >
                         <View
                           style={{
@@ -329,7 +332,11 @@ export function ComputerStage(props: {
               zIndex: 6,
               padding: 4,
               borderRadius: radius(10),
-              backgroundColor: C.raised,
+              // It floats over the conversation, so it is drawn as what floats is.
+              backgroundColor: C.floating,
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
+              boxShadow: floatingElevation(),
               opacity: stage.hidden() || error() || ready().length === 0 || controls() ? 1 : 0,
               transitionProperty: 'opacity',
               transitionDuration: reduceMotion() ? 0 : 150,
@@ -344,8 +351,6 @@ export function ComputerStage(props: {
                   maxWidth: 300,
                   gap: 4,
                   padding: 8,
-                  borderRadius: radius(10),
-                  backgroundColor: C.raised,
                 }}
               >
                 <Text
@@ -371,8 +376,7 @@ export function ComputerStage(props: {
                 accessibilityLabel={tr('computer.retry_live_view')}
                 onPress={stage.retry}
                 style={iconButton()}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="refresh" size={14} color={C.secondary} />
               </Button>
@@ -396,8 +400,7 @@ export function ComputerStage(props: {
                 )}
                 onPress={inputAction(stage.togglePin, null)}
                 style={iconButton()}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="pin" size={14} color={stage.pinned() ? C.accentText : C.secondary} />
               </Button>
@@ -406,8 +409,7 @@ export function ComputerStage(props: {
                   accessibilityLabel={tr('computer.follow_agent')}
                   onPress={inputAction(stage.follow, null)}
                   style={iconButton()}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                 >
                   <Icon name="play" size={14} color={C.secondary} />
                 </Button>
@@ -419,8 +421,7 @@ export function ComputerStage(props: {
               )}
               onPress={inputAction(() => stage.hidden.set(!stage.hidden()), null)}
               style={iconButton()}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name={stage.hidden() ? 'expand' : 'close'} size={14} color={C.secondary} />
             </Button>

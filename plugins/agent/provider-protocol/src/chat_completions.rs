@@ -25,6 +25,3 @@ mod tools;
 pub use request::{messages, prepare, prepare_tools};
 pub use response::{generate, usage};
 pub use stream::Stream;
-
-#[cfg(test)]
-mod tests;

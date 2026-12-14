@@ -480,6 +480,21 @@ fn class(c: char) -> Class {
     }
 }
 
+/// The class of the character `c` at byte `at` of `s`. A mark, variation
+/// selector or emoji modifier belongs to the character before it, so a
+/// word boundary never falls inside a cluster (`class` alone calls every
+/// mark part of a word, even one on an emoji or a punctuation sign).
+fn class_at(s: &str, at: usize, c: char) -> Class {
+    if !extends(c) {
+        return class(c);
+    }
+    s[..at]
+        .chars()
+        .rev()
+        .find(|&b| !extends(b))
+        .map_or(Class::Word, class)
+}
+
 /// CJK ideographs, kana and Hangul: a run of them is one word (Windows'
 /// editors have no dictionary either).
 fn is_ideograph(c: char) -> bool {
@@ -494,10 +509,10 @@ pub fn word_right(s: &str, at: usize) -> usize {
     let Some(&(_, first)) = chars.peek() else {
         return s.len();
     };
-    let first = class(first);
+    let first = class_at(s, at, first);
     if first != Class::Space {
-        while let Some(&(_, c)) = chars.peek() {
-            if class(c) != first {
+        while let Some(&(i, c)) = chars.peek() {
+            if class_at(s, at + i, c) != first {
                 break;
             }
             chars.next();
@@ -507,7 +522,7 @@ pub fn word_right(s: &str, at: usize) -> usize {
         if c == '\n' && first != Class::Space {
             return at + i;
         }
-        if class(c) != Class::Space {
+        if class_at(s, at + i, c) != Class::Space {
             return at + i;
         }
         chars.next();
@@ -518,8 +533,8 @@ pub fn word_right(s: &str, at: usize) -> usize {
 /// Ctrl+Left: back over spaces, then to the start of the word before.
 pub fn word_left(s: &str, at: usize) -> usize {
     let mut chars = s[..at].char_indices().rev().peekable();
-    while let Some(&(_, c)) = chars.peek() {
-        if class(c) != Class::Space {
+    while let Some(&(i, c)) = chars.peek() {
+        if class_at(s, i, c) != Class::Space {
             break;
         }
         chars.next();
@@ -527,9 +542,9 @@ pub fn word_left(s: &str, at: usize) -> usize {
     let Some(&(mut pos, c)) = chars.peek() else {
         return 0;
     };
-    let kind = class(c);
+    let kind = class_at(s, pos, c);
     for (i, c) in chars {
-        if class(c) != kind {
+        if class_at(s, i, c) != kind {
             break;
         }
         pos = i;
@@ -546,19 +561,21 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
         return (at, at);
     };
     if c == '\n' {
-        return (probe, probe);
+        // At the end of its line, or on the empty line past a trailing
+        // line break (`probe` is the break before it then).
+        return (at, at);
     }
-    let kind = class(c);
+    let kind = class_at(s, probe, c);
     let mut start = probe;
     for (i, c) in s[..probe].char_indices().rev() {
-        if class(c) != kind || c == '\n' {
+        if class_at(s, i, c) != kind || c == '\n' {
             break;
         }
         start = i;
     }
     let mut end = s.len();
     for (i, c) in s[probe..].char_indices() {
-        if class(c) != kind || c == '\n' {
+        if class_at(s, probe + i, c) != kind || c == '\n' {
             end = probe + i;
             break;
         }
@@ -836,6 +853,36 @@ mod tests {
         assert_eq!(word_at(cjk, 0), (0, 6));
         assert_eq!(word_right(cjk, 0), 6);
         assert_eq!(word_at("don't stop", 1), (0, 5));
+    }
+
+    #[test]
+    fn a_double_click_after_a_trailing_line_break_stays_on_the_empty_line() {
+        let s = "abc\n";
+        // Past the last line break is the empty last line, as `line_at`
+        // has it: the caret stays there, not before the line break.
+        assert_eq!(word_at(s, s.len()), (4, 4));
+        assert_eq!(model(s).line_at(s.len()), (4, 4));
+        // On the line break itself it is at the end of its line.
+        assert_eq!(word_at(s, 3), (3, 3));
+        assert_eq!(word_at("\n", 1), (1, 1));
+    }
+
+    #[test]
+    fn word_boundaries_stay_between_clusters() {
+        // An emoji modifier or a variation selector belongs to the
+        // character before it: no word boundary falls between them.
+        let skin = "a 👍🏽";
+        assert_eq!(word_left(skin, skin.len()), 2);
+        assert_eq!(word_right(skin, 2), skin.len());
+        assert_eq!(word_at(skin, 3), (2, skin.len()));
+        let heart = "❤\u{FE0F} x";
+        assert_eq!(word_right(heart, 0), 7);
+        assert_eq!(word_left(heart, 6), 0);
+        assert_eq!(word_at(heart, 0), (0, 6));
+        // A mark on a letter stays part of its word.
+        let accent = "cafe\u{301} au";
+        assert_eq!(word_right(accent, 0), 7);
+        assert_eq!(word_at(accent, 3), (0, 6));
     }
 
     #[test]

@@ -153,8 +153,10 @@ pub(crate) fn host_target(target: Target) -> nsh_testing::HostTarget {
 struct TestHost {
     server: DevServer,
     child: Child,
-    /// The app's data directory, fresh for it and removed after it.
-    data: std::path::PathBuf,
+    /// The app's data directory, fresh for it and removed after it: as it
+    /// drops, once `drop` has seen the host go.
+    #[expect(dead_code, reason = "kept for its Drop guard")]
+    data: DataDir,
 }
 
 impl Host for TestHost {
@@ -170,6 +172,7 @@ impl Host for TestHost {
 impl Drop for TestHost {
     fn drop(&mut self) {
         // It quits after the test's `Quit`; a host that does not goes.
+        // Its data directory goes after this, either way (`DataDir`).
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
@@ -179,7 +182,6 @@ impl Drop for TestHost {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.data);
     }
 }
 
@@ -198,7 +200,7 @@ fn start(
     foreground: bool,
     release: bool,
 ) -> Result<TestHost, String> {
-    let server = serve(entry, options, release)?;
+    let server = serve(entry, options, release, target)?;
     let entry = resolve(entry)?;
     if matches!(
         target,
@@ -217,11 +219,11 @@ fn start(
         .env("NSH_DEV_APP_DIR", dir)
         .args(["--dev-server", &url])
         .arg("--data-dir")
-        .arg(&data)
+        .arg(data.path())
         .stdin(Stdio::null());
     if target == Target::Tui {
         command.arg("--headless");
-        command.arg("--log-file").arg(data.join("host.log"));
+        command.arg("--log-file").arg(data.path().join("host.log"));
         let config = crate::package::read_config(&entry).map_err(|e| e.to_string())?;
         if let Some(cells) = config.tui.points_per_cell {
             crate::run::parse_points_per_cell(&cells)?;
@@ -233,16 +235,18 @@ fn start(
     }
     if target == Target::Windows {
         // The window and its notifications show the app's name and icon.
-        command.args(crate::windows::host_args(&entry, &dir.join(".nsh")));
+        command.args(
+            crate::windows::host_args(&entry, &dir.join(".nsh")).map_err(|e| format!("{e:#}"))?,
+        );
     }
     if target == Target::Macos {
         // A window AppKit restored from an earlier run would not be this one.
         command.args(["-ApplePersistenceIgnoreState", "YES"]);
         // As the app runs (`--background` takes precedence): a menu bar app
-        // run `--foreground` has no Dock icon either. As `nsh run` does, a
-        // test runs as a regular app when `nsh.json` does not read (the
+        // run `--foreground` has no Dock icon either. As `nsh run` does (the
         // keys only packages use are checked there too).
-        let config = crate::package::read_config(&entry).unwrap_or_default();
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)
+            .map_err(|e| format!("{e:#}"))?;
         command.args(config.macos_host_args());
     }
     if opens_on_a_display(target) {
@@ -285,7 +289,9 @@ fn start(
             ));
         }
         if Instant::now() >= deadline {
+            // Gone before its data directory is.
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!(
                 "the host did not connect in {} s{}",
                 CONNECT.as_secs(),
@@ -315,13 +321,25 @@ pub(crate) fn serve(
     entry: &Path,
     options: &HostOptions,
     release: bool,
+    target: Target,
 ) -> Result<DevServer, String> {
     let entry = &resolve(entry)?;
+    let android_id = if target == Target::Android {
+        let config = crate::package::read_config(entry).map_err(|e| format!("{e:#}"))?;
+        config
+            .id
+            .as_deref()
+            .map(crate::android::derive_application_id)
+            .transpose()
+            .map_err(|e| format!("{e:#}"))?
+    } else {
+        None
+    };
     let root = crate::rust_app::is_root(entry);
     let built = if root {
         None
     } else {
-        Some(build::compile(entry, release).map_err(|e| e.plain)?)
+        Some(build::compile_with_id(entry, release, android_id.as_deref()).map_err(|e| e.plain)?)
     };
     // The media files a literal `asset:/` URL names, from where the build
     // named the imported ones: the app's directory, as a package has them.
@@ -384,9 +402,12 @@ pub(crate) fn serve(
         AppInfo {
             capabilities,
             url_schemes: built.url_schemes,
-            id: crate::package::app_id(entry).ok(),
+            // The test build has already read the manifest; this id is only
+            // the app info the dev server carries.
+            id: android_id.or_else(|| crate::package::app_id(entry).ok()),
             window: crate::package::window_json(entry),
             application: crate::package::application_json(entry),
+            extensions: Vec::new(),
         },
         None,
         built.ui_sets,
@@ -395,15 +416,36 @@ pub(crate) fn serve(
 }
 
 /// A data directory of its own for an app a test opens: what the app
-/// keeps (its storage) starts empty in every test, as headless runs' does.
-pub(crate) fn fresh_data_dir() -> Result<std::path::PathBuf, String> {
+/// keeps (its storage) starts empty in every test, as headless runs' does,
+/// and goes when the test is done with it ([`DataDir`]).
+pub(crate) fn fresh_data_dir() -> Result<DataDir, String> {
     let data = std::env::temp_dir().join(format!(
         "nsh-test-{}-{}",
         std::process::id(),
         NEXT_APP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&data).map_err(|e| format!("cannot make {}: {e}", data.display()))?;
-    Ok(data)
+    Ok(DataDir(data))
+}
+
+/// An app's data directory for one test ([`fresh_data_dir`]), removed
+/// with what the app wrote there when it drops: after the host closed or
+/// quit, and when it fails to start. Its owner stops the host first (a
+/// struct's fields drop after its own `drop`), so nothing writes there
+/// as it goes.
+pub(crate) struct DataDir(std::path::PathBuf);
+
+impl DataDir {
+    /// Where it is, for the host's `--data-dir`.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The apps started so far: each gets a data directory of its own.
@@ -423,15 +465,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_test_publish_keeps_checked_url_claims() {
+    fn native_test_publish_keeps_url_claims_and_uses_the_android_id() {
         use nsh_dev::protocol::{PROTOCOL_VERSION, ServerMessage, WS_PATH};
         use tungstenite::Message;
         let dir =
             std::env::temp_dir().join(format!("nsh-native-test-claims-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("nsh.json"), r#"{"schemes":["Claim-Test"]}"#).unwrap();
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{"id":"com.my-app.1x","schemes":["Claim-Test"]}"#,
+        )
+        .unwrap();
         std::fs::write(dir.join("App.tsx"), "export {};\n").unwrap();
-        let server = serve(&dir.join("App.tsx"), &HostOptions::default(), false).unwrap();
+        let server = serve(
+            &dir.join("App.tsx"),
+            &HostOptions::default(),
+            false,
+            Target::Android,
+        )
+        .unwrap();
         let (mut socket, _) =
             tungstenite::connect(format!("ws://{}{WS_PATH}", server.local_addr())).unwrap();
         if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
@@ -454,9 +506,14 @@ mod tests {
             .unwrap();
         loop {
             if let Message::Text(text) = socket.read().unwrap()
-                && let Ok(ServerMessage::Bundle { url_schemes, .. }) = serde_json::from_str(&text)
+                && let Ok(ServerMessage::Bundle {
+                    app_id,
+                    url_schemes,
+                    ..
+                }) = serde_json::from_str(&text)
             {
                 assert_eq!(url_schemes, ["claim-test"]);
+                assert_eq!(app_id.as_deref(), Some("com.my_app.a1x"));
                 break;
             }
         }
@@ -546,5 +603,52 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    /// An app's data directory goes with what the app wrote there when it
+    /// drops; each app has one of its own.
+    #[test]
+    fn a_data_directory_goes_when_it_drops() {
+        let data = fresh_data_dir().unwrap();
+        let other = fresh_data_dir().unwrap();
+        assert_ne!(data.path(), other.path());
+        std::fs::write(data.path().join("storage.json"), "{}").unwrap();
+        let path = data.path().to_owned();
+        drop(data);
+        assert!(!path.exists());
+        assert!(other.path().is_dir());
+    }
+
+    /// A host that quit by itself, as hosts do after the test's `Quit`,
+    /// leaves no data directory behind: `TestHost`'s `drop` returns early
+    /// then.
+    #[test]
+    fn a_host_that_quit_leaves_no_data_directory() {
+        let data = fresh_data_dir().unwrap();
+        std::fs::write(data.path().join("storage.json"), "{}").unwrap();
+        let path = data.path().to_owned();
+        // A process that exits by itself at once: this test binary listing
+        // its tests.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let server = DevServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            nsh_js::BYTECODE_VERSION,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        drop(TestHost {
+            server,
+            child,
+            data,
+        });
+        assert!(!path.exists());
     }
 }

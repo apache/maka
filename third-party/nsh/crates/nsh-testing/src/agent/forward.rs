@@ -164,12 +164,16 @@ impl Forwarder {
         }
     }
 
+    /// Stops request `id` unless its answer already ended: the host's
+    /// network stops it, or the test does.
     fn cancel(&self, id: u64) {
         let entry = self.lock().remove(&id);
-        if let Some(task) = entry.and_then(|e| e.task) {
-            task.cancel();
-        } else {
-            (self.send)(Outgoing::Cancel(id));
+        match entry {
+            Some(Pending {
+                task: Some(task), ..
+            }) => task.cancel(),
+            Some(_) => (self.send)(Outgoing::Cancel(id)),
+            None => {}
         }
     }
 
@@ -262,7 +266,14 @@ impl FetchTask for ForwardTask {
         }
     }
 
-    fn cancel(self: Box<Self>) {
+    /// It stops as it drops.
+    fn cancel(self: Box<Self>) {}
+}
+
+impl Drop for ForwardTask {
+    /// Cancelled, or dropped with its app (a test that ends): the answer
+    /// stops where it is made, so a response held open closes.
+    fn drop(&mut self) {
         if let State::Sent(id) = self.state {
             self.forwarder.cancel(id);
         }
@@ -331,5 +342,24 @@ mod tests {
         );
         forwarder.reply(1, FetchReply::Pass);
         assert!(matches!(got.lock().unwrap()[0], FetchEvent::Failed(_)));
+    }
+
+    #[test]
+    fn a_request_dropped_with_its_app_is_cancelled_unless_it_ended() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = sent.clone();
+        let forwarder = Forwarder::new(Arc::new(move |m| log.lock().unwrap().push(m)));
+        let network = ForwardNetwork {
+            forwarder: forwarder.clone(),
+            platform: None,
+        };
+        let open = network.fetch(HttpRequest::get("https://api.test/a"), Box::new(|_| {}));
+        let ended = network.fetch(HttpRequest::get("https://api.test/b"), Box::new(|_| {}));
+        forwarder.reply(2, FetchReply::End);
+        drop(open);
+        drop(ended);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[2], Outgoing::Cancel(1));
     }
 }

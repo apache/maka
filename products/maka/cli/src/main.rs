@@ -20,6 +20,7 @@
 use clap::Parser;
 mod access;
 mod acp;
+mod activation;
 mod application;
 mod args;
 mod candidate;
@@ -138,11 +139,6 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
-    }
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(maka_js_runtime::automation::WORKER))
-    {
-        return maka_js_runtime::automation::run();
     }
     logging::initialize_extension_browser_trace_if_requested();
     if let Some(exit) = maka_computer_use::extension_browser_host::bootstrap() {

@@ -32,14 +32,17 @@ import {
   type ListRef,
   type ViewRef,
 } from 'nsh';
-import { Button, Popover, Tooltip } from 'nsh/base';
+import { Popover, Tooltip } from 'nsh/base';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
+  quietFocusStyle,
   radius,
+  stateLayer,
   tooltipStyle,
   tooltipTextStyle,
   fontWeights,
@@ -84,8 +87,7 @@ function TocFade(props: {
   );
 }
 
-function TocHeadingList(props: {
-  readonly turnKey: () => string | null;
+type TurnHeadingListProps = {
   readonly items: () => readonly TocHeadingItem[];
   readonly active: () => string | null;
   readonly baseLevel: () => number;
@@ -94,7 +96,28 @@ function TocHeadingList(props: {
   readonly floating: boolean;
   readonly firstRef?: (node: ViewRef) => void;
   readonly select: (item: TocHeadingItem) => void;
-}) {
+};
+
+function TocHeadingList(props: TurnHeadingListProps & { readonly turnKey: () => string | null }) {
+  return (
+    <Each of={[props.turnKey() ?? '']} key={(turn) => turn}>
+      {() => (
+        <TurnHeadingList
+          items={props.items}
+          active={props.active}
+          baseLevel={props.baseLevel}
+          width={props.width}
+          availableHeight={props.availableHeight}
+          floating={props.floating}
+          firstRef={props.firstRef}
+          select={props.select}
+        />
+      )}
+    </Each>
+  );
+}
+
+function TurnHeadingList(props: TurnHeadingListProps) {
   const scrollOffset = signal(0);
   const listRef = signal<ListRef | undefined>(undefined);
   let hovered = false;
@@ -128,19 +151,14 @@ function TocHeadingList(props: {
     return id === null ? -1 : props.items().findIndex((item) => item.id === id);
   });
 
-  let syncedTurn: string | null = null;
   effect(() => {
-    const turn = props.turnKey();
     const list = listRef();
     const index = activeIndex();
     const frame = frameHeight();
-    if (!list || index < 0 || frame < ROW_HEIGHT) return;
-    const turnChanged = turn !== syncedTurn;
-    syncedTurn = turn;
-    if (hovered && !turnChanged) return;
+    if (!list || index < 0 || frame < ROW_HEIGHT || hovered) return;
     const start = index * ROW_HEIGHT;
     const current = untracked(scrollOffset);
-    if (turnChanged || start < current || start + ROW_HEIGHT > current + frame) {
+    if (start < current || start + ROW_HEIGHT > current + frame) {
       list.scrollToIndex({
         index,
         viewPosition: start <= current ? 0 : 1,
@@ -211,10 +229,7 @@ function TocHeadingList(props: {
                 gap: 6,
                 justifyContent: 'flex-start',
               }}
-              hoverStyle={{ backgroundColor: props.floating ? C.floatingRaised : C.card }}
-              focusVisibleStyle={{
-                backgroundColor: props.floating ? C.floatingRaised : C.cardRaised,
-              }}
+              focusVisibleStyle={quietFocusStyle()}
             >
               <If when={platform.idiom !== 'terminal'}>
                 <View
@@ -406,8 +421,7 @@ function CompactTocRail(props: {
               justifyContent: 'center',
               gap: 6,
             }}
-            hoverStyle={{ backgroundColor: C.card }}
-            focusVisibleStyle={{ backgroundColor: C.cardRaised }}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Each of={visibleMarks()} key={(item) => item.id}>
               {(item) => {

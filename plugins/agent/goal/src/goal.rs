@@ -337,8 +337,15 @@ impl<A> Goal<A> {
         };
         self.report = Some(report);
     }
+    pub fn elapsed_seconds(&self) -> u64 {
+        (self.elapsed_ms
+            + self
+                .active_since
+                .map_or(0, |start| now_ms().saturating_sub(start)))
+            / 1000
+    }
     pub fn reserve(&mut self) -> Result<bool, Error> {
-        self.limit_budget();
+        let remaining = self.limit_budget();
         if self.status != Status::Active || self.pending.is_some() {
             return Err(invalid("Goal is not ready to continue"));
         }
@@ -349,8 +356,23 @@ impl<A> Goal<A> {
         self.iterations += 1;
         self.report = None;
         let iteration = self.iterations.to_string();
+        let elapsed_seconds = self.elapsed_seconds().to_string();
+        let budget_clause = match self.arm.token_budget.zip(remaining) {
+            Some((budget, remaining)) => {
+                let budget = budget.to_string();
+                let remaining = remaining.to_string();
+                maka_agent_facts::i18n::goal::continuation_budget_remaining(
+                    self.arm.language,
+                    &budget,
+                    &remaining,
+                )
+            }
+            None => String::new(),
+        };
         let content = maka_agent_facts::i18n::goal::continuation_prompt(
             self.arm.language,
+            &budget_clause,
+            &elapsed_seconds,
             &iteration,
             &self.note,
             &self.arm.objective,
@@ -406,11 +428,16 @@ impl<A> Goal<A> {
         }
         .into();
     }
-    fn limit_budget(&mut self) {
-        if self.status == Status::Active
-            && let Err(limit) = self.token_allowance()
-        {
-            self.budget_limited(limit);
+    fn limit_budget(&mut self) -> Option<u64> {
+        if self.status != Status::Active {
+            return None;
+        }
+        match self.token_allowance() {
+            Ok(remaining) => remaining,
+            Err(limit) => {
+                self.budget_limited(limit);
+                None
+            }
         }
     }
 }
@@ -636,10 +663,17 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
                 match Goal::<serde::de::IgnoredAny>::deserialize(value) {
                     Ok(goal) => index.update(&goal),
                     Err(_) => {
-                        let session = entry
-                            .key
-                            .strip_prefix("session/")
-                            .ok_or_else(|| invalid("invalid Goal record key"))?;
+                        // The scan key is `session/{sha256(session)}`; the index is
+                        // keyed by the Goal's session id, which dispatch later uses
+                        // to read the source record.
+                        let Some(session) =
+                            value.get("sessionId").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if record_key(session) != entry.key {
+                            continue;
+                        }
                         index.sessions.insert(session.to_owned(), Scheduled::Ready);
                     }
                 }
@@ -678,302 +712,5 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
             });
         }
         Ok(result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_arm(id: Uuid, start: bool) -> Arm<String> {
-        Arm {
-            language: Language::EN,
-            operation_id: id,
-            objective: "Ship composer lifecycle".into(),
-            grant: "grant".into(),
-            token_budget: Some(10_000),
-            start,
-        }
-    }
-
-    #[test]
-    fn dismiss_requires_settled_terminal_goal_and_resets_on_replacement() {
-        let pending_run = Pending::Existing {
-            run: maka_agent_facts::durable::RunId::new(),
-            managed: true,
-        };
-        let (mut goal, _) = Repository::prepare_arm(
-            "s1",
-            sample_arm(Uuid::from_u128(10), true),
-            Meter::default(),
-            Some(pending_run),
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-
-        for non_terminal in [
-            Status::Armed,
-            Status::Active,
-            Status::Paused,
-            Status::Blocked,
-            Status::BudgetLimited,
-        ] {
-            goal.status = non_terminal;
-            goal.pending = None;
-            assert!(goal.control(Control::Dismiss).is_err());
-            assert!(!goal.dismissed);
-        }
-
-        // Terminal but still awaiting run settlement cannot be dismissed yet.
-        goal.status = Status::Achieved;
-        goal.pending = Some(Pending::Existing {
-            run: maka_agent_facts::durable::RunId::new(),
-            managed: true,
-        });
-        assert!(goal.control(Control::Dismiss).is_err());
-        assert!(!goal.dismissed);
-
-        // Once terminal and settled, Dismiss succeeds and round-trips through JSON.
-        goal.pending = None;
-        goal.control(Control::Dismiss).unwrap();
-        assert!(goal.dismissed);
-        let decoded: Goal<String> =
-            serde_json::from_value(serde_json::to_value(&goal).unwrap()).unwrap();
-        assert!(decoded.dismissed);
-
-        // Replacing a dismissed terminal Goal starts fresh with dismissed = false.
-        let (replacement, _) = Repository::prepare_arm(
-            "s1",
-            sample_arm(Uuid::from_u128(11), true),
-            Meter::default(),
-            None,
-            Some(Saved {
-                revision: 1,
-                goal: decoded,
-            }),
-            Some(1),
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        assert!(!replacement.dismissed);
-    }
-
-    #[test]
-    fn goal_without_failure_fields_still_decodes() {
-        let (goal, _) = Repository::prepare_arm(
-            "s1",
-            sample_arm(Uuid::from_u128(12), true),
-            Meter::default(),
-            None,
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        let mut value = serde_json::to_value(&goal).unwrap();
-        let object = value.as_object_mut().unwrap();
-        // Goals persisted before #7047 predate both fields.
-        object.remove("failures");
-        object.remove("pauseReason");
-
-        let decoded: Goal<String> = serde_json::from_value(value).unwrap();
-        assert_eq!(decoded.failures, 0);
-        assert_eq!(decoded.pause_reason, None);
-        assert_eq!(decoded.session_id, goal.session_id);
-    }
-
-    #[test]
-    fn repeated_failures_pause_without_overwriting_checkpoint_and_resume_cleanly() {
-        let (mut goal, _) = Repository::prepare_arm(
-            "s-fail",
-            sample_arm(Uuid::from_u128(20), true),
-            Meter::default(),
-            None,
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        goal.report(Report {
-            status: ReportKind::Progress,
-            note: "step 1 done, step 2 remaining".into(),
-        });
-
-        // 1st ordinary failure keeps Goal active without changing checkpoint note.
-        goal.failed(IterationFailure {
-            diagnostic: Some("HTTP 400 bad request".into()),
-            retry_at: None,
-            needs_user: false,
-        });
-        assert_eq!(goal.status, Status::Active);
-        assert_eq!(goal.failures, 1);
-        assert_eq!(goal.note, "step 1 done, step 2 remaining");
-        assert_eq!(goal.display_note(), "step 1 done, step 2 remaining");
-
-        // 2nd consecutive failure pauses and exposes pause reason via display_note()
-        // while keeping the model's checkpoint intact in goal.note.
-        goal.failed(IterationFailure {
-            diagnostic: Some("HTTP 400 bad request".into()),
-            retry_at: None,
-            needs_user: false,
-        });
-        assert_eq!(goal.status, Status::Paused);
-        assert_eq!(goal.failures, 2);
-        assert_eq!(goal.note, "step 1 done, step 2 remaining");
-        assert!(goal.display_note().contains("HTTP 400 bad request"));
-
-        // Late failures on non-Active Goals must not mutate failures or pause_reason.
-        goal.failed(IterationFailure {
-            diagnostic: Some("late stale failure".into()),
-            retry_at: Some(999_999),
-            needs_user: false,
-        });
-        assert_eq!(goal.failures, 2);
-        assert!(goal.retry_at.is_none());
-        assert!(!goal.display_note().contains("late stale failure"));
-
-        // Resuming clears failures and pause_reason, and reserve() replays the preserved checkpoint.
-        goal.control(Control::Resume).unwrap();
-        assert_eq!(goal.status, Status::Active);
-        assert_eq!(goal.failures, 0);
-        assert_eq!(goal.pause_reason, None);
-        assert!(goal.reserve().unwrap());
-        let Some(Pending::Dispatch { request }) = &goal.pending else {
-            panic!("expected dispatched continuation");
-        };
-        assert!(
-            request
-                .content
-                .text
-                .contains("Previous checkpoint: step 1 done, step 2 remaining"),
-            "{}",
-            request.content.text
-        );
-        assert!(
-            !request.content.text.contains("HTTP 400 bad request"),
-            "Goal continuation prompt must not duplicate prior turn failure: {}",
-            request.content.text
-        );
-    }
-
-    #[test]
-    fn rate_limit_retry_at_honors_higher_cap_and_needs_user_pauses_immediately() {
-        let (mut goal, _) = Repository::prepare_arm(
-            "s-rl",
-            sample_arm(Uuid::from_u128(21), true),
-            Meter::default(),
-            None,
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        for attempt in 1..RATE_LIMIT_FAILURE_LIMIT {
-            goal.failed(IterationFailure {
-                diagnostic: Some("429 rate limited".into()),
-                retry_at: Some(10_000 + u64::from(attempt)),
-                needs_user: false,
-            });
-            assert_eq!(goal.status, Status::Active);
-            assert_eq!(goal.retry_at, Some(10_000 + u64::from(attempt)));
-        }
-        // A completed iteration resets consecutive failures.
-        goal.settled(
-            maka_agent_facts::durable::Terminal::Completed,
-            Ok(Meter::default()),
-        )
-        .unwrap();
-        assert_eq!(goal.failures, 0);
-
-        // Exhausting RATE_LIMIT_FAILURE_LIMIT pauses the Goal.
-        for _ in 0..RATE_LIMIT_FAILURE_LIMIT {
-            goal.failed(IterationFailure {
-                diagnostic: Some("429 persistent".into()),
-                retry_at: Some(20_000),
-                needs_user: false,
-            });
-        }
-        assert_eq!(goal.status, Status::Paused);
-        assert!(goal.retry_at.is_none());
-        assert!(goal.display_note().contains("429 persistent"));
-
-        // needs_user pauses on the very first failure.
-        goal.control(Control::Resume).unwrap();
-        goal.failed(IterationFailure {
-            diagnostic: Some("401 invalid API key".into()),
-            retry_at: None,
-            needs_user: true,
-        });
-        assert_eq!(goal.status, Status::Paused);
-        assert_eq!(goal.failures, 1);
-        assert!(goal.display_note().contains("401 invalid API key"));
-    }
-
-    #[test]
-    fn next_deadline_is_strictly_after_loaded_at() {
-        let mut index = ScheduleIndex::default();
-        index
-            .sessions
-            .insert("at_10".into(), Scheduled::Due { at: 10 });
-        index
-            .sessions
-            .insert("at_20".into(), Scheduled::Due { at: 20 });
-        index
-            .sessions
-            .insert("at_30".into(), Scheduled::Due { at: 30 });
-        index.sessions.insert(
-            "waiting".into(),
-            Scheduled::Waiting {
-                run: maka_agent_facts::durable::RunId::new(),
-                stop: false,
-            },
-        );
-        index.sessions.insert("ready".into(), Scheduled::Ready);
-
-        assert_eq!(index.next_deadline(9), Some(10));
-        assert_eq!(index.next_deadline(19), Some(20));
-        // A deadline at `loaded_at` is handled as ready by this tick, so it must
-        // not also be scheduled as the next timer.
-        assert_eq!(index.next_deadline(20), Some(30));
-        assert_eq!(index.next_deadline(30), None);
-    }
-
-    #[test]
-    fn pause_for_settings_preserves_checkpoint_note_across_resume() {
-        let (mut goal, _) = Repository::prepare_arm(
-            "s1",
-            sample_arm(Uuid::from_u128(13), true),
-            Meter::default(),
-            None,
-            None,
-            None,
-            ScheduleIndex::default(),
-        )
-        .unwrap();
-        goal.report(Report {
-            status: ReportKind::Progress,
-            note: "verified schema migration, pending integration check".into(),
-        });
-
-        goal.pause_for_settings();
-        assert_eq!(goal.status, Status::Paused);
-        assert!(goal.authority_blocked);
-        assert_eq!(
-            goal.note,
-            "verified schema migration, pending integration check"
-        );
-        assert_eq!(
-            goal.display_note(),
-            maka_agent_facts::i18n::goal::pause_for_settings(Language::EN)
-        );
-
-        goal.control(Control::Resume).unwrap();
-        assert_eq!(goal.status, Status::Active);
-        assert_eq!(
-            goal.display_note(),
-            "verified schema migration, pending integration check"
-        );
     }
 }

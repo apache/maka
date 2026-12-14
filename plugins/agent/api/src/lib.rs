@@ -22,14 +22,16 @@ pub mod acp;
 pub mod contract;
 pub mod executor;
 pub mod external;
-pub mod preset;
+pub mod role;
 pub mod session;
+pub mod tool_provider;
 pub use contract::{Configuration, ModelSelection, configuration_schema, contract};
 pub const IMPLEMENTATION: &str = "maka.agent.api";
 pub const EXPORT: &str = "agent";
 
 /// Maximum bytes in one image stream frame.
 pub const IMAGE_CHUNK_BYTES: usize = 32 * 1024;
+pub use contract::MAX_RANGE_BYTES;
 
 pub fn native() -> maka_plugin_core::package::NativeDefinition {
     maka_plugin_core::package::NativeDefinition::new(

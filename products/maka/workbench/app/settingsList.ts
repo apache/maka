@@ -17,17 +17,61 @@
  * under the License.
  */
 
-import { cleanup, effect, keymap, signal, type ViewRef } from 'nsh';
+import { cleanup, computed, effect, keymap, signal, untracked, type ViewRef } from 'nsh';
 import { hasOpenModalSurface } from './ModalDialog';
 
 export function createSettingsList(keys: () => readonly string[], enabled: () => boolean) {
   const active = signal<string | null>(null);
-  const root = signal<ViewRef | null>(null);
+  const focused = signal(false);
+  const rootNode = signal<ViewRef | null>(null);
+  const laidOut = signal(false);
   const nodes = new Map<string, ViewRef>();
   const enter = new Map<string, () => void>();
+  const focusFrame = signal<ReturnType<typeof requestAnimationFrame> | undefined>(undefined);
+  let lastRoot: ViewRef | null = null;
+  let hadKeys = false;
+  let wasEnabled = false;
+  let wasLaidOut = false;
+  let userLeftFocus = false;
+
+  const cancelFocusFrame = () => {
+    const frame = untracked(focusFrame);
+    if (frame !== undefined) {
+      cancelAnimationFrame(frame);
+      focusFrame.set(undefined);
+    }
+  };
+  cleanup(cancelFocusFrame);
+
   const current = () => {
     const key = active();
     return key && keys().includes(key) ? key : keys()[0];
+  };
+  const focusTarget = (node: ViewRef) => {
+    const key = current();
+    ((key ? nodes.get(key) : undefined) ?? node).focus();
+  };
+  const claimInitialFocus = (node: ViewRef) => {
+    focusTarget(node);
+    cancelFocusFrame();
+    // On macOS, focus() issued in the mount batch or as WorkspaceSurface flips
+    // display: none -> flex can be dropped by is_key_stop() before layout gives
+    // the view a non-zero frame; retry once on the next frame if focus has not
+    // landed or been moved elsewhere.
+    const frame = requestAnimationFrame(() => {
+      focusFrame.set(undefined);
+      if (
+        rootNode() !== node ||
+        focused() ||
+        userLeftFocus ||
+        !enabled() ||
+        hasOpenModalSurface() ||
+        keys().length === 0
+      )
+        return;
+      focusTarget(node);
+    });
+    focusFrame.set(frame);
   };
   const move = (delta: number) => {
     const items = keys();
@@ -39,24 +83,91 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     nodes.get(key)?.reveal({ vertical: 'nearest' });
   };
   effect(() => {
-    const within = root();
-    if (!within || !enabled() || hasOpenModalSurface()) return;
-    const opts = { within, repeat: true, when: 'notEditing' } as const;
-    cleanup(keymap.bind('up', () => move(-1), opts));
-    cleanup(keymap.bind('down', () => move(1), opts));
+    const node = rootNode();
+    const isEnabled = enabled();
+    const hasKeys = keys().length > 0;
+    const isLaidOut = laidOut();
+    const modal = hasOpenModalSurface();
+    const mountedNow = node !== null && node !== lastRoot;
+    const becameEnabled = isEnabled && !wasEnabled;
+    const loadedKeys = hasKeys && !hadKeys;
+    const becameLaidOut = isLaidOut && !wasLaidOut;
+    lastRoot = node;
+    wasEnabled = isEnabled;
+    hadKeys = hasKeys;
+    wasLaidOut = isLaidOut;
+    if (mountedNow) userLeftFocus = false;
+    if (!node || !isEnabled || !hasKeys || modal) {
+      cancelFocusFrame();
+      return;
+    }
+    if (
+      (mountedNow || becameEnabled || loadedKeys || becameLaidOut) &&
+      !untracked(focused) &&
+      !userLeftFocus
+    ) {
+      claimInitialFocus(node);
+    }
+  });
+  // A key can arrive after the row's onFocus but before the parent's onFocusIn.
+  // Mount bindings with the focus request and keep their IDs stable through confirmation.
+  const listening = computed(
+    () =>
+      (focused() || focusFrame() !== undefined) &&
+      enabled() &&
+      !hasOpenModalSurface() &&
+      keys().length > 0,
+  );
+  effect(() => {
+    if (!listening()) return;
+    const opts = { repeat: true, when: 'notEditing' } as const;
+    cleanup(keymap.bind('up', () => focused() && move(-1), opts));
+    cleanup(keymap.bind('down', () => focused() && move(1), opts));
     cleanup(
-      keymap.bind('enter', () => enter.get(current() ?? '')?.(), { within, when: 'notEditing' }),
+      keymap.bind('enter', () => focused() && enter.get(current() ?? '')?.(), {
+        when: 'notEditing',
+      }),
     );
   });
+  const onFocus = () => {
+    focused.set(true);
+    userLeftFocus = false;
+    cancelFocusFrame();
+  };
   return {
     active: current,
     select: active.set,
+    onRowFocus(key: string) {
+      active.set(key);
+      onFocus();
+    },
     focus(key: string) {
-      nodes.get(key)?.focus();
+      active.set(key);
+      userLeftFocus = false;
+      cancelFocusFrame();
+      (nodes.get(key) ?? rootNode())?.focus();
     },
     root(node: ViewRef) {
-      root.set(node);
-      node.focus();
+      laidOut.set(false);
+      rootNode.set(node);
+      cleanup(() => {
+        cancelFocusFrame();
+        if (rootNode() === node) rootNode.set(null);
+        laidOut.set(false);
+        focused.set(false);
+      });
+    },
+    focusProps: {
+      onFocus,
+      onFocusIn: onFocus,
+      onFocusOut: () => {
+        focused.set(false);
+        if (keys().length > 0 && enabled()) userLeftFocus = true;
+        cancelFocusFrame();
+      },
+      onLayout: ({ bounds }: { bounds: { size: { width: number; height: number } } }) => {
+        laidOut.set(bounds.size.width > 0 && bounds.size.height > 0);
+      },
     },
     row(key: string, node: ViewRef, open: () => void) {
       nodes.set(key, node);

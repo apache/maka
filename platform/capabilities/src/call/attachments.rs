@@ -99,3 +99,46 @@ impl ReadResource for FrozenBytes {
             .ok_or_else(|| "invalid immutable resource range".into())
     }
 }
+
+struct FrozenUtf8 {
+    name: String,
+    text: Arc<str>,
+    digest: String,
+}
+/// Freeze owned UTF-8 text as an immutable `maka.text.utf8` resource.
+pub fn immutable_utf8(name: String, text: String) -> Arc<dyn ReadResource> {
+    use sha2::{Digest, Sha256};
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())));
+    Arc::new(FrozenUtf8 {
+        name,
+        text: text.into(),
+        digest,
+    })
+}
+impl ReadResource for FrozenUtf8 {
+    fn encoding(&self) -> ResourceEncoding {
+        ResourceEncoding::Utf8
+    }
+    fn resource_type(&self) -> ResourceType {
+        maka_plugin_core::contract::text_resource_type()
+    }
+    fn bytes(&self) -> usize {
+        self.text.len()
+    }
+    fn metadata(&self) -> Value {
+        serde_json::json!({"name":self.name,"bytes":self.text.len(),"digest":self.digest})
+    }
+    fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+        if range
+            .end
+            .checked_sub(range.start)
+            .is_none_or(|count| count > 64 * 1024)
+        {
+            return Err("invalid immutable resource range or exceeds 64 KiB".into());
+        }
+        self.text
+            .get(range)
+            .map(|slice| slice.as_bytes().to_vec())
+            .ok_or_else(|| "invalid immutable UTF-8 resource range".into())
+    }
+}

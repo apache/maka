@@ -169,6 +169,18 @@ const paused = signal(false);
 
 不读取 `nsh.time` 的 shader 在尺寸或 uniform 变化时绘制，其余时间保持画面。
 
+## 渲染比例
+
+`renderScale` 让 shader 按屏幕像素的一个比例渲染每一帧，再用线性过滤拉伸铺满区域。柔和的全屏背景（渐变、云、极光）用一半像素看起来没有差别，GPU 工作量约为原来的四分之一。`nsh.size` 仍是区域的点尺寸，`nsh.scale` 报告实际渲染的每点像素数，所以 shader 本身不用改。
+
+```tsx
+<Shader source={CLOUDS} renderScale={0.5} style={{ flex: 1 }}>
+  <Text style={{ fontSize: 48 }}>21°</Text>
+</Shader>
+```
+
+只有 shader 自己的画面像素变少：布局、点按和子元素（以全分辨率画在它上面）都不变，圆角裁剪依然清晰。shader 画细线或文字等细节时保持为 1。
+
 ## 子元素与裁剪
 
 shader 是一个容器：它接受 [view](./view.md) 的全部属性（样式、子元素的内边距与布局、点按与手势属性、`onLayout`、无障碍属性、`ref`），子元素绘制在 shader 之上。shader 像背景一样填满视图区域，位于圆角（`borderRadius`）之内、`backgroundColor` 之上。
@@ -194,6 +206,8 @@ shader 也可以绘制其他视图绘制的内容。此时它的 WGSL 通过四�
 | `sample_to(uv)` | 过渡到达的一侧 |
 
 `nsh.progress` 是效果的 `progress`，或过渡进行到的程度（0 到 1）；`nsh.overflow` 是 shader 超出区域绘制的距离（点）。
+
+在 macOS、iOS 和 Web 上，彼此相邻的多个玻璃视图（一排标签栏按钮、一行卡片）共用一张背后内容的画面。
 
 **`ShaderEffect`** 让子元素经过 shader 绘制：子元素保留点按、焦点和无障碍，显示的是 shader 的结果。`progress` 是一个数或一个动画值，动画值在原生侧驱动效果。`maxSampleOffset` 让 shader 超出区域绘制这么多点（光晕、模糊的边缘），此时 `uv` 会小于 0、大于 1。没有 `source` 时子元素按原样绘制。
 
@@ -258,6 +272,7 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `source` | `.source(program)` | `string` | 定义 `fn shade(uv: vec2f) -> vec4f` 的 WGSL 源码。Rust 用 `Shader::compile(source)` 编译。 |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | `struct Uniforms` 各成员的值，按名称：数、颜色、动画值以及它们的列表。 |
 | `paused` | `.paused(bool)` | `boolean` | 停止 `nsh.time` 的时钟。默认 `false`。 |
+| `renderScale` | `.render_scale(n)` | `number` | 按屏幕每点像素数的多少比例渲染每一帧，大于 0、最大 1，拉伸铺满区域（仅 `Shader`）。默认 1。 |
 
 `ShaderEffect` 和 `ScreenEffect` 接受上述属性（`source` 可省略），另外还有：
 
@@ -292,18 +307,33 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 每份源码只编译一次：共享同一源码的视图，以及再次设置的同一源码，都使用已编译的 shader。
 
+即使源码有效，设备仍可能在创建渲染管线时拒绝它。此时，`<Shader>` 的 `onError={({ message }) => …}`
+（Rust：`.on_error(|e: &ShaderErrorEvent| …)`）针对当前源码触发一次，应用可以只将这个视图替换为画布或图片。
+事件的 `message` 字段为 `"Shader pipeline refused"`，不含驱动程序的诊断信息。更新 uniform 不会重复触发事件；
+替换源码后，旧源码迟到的拒绝结果会被忽略。暂时移出视图树的视图在重新挂载且源码未变时才收到拒绝事件。
+等待首帧、源码校验失败或设备不支持 shader 都不会触发此事件，
+它也不会改变 `shadersAvailable()` 的值。
+
+某份源码第一次使用时，创建渲染管线可能需要一些时间（部分 Windows 驱动上要几秒），在此之前视图只显示背景和子视图。
+`<Shader>` 和 `<ShaderEffect>` 的 `onReady={() => …}`（Rust：`.on_ready(|_| …)`）在当前源码的首帧画出时触发一次，
+应用可以据此保留占位内容，或者等 shader 真正出现后再开始计时动画。画面会在一到两个显示帧内出现。
+更新 uniform 不会重复触发；换成新源码会再次触发。设备拒绝的源码（`onError`）、尺寸为空的视图和不支持 shader 的设备都不会触发它。首帧画出后才添加的监听，
+以及首帧画出时不在视图树中的视图，都不会再收到它。
+
 ## 规则与限制
 
 - `shade` 的签名必须是 `fn shade(uv: vec2f) -> vec4f`。源码声明自己的函数、常量、结构体和 `var<private>` 变量；入口点和绑定由 NSH 提供。
 - 源码最多 64 KiB。
 - `struct Uniforms` 最多 4096 字节，成员类型为上表中的类型。
-- 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader。
+- 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader，与 `renderScale` 的效果相同。
 
 生成噪声时，对点所在的整数格子做哈希（`bitcast<vec2u>(vec2i(floor(p)))` 再配合乘法和异或移位），而不是 `fract(sin(…) * 43758.5)`：整数哈希在每处计算同一格子时得到相同的值，因此值噪声在每种 GPU 上都无缝。示例库的 shader 中有一个这样的实现。
 
 ## 平台
 
 在 iOS、Android、macOS、Windows、Linux 以及 GPUI 应用中，NSH 用 wgpu 在 GPU 上以屏幕缩放渲染 shader（Apple 平台上是 Metal，其他平台上是 Vulkan、Direct3D 12 或 OpenGL），并把每一帧显示在视图的子元素之下。渲染与 UI 并行：一帧在绘制后一到两个显示帧内出现，GPU 工作时 UI 保持流畅。在 web 上，NSH 把 shader 转换为 GLSL，用 WebGL 2 绘制。
+
+在 Windows 上，第一个 shader 会在后台打开 GPU 设备。设备就绪前，shader 视图显示自己的背景和子元素，页面或对话框使用常规过渡动画，无需等待 shader。
 
 shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 每帧绘制，带动画 uniform 的 shader 在动画进行时绘制。
 

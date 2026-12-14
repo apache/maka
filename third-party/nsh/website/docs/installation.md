@@ -60,6 +60,12 @@ scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.jso
 mise use -g github:longbridge/nsh
 ```
 
+**GitHub Actions** (Linux, macOS and Windows, with caching; [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh), [below](#github-actions)):
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+```
+
 The archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) carry no version in their names, so `https://github.com/longbridge/nsh/releases/latest/download/<archive>` always fetches the latest. Each holds the CLI and the runtime of its own platform; the runtimes of the other platforms are [components](#components), added when they are first needed. The embedding SDKs are released alone, for native apps that embed NSH: `nsh-embed-ios.zip` and `nsh-embed-android.zip`.
 
 > [!NOTE]
@@ -86,8 +92,30 @@ nsh component remove gpui
 | `gpui` | The [GPUI](./gpui.md) development host (`--target gpui`) | Every platform, built for it |
 | `tui` | The terminal development host (`--target tui`) | Every platform, built for it |
 | `windows-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target windows`) | Windows x86_64 |
+| `macos-linker` | The same for macOS (`nsh package --target macos`) | macOS arm64 |
+| `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
-A component always comes from the same build as the CLI. `nsh update` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh update` first.
+A component always comes from the same build as the CLI. `nsh upgrade` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh upgrade` first.
+
+## GitHub Actions
+
+The [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) action installs `nsh` on Linux, macOS and Windows runners and adds it to `PATH`. With no inputs, `native-shell/setup-nsh@v1` installs the latest `stable` release:
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+  with:
+    version: "0.9"
+    components: android, web
+```
+
+| Input | Default | Description |
+|---|---|---|
+| `version` | `stable` | `stable` (latest release), `nightly` ([nightly build](#installing-the-nightly-build)), a partial version (`0.8`), or an exact release (`v0.9.0` or `0.9.0`). Using `@nightly` selects `nightly` without setting `version`. |
+| `components` | empty | Comma- or space-separated [components](#components) to install via `nsh component add` (e.g. `android, web`, `ios`), cached together with the distribution. |
+| `cache` | `true` | Cache the distribution and requested components via `RUNNER_TOOL_CACHE` and `actions/cache`. |
+| `token` | `github.token` | GitHub token used to resolve partial versions through the GitHub API. |
+
+Outputs: `version` (installed version, e.g. `0.9.0`), `nsh-version` (full `nsh --version` string), `tag` (resolved release tag, e.g. `v0.9.0` or `nightly`), `channel` (`stable` or `nightly`), `cachekey` (short build identifier for custom cache keys) and `cache-hit` (`true` or `false`).
 
 ## For apps written in Rust
 
@@ -176,13 +204,26 @@ Apps written in Rust build their runner with NSH's crates on crates.io at the CL
 
 ## Updating
 
-`nsh update` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh update nightly` moves to the nightly build of `main`, `nsh update stable` goes back to the latest release.
+`nsh upgrade` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh upgrade nightly` moves to the nightly build of `main`, `nsh upgrade stable` goes back to the latest release.
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
-It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. What NSH keeps in its home (`~/.nsh` by default, the same directory) stays: installed nshm (`nshms`), their shared builds (`builds`) and a `--source` checkout (`source`). Running the install script again keeps them too. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+
+An app written for an older version may need changes. The [upgrade guide](https://nsh.dev/releases/upgrade) lists the Breaking Changes of every stable release, with their replacements: read each version after the one the app was on.
+
+### Updating from 0.7.x on macOS
+
+On macOS, `nsh update` in 0.7.1 and 0.7.2 puts the new release in `~/nsh` instead of `~/.nsh` ([#4002](https://github.com/longbridge/nsh/issues/4002)): `nsh` is then not found, because `~/.local/bin/nsh` still points into `~/.nsh`. The update runs the old `nsh`'s updater, so the new release cannot prevent it. Move the distribution back; the command does nothing when `~/.nsh` exists or `~/nsh` holds no `nsh`:
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+```
+
+Then run `nsh update` once more (in 0.8 it updates `nsh` itself, as `nsh upgrade` does now): it adds back the components the update could not. nshm installed in `~/.nsh/nshms` are installed again, at the versions `nsh.lock` pins, the next time each app builds (`nsh run`, `nsh package`).
 
 ## Building from source
 

@@ -96,6 +96,16 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
           // The DOM, which is the paint order, is left alone.
           const dom=[...list.querySelectorAll('[tabindex]')].map(c=>c._id);
           if (dom.join()!=='2,4,6,8') throw Error('dom order: '+dom.join());
+          // Scrolling on binds the cell of row 4 to row 6: the cells that
+          // stay keep the order they had, only the rebound one is written.
+          const holder=id=>[...list.children].find(c=>(c._list?c.firstElementChild:c)._id===id);
+          const kept=[6,8,4].map(id=>holder(id).style.readingOrder);
+          player.apply([['f',2,...frame(6)]]);
+          const after=[...list.children].filter(c=>c._id!==undefined||c._list)
+            .sort((a,b)=>Number(a.style.readingOrder)-Number(b.style.readingOrder))
+            .map(c=>(c._list?c.firstElementChild:c)._id);
+          if (after.join()!=='6,8,4,2') throw Error('reading order after rebinding: '+after.join());
+          if ([6,8,4].some((id,i)=>holder(id).style.readingOrder!==kept[i])) throw Error('kept cells were reordered');
           list.remove();
         }
         document.body.dataset.result='passed';
@@ -109,5 +119,40 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
     // A browser without `reading-flow` keeps the DOM's order.
     if (result === 'failed: unsupported') t.skip('no reading-flow in this browser');
     else assert.equal(result, 'passed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('the drawn scroll bar\'s thumb has no fade transition under reduced motion', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-bar-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        // A scroll view with the bar showBar draws, in a root that does and
+        // one that doesn't reduce motion.
+        const fade=reduce=>{
+          const root=document.createElement('div'), list=document.createElement('div');
+          const bar=document.createElement('div'), thumb=document.createElement('div');
+          root.className=reduce?'nsh-root nsh-desktop nsh-reduce':'nsh-root nsh-desktop';
+          list.className='nsh-v nsh-scroll'; bar.className='nsh-bar';
+          bar.append(thumb); list.append(bar); root.append(list); document.body.append(root);
+          const duration=getComputedStyle(thumb).transitionDuration;
+          root.remove();
+          return duration;
+        };
+        if (fade(false)!=='0.3s') throw Error('fade without reduced motion: '+fade(false));
+        if (fade(true)!=='0s') throw Error('fade under reduced motion: '+fade(true));
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

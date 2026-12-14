@@ -49,11 +49,16 @@ function Fixture() {
   const runtime = {
     ready: () => true,
     contributions: () => [],
-    panels: () => [],
+    stages: () => [],
+    stageForScheme: () => undefined,
+    renderStage: () => null,
+    searchStage: async () => [],
     source: () => null,
     reloading: () => false,
     updateError: () => null,
-    handlePanels: () => () => {},
+    openStage: () => {},
+    openStageUri: () => false,
+    handleStages: () => () => {},
     renderView: (_, contract, input) =>
       contract.id === conversationSessionView.id ? (
         <RecentWorkspace {...(input as ConversationSessionInput)} />
@@ -67,7 +72,6 @@ function Fixture() {
       targetRootId: 'saved-remote',
       sidebarExpanded: false,
       settings: null,
-      panel: null,
     },
   } as UiContext<UiHost, JSX.Element>;
   const root = activate(context).exports.root;

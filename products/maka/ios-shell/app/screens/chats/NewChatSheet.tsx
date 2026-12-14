@@ -55,7 +55,7 @@ import {
   listHostModels,
   type ScopedSession,
 } from '../../state/sessions';
-import type { ServiceMethods } from '../../../../../../packages/plugin-sdk/src/generated/methods';
+import { backendPreferenceMatchesRole, type RoleSummary } from '../../state/settings/roles';
 import {
   loadModelCatalog,
   labelModelChoices,
@@ -96,7 +96,8 @@ export function NewChatSheet(props: {
   const models = signal<AgentModelChoice[]>([]);
   const defaultModel = signal<Awaited<ReturnType<typeof resolveDefaultModel>>>(null);
   const modelIndex = signal('');
-  const presets = signal<ServiceMethods['agent']['presets']['output']>([]);
+  const roles = signal<RoleSummary[]>([]);
+  const selectedRoleSlug = signal('');
   const memberIds = signal<string[]>([]);
   const createdRoom = signal<ScopedSession | null>(null);
   const submission = signal<{ input: CreateInput; operationId: string } | null>(null);
@@ -104,7 +105,7 @@ export function NewChatSheet(props: {
   const ready = () =>
     readyGeneration() !== null && readyGeneration() === activeHostInfo(targetRootId())?.generation;
   const loadingWorkspaces = signal(false);
-  const loadingPresets = signal(false);
+  const loadingRoles = signal(false);
   const creating = signal(false);
   const error = signal<string | null>(null);
   const eligibleHosts = () =>
@@ -120,7 +121,35 @@ export function NewChatSheet(props: {
   const changeRoot = edit(targetRootId);
   const changeMode = edit(modeIndex);
   const changeWorkspace = edit(selectedWorkspaceId);
-  const changeModel = edit(modelIndex);
+  const changeRole = (slug: string) => {
+    if (creating() || createdRoom() || selectedRoleSlug() === slug) return;
+    submission.set(null);
+    selectedRoleSlug.set(slug);
+    if (!slug) return; // Honest clear: keep applied model selection.
+    const role = roles().find((item) => item.slug === slug);
+    if (!role?.backendDisplay?.backend) return;
+    const matchIndex = models().findIndex((choice) =>
+      backendPreferenceMatchesRole(choice.selection, role),
+    );
+    if (matchIndex >= 0) modelIndex.set(String(matchIndex));
+  };
+  const changeModel = (index: string) => {
+    if (creating() || createdRoom() || modelIndex() === index) return;
+    submission.set(null);
+    modelIndex.set(index);
+    const currentRole = roles().find((item) => item.slug === selectedRoleSlug());
+    if (currentRole?.backendDisplay?.backend) {
+      const nextBackend =
+        index !== ''
+          ? (models()[Number(index)]?.selection ?? null)
+          : defaultModel()
+            ? modelBackend(defaultModel()!)
+            : null;
+      if (!backendPreferenceMatchesRole(nextBackend, currentRole)) {
+        selectedRoleSlug.set('');
+      }
+    }
+  };
   const changeMembers = edit(memberIds);
   const changeTitle = edit(title);
 
@@ -206,25 +235,32 @@ export function NewChatSheet(props: {
   });
   effect(() => {
     const rootId = targetRootId();
-    presets.set([]);
+    const workspaceId = selectedWorkspaceId();
+    const workspace = workspaces().find((w) => w.id === workspaceId)?.selection ?? null;
+    roles.set([]);
+    selectedRoleSlug.set('');
     memberIds.set([]);
-    loadingPresets.set(false);
-    if (!props.open || !rootId || modeIndex() !== 1) return;
+    loadingRoles.set(false);
+    if (!props.open || !rootId) return;
     let cancelled = false;
     cleanup(() => {
       cancelled = true;
     });
-    loadingPresets.set(true);
+    loadingRoles.set(true);
     void settingsRpc(rootId)
-      .query('agent', 'presets', {})
-      .then((rows) => {
-        if (!cancelled) presets.set(rows.filter((row) => row.availability.kind === 'available'));
+      .query('agent', 'roles', { workspace })
+      .then((res) => {
+        if (!cancelled) {
+          roles.set(
+            res.roles.filter((row) => !row.overridden && row.availability.kind === 'available'),
+          );
+        }
       })
       .catch((cause) => {
         if (!cancelled) error.set(cause instanceof Error ? cause.message : String(cause));
       })
       .finally(() => {
-        if (!cancelled) loadingPresets.set(false);
+        if (!cancelled) loadingRoles.set(false);
       });
   });
 
@@ -238,10 +274,29 @@ export function NewChatSheet(props: {
       disabled: !eligible(host.rootId),
     }));
   const candidates = () => [
-    ...presets().map((preset) => ({ id: 'preset:' + preset.id, title: preset.name })),
+    ...roles().map((role) => ({
+      id: 'role:' + role.slug,
+      title: role.name,
+      subtitle:
+        [
+          role.backendDisplay?.label ?? tr('Follow default'),
+          role.permissions === 'read_only'
+            ? tr('Read-only')
+            : role.permissions === 'workspace_write'
+              ? tr('Workspace write')
+              : null,
+          role.workspace === 'worktree' ? tr('Worktree') : null,
+        ]
+          .filter(Boolean)
+          .join(' · ') || undefined,
+    })),
     ...hostSessions(targetRootId())
       .filter(({ session }) => session.kind === 'agent' && !session.archived)
-      .map(({ session }) => ({ id: 'session:' + session.id, title: session.title })),
+      .map(({ session }) => ({
+        id: 'session:' + session.id,
+        title: session.title,
+        subtitle: session.appliedRole?.name ?? undefined,
+      })),
   ];
   const reset = () => {
     submission.set(null);
@@ -249,6 +304,7 @@ export function NewChatSheet(props: {
     createdRoom.set(null);
     title.set('');
     modeIndex.set(0);
+    selectedRoleSlug.set('');
     readyGeneration.set(null);
     error.set(null);
     props.onClose();
@@ -257,6 +313,7 @@ export function NewChatSheet(props: {
     targetRootId() !== initialRootId ||
     !!title().trim() ||
     modeIndex() !== 0 ||
+    selectedRoleSlug() !== '' ||
     modelIndex() !== '' ||
     (!!selectedWorkspaceId() && selectedWorkspaceId() !== workspaces()[0]?.id);
   const canDismiss = () => !creating() && !createdRoom() && !dirty();
@@ -288,24 +345,32 @@ export function NewChatSheet(props: {
 
   const createInput = (): CreateInput | null => {
     const isRoom = modeIndex() === 1;
-    const backend = isRoom ? null : selectedBackend();
+    const role = isRoom ? null : (roles().find((item) => item.slug === selectedRoleSlug()) ?? null);
+    const backend = isRoom ? null : (role?.backendDisplay?.backend ?? selectedBackend());
     const picked = workspaces().find((w) => w.id === selectedWorkspaceId());
     if (!picked || (!isRoom && !backend)) return null;
+    const workspace: AgentWorkspaceSelection =
+      role?.workspace === 'worktree' &&
+      (picked.selection.kind === 'directory' || picked.selection.kind === 'project')
+        ? { kind: 'isolated_git', path: picked.selection.path }
+        : picked.selection;
     const cleanTitle = title().trim();
     return {
       rootId: targetRootId(),
       kind: isRoom ? 'room' : 'agent',
-      title: cleanTitle || (isRoom ? tr('New Room') : tr('New Chat')),
+      title: cleanTitle || (isRoom ? tr('New Room') : (role?.name ?? tr('New Chat'))),
       automaticTitle: !isRoom && !cleanTitle,
-      workspace: picked.selection,
-      backend,
+      workspace,
+      backend: role?.backendDisplay?.backend ? null : backend,
+      role: role?.slug ?? null,
+      roleLocation: role?.location ?? null,
     };
   };
   const canCreate = () =>
     !creating() &&
     eligible(targetRootId()) &&
     !loadingWorkspaces() &&
-    !loadingPresets() &&
+    !loadingRoles() &&
     ready() &&
     (submission() !== null || createInput() !== null);
 
@@ -317,7 +382,7 @@ export function NewChatSheet(props: {
     submission.set(attempt);
     const { rootId, workspace, kind } = attempt.input;
     const members = memberIds();
-    const selectedPresets = presets();
+    const availableRoles = roles();
     creating.set(true);
     error.set(null);
     try {
@@ -333,15 +398,21 @@ export function NewChatSheet(props: {
         for (const id of members) {
           if (id.startsWith('session:')) sessionIds.push(id.slice(8));
           else {
-            const preset = selectedPresets.find((row) => row.id === id.slice(7))!;
+            const role = availableRoles.find((row) => row.slug === id.slice(5))!;
+            const memberWorkspace: AgentWorkspaceSelection =
+              role.workspace === 'worktree' &&
+              (workspace.kind === 'directory' || workspace.kind === 'project')
+                ? { kind: 'isolated_git', path: workspace.path }
+                : workspace;
             const member = await createHostSession({
               rootId,
               generation,
               kind: 'agent',
-              title: preset.name,
+              title: role.name,
               automaticTitle: false,
-              workspace,
-              presetId: preset.id,
+              workspace: memberWorkspace,
+              role: role.slug,
+              roleLocation: role.location,
             });
             sessionIds.push(member.session.id);
           }
@@ -531,6 +602,32 @@ export function NewChatSheet(props: {
 
         <If when={modeIndex() === 0}>
           <InsetGroup elevated>
+            <If when={roles().length > 0}>
+              <SettingChoice
+                title={tr('Role')}
+                value={selectedRoleSlug()}
+                disabled={loadingWorkspaces() || loadingRoles() || creating()}
+                divider
+                options={[
+                  { id: '', label: tr('None') },
+                  ...roles().map((role) => ({
+                    id: role.slug,
+                    label: [
+                      role.name,
+                      role.permissions === 'read_only'
+                        ? tr('Read-only')
+                        : role.permissions === 'workspace_write'
+                          ? tr('Workspace write')
+                          : null,
+                      role.workspace === 'worktree' ? tr('Worktree') : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · '),
+                  })),
+                ]}
+                change={changeRole}
+              />
+            </If>
             <SettingChoice
               title={tr('Model')}
               value={modelIndex()}
@@ -546,13 +643,14 @@ export function NewChatSheet(props: {
 
         <If when={modeIndex() === 1}>
           <InsetGroup elevated header={tr('Room members')}>
-            <If when={loadingPresets()}>
+            <If when={loadingRoles()}>
               <GroupRow title={tr('Loading…')} />
             </If>
             <Each of={candidates()} key={(item) => item.id}>
               {(item, index) => (
                 <GroupRow
                   title={item().title}
+                  subtitle={item().subtitle}
                   divider={index() < candidates().length - 1}
                   disabled={creating() || !!createdRoom()}
                   trailing={

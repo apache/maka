@@ -19,7 +19,6 @@
 
 import { openUrl, platform, Text, View, type JSX } from 'nsh';
 import { MirrorBrowser as Browser } from '../../../../plugins/shared/MirrorBrowser';
-import { ServerEnrollmentForm } from '../../../../plugins/shared/ServerEnrollmentForm';
 import { formatCompactTime, type ServerUiTheme } from '../../../../plugins/shared/makaServer';
 import {
   C,
@@ -36,9 +35,8 @@ import {
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { MarkdownBody } from './MarkdownBody';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { InteractionAction } from './InteractionComposer';
-import { enrollServer, readMirror } from './rootClient';
+import { readMirror } from './rootClient';
 import type { RootInfo, ScopedSessionRef } from './scopedRoots';
 import { errorText, renderText } from './text';
 
@@ -79,6 +77,25 @@ function desktopServerTheme(): ServerUiTheme<JSX.Element> {
   };
 }
 
+function serverConnectionError(kind: string | null | undefined): string | undefined {
+  switch (kind) {
+    case 'localAccessBlocked':
+      return tr('This computer has blocked this device.');
+    case 'accessDenied':
+      return tr('Access denied.');
+    case 'serverRevoked':
+      return tr('Server revoked access.');
+    case 'serverNotAuthorized':
+      return tr('This device is not authorized by Server.');
+    case 'timedOut':
+      return tr('Connection timed out.');
+    case 'handshakeFailed':
+      return tr('Host session handshake failed.');
+    case 'unknown':
+      return tr('Could not connect.');
+  }
+}
+
 export function MirrorBrowser(props: {
   root?: RootInfo;
   selection(): ScopedSessionRef | null;
@@ -88,6 +105,7 @@ export function MirrorBrowser(props: {
   search?: boolean;
   embedded?: boolean;
 }) {
+  const failure = () => serverConnectionError(props.root?.serverConnectFailure);
   return (
     <If
       when={props.search || props.root?.mirrored}
@@ -110,7 +128,7 @@ export function MirrorBrowser(props: {
               </Text>
             </If>
             <Text style={{ ...bodyTextStyle, color: C.secondary, textAlign: 'center' }}>
-              {tr('The computer is unavailable.')}
+              {failure() ?? tr('The computer is unavailable.')}
             </Text>
           </View>
           <If when={props.local}>
@@ -119,6 +137,11 @@ export function MirrorBrowser(props: {
         </View>
       }
     >
+      <If when={!props.search && failure()}>
+        <Text style={{ ...bodyTextStyle, color: C.warning, padding: 8, textAlign: 'center' }}>
+          {failure()}
+        </Text>
+      </If>
       <Browser
         read={readMirror}
         session={props.selection}
@@ -152,7 +175,8 @@ export function MirrorBrowser(props: {
         }
         hostName={(id) => props.name?.(id) ?? props.root?.name ?? id}
         labels={() => ({
-          title: props.search ? tr('Search across computers') : tr('Maka Server'),
+          title: (searching: boolean) =>
+            props.search || searching ? tr('Search across computers') : tr('Maka Server'),
           offline: tr('Offline mirror · Read only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
@@ -166,7 +190,6 @@ export function MirrorBrowser(props: {
           clear: tr('Clear'),
           clearSearch: tr('Clear search'),
           next: tr('Load more'),
-          back: tr('Back'),
           empty: tr('No mirrored conversations found.'),
           tooLarge: tr(
             'A message exceeds the mirror page limit. Open the live conversation to read it.',
@@ -175,47 +198,5 @@ export function MirrorBrowser(props: {
         })}
       />
     </If>
-  );
-}
-
-export function MakaServerDialog(props: { close(): void; joined(): Promise<void> }) {
-  return (
-    <ModalDialog size="form" onCancel={props.close}>
-      <DialogHeader title={tr('Maka Server')} />
-      <ServerEnrollmentForm
-        theme={desktopServerTheme}
-        deviceName="Maka Workbench"
-        formatError={(cause) => renderText(errorText(cause, 'Could not join Maka Server.'))}
-        labels={() => ({
-          link: tr('Paste invitation link'),
-          manual: tr('Manual setup'),
-          invalidLink: tr('Enter a valid Maka Server invitation link.'),
-          url: tr('Maka Server URL'),
-          invite: tr('Server invite token'),
-          pin: tr('Certificate SHA-256 (optional)'),
-          fingerprint: tr('Certificate fingerprint'),
-          join: tr('Join Maka Server'),
-          joining: tr('Connecting…'),
-          joinFailed: tr('Could not join Maka Server.'),
-        })}
-        enroll={async (input) => {
-          await enrollServer(input);
-          await props.joined();
-          props.close();
-        }}
-        renderActions={(action) => (
-          <DialogFooter>
-            <InteractionAction label={tr('Cancel')} disabled={action.busy} onPress={props.close} />
-            <InteractionAction
-              label={action.label}
-              accessibilityLabel={action.accessibilityLabel}
-              primary
-              disabled={action.disabled}
-              onPress={action.submit}
-            />
-          </DialogFooter>
-        )}
-      />
-    </ModalDialog>
   );
 }

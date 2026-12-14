@@ -3,7 +3,10 @@
 //! Android, which a crate declares in its `Cargo.toml`:
 //!
 //! ```toml
-//! [package.metadata.nsh.ios.infoPlist]      # always, when the crate is linked
+//! [package.metadata.nsh.ios]                # always, when the crate is linked
+//! linkerArgs = ["-ObjC"]                    # each one an argument of the linker
+//!
+//! [package.metadata.nsh.ios.infoPlist]
 //! NSExampleUsageDescription = "..."
 //!
 //! [package.metadata.nsh.macos.entitlements] # always, when the crate is linked
@@ -29,7 +32,9 @@
 //! a crate the app's own crate depends on (by path, Git or crates.io) counts
 //! as an nshm `nsh add` lists does, with the features Cargo turns on for it.
 //! The crates' entries are merged ([`ModuleMeta::from_metadata`]): arrays
-//! are joined without repeats, and a key two crates set to different values
+//! are joined without repeats (`ios.linkerArgs` appended whole, its entries
+//! a list where a `-force_load` and its archive stay together), and a key two
+//! crates set to different values
 //! is a clash. The app's own `nsh.json` wins over all of them
 //! ([`ModuleMeta::apply`]): a key it sets keeps its value (arrays joined),
 //! which also settles a clash; a clash the app leaves open is an error
@@ -45,7 +50,7 @@
 //!
 //! `ios.infoPlist`, `ios.infoPlistStrings`, `ios.entitlements`,
 //! `macos.infoPlist`, `macos.infoPlistStrings`, `macos.entitlements` (named
-//! as in `nsh.json`),
+//! as in `nsh.json`, which has no `linkerArgs` of its own), `ios.linkerArgs`,
 //! `android.permissions` (checked and spelled out as `nsh.json`'s are),
 //! `android.queries`
 //! (`<intent>`, `<package>` and `<provider>` elements) and
@@ -57,8 +62,17 @@
 //! reported and left out. Each Android entry is one balanced element of
 //! those, so a crate cannot close `<application>` or `<queries>` to write
 //! elsewhere in the manifest.
+//!
+//! `ios.linkerArgs` reaches the app's iOS binary as
+//! `cargo:rustc-link-arg-bins` lines of the generated host or runner's
+//! `build.rs` ([`crate::rust_app`]), the one build script whose binary it is.
 
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value};
@@ -82,6 +96,9 @@ pub(crate) struct ModuleMeta {
     pub(crate) ios_strings: Map<String, Value>,
     /// Entitlements of iOS packages.
     pub(crate) ios_entitlements: Map<String, Value>,
+    /// Linker arguments of iOS packages, each one a `cargo:rustc-link-arg-bins`
+    /// line of the generated host or runner's `build.rs`.
+    pub(crate) ios_linker_args: Vec<String>,
     /// `Info.plist` keys of macOS packages.
     pub(crate) macos_info: Map<String, Value>,
     /// Entitlements of macOS packages.
@@ -153,17 +170,56 @@ impl std::fmt::Display for Clash {
     }
 }
 
+/// What a reading of the crates' declarations is: the metadata, or why it
+/// could not be read (the same for every caller in this process).
+type Reading = Result<Arc<ModuleMeta>, Arc<str>>;
+
+/// What the crates declare, read once per workspace and set of triples
+/// ([`ModuleMeta::cached`]): a universal macOS package reads both its
+/// architectures in one go, and each of its builds asks for the same.
+static META: Mutex<BTreeMap<(PathBuf, String), Reading>> = Mutex::new(BTreeMap::new());
+
 impl ModuleMeta {
     /// What the packages of the generated workspace `manifest` declare, as
     /// Cargo resolves it for `triples` together (none: every platform): a
     /// universal macOS package links the crates of both its architectures,
     /// so one reading of both finds what two of them disagree on.
     pub(crate) fn of_workspace(manifest: &Path, triples: &[&str]) -> anyhow::Result<Self> {
-        let (meta, warnings) = Self::read_workspace(manifest, triples)?;
-        for warning in warnings {
-            ui::warn(warning);
+        let meta = Self::cached(manifest, triples).map_err(|error| anyhow::anyhow!("{error}"))?;
+        Ok((*meta).clone())
+    }
+
+    /// What the packages of the generated workspace `manifest` declare, read
+    /// once for `triples`: [`Self::of_workspace`] and a build of the app ask
+    /// for the same, and the second reading answers nothing new.
+    pub(crate) fn cached(manifest: &Path, triples: &[&str]) -> Reading {
+        let mut key_triples = triples.to_vec();
+        key_triples.sort_unstable();
+        let key = (manifest.to_path_buf(), key_triples.join(","));
+        let mut cache = META.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = cache.get(&key) {
+            return meta.clone();
         }
-        Ok(meta)
+        let read = match Self::read_workspace(manifest, triples) {
+            Ok((meta, warnings)) => {
+                for warning in warnings {
+                    ui::warn(warning);
+                }
+                Ok(Arc::new(meta))
+            }
+            Err(error) => Err(Arc::from(format!("{error:#}"))),
+        };
+        cache.insert(key, read.clone());
+        // A build for one of `triples` alone asks with it alone: what was
+        // read for them together is what it links.
+        if triples.len() > 1 {
+            for triple in triples {
+                cache
+                    .entry((manifest.to_path_buf(), (*triple).to_owned()))
+                    .or_insert_with(|| read.clone());
+            }
+        }
+        read
     }
 
     /// [`Self::of_workspace`], with the warnings about what was left out
@@ -278,6 +334,25 @@ impl ModuleMeta {
             .as_object()
             .with_context(|| format!("{name}: {at} `{section}` is a table"))?;
         for (key, value) in table {
+            if key == "linkerArgs" && platform == ApplePlatform::Ios {
+                let kind = format!("{section}.linkerArgs");
+                let args = value
+                    .as_array()
+                    .and_then(|list| {
+                        list.iter()
+                            .map(|arg| arg.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .with_context(|| format!("{name}: {at} `{kind}` is a list of strings"))?;
+                for arg in &args {
+                    check_linker_arg(arg).with_context(|| format!("{name}: {at} `{kind}`"))?;
+                }
+                // Each crate's arguments together: a `-framework` and its name
+                // are two entries, and one de-duplicated away would leave the
+                // linker reading the name as a file.
+                self.ios_linker_args.extend(args);
+                continue;
+            }
             let kind = match (platform, key.as_str()) {
                 (ApplePlatform::Ios, "infoPlist") => "ios.infoPlist",
                 (ApplePlatform::Ios, "infoPlistStrings") => "ios.infoPlistStrings",
@@ -611,13 +686,15 @@ pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
     let Some(app) = crate::rust_app::current() else {
         return ModuleMeta::default();
     };
-    let meta = ModuleMeta::of_workspace(&app.workspace().join("Cargo.toml"), &[triple])
-        .unwrap_or_else(|e| {
+    let meta = match ModuleMeta::cached(&app.workspace().join("Cargo.toml"), &[triple]) {
+        Ok(meta) => (*meta).clone(),
+        Err(error) => {
             ui::warn(format!(
-                "the development host leaves out what the app's crates declare: {e:#}"
+                "the development host leaves out what the app's crates declare: {error}"
             ));
             ModuleMeta::default()
-        });
+        }
+    };
     // The host is the same for every app: it takes the first crate's value,
     // where a package takes the app's.
     for clash in meta.clashes.iter().filter(|c| c.applies_to(platform)) {
@@ -627,6 +704,21 @@ pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
         ));
     }
     meta
+}
+
+/// What the app's crates declare for an iOS build of `triple` (linker
+/// arguments and iOS entitlements), read once from the workspace graph.
+///
+/// A failure is an error: a binary that links without what a crate needs
+/// fails at launch, which is harder to trace than a failed build.
+pub(crate) fn for_ios_build(manifest: &Path, triple: &str) -> anyhow::Result<Arc<ModuleMeta>> {
+    ModuleMeta::cached(manifest, &[triple]).map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+/// Forgets what the crates declare: a development session that starts again
+/// reads it anew, the `Cargo.toml` that changed since being a watched file.
+pub(crate) fn clear_cache() {
+    META.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Adds the crates' translations (`from`, by language) to the app's
@@ -716,6 +808,23 @@ fn join_strings(list: &mut Vec<String>, more: Vec<String>) {
             list.push(value);
         }
     }
+}
+
+/// One of a crate's linker arguments: what the linker takes as one argument
+/// (a linker flag of its own, `-ObjC`, or one with its value,
+/// `-Wl,-rpath,/usr/lib/swift`), and the `build.rs` of the package it links
+/// passes on as one `cargo:rustc-link-arg-bins` line.
+fn check_linker_arg(arg: &str) -> anyhow::Result<()> {
+    if arg.is_empty() {
+        bail!("an argument is empty");
+    }
+    if arg.contains('\0') {
+        bail!("an argument holds a NUL");
+    }
+    if arg.contains(['\n', '\r']) {
+        bail!("an argument holds a line break, which a `cargo:` line cannot");
+    }
+    Ok(())
 }
 
 /// Appends each of `more` whose file `list` does not have yet: the first
@@ -1293,6 +1402,69 @@ mod tests {
             error.starts_with("scanner: [package.metadata.nsh] `android.permissions`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn linker_arguments_join_and_are_checked() {
+        let declaring = |args: Value| json!({ "nsh": { "ios": { "linkerArgs": args } } });
+        let (meta, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            ("a", declaring(json!(["-ObjC"])), &[]),
+            ("b", declaring(json!(["-Wl,-rpath,/usr/lib/swift"])), &[]),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(meta.ios_linker_args, ["-ObjC", "-Wl,-rpath,/usr/lib/swift"]);
+
+        // Each crate's entries stay together: a `-force_load` (or a
+        // `-framework`) and the name after it must not be separated, which
+        // de-duplicating single entries would do.
+        let (pairs, _) = ModuleMeta::from_metadata(&metadata(&[
+            (
+                "a",
+                declaring(json!(["-force_load", "libA.a", "-framework", "A"])),
+                &[],
+            ),
+            ("b", declaring(json!(["-force_load", "libB.a"])), &[]),
+        ]))
+        .unwrap();
+        assert_eq!(
+            pairs.ios_linker_args,
+            [
+                "-force_load",
+                "libA.a",
+                "-framework",
+                "A",
+                "-force_load",
+                "libB.a"
+            ]
+        );
+
+        // A feature's arguments count only when it is on.
+        let gated = json!({ "nsh": { "features": { "ads": {
+            "ios": { "linkerArgs": ["-force_load", "libAds.a"] }
+        } } } });
+        let (on, _) =
+            ModuleMeta::from_metadata(&metadata(&[("ads", gated.clone(), &["ads"])])).unwrap();
+        assert_eq!(on.ios_linker_args, ["-force_load", "libAds.a"]);
+        let (off, _) = ModuleMeta::from_metadata(&metadata(&[("ads", gated, &[])])).unwrap();
+        assert!(off.ios_linker_args.is_empty());
+
+        // One argument per entry, each one a string a `cargo:` line can carry.
+        for bad in [
+            json!([""]),
+            json!(["a\0b"]),
+            json!(["a\nb"]),
+            json!(["-ObjC", 1]),
+            json!("-ObjC"),
+        ] {
+            let error = ModuleMeta::from_metadata(&metadata(&[("x", declaring(bad), &[])]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("x: [package.metadata.nsh] `ios.linkerArgs`"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

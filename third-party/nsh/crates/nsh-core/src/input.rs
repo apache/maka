@@ -1279,6 +1279,10 @@ pub struct ContextMenuHop {
     pub selectable_text: bool,
     /// A selectable view (`<View selectable>`, `ViewProps::selectable_view`).
     pub selectable_view: bool,
+    /// It hears `onPressOutside`: an overlay watching presses, or the
+    /// root view such an overlay is shown in (the core has it listen
+    /// while the overlay is shown).
+    pub press_outside: bool,
 }
 
 /// Who answers a secondary click ([`context_menu_target`]), by its index
@@ -1291,6 +1295,14 @@ pub enum ContextMenuTarget {
     Field(usize),
     /// Selectable text or a selectable view shows the platform's edit menu.
     EditMenu(usize),
+    /// The click is outside the overlays shown in the root view (the last
+    /// hop) that close on a press outside them (an open menu): it only
+    /// closes them, as a primary click does, and opens no menu, neither
+    /// the app's nor the platform's. The platform reports it as a context
+    /// menu on the root view, whose `onPressOutside` events the core hands
+    /// out ([`crate::Core::context_menu_presses_outside`]) in place of
+    /// `onContextMenu`.
+    Dismiss(usize),
 }
 
 /// Who answers a secondary click on the first of `hops` (innermost first:
@@ -1301,7 +1313,18 @@ pub enum ContextMenuTarget {
 /// view between them, listens, that listener hears it instead, so an app
 /// can draw the menu of its selectable text itself; a text field nearer
 /// still keeps its own menu.
+///
+/// While an overlay watching presses is shown, a click outside it only
+/// closes it ([`ContextMenuTarget::Dismiss`]): a native menu opening over
+/// an app's open menu would leave two menus up, and an app's own opening
+/// elsewhere would replace it at once.
 pub fn context_menu_target(hops: &[ContextMenuHop]) -> Option<ContextMenuTarget> {
+    if let Some((root, inner)) = hops.split_last()
+        && root.press_outside
+        && !inner.iter().any(|h| h.press_outside)
+    {
+        return Some(ContextMenuTarget::Dismiss(hops.len() - 1));
+    }
     let app_menu = hops
         .iter()
         .rposition(|h| h.selectable_view)
@@ -1322,6 +1345,19 @@ pub fn context_menu_target(hops: &[ContextMenuHop]) -> Option<ContextMenuTarget>
             None
         }
     })
+}
+
+/// The innermost inline text span hearing a context menu at UTF-16 offset
+/// `at`. Hover-only or press-only inner spans (such as formatting inside a
+/// link) leave the enclosing span's context menu reachable.
+pub fn context_menu_link(links: &[crate::TextLink], at: u32) -> Option<crate::TextLink> {
+    links
+        .iter()
+        .filter(|link| {
+            link.start <= at && at < link.end && link.events.contains(crate::EventKind::ContextMenu)
+        })
+        .min_by_key(|link| link.end - link.start)
+        .copied()
 }
 
 /// Where a context menu asked for without a pointer (the keyboard, an
@@ -1349,6 +1385,7 @@ mod tests {
             field: spec.contains('F'),
             selectable_text: spec.contains('T'),
             selectable_view: spec.contains('A'),
+            press_outside: spec.contains('P'),
         }
     }
 
@@ -1385,6 +1422,55 @@ mod tests {
         assert_eq!(menu(&["T", "", "A", "L"]), Some(EditMenu(0)));
         // The outermost selectable view is the area.
         assert_eq!(menu(&["T", "A", "AL"]), Some(Listener(2)));
+    }
+
+    #[test]
+    fn a_secondary_click_outside_an_open_menu_only_closes_it() {
+        use ContextMenuTarget::*;
+        // The root view hosts an overlay watching presses: a click outside
+        // it opens neither the app's menu, nor a field's or text's own.
+        assert_eq!(menu(&["", "L", "P"]), Some(Dismiss(2)));
+        assert_eq!(menu(&["F", "L", "P"]), Some(Dismiss(2)));
+        assert_eq!(menu(&["T", "", "P"]), Some(Dismiss(2)));
+        assert_eq!(menu(&["", "P"]), Some(Dismiss(1)));
+        // A click in the overlay (it hears `onPressOutside` too) goes on
+        // as without it.
+        assert_eq!(menu(&["", "LP", "P"]), Some(Listener(1)));
+        assert_eq!(menu(&["T", "P", "P"]), Some(EditMenu(0)));
+        assert_eq!(menu(&["F", "P", "", "P"]), Some(Field(0)));
+        assert_eq!(menu(&["", "P", "P"]), None);
+    }
+
+    #[test]
+    fn context_menu_link_picks_innermost_listening_span() {
+        let span = |start, end, node, kind| {
+            let mut events = crate::EventMask::default();
+            events.set(kind, true);
+            crate::TextLink {
+                start,
+                end,
+                node,
+                events,
+                focus_stop: false,
+            }
+        };
+        let outer = span(0, 12, 10, crate::EventKind::ContextMenu);
+        let hover_inner = span(2, 8, 11, crate::EventKind::MouseEnter);
+        let press_inner = span(3, 7, 12, crate::EventKind::Press);
+        let menu_inner = span(4, 6, 13, crate::EventKind::ContextMenu);
+
+        assert_eq!(
+            context_menu_link(&[outer, hover_inner, press_inner], 5).map(|l| l.node),
+            Some(10)
+        );
+        assert_eq!(
+            context_menu_link(&[outer, hover_inner, menu_inner], 5).map(|l| l.node),
+            Some(13)
+        );
+        assert_eq!(context_menu_link(&[outer], 0).map(|l| l.node), Some(10));
+        assert_eq!(context_menu_link(&[outer], 11).map(|l| l.node), Some(10));
+        assert!(context_menu_link(&[outer], 12).is_none());
+        assert!(context_menu_link(&[hover_inner, press_inner], 4).is_none());
     }
 
     #[test]

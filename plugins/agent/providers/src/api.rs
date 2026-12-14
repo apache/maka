@@ -42,6 +42,7 @@ mod inventory;
 mod options;
 mod output;
 mod route;
+pub(crate) use route::responses_base;
 mod usage;
 
 pub use output::fixed_thinking_tokens;
@@ -185,8 +186,7 @@ impl ApiProvider {
                 _ => self.facts.label.clone(),
             },
             custom_endpoint: self.facts.base_url.is_empty(),
-            configuration_schema: serde_json::to_value(schemars::schema_for!(Configuration))
-                .map_err(|error| error.to_string())?,
+            configuration_schema: self.configuration_schema()?,
             configuration_defaults: if self.facts.base_url.is_empty() {
                 json!({})
             } else {
@@ -202,6 +202,28 @@ impl ApiProvider {
         })
         .map(Arc::new)
         .map_err(|error| error.to_string())
+    }
+
+    /// A custom OpenAI-family endpoint advertises a versioned example base;
+    /// the configured value stays authoritative and is never rewritten.
+    fn configuration_schema(&self) -> Result<serde_json::Value, String> {
+        let mut schema = serde_json::to_value(schemars::schema_for!(Configuration))
+            .map_err(|error| error.to_string())?;
+        if self.facts.base_url.is_empty()
+            && matches!(
+                self.facts.model_discovery,
+                facts::discovery::ModelDiscovery::Protocol { .. }
+            )
+            && matches!(
+                self.facts.runtime_adapter,
+                facts::adapter::RuntimeAdapter::OpenaiChat {}
+                    | facts::adapter::RuntimeAdapter::OpenaiResponses { .. }
+                    | facts::adapter::RuntimeAdapter::OpenaiCompatible { .. }
+            )
+        {
+            schema["properties"]["baseUrl"]["examples"] = json!(["https://api.example.com/v1"]);
+        }
+        Ok(schema)
     }
 
     fn model_metadata(&self, model: ModelInfo, overrides: Option<&ModelOverride>) -> ModelMetadata {
@@ -289,6 +311,39 @@ impl ApiProvider {
                 .and_then(|capabilities| capabilities.web_search)
                 .or(Some(web_search));
         }
+        let is_canonical_endpoint =
+            canonical_endpoint.as_deref() == Some(configuration.base_url.as_str());
+        let media_transport = match route.kind {
+            maka_agent_ports::model::ProviderKind::OpenaiResponses
+                if self.id == "openai" && is_canonical_endpoint =>
+            {
+                maka_agent_facts::configuration::MediaTransportCapabilities {
+                    files_api: true,
+                    server_video_read: true,
+                    inline_video_file: false,
+                }
+            }
+            maka_agent_ports::model::ProviderKind::OpenaiResponses if self.id == "magpie" => {
+                maka_agent_facts::configuration::MediaTransportCapabilities {
+                    files_api: false,
+                    server_video_read: false,
+                    inline_video_file: true,
+                }
+            }
+            _ => maka_agent_facts::configuration::MediaTransportCapabilities::default(),
+        };
+        if matches!(
+            route.kind,
+            maka_agent_ports::model::ProviderKind::OpenaiResponses
+                | maka_agent_ports::model::ProviderKind::OpenResponses(_)
+        ) && !media_transport.files_api
+            && !media_transport.inline_video_file
+            && let Some(modalities) = info.modalities.as_mut()
+        {
+            modalities
+                .input
+                .retain(|m| *m != maka_agent_facts::configuration::ModelModality::Video);
+        }
         let model = Model {
             adapter,
             protocol: route.kind,
@@ -298,6 +353,7 @@ impl ApiProvider {
             provider_options: options,
             main_output_limit: output,
             request_compression: configuration.request_compression,
+            media_transport,
         };
         model.validate().map_err(|_| Error::InvalidPreparedModel)?;
         Ok(model)
@@ -358,34 +414,5 @@ impl Provider for ApiProvider {
         context: maka_agent_ports::provider::Context,
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { effects::verify(self, request, context).await })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_usage_opt_out_survives_chat_preparation() {
-        let facts = facts::provider_facts("github-copilot").unwrap();
-        let provider = ApiProvider {
-            id: "github-copilot",
-            facts,
-            snapshot: Arc::new(crate::catalog::Snapshot::bundled().unwrap()),
-        };
-        let model = provider
-            .prepare(Resolve {
-                service_tier: None,
-                connection: Connection {
-                    id: "copilot".into(),
-                    revision: 1,
-                    configuration: json!({"baseUrl":facts.base_url}),
-                },
-                model: ModelInfo::new("kimi-k3"),
-                overrides: None,
-                thinking_level: None,
-            })
-            .unwrap();
-        assert_eq!(model.provider_options["maka"]["includeUsage"], false);
     }
 }

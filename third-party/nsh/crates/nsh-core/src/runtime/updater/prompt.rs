@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{AppUpdate, UpdateProgress, native};
 use crate::{
     element::{JsError, JsObject, System},
-    ops::{Dialog, DialogButton, DialogButtonStyle},
+    ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
 };
 
 /// Options of `promptForUpdate` ([`prompt_for_update`]).
@@ -140,7 +140,7 @@ impl UpdatePrompt {
         let progress = Box::new(move |p: UpdateProgress| {
             on_progress(p.received as u64, p.total.map(|t| t as u64))
         });
-        let done = native::download(self.sys.clone(), Some(progress));
+        let done = native::download(self.sys.clone(), Some(progress), None);
         async move { done.await.map_err(message) }
     }
 
@@ -242,7 +242,12 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
     let (name, current) = native::shipped(&sys).await;
     let app_name = name.unwrap_or_else(executable_name);
     let current_version = current.unwrap_or_default();
-    let update = match native::check(sys.clone(), options.channel, options.locale).await {
+    let check = super::UpdateCheckOptions {
+        channel: options.channel,
+        locale: options.locale,
+        url: None,
+    };
+    let update = match native::check(sys.clone(), check).await {
         Ok(Some(update)) => update,
         Ok(None) => {
             if !quiet {
@@ -281,7 +286,7 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         Next::Nothing => return,
         Next::InstallOnQuit => {
             let installed = async {
-                native::download(sys.clone(), None).await?;
+                native::download(sys.clone(), None, None).await?;
                 native::install_on_quit(sys.clone()).await
             };
             match installed.await {
@@ -303,7 +308,12 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         url,
     };
     let presenter = crate::element::global::<Presenters>().with_untracked(|p| p.0.clone());
-    let shown = crate::element::is_desktop() && presenter.is_some_and(|present| present(&prompt));
+    // The prompt's window is NSH's, not the app's: no
+    // `capabilities.windows` grant is needed for it.
+    let shown = crate::element::is_desktop()
+        && presenter.is_some_and(|present| {
+            crate::element::desktop::open_builtin_window(|| present(&prompt))
+        });
     if !shown {
         ask_in_alert(prompt).await;
     }
@@ -311,7 +321,7 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
 
 /// An alert with an OK button.
 async fn alert(title: String, message: String) {
-    let _ = crate::element::dialog(Dialog {
+    let _ = crate::element::dialog(AlertDialogRequest {
         id: 0,
         title: Some(title),
         message: Some(message),
@@ -353,7 +363,7 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
         text: text.into(),
         style,
     };
-    let answer = crate::element::dialog(Dialog {
+    let answer = crate::element::dialog(AlertDialogRequest {
         id: 0,
         title: Some(format!(
             "A new version of {} is available!",

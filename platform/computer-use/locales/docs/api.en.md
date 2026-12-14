@@ -23,7 +23,7 @@ Entry points (selection emits initial state):
   Window entries include `pid` and `bindable`. Select a window with `bindable: true`.
   An unavailable binding includes `bindingError`. Bindable macOS entries also include
   `applicationId` and `appPath`. App consent and live identity are checked when binding.
-- `const app = await cua.getApp("Name / bundle ID / app path")` or `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` or `getApp({windowId}, {emit?})`.
   macOS launches a missing app. Windows getApp selects an already open window;
   use `await cua.computer.launch_app({app: appId})` with an ID from cua.listApps(),
   then refresh inventory and select its exact window.
@@ -135,7 +135,7 @@ input. For native text entry prefer `typeText` or `setValue`; macOS `paste` pref
 background delivery and falls back to foreground clipboard paste only when needed.
 Native menus may activate their window. Some coordinate routes can move the system
 pointer; delivery metadata reports the actual route. Native
-`app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`,
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`,
 and `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})`
 explicitly request a foreground route when needed (such as titlebar moves, window
 resizes, or cross-window drags); the default is `"background"`. Do not retry an unverified input

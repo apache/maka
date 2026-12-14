@@ -232,8 +232,15 @@ export function createChecklistState(source: ComposerChecklistSource, sessionId:
             for (;;) {
               const page: AgentChecklist | null = await opened.next();
               if (!alive) return;
-              if (page === null)
+              if (page === null) {
+                if (reconnects < 5) {
+                  reconnects += 1;
+                  if (reconnects > 1)
+                    await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));
+                  break;
+                }
                 throw new UiError('Checklist updates ended. Reopen the conversation.');
+              }
               reconnects = 0;
               if (!shouldAcceptHead(page)) continue;
               const windowSize = desiredOpenWindow(page);
@@ -252,7 +259,7 @@ export function createChecklistState(source: ComposerChecklistSource, sessionId:
             }
           } catch (reason) {
             if (!alive) return;
-            if (isObservationCancelled(reason) && reconnects < 3) {
+            if (isObservationCancelled(reason) && reconnects < 5) {
               reconnects += 1;
               if (reconnects > 1)
                 await new Promise((resolve) => setTimeout(resolve, 250 * reconnects));

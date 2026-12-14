@@ -83,11 +83,11 @@ impl Scheduler {
         let mut tools = vec![ToolRegistration {
             definition: ToolDefinition { provider: None, name: "ScheduledTask".into(),
                 description: concat!(
-                    "Manage this conversation's automations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
+                    "Manage automations for this conversation (or across conversations when called from the Bot). Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
-                    "Use a time schedule or a sandboxed Deno script. Scripts run JavaScript or TypeScript in the conversation workspace, support npm:, jsr:, and node: imports, and default to 60-second checks. ",
-                    "Print true, false, or JSON.stringify({trigger, dedupeKey, summary, data, state}) on the last non-empty stdout line. Only the boolean trigger is required in an object. Boolean checks fire on the first true and rearm on false. A true keyed check fires when its key differs from the last fired key, even across false checks. Summary and data accompany the message. ",
-                    "Read previous JSON state from MAKA_AUTOMATION_STATE. Omit state to keep it or return null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task). ",
+                    "Use a time schedule or a Code Mode script. Scripts run async JavaScript with the conversation's sandboxed tools (tools.Read, tools.Write, tools.Edit, tools.ApplyPatch, tools.Shell, tools.WebFetch, tools.SessionList, tools.SessionRead, tools.Recall, tools.RecallMore, and permitted tools.mcp__* listed in ALL_TOOLS) and default to 60-second checks. ",
+                    "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Boolean checks fire on the first true and rearm on false. A true keyed check fires when its key differs from the last fired key, even across false checks. Summary and data accompany the message. Use text(...) for diagnostic output. ",
+                    "Read previous JSON state with load(\"state\"). Update it via the returned state field or store(\"state\", value); omit state to keep it or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task). ",
                     "A new discovery plan waits for user approval. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
                     "Times are Unix milliseconds and timezone is an IANA name. List returns tasks and revisions.",
                 ).into(),
@@ -303,7 +303,7 @@ impl Owner {
     }
 
     async fn scheduled_tool(
-        &self,
+        self: &Arc<Self>,
         input: Input,
         context: ToolCallContext,
         cancellation: CancellationToken,
@@ -348,6 +348,7 @@ impl Owner {
             let session = current_session().map_err(failed)?;
             return self
                 .test_script(
+                    &context.execution.session_id,
                     &session.configuration,
                     &view.spec.permission_ceiling.sandbox,
                     source,
@@ -375,9 +376,13 @@ impl Owner {
             }
             return Ok(receipt["result"].clone());
         }
+        if self.settings.bot {
+            self.bot.load().await.map_err(reason)?;
+        }
+        let is_bot = self.settings.bot && self.bot.is(&context.execution.session_id);
         let mut catalog = self.scheduler.load().await?;
         if let Input::List { after } = &input {
-            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id))
+            let mut tasks = catalog.plans.values().filter(|saved| after.as_ref().is_none_or(|after| saved.plan.task.id > *after) && (is_bot || matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)))
                 .take(21).map(Saved::summary).collect::<Vec<_>>();
             let more = tasks.len() > 20;
             tasks.truncate(20);
@@ -549,7 +554,8 @@ impl Owner {
                 if saved.plan.edit_revision != revision {
                     return Err("scheduler_revision_changed".into());
                 }
-                if !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
+                if !is_bot
+                    && !matches!(&saved.plan.task.created_by, Creator::Agent { session_id } if session_id == &context.execution.session_id)
                 {
                     return Err("scheduler_task_outside_conversation".into());
                 }
@@ -638,50 +644,4 @@ impl Owner {
 }
 fn failed(error: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn scheduled_task_uses_mode_for_test_script_with_object_state_schema_and_specific_errors() {
-        let schema = maka_tool_catalog::input::inline_refs(
-            serde_json::to_value(schemars::schema_for!(ToolRequest<Input>)).unwrap(),
-        );
-        let variants = schema["properties"]["request"]["oneOf"]
-            .as_array()
-            .expect("flat oneOf schema for mode-tagged Input");
-        let test_script = variants
-            .iter()
-            .find(|variant| variant["properties"]["mode"]["const"] == "test_script")
-            .expect("test_script mode variant");
-        assert!(
-            test_script["properties"]["state"].is_object(),
-            "state property must be a schema object, got {}",
-            test_script["properties"]["state"]
-        );
-
-        assert!(
-            serde_json::from_value::<ToolRequest<Input>>(json!({
-                "request": { "mode": "test_script", "source": "console.log(true)" }
-            }))
-            .is_ok()
-        );
-        let missing = serde_json::from_value::<ToolRequest<Input>>(json!({
-            "request": { "mode": "create", "title": "t" }
-        }))
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(missing.contains("intentBody"), "{missing}");
-        let unknown = serde_json::from_value::<ToolRequest<Input>>(json!({
-            "request": { "mode": "list", "extra": 1 }
-        }))
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(unknown.contains("extra"), "{unknown}");
-    }
 }

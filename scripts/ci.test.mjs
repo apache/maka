@@ -244,7 +244,10 @@ test('external_jobs run on both native workers and the Linux workspace suite', (
   assert.ok(plan.suites.root);
   assert.ok(!worker.suites.includes('macos-nsh'));
   assert.ok(!suites['agent-execution'].cargoArgs.includes('--workspace'));
-  assert.equal(plan.suites['agent-execution'].filter, 'binary_id(=maka-cli::external_jobs)');
+  assert.equal(
+    plan.suites['agent-execution'].filter,
+    '(binary_id(=maka-cli::blackbox) & test(external_jobs::))',
+  );
 });
 
 test('Node tooling tests under scripts/ map to tooling instead of triggering full CI', () => {
@@ -311,11 +314,17 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     root: {
       packages,
       workspace_members: packages.map((pkg) => pkg.id),
-      resolve: { nodes: packages.map((pkg) => ({ id: pkg.id, deps: [] })) },
+      resolve: {
+        nodes: packages.map((pkg) => ({
+          id: pkg.id,
+          deps: pkg.id === 'maka-cli' ? [{ pkg: 'maka-agent-native' }] : [],
+        })),
+      },
     },
   };
   for (const path of [
     'platform/host-runtime/src/sandbox/windows/guards.rs',
+    'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
     'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
     'plugins/agent/native/src/executor/external/claude/interactive.rs',
@@ -338,16 +347,23 @@ test('Windows process, sandbox and account-guard regressions are selected from t
       /native_task_namespace_can_be_denied_by_policy/,
     );
     assert.match(plan.suites['windows-shell'].filter, /sandbox::windows::policy::tests::/);
+    assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
-        '(binary_id(=maka-cli::integration) & test(sandbox::isolated::))',
+        '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       ),
     );
     assert.ok(!suites['windows-shell'].cargoArgs.includes('--workspace'));
+    assert.deepEqual(suites['windows-shell'].targetArgs, [
+      '--lib',
+      '--test',
+      'blackbox',
+      '--test',
+      'integration',
+    ]);
     for (const pkg of [
       'maka-process',
       'maka-cli',
-      'maka-agent-native',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
@@ -1114,13 +1130,11 @@ test('scoped native workers compile once with one unified Cargo feature scope', 
         '--bin',
         'maka',
         '--test',
-        'integration',
+        'blackbox',
         '--bin',
         'maka-desktop-shell',
         '--test',
         'open_directly',
-        '--test',
-        'external_jobs',
         '--test',
         'native-desktop',
         '--test',
@@ -1205,17 +1219,25 @@ test('every root suite package reference matches a real workspace crate', () => 
   assert.deepEqual(missing, []);
 });
 
-test('fast PR check runs formatting, ASF headers, migration lock, and i18n without npm dependencies', async () => {
+test('fast PR check runs formatting, ASF headers, migration lock, i18n, oracle guard, comment hygiene, and zero-dep script tests without npm dependencies', async () => {
   const calls = [];
   const exec = executor(root, {}, { run: async (exe, args) => calls.push({ exe, args }) });
   await exec.check('pr');
-  assert.deepEqual(calls, [
+  assert.deepEqual(calls.slice(0, 7), [
     { exe: 'cargo', args: ['fmt', '--all', '--', '--check'] },
     { exe: 'rustfmt', args: ['--check', '--edition', '2024', 'scripts/ci/archive-lock.rs'] },
     { exe: process.execPath, args: ['scripts/asf-license-headers.mjs', 'check'] },
     { exe: process.execPath, args: ['scripts/rust/migration-lock.mjs', 'check'] },
     { exe: process.execPath, args: ['scripts/i18n/check.mjs'] },
+    { exe: process.execPath, args: ['scripts/ci/oracle-guard.mjs', 'check'] },
+    { exe: process.execPath, args: ['scripts/ci/comment-hygiene.mjs', 'check'] },
   ]);
+  assert.equal(calls.length, 8);
+  assert.equal(calls[7].exe, process.execPath);
+  assert.equal(calls[7].args[0], '--test');
+  const testArgs = calls[7].args.map((arg) => arg.replaceAll('\\', '/'));
+  assert.ok(testArgs.includes('scripts/ci/oracle-guard.test.mjs'));
+  assert.ok(testArgs.includes('scripts/ci/comment-hygiene.test.mjs'));
 });
 
 test('scheduled CI events plan full validation across all maintained workers', async () => {
@@ -1228,6 +1250,47 @@ test('scheduled CI events plan full validation across all maintained workers', a
     planned.workers.map((worker) => worker.id),
     workers.map((worker) => worker.id),
   );
+});
+
+test('shared history and Room changes select iOS without selecting it for unrelated Workbench UI', () => {
+  const selectsIos = (file) => {
+    const plan = createPlan({
+      root,
+      changes: ['products/maka/workbench/app/' + file],
+      metadata: {},
+      revision: 'test',
+      baseline: 'base',
+    });
+    return plan.suites.root?.filter.includes('package(=maka-ios-shell)') ?? false;
+  };
+  assert.ok(selectsIos('history.ts'));
+  assert.ok(selectsIos('roomMessage.ts'));
+  assert.ok(selectsIos('skillTokenText.ts'));
+  assert.equal(selectsIos('Conversation.tsx'), false);
+});
+
+test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const app = 'products/maka/ios-shell/tests/chat.test.ts';
+  for (const file of [app, iosValidation.scriptTest]) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), '');
+  }
+  for (const check of ['ios', 'tooling-tests']) {
+    const files = [];
+    await executor(
+      dir,
+      {},
+      {
+        run: async (exe, args) => {
+          if (exe === process.execPath && args[0] === '--test')
+            files.push(...args.slice(1).map((file) => file.replaceAll('\\', '/')));
+        },
+      },
+    ).check(check);
+    assert.deepEqual(files.sort(), [app, iosValidation.scriptTest], check);
+  }
 });
 
 test('an iOS app-only change runs the TypeScript contracts suite', () => {

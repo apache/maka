@@ -31,7 +31,7 @@ pub use catalogue::{Catalogue, Description, Selection};
 pub use client::Call;
 pub use endpoints::{Endpoints, HostEndpoint};
 pub use gateway::{GATEWAY, with_gateway};
-pub use policy::{Endpoint, NativeGrant, Peer, PeerApproval, PeerPolicy, Peers};
+pub use policy::{Endpoint, Peer, PeerApproval, PeerPolicy, Peers};
 pub use server::Server;
 pub use wire::{Reply, Source};
 

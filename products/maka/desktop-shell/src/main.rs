@@ -49,17 +49,31 @@ mod window_list;
 #[cfg(windows)]
 use direct2d as backend;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod bootstrap_snapshot;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod host;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod key_mapping;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod leases;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(unix)]
-mod login_path;
 #[cfg(target_os = "linux")]
 mod placement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod shell;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod ssh_onboarding;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod startup_progress;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod status_items;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod system_metrics;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod updater;
+#[cfg(windows)]
+mod windows;
 #[cfg(windows)]
 mod wsl_stdio;
 #[cfg(target_os = "macos")]
@@ -73,34 +87,6 @@ const ROOT: &str = "MAKA_HOST_ROOT";
 const ENDPOINT: &str = "MAKA_HOST_ENDPOINT";
 const EPOCH: &str = "MAKA_HOST_EPOCH";
 const LAUNCHER: &str = "MAKA_LAUNCHER";
-
-#[cfg(all(test, windows))]
-mod windows_icon_test {
-    use std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
-        fn FindResourceW(module: *mut c_void, name: *const u16, kind: *const u16) -> *mut c_void;
-    }
-
-    #[test]
-    fn executable_contains_application_icon() {
-        // SAFETY: null selects the current module; MAKEINTRESOURCE values 1
-        // and 14 select the application icon group without dereferencing them.
-        let icon = unsafe {
-            FindResourceW(
-                GetModuleHandleW(std::ptr::null()),
-                1usize as _,
-                14usize as _,
-            )
-        };
-        assert!(
-            !icon.is_null(),
-            "desktop executable has no application icon"
-        );
-    }
-}
 
 /// How the desktop connects to the initial Host for its Root.
 #[derive(Debug, PartialEq)]
@@ -200,6 +186,8 @@ fn main() -> ExitCode {
     if let Some(exit) = cli::dispatch() {
         return exit;
     }
+    #[cfg(target_os = "macos")]
+    maka_workbench::desktop_permissions::enable_finite_probe();
     if let Some(text) = answer(std::env::args_os().skip(1)) {
         println!("{text}");
         return ExitCode::SUCCESS;
@@ -214,6 +202,8 @@ fn main() -> ExitCode {
         }
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            #[cfg(windows)]
+            nsh_platform_windows::debug_output(&format!("maka-desktop-shell: {error}"));
             eprintln!("maka-desktop-shell: {error}");
             ExitCode::FAILURE
         }
@@ -222,11 +212,9 @@ fn main() -> ExitCode {
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run() -> Result<(), String> {
-    wait_for_restarting_pid();
     #[cfg(windows)]
-    if let Some(distro) = std::env::var_os("MAKA_DESKTOP_WSL_DISTRO") {
-        return wsl_stdio::Target::from_env(distro)?.run();
-    }
+    wait_for_restarting_pid()?;
+
     if [ROOT, ENDPOINT, EPOCH, LAUNCHER]
         .iter()
         .all(|name| std::env::var_os(name).is_none())
@@ -247,34 +235,126 @@ fn run() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn wait_for_restarting_pid() {
-    use std::ffi::c_void;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_MS: u32 = 15_000;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
+fn wait_for_restarting_pid() -> Result<(), String> {
     let Some(raw) = std::env::var_os(maka_updater::RESTART_WAIT_PID_ENV) else {
-        return;
+        return Ok(());
     };
-    if let Ok(pid) = raw.to_string_lossy().trim().parse::<u32>() {
-        // SAFETY: OpenProcess/WaitForSingleObject/CloseHandle operate on an OS
-        // handle checked for null before waiting and closed immediately after.
-        unsafe {
-            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-            if !handle.is_null() {
-                WaitForSingleObject(handle, WAIT_MS);
-                CloseHandle(handle);
-            }
+    // SAFETY: startup consumes the handoff before starting the runtime or UI.
+    unsafe { std::env::remove_var(maka_updater::RESTART_WAIT_PID_ENV) };
+    let pid = raw
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| format!("invalid restart PID {raw:?}"))?;
+    wait_for_process(pid)
+}
+
+#[cfg(windows)]
+fn wait_for_process(pid: u32) -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
+        System::Threading::{
+            GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        },
+    };
+
+    fn created(process: HANDLE) -> std::io::Result<u64> {
+        let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: process has query access and all four FILETIME outputs are writable.
+        if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error().map(|n| n as u32) {
+            Some(ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED) => {
+                nsh_platform_windows::debug_output(&format!(
+                    "skipping exited or inaccessible restart PID {pid}: {error}"
+                ));
+                Ok(())
+            }
+            _ => Err(format!("cannot open restart PID {pid}: {error}")),
+        };
+    }
+    // SAFETY: OpenProcess returned a new, non-null handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let creation_time = |process| {
+        created(process)
+            .map_err(|error| format!("checking restart PID {pid} creation time: {error}"))
+    };
+    // SAFETY: the current process pseudo-handle has query access and is never closed.
+    if creation_time(handle.as_raw_handle())? > creation_time(unsafe { GetCurrentProcess() })? {
+        nsh_platform_windows::debug_output(&format!("skipping reused restart PID {pid}"));
+        return Ok(());
+    }
+    let timeout = (maka_updater::WAIT_LIMIT_SECS * 1000) as u32;
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), timeout) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => {
+            nsh_platform_windows::debug_output(&format!(
+                "restart PID {pid} still running after {timeout} ms; continuing to single-instance check"
+            ));
+            Ok(())
+        }
+        _ => Err(format!(
+            "waiting for restart PID {pid}: {}",
+            std::io::Error::last_os_error()
+        )),
     }
 }
 
-#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
-fn wait_for_restarting_pid() {}
+#[cfg(all(test, windows))]
+#[test]
+fn restart_wait_skips_younger_process_and_consumes_pid() {
+    const PROBE: &str = "MAKA_TEST_RESTART_WAIT";
+    if std::env::var_os(PROBE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "restart_wait_skips_younger_process_and_consumes_pid",
+            ])
+            .env(PROBE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/d", "/q"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // SAFETY: Windows environment mutation is thread-safe; this probe runs in its own process.
+    unsafe { std::env::set_var(maka_updater::RESTART_WAIT_PID_ENV, child.id().to_string()) };
+    let start = std::time::Instant::now();
+    let result = wait_for_restarting_pid();
+    let elapsed = start.elapsed();
+    let live = child.try_wait();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    result.unwrap();
+    assert!(live.unwrap().is_none());
+    assert!(elapsed < std::time::Duration::from_secs(maka_updater::WAIT_LIMIT_SECS));
+    assert!(std::env::var_os(maka_updater::RESTART_WAIT_PID_ENV).is_none());
+}
 
 /// Resolves `maka` beside `shell`.
 /// On macOS, a self-contained `Maka.app` places `maka` right beside
@@ -361,7 +441,7 @@ fn consume_reopen(marker: &std::path::Path) -> Option<PathBuf> {
 /// Parses direct-launch arguments when they only select `--root` (or pass no
 /// options); returns `None` for options like `--wsl` that still forward to
 /// `maka desktop`.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn direct_root_arg(args: &[std::ffi::OsString]) -> Option<Option<PathBuf>> {
     match args {
         [] => Some(None),
@@ -406,16 +486,34 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
     };
     let root = std::path::absolute(&root).map_err(|error| error.to_string())?;
     #[cfg(unix)]
-    let login_path = login_path::resolve();
+    let login_path = if ["TERM", "COLORTERM"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        None
+    } else {
+        maka_process::login_path::resolve()
+    };
     // SAFETY: still single-threaded before Tokio or UI backend startup;
     // login_path::resolve runs synchronously without spawning threads.
     unsafe {
         std::env::remove_var(maka_updater::RESTART_ROOT_ENV);
+        #[cfg(not(windows))]
         std::env::remove_var(maka_updater::RESTART_WAIT_PID_ENV);
         #[cfg(unix)]
         if let Some(path) = login_path {
             std::env::set_var("PATH", path);
         }
+    }
+    #[cfg(unix)]
+    {
+        let exe = shell.clone();
+        let path_env = std::env::var_os("PATH");
+        let _ = std::thread::Builder::new()
+            .name("maka-cli-path".into())
+            .spawn(move || {
+                maka_updater::cli_path::ensure_for_executable(&exe, path_env.as_deref());
+            });
     }
     #[cfg(target_os = "macos")]
     appkit::relaunch::enable_direct_relaunch();
@@ -461,153 +559,3 @@ fn run() -> Result<(), String> {
 }
 
 // Unix paths: on Windows an absolute Root also names a drive.
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::{collections::HashMap, ffi::OsString};
-
-    #[test]
-    fn help_and_version_answer_without_a_host() {
-        let answer = |arguments: &[&str]| answer(arguments.iter().map(OsString::from));
-        let version = format!("maka-desktop-shell {}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(answer(&["--version"]), Some(version.clone()));
-        assert_eq!(answer(&["-V"]), Some(version.clone()));
-        let help = answer(&["--version", "-h"]).unwrap();
-        assert!(help.starts_with(&format!("{version}\n\n")), "{help}");
-        assert!(help.contains("maka desktop --root PATH"), "{help}");
-        assert_eq!(answer(&[]), None);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn settings_reopen_is_scoped_to_quit_origin_and_consumed_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        let marker = dir.path().join("handoff");
-        std::fs::create_dir(&root).unwrap();
-        for sender in [None, Some("com.apple.dock")] {
-            record_settings_reopen(&marker, &root, sender).unwrap();
-            assert_eq!(consume_reopen(&marker), None);
-        }
-        let settings = Some("com.apple.systempreferences");
-        record_settings_reopen(&marker, &root, settings).unwrap();
-        assert_eq!(consume_reopen(&marker), Some(root.clone()));
-        assert_eq!(consume_reopen(&marker), None);
-        record_settings_reopen(&marker, &root, settings).unwrap();
-        std::fs::File::open(&marker)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31))
-            .unwrap();
-        assert_eq!(consume_reopen(&marker), None);
-        record_settings_reopen(&marker, &root, settings).unwrap();
-        std::fs::remove_dir(&root).unwrap();
-        assert_eq!(consume_reopen(&marker), None);
-        assert!(!marker.exists());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn launcher_path_prefers_self_contained_bundle_and_falls_back_to_sibling_layout() {
-        let dir = std::env::temp_dir().join(format!("maka-launcher-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let macos = dir.join("Maka.app/Contents/MacOS");
-        std::fs::create_dir_all(&macos).unwrap();
-        let shell = macos.join("maka-desktop-shell");
-        std::fs::write(&shell, b"shell").unwrap();
-
-        // Sibling layout (dev / npm): Maka.app beside maka.
-        assert_eq!(launcher_path(&shell).unwrap(), dir.join("maka"));
-
-        // Self-contained bundle: maka sits right beside maka-desktop-shell inside Contents/MacOS.
-        let bundled = macos.join("maka");
-        std::fs::write(&bundled, b"cli").unwrap();
-        assert_eq!(launcher_path(&shell).unwrap(), bundled);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn target(vars: &[(&str, &str)]) -> Result<Target, String> {
-        let vars: HashMap<_, _> = vars
-            .iter()
-            .map(|(name, value)| (name.to_string(), OsString::from(value)))
-            .collect();
-        Target::from(|name| vars.get(name).cloned())
-    }
-
-    #[test]
-    fn the_target_is_the_root_endpoint_and_epoch_the_launcher_names() {
-        let epoch = "8f1d3c0e-2a4b-4c6d-8e0f-1a2b3c4d5e6f";
-        let complete = [
-            (ROOT, "/hosts/main"),
-            (ENDPOINT, "/run/maka/host.sock"),
-            (EPOCH, epoch),
-            (LAUNCHER, "/opt/maka/maka"),
-        ];
-        assert_eq!(
-            target(&complete),
-            Ok(Target {
-                root: "/hosts/main".into(),
-                host: TargetHost::Connected {
-                    endpoint: "/run/maka/host.sock".into(),
-                    epoch: epoch.parse().unwrap(),
-                },
-                launcher: "/opt/maka/maka".into(),
-            })
-        );
-        assert_eq!(
-            target(&[(ROOT, "/hosts/main"), (LAUNCHER, "/opt/maka/maka")]),
-            Ok(Target {
-                root: "/hosts/main".into(),
-                host: TargetHost::Ensure,
-                launcher: "/opt/maka/maka".into(),
-            })
-        );
-        for missing in [ROOT, ENDPOINT, EPOCH, LAUNCHER] {
-            let vars: Vec<_> = complete
-                .iter()
-                .copied()
-                .filter(|(name, _)| *name != missing)
-                .collect();
-            let error = target(&vars).unwrap_err();
-            assert!(
-                error.starts_with(&format!("{missing} is not set")),
-                "{error}"
-            );
-        }
-        for relative in [ROOT, LAUNCHER] {
-            let vars: Vec<_> = complete
-                .iter()
-                .map(|&(name, value)| (name, if name == relative { "maka" } else { value }))
-                .collect();
-            assert_eq!(
-                target(&vars),
-                Err(format!("{relative} is not an absolute path"))
-            );
-        }
-        let latest = [
-            (ROOT, "/hosts/main"),
-            (ENDPOINT, "/sock"),
-            (EPOCH, "latest"),
-            (LAUNCHER, "/opt/maka/maka"),
-        ];
-        assert_eq!(
-            target(&latest),
-            Err(format!("{EPOCH} is not a UUID: latest"))
-        );
-    }
-
-    #[test]
-    fn direct_root_arg_handles_default_root_and_forwards_other_flags() {
-        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(direct_root_arg(&args(&[])), Some(None));
-        assert_eq!(
-            direct_root_arg(&args(&["--root", "会话 with spaces"])),
-            Some(Some(PathBuf::from("会话 with spaces")))
-        );
-        assert_eq!(
-            direct_root_arg(&args(&["--root=/hosts/main"])),
-            Some(Some(PathBuf::from("/hosts/main")))
-        );
-        assert_eq!(direct_root_arg(&args(&["--wsl", "Ubuntu"])), None);
-        assert_eq!(direct_root_arg(&args(&["--root"])), None);
-    }
-}

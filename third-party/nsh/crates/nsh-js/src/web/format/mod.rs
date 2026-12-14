@@ -3,7 +3,11 @@
 //! digits; grouping; sign display; standard, scientific, engineering and
 //! compact notation) and `Intl.DateTimeFormat` (the date and time fields,
 //! `dateStyle` / `timeStyle`, 12- and 24-hour cycles; local time, UTC, a
-//! fixed offset or a named zone the app ships), with `format`, `formatToParts` and `resolvedOptions`;
+//! fixed offset or a named zone the app ships), `Intl.ListFormat` (a
+//! list joined with the language's conjunction, disjunction or unit
+//! separator) and `Intl.RelativeTimeFormat` (a count in a unit as
+//! "3 minutes ago" or "in 2 days", in the language's CLDR patterns), with
+//! `format`, `formatToParts` and `resolvedOptions`;
 //! and the locale-aware `toLocaleString` of numbers, BigInts and dates.
 //! QuickJS has no `Intl`; this one formats natively, in Rust.
 //!
@@ -14,7 +18,13 @@
 //! `nsh-i18n`'s `data/`), which the bundle registers before the app runs
 //! (`nsh:rt`'s `i18n`, [`add_languages`]). A locale without data resolves
 //! to the next requested one, then the device's (`Environment::locale`),
-//! then `en-US`. Local time is
+//! then `en-US`. A language's data may say it writes numbers with digits
+//! of its own (Persian's `arabext`), and a tag's numbering system
+//! (`fa-u-nu-latn`, `en-US-u-nu-arab`) is honored where CLDR has its
+//! digits: numbers and dates are written with them and with the symbols
+//! the language has for that system, as browsers do (`locale.rs`).
+//! `resolvedOptions().numberingSystem` names the system and `locale` the
+//! tag with it. Local time is
 //! `Date`'s, and is named as the zone it is computed in: as the C library
 //! computing it reads that zone (`TZ`, `/etc/localtime`; the browser's on
 //! the web), or where that is out of its sight (Windows, Android) as the
@@ -29,20 +39,34 @@
 //! named zones (`America/New_York`) are those the app ships (nsh.json
 //! `timeZones`: their rules from the IANA database, `zone.rs`), registered
 //! with the languages ([`add_zones`]); their short names are the
-//! database's abbreviations (`EST`), else the offset (`GMT+10:30`). TypeScript declares all of
-//! it in its ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
+//! database's abbreviations (`EST`), their long names the English ones for
+//! North American zones (`Eastern Standard Time`), else the offset
+//! (`GMT+10:30`, `GMT+05:30`). `Intl.supportedValuesOf("timeZone")` lists the
+//! named zones the app ships. TypeScript declares all of it in its
+//! ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
 //!
-//! Not there: `Collator`, `RelativeTimeFormat`,
-//! `ListFormat`, `DisplayNames`, `Segmenter`, `Intl.Locale`; named time
-//! zones the app does not ship, long zone names (`Eastern Standard Time`),
-//! `Intl.supportedValuesOf`;
-//! calendars other than the Gregorian, non-Latin digits, `currencySign:
-//! "accounting"` (written as `standard`) and currency names (written as
-//! codes). The constructors need `new`.
+//! `Intl.Collator` and `String.prototype.localeCompare` compare strings as
+//! the language sorts them (`collate.rs`: accents and case on their own
+//! levels, the language's own letters, `numeric`), without the Unicode
+//! Collation Algorithm's tables.
+//!
+//! Not there: `DisplayNames`, `Segmenter`,
+//! `Intl.Locale`; named time
+//! zones the app does not ship, long zone names of languages other than
+//! English;
+//! calendars other than the Gregorian, `NumberFormat`'s `numberingSystem`
+//! option (the tag's extension is honored),
+//! `currencySign: "accounting"` (written as `standard`) and currency names
+//! (written as codes). The constructors need `new`.
 
+mod collate;
 mod date;
+mod list;
 mod locale;
 mod number;
+mod numbering;
+mod plural;
+mod relative;
 mod zone;
 
 use std::ffi::c_int;
@@ -101,17 +125,28 @@ fn requested(cx: Ctx, locales: Raw) -> R<Vec<String>> {
     };
     let mut out = Vec::with_capacity(tags.len());
     for tag in tags {
-        match nsh_core::platform::Locale::parse(&tag) {
-            Some(t) if !out.iter().any(|o: &String| o == t.as_str()) => {
-                out.push(t.as_str().to_owned())
-            }
-            Some(_) => {}
-            None => {
-                return Err(js::range_error(
-                    cx,
-                    &format!("Incorrect locale information provided: {tag}"),
-                ));
-            }
+        let Some(t) = nsh_core::platform::Locale::parse(&tag) else {
+            return Err(js::range_error(
+                cx,
+                &format!("Incorrect locale information provided: {tag}"),
+            ));
+        };
+        // A calendar this formats and a numbering system the tag asks for
+        // stay in the canonical tag (keywords in order), as browsers keep
+        // them in `getCanonicalLocales` and `supportedLocalesOf`.
+        let calendar = locale::unicode_keyword(&tag, "ca")
+            .and_then(locale::Calendar::named)
+            .map(|c| format!("ca-{}", c.name()));
+        let system =
+            locale::numbering_keyword(&tag).map(|s| format!("nu-{}", s.to_ascii_lowercase()));
+        let keywords: Vec<String> = calendar.into_iter().chain(system).collect();
+        let canonical = if keywords.is_empty() {
+            t.as_str().to_owned()
+        } else {
+            format!("{}-u-{}", t.as_str(), keywords.join("-"))
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
         }
     }
     Ok(out)
@@ -429,12 +464,7 @@ fn format_number(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
         (nf.locale.clone(), nf.format.clone())
     };
     let value = number_value(cx, value)?;
-    Ok(number::format(
-        &value,
-        &format,
-        &locale.numbers,
-        locale.tag.as_str(),
-    ))
+    Ok(number::format(&value, &format, &locale.numbers))
 }
 
 native!(
@@ -476,8 +506,11 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
-        set("numberingSystem", text("latn")?)?;
+        set("locale", text(&locale.name)?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         match &f.style {
             Style::Decimal => set("style", text("decimal")?)?,
             Style::Percent => set("style", text("percent")?)?,
@@ -552,7 +585,7 @@ native!(
 );
 
 native!(
-    /// `supportedLocalesOf` of both classes: the requested tags with data.
+    /// `supportedLocalesOf` of the classes: the requested tags with data.
     fn supported_locales_of(cx, this, args) {
         let tags = requested(cx, args.get(0))?;
         let mut items = Vec::new();
@@ -574,6 +607,264 @@ native!(
             items.push(js::string(cx, &tag)?);
         }
         js::new_array(cx, items)
+    }
+);
+
+native!(
+    /// `Intl.supportedValuesOf`: the named zones the app ships, sorted.
+    fn supported_values_of(cx, this, args) {
+        let key = js::to_string(cx, args.get(0))?;
+        if key != "timeZone" {
+            return Err(js::range_error(cx, &format!("Invalid key: {key}")));
+        }
+        let names = {
+            let mut names: Vec<String> = super::web(cx).zones.names().map(str::to_owned).collect();
+            names.sort_unstable();
+            names
+        };
+        let mut items = Vec::with_capacity(names.len());
+        for name in &names {
+            items.push(js::string(cx, name)?);
+        }
+        js::new_array(cx, items)
+    }
+);
+
+// --- ListFormat -------------------------------------------------------------
+
+fn list_format(cx: Ctx, options: Raw) -> R<list::Format> {
+    use list::{Format, Style, Type};
+    let o = self::options(cx, options)?;
+    let kind = match string_option(cx, &o, "type", &["conjunction", "disjunction", "unit"])? {
+        Some("disjunction") => Type::Disjunction,
+        Some("unit") => Type::Unit,
+        _ => Type::Conjunction,
+    };
+    let style = match string_option(cx, &o, "style", &["long", "short", "narrow"])? {
+        Some("short") => Style::Short,
+        Some("narrow") => Style::Narrow,
+        _ => Style::Long,
+    };
+    Ok(Format { kind, style })
+}
+
+/// The items of `list`: `undefined` (empty) or an iterable whose items are
+/// string primitives (ECMA-402's `StringListFromIterable`).
+fn list_items(cx: Ctx, list: Raw) -> R<Vec<String>> {
+    if js::is_undefined(list) {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    // `for_each` resolves `Symbol.iterator` via prototype lookup (so string
+    // primitives iterate by code point) and runs `IteratorClose` on error.
+    js::for_each(cx, list, |item| {
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsString(item.raw()) } {
+            return Err(js::type_error(cx, "List items must be strings"));
+        }
+        items.push(js::to_string(cx, item.raw())?);
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+struct ListFormat {
+    locale: Locale,
+    format: list::Format,
+    /// `format`, bound to the object (made on first read).
+    bound: Option<V>,
+}
+
+trace!(ListFormat { bound });
+
+impl Object for ListFormat {}
+
+fn format_list(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
+    let (locale, format) = {
+        let lf = data::<ListFormat>(cx, this, "ListFormat")?;
+        (lf.locale.clone(), lf.format)
+    };
+    let items = list_items(cx, value)?;
+    Ok(list::format(&items, &format, &locale.lists))
+}
+
+native!(
+    fn list_format_constructor(cx, this, args) {
+        let locale = resolve(cx, args.get(0))?;
+        let format = list_format(cx, args.get(1))?;
+        instance(cx, this, Class::ListFormat, ListFormat { locale, format, bound: None })
+    }
+);
+
+native!(
+    fn list_format_format(cx, this, args) {
+        if let Some(bound) = &data::<ListFormat>(cx, this, "ListFormat")?.bound {
+            return Ok(bound.clone_ref());
+        }
+        let f = js::closure(cx, vec![V::dup(cx, this)], |cx, captures, args| {
+            let parts = format_list(cx, captures[0].raw(), args.get(0))?;
+            js::string(cx, &join(&parts))
+        })?;
+        data::<ListFormat>(cx, this, "ListFormat")?.bound = Some(f.clone_ref());
+        Ok(f)
+    }
+);
+
+native!(
+    fn list_format_to_parts(cx, this, args) {
+        let parts = format_list(cx, this, args.get(0))?;
+        parts_array(cx, &parts)
+    }
+);
+
+native!(
+    fn list_format_resolved_options(cx, this, args) {
+        use list::{Style, Type};
+        let (locale, f) = {
+            let lf = data::<ListFormat>(cx, this, "ListFormat")?;
+            (lf.locale.clone(), lf.format)
+        };
+        let o = js::new_object(cx)?;
+        let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
+        let text = |s: &str| js::string(cx, s);
+        set("locale", text(locale.tag.as_str())?)?;
+        set(
+            "type",
+            text(match f.kind {
+                Type::Conjunction => "conjunction",
+                Type::Disjunction => "disjunction",
+                Type::Unit => "unit",
+            })?,
+        )?;
+        set(
+            "style",
+            text(match f.style {
+                Style::Long => "long",
+                Style::Short => "short",
+                Style::Narrow => "narrow",
+            })?,
+        )?;
+        Ok(o)
+    }
+);
+
+// --- RelativeTimeFormat ----------------------------------------------------
+
+fn relative_time_format(cx: Ctx, options: Raw) -> R<relative::Format> {
+    use relative::{Format, Numeric, Style};
+    let o = self::options(cx, options)?;
+    let style = match string_option(cx, &o, "style", &["long", "short", "narrow"])? {
+        Some("short") => Style::Short,
+        Some("narrow") => Style::Narrow,
+        _ => Style::Long,
+    };
+    let numeric = match string_option(cx, &o, "numeric", &["always", "auto"])? {
+        Some("auto") => Numeric::Auto,
+        _ => Numeric::Always,
+    };
+    Ok(Format { style, numeric })
+}
+
+/// The finite number a relative time counts.
+fn relative_time_value(cx: Ctx, value: Raw) -> R<f64> {
+    let value = js::to_number(cx, value)?;
+    if !value.is_finite() {
+        return Err(js::range_error(cx, "Value must be finite"));
+    }
+    Ok(value)
+}
+
+fn relative_time_unit(cx: Ctx, unit: Raw) -> R<relative::Unit> {
+    let unit = js::to_string(cx, unit)?;
+    relative::Unit::parse(&unit).ok_or_else(|| {
+        js::range_error(
+            cx,
+            &format!("Invalid unit argument for Intl.RelativeTimeFormat() '{unit}'"),
+        )
+    })
+}
+
+struct RelativeTimeFormat {
+    locale: Locale,
+    format: relative::Format,
+    /// `format`, bound to the object (made on first read).
+    bound: Option<V>,
+}
+
+trace!(RelativeTimeFormat { bound });
+
+impl Object for RelativeTimeFormat {}
+
+fn format_relative(cx: Ctx, this: Raw, value: Raw, unit: Raw) -> R<(Vec<Part>, &'static str)> {
+    let (locale, format) = {
+        let rtf = data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?;
+        (rtf.locale.clone(), rtf.format)
+    };
+    let value = relative_time_value(cx, value)?;
+    let unit = relative_time_unit(cx, unit)?;
+    Ok((relative::format(value, unit, &format, &locale), unit.name()))
+}
+
+fn relative_parts_array(cx: Ctx, parts: &[Part], unit: &str) -> R<V> {
+    let mut items = Vec::with_capacity(parts.len());
+    for part in parts {
+        let o = js::new_object(cx)?;
+        js::define(cx, o.raw(), "type", js::string(cx, part.kind)?, true)?;
+        js::define(cx, o.raw(), "value", js::string(cx, &part.value)?, true)?;
+        if part.kind != "literal" {
+            js::define(cx, o.raw(), "unit", js::string(cx, unit)?, true)?;
+        }
+        items.push(o);
+    }
+    js::new_array(cx, items)
+}
+
+native!(
+    fn relative_time_format_constructor(cx, this, args) {
+        let locale = resolve(cx, args.get(0))?;
+        let format = relative_time_format(cx, args.get(1))?;
+        instance(cx, this, Class::RelativeTimeFormat, RelativeTimeFormat { locale, format, bound: None })
+    }
+);
+
+native!(
+    fn relative_time_format_format(cx, this, args) {
+        if let Some(bound) = &data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?.bound {
+            return Ok(bound.clone_ref());
+        }
+        let f = js::closure(cx, vec![V::dup(cx, this)], |cx, captures, args| {
+            let (parts, _) = format_relative(cx, captures[0].raw(), args.get(0), args.get(1))?;
+            js::string(cx, &join(&parts))
+        })?;
+        data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?.bound = Some(f.clone_ref());
+        Ok(f)
+    }
+);
+
+native!(
+    fn relative_time_format_to_parts(cx, this, args) {
+        let (parts, unit) = format_relative(cx, this, args.get(0), args.get(1))?;
+        relative_parts_array(cx, &parts, unit)
+    }
+);
+
+native!(
+    fn relative_time_format_resolved_options(cx, this, args) {
+        let (locale, format) = {
+            let rtf = data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?;
+            (rtf.locale.clone(), rtf.format)
+        };
+        let o = js::new_object(cx)?;
+        let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
+        let text = |s: &str| js::string(cx, s);
+        set("locale", text(&locale.name)?)?;
+        set("style", text(format.style.name())?)?;
+        set("numeric", text(format.numeric.name())?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
+        Ok(o)
     }
 );
 
@@ -728,22 +1019,24 @@ fn fixed_zone(name: &str) -> Option<date::Zone> {
     parse_offset(name).map(date::Zone::Offset)
 }
 
-/// An offset time zone (`+08:00`, `-0530`, `+08`) in minutes east.
+/// An offset time zone (`+08:00`, `-0530`, `+08`, or with U+2212 `−`) in minutes east.
 fn parse_offset(zone: &str) -> Option<i32> {
-    let sign = match zone.as_bytes().first()? {
-        b'+' => 1,
-        b'-' | 0xE2 => -1,
+    let (sign, rest) = if let Some(rest) = zone.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (-1, zone.strip_prefix(['-', '\u{2212}'])?)
+    };
+    let (h1, h2, m1, m2) = match *rest.as_bytes() {
+        [h1, h2] => (h1, h2, b'0', b'0'),
+        [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => (h1, h2, m1, m2),
         _ => return None,
     };
-    let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
-    if !digits.bytes().all(|b| b.is_ascii_digit()) || !(digits.len() == 2 || digits.len() == 4) {
-        return None;
-    }
-    let hours: i32 = digits[..2].parse().ok()?;
-    let minutes: i32 = digits
-        .get(2..)
-        .filter(|m| !m.is_empty())
-        .map_or(Some(0), |m| m.parse().ok())?;
+    let pair = |a: u8, b: u8| match (a, b) {
+        (b'0'..=b'9', b'0'..=b'9') => Some(i32::from(a - b'0') * 10 + i32::from(b - b'0')),
+        _ => None,
+    };
+    let hours = pair(h1, h2)?;
+    let minutes = pair(m1, m2)?;
     (hours < 24 && minutes < 60).then_some(sign * (hours * 60 + minutes))
 }
 
@@ -780,7 +1073,7 @@ fn date_format(
     options: Raw,
     defaults: Defaults,
 ) -> R<(date::Format, date::Zone, Option<Styles>)> {
-    use date::{Format, HourCycle, Month, Num, Text};
+    use date::{Format, HourCycle, Month, Num, Text, ZoneName};
     let o = self::options(cx, options)?;
     let text = |s: Option<&str>| match s {
         Some("long") => Some(Text::Long),
@@ -794,6 +1087,7 @@ fn date_format(
         _ => None,
     };
     const NUMS: &[&str] = &["2-digit", "numeric"];
+    let calendar = calendar_option(cx, &o)?;
     let hour12 = bool_option(cx, &o, "hour12")?;
     let hour_cycle = string_option(cx, &o, "hourCycle", &["h11", "h12", "h23", "h24"])?;
     let zone = zone_option(cx, &o)?;
@@ -821,7 +1115,7 @@ fn date_format(
     let minute = num(string_option(cx, &o, "minute", NUMS)?);
     let second = num(string_option(cx, &o, "second", NUMS)?);
     let fraction = number_option(cx, &o, "fractionalSecondDigits", 1, 3)?.unwrap_or(0);
-    let zone_name = string_option(
+    let zone_name = match string_option(
         cx,
         &o,
         "timeZoneName",
@@ -833,8 +1127,15 @@ fn date_format(
             "shortGeneric",
             "longGeneric",
         ],
-    )?
-    .is_some();
+    )? {
+        Some("short") => Some(ZoneName::Short),
+        Some("long") => Some(ZoneName::Long),
+        Some("shortOffset") => Some(ZoneName::ShortOffset),
+        Some("longOffset") => Some(ZoneName::LongOffset),
+        Some("shortGeneric") => Some(ZoneName::ShortGeneric),
+        Some("longGeneric") => Some(ZoneName::LongGeneric),
+        _ => None,
+    };
     let date_style = string_option(cx, &o, "dateStyle", &["full", "long", "medium", "short"])?;
     let time_style = string_option(cx, &o, "timeStyle", &["full", "long", "medium", "short"])?;
     let hour_cycle = match (hour12, hour_cycle) {
@@ -857,6 +1158,8 @@ fn date_format(
         fraction,
         hour_cycle,
         zone_name,
+        calendar,
+        date_style: None,
     };
     let any_field = weekday.is_some()
         || year.is_some()
@@ -866,7 +1169,7 @@ fn date_format(
         || minute.is_some()
         || second.is_some()
         || fraction > 0
-        || zone_name;
+        || zone_name.is_some();
     if date_style.is_some() || time_style.is_some() {
         if any_field {
             return Err(js::type_error(
@@ -897,9 +1200,38 @@ fn date_format(
     Ok((f, zone, None))
 }
 
+/// The `calendar` option: one of the calendars this formats, `None` for
+/// another (the language's then, as browsers do with one they lack). A
+/// value that is not a calendar's name (`ca` keyword's `type`) throws.
+fn calendar_option(cx: Ctx, o: &Option<V>) -> R<Option<locale::Calendar>> {
+    let v = get(cx, o, "calendar")?;
+    if v.is_undefined() {
+        return Ok(None);
+    }
+    let s = js::to_string(cx, v.raw())?;
+    let a_type = !s.is_empty()
+        && s.split('-').all(|part| {
+            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if !a_type {
+        return Err(js::range_error(cx, &format!("Invalid calendar : {s}")));
+    }
+    Ok(locale::Calendar::named(&s))
+}
+
+/// The calendar `f` writes in, for `locale`: the `calendar` option, else
+/// the tag's `-u-ca-`, where the language can write it, else its own.
+fn calendar(f: &mut date::Format, locale: &Locale) {
+    f.calendar = Some(locale::Calendar::resolve(
+        f.calendar.or(locale.calendar),
+        &locale.dates,
+    ));
+}
+
 /// The fields of `dateStyle` / `timeStyle` for a locale.
 fn styled(f: &mut date::Format, (date_style, time_style): Styles, locale: &Locale) {
     use date::{Month, Num, Text};
+    f.date_style = (!date_style.is_empty()).then_some(date_style);
     match date_style {
         "short" => {
             f.year = Some(if locale.dates.short_year_2digit {
@@ -930,7 +1262,11 @@ fn styled(f: &mut date::Format, (date_style, time_style): Styles, locale: &Local
         if time_style != "short" {
             f.second = Some(Num::Numeric);
         }
-        f.zone_name = time_style == "long" || time_style == "full";
+        f.zone_name = match time_style {
+            "long" => Some(date::ZoneName::Short),
+            "full" => Some(date::ZoneName::Long),
+            _ => None,
+        };
     }
 }
 
@@ -968,7 +1304,8 @@ fn time_value(cx: Ctx, v: Raw) -> R<f64> {
     if !ms.is_finite() || ms.abs() > 8.64e15 {
         return Err(js::range_error(cx, "Invalid time value"));
     }
-    Ok(ms)
+    // TimeClip: whole milliseconds, truncated toward zero (not floored).
+    Ok(ms.trunc())
 }
 
 fn format_date(
@@ -978,14 +1315,19 @@ fn format_date(
     zone: date::Zone,
     ms: f64,
 ) -> R<Vec<Part>> {
-    let (offset, abbr) = match zone {
-        date::Zone::Local => (local_offset(cx, ms)?, None),
-        date::Zone::Utc => (0, None),
-        date::Zone::Offset(minutes) => (minutes, None),
+    let (offset, abbr, long) = match zone {
+        date::Zone::Local => (local_offset(cx, ms)?, None, None),
+        date::Zone::Utc => (0, None, None),
+        date::Zone::Offset(minutes) => (minutes, None, None),
         date::Zone::Named(index) => {
-            let (seconds, abbr) = super::web(cx).zones.get(index).at(ms);
+            let named = super::web(cx).zones.get(index);
+            let (seconds, abbr) = named.at(ms);
             let abbr = writes_abbreviation(locale.tag.as_str(), abbr).then(|| abbr.to_owned());
-            (seconds.div_euclid(60), abbr)
+            let long = abbr
+                .as_deref()
+                .and_then(|abbr| long_name(&named.name, abbr))
+                .map(str::to_owned);
+            (seconds.div_euclid(60), abbr, long)
         }
     };
     Ok(date::format(
@@ -993,8 +1335,9 @@ fn format_date(
         offset,
         zone,
         abbr.as_deref(),
+        long.as_deref(),
         f,
-        &locale.dates,
+        locale,
     ))
 }
 
@@ -1015,6 +1358,30 @@ fn writes_abbreviation(locale: &str, abbr: &str) -> bool {
         && NORTH_AMERICAN.contains(&abbr)
 }
 
+/// The long name English uses for a North American zone's abbreviation
+/// (`EST`: `Eastern Standard Time`), as browsers write it. The bundled
+/// language data carries no long zone names.
+fn long_name(zone: &str, abbr: &str) -> Option<&'static str> {
+    if !zone.starts_with("America/") && zone != "Pacific/Honolulu" {
+        return None;
+    }
+    Some(match abbr {
+        "EST" => "Eastern Standard Time",
+        "EDT" => "Eastern Daylight Time",
+        "CST" => "Central Standard Time",
+        "CDT" => "Central Daylight Time",
+        "MST" => "Mountain Standard Time",
+        "MDT" => "Mountain Daylight Time",
+        "PST" => "Pacific Standard Time",
+        "PDT" => "Pacific Daylight Time",
+        "AKST" => "Alaska Standard Time",
+        "AKDT" => "Alaska Daylight Time",
+        "HST" => "Hawaii Standard Time",
+        "HDT" => "Hawaii Daylight Time",
+        _ => return None,
+    })
+}
+
 fn format_with(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
     let (locale, format, zone) = {
         let d = data::<DateTimeFormat>(cx, this, "DateTimeFormat")?;
@@ -1031,6 +1398,7 @@ native!(
         if let Some(styles) = styles {
             styled(&mut format, styles, &locale);
         }
+        calendar(&mut format, &locale);
         instance(cx, this, Class::DateTimeFormat, DateTimeFormat { locale, format, zone, styles, bound: None })
     }
 );
@@ -1066,9 +1434,12 @@ native!(
         let o = js::new_object(cx)?;
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
-        set("calendar", text("gregory")?)?;
-        set("numberingSystem", text("latn")?)?;
+        set("locale", text(&locale.name)?)?;
+        set("calendar", text(f.calendar.unwrap_or(locale.dates.calendar).name())?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         let zone = match zone {
             Zone::Utc => "UTC".to_owned(),
             Zone::Offset(m) => format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60),
@@ -1132,10 +1503,165 @@ native!(
         if f.fraction > 0 {
             set("fractionalSecondDigits", V::num(f64::from(f.fraction)))?;
         }
-        if f.zone_name {
-            set("timeZoneName", text("short")?)?;
+        if let Some(name) = f.zone_name {
+            set("timeZoneName", text(name.name())?)?;
         }
         Ok(o)
+    }
+);
+
+// --- Collator ---------------------------------------------------------------
+
+/// The collation options and the language they sort in.
+fn collator(cx: Ctx, locales: Raw, options: Raw) -> R<(Locale, collate::Options, &'static str)> {
+    use collate::{CaseFirst, Options, Sensitivity};
+    // The first tag as written: `requested` keeps only the keywords the
+    // formats read.
+    let first = if js::is_undefined(locales) {
+        None
+    } else if js::is_object(locales) {
+        let item = js::get(cx, locales, "0")?;
+        (!item.is_undefined())
+            .then(|| js::to_string(cx, item.raw()))
+            .transpose()?
+    } else {
+        Some(js::to_string(cx, locales)?)
+    };
+    let o = self::options(cx, options)?;
+    let usage = string_option(cx, &o, "usage", &["sort", "search"])?.unwrap_or("sort");
+    let numeric = bool_option(cx, &o, "numeric")?;
+    let case_first = string_option(cx, &o, "caseFirst", &["upper", "lower", "false"])?;
+    let sensitivity = string_option(
+        cx,
+        &o,
+        "sensitivity",
+        &["base", "accent", "case", "variant"],
+    )?;
+    let ignore_punctuation = bool_option(cx, &o, "ignorePunctuation")?.unwrap_or(false);
+    let locale = resolve(cx, locales)?;
+    // The tag's own keywords (`de-u-kn`, `-u-kf-upper`), under the options.
+    let keyword = |name| {
+        first
+            .as_deref()
+            .and_then(|t| locale::unicode_keyword(t, name))
+    };
+    // `kn` alone means `true` (`unicode_keyword` reads keywords with values).
+    let kn_alone = first.as_deref().is_some_and(|t| {
+        let subtags: Vec<&str> = t.split('-').collect();
+        let u = subtags.iter().position(|s| s.eq_ignore_ascii_case("u"));
+        u.is_some_and(|u| {
+            subtags[u + 1..].iter().enumerate().any(|(i, s)| {
+                s.eq_ignore_ascii_case("kn") && subtags.get(u + 2 + i).is_none_or(|n| n.len() <= 2)
+            })
+        })
+    });
+    let numeric = numeric.unwrap_or_else(|| kn_alone || matches!(keyword("kn"), Some("true")));
+    let case_first = case_first.or(match keyword("kf") {
+        Some("upper") => Some("upper"),
+        Some("lower") => Some("lower"),
+        _ => None,
+    });
+    let options = Options {
+        sensitivity: match sensitivity {
+            Some("base") => Sensitivity::Base,
+            Some("accent") => Sensitivity::Accent,
+            Some("case") => Sensitivity::Case,
+            _ => Sensitivity::Variant,
+        },
+        numeric,
+        case_first: match case_first {
+            Some("upper") => CaseFirst::Upper,
+            Some("lower") => CaseFirst::Lower,
+            _ => CaseFirst::False,
+        },
+        ignore_punctuation,
+    };
+    Ok((locale, options, usage))
+}
+
+fn compare_in(locale: &Locale, options: &collate::Options, a: &str, b: &str) -> f64 {
+    match collate::compare(a, b, locale.tag.language(), options) {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
+    }
+}
+
+struct Collator {
+    locale: Locale,
+    options: collate::Options,
+    usage: &'static str,
+    /// `compare`, bound to the object (made on first read).
+    bound: Option<V>,
+}
+
+trace!(Collator { bound });
+
+impl Object for Collator {}
+
+native!(
+    fn collator_constructor(cx, this, args) {
+        let (locale, options, usage) = collator(cx, args.get(0), args.get(1))?;
+        instance(cx, this, Class::Collator, Collator { locale, options, usage, bound: None })
+    }
+);
+
+native!(
+    fn collator_compare(cx, this, args) {
+        if let Some(bound) = &data::<Collator>(cx, this, "Collator")?.bound {
+            return Ok(bound.clone_ref());
+        }
+        let f = js::closure(cx, vec![V::dup(cx, this)], |cx, captures, args| {
+            let a = js::to_string(cx, args.get(0))?;
+            let b = js::to_string(cx, args.get(1))?;
+            let c = data::<Collator>(cx, captures[0].raw(), "Collator")?;
+            Ok(V::num(compare_in(&c.locale, &c.options, &a, &b)))
+        })?;
+        data::<Collator>(cx, this, "Collator")?.bound = Some(f.clone_ref());
+        Ok(f)
+    }
+);
+
+native!(
+    fn collator_resolved_options(cx, this, args) {
+        use collate::{CaseFirst, Sensitivity};
+        let (locale, f, usage) = {
+            let c = data::<Collator>(cx, this, "Collator")?;
+            (c.locale.clone(), c.options, c.usage)
+        };
+        let o = js::new_object(cx)?;
+        let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
+        let text = |s: &str| js::string(cx, s);
+        set("locale", text(locale.tag.as_str())?)?;
+        set("usage", text(usage)?)?;
+        set("sensitivity", text(match f.sensitivity {
+            Sensitivity::Base => "base",
+            Sensitivity::Accent => "accent",
+            Sensitivity::Case => "case",
+            Sensitivity::Variant => "variant",
+        })?)?;
+        set("ignorePunctuation", V::bool(f.ignore_punctuation))?;
+        set("collation", text("default")?)?;
+        set("numeric", V::bool(f.numeric))?;
+        set("caseFirst", text(match f.case_first {
+            CaseFirst::Upper => "upper",
+            CaseFirst::Lower => "lower",
+            CaseFirst::False => "false",
+        })?)?;
+        Ok(o)
+    }
+);
+
+native!(
+    /// `String.prototype.localeCompare`: `Intl.Collator` without the object.
+    fn string_locale_compare(cx, this, args) {
+        if js::is_nullish(this) {
+            return Err(js::type_error(cx, "String.prototype.localeCompare called on null or undefined"));
+        }
+        let a = js::to_string(cx, this)?;
+        let b = js::to_string(cx, args.get(0))?;
+        let (locale, options, _) = collator(cx, args.get(1), args.get(2))?;
+        Ok(V::num(compare_in(&locale, &options, &a, &b)))
     }
 );
 
@@ -1155,7 +1681,7 @@ native!(
         };
         let locale = resolve(cx, args.get(0))?;
         let format = number_format(cx, args.get(1))?;
-        let parts = number::format(&value, &format, &locale.numbers, locale.tag.as_str());
+        let parts = number::format(&value, &format, &locale.numbers);
         js::string(cx, &join(&parts))
     }
 );
@@ -1174,6 +1700,7 @@ fn date_to_locale(cx: Ctx, this: Raw, args: js::Args<'_>, defaults: Defaults) ->
     if let Some(styles) = styles {
         styled(&mut format, styles, &locale);
     }
+    calendar(&mut format, &locale);
     let parts = format_date(cx, &locale, &format, zone, ms)?;
     js::string(cx, &join(&parts))
 }
@@ -1201,7 +1728,8 @@ native!(
 pub(crate) fn install(cx: Ctx) -> R<()> {
     let g = js::global(cx);
     type Methods = &'static [(&'static std::ffi::CStr, js::Native, c_int)];
-    let methods: [(&str, Methods); 3] = [
+    let methods: [(&str, Methods); 4] = [
+        ("String", &[(c"localeCompare", string_locale_compare, 1)]),
         ("Number", &[(c"toLocaleString", number_to_locale_string, 0)]),
         ("BigInt", &[(c"toLocaleString", number_to_locale_string, 0)]),
         (
@@ -1234,19 +1762,24 @@ pub(crate) fn install(cx: Ctx) -> R<()> {
     Ok(())
 }
 
-/// The `Intl` object: the namespace of the two classes.
+/// The `Intl` object: the namespace of the classes.
 pub(crate) fn namespace(cx: Ctx) -> R<V> {
     let global = js::new_object(cx)?;
     for (name, class) in [
         ("NumberFormat", Class::NumberFormat),
         ("DateTimeFormat", Class::DateTimeFormat),
+        ("ListFormat", Class::ListFormat),
+        ("RelativeTimeFormat", Class::RelativeTimeFormat),
         ("PluralRules", Class::PluralRules),
+        ("Collator", Class::Collator),
     ] {
         let ctor = super::constructor(cx, class)?;
         js::define(cx, global.raw(), name, ctor, false)?;
     }
     let f = js::function(cx, c"getCanonicalLocales", get_canonical_locales, 1)?;
     js::define(cx, global.raw(), "getCanonicalLocales", f, false)?;
+    let f = js::function(cx, c"supportedValuesOf", supported_values_of, 1)?;
+    js::define(cx, global.raw(), "supportedValuesOf", f, false)?;
     let tag = js::string(cx, "Intl")?;
     // SAFETY: the property takes the string.
     unsafe {
@@ -1301,6 +1834,48 @@ pub(crate) const SPECS: &[Spec] = &[
         ts: super::ClassTs::NONE,
     },
     Spec {
+        class: Class::ListFormat,
+        name: c"ListFormat",
+        parent: None,
+        constructor: Some((list_format_constructor, 0)),
+        methods: &[
+            (Key::Name(c"formatToParts"), list_format_to_parts, 1),
+            (
+                Key::Name(c"resolvedOptions"),
+                list_format_resolved_options,
+                0,
+            ),
+        ],
+        accessors: &[(c"format", list_format_format, None)],
+        statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
+        constants: &[],
+        global: false,
+        ts: super::ClassTs::NONE,
+    },
+    Spec {
+        class: Class::RelativeTimeFormat,
+        name: c"RelativeTimeFormat",
+        parent: None,
+        constructor: Some((relative_time_format_constructor, 0)),
+        methods: &[
+            (
+                Key::Name(c"formatToParts"),
+                relative_time_format_to_parts,
+                2,
+            ),
+            (
+                Key::Name(c"resolvedOptions"),
+                relative_time_format_resolved_options,
+                0,
+            ),
+        ],
+        accessors: &[(c"format", relative_time_format_format, None)],
+        statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
+        constants: &[],
+        global: false,
+        ts: super::ClassTs::NONE,
+    },
+    Spec {
         class: Class::PluralRules,
         name: c"PluralRules",
         parent: None,
@@ -1314,6 +1889,18 @@ pub(crate) const SPECS: &[Spec] = &[
             ),
         ],
         accessors: &[],
+        statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
+        constants: &[],
+        global: false,
+        ts: super::ClassTs::NONE,
+    },
+    Spec {
+        class: Class::Collator,
+        name: c"Collator",
+        parent: None,
+        constructor: Some((collator_constructor, 0)),
+        methods: &[(Key::Name(c"resolvedOptions"), collator_resolved_options, 0)],
+        accessors: &[(c"compare", collator_compare, None)],
         statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
         constants: &[],
         global: false,
@@ -1778,6 +2365,58 @@ mod tests {
             ("GMT+01:00", [60, 60], true),
         ] {
             assert_eq!(may_be_local(name, offsets), local, "{name} at {offsets:?}");
+        }
+    }
+
+    #[test]
+    fn parse_offset_handles_unicode_minus_and_rejects_malformed_offsets() {
+        for (input, expected) in [
+            ("+08:00", Some(480)),
+            ("-05:00", Some(-300)),
+            ("\u{2212}05:00", Some(-300)),
+            ("+0800", Some(480)),
+            ("-0530", Some(-330)),
+            ("\u{2212}0530", Some(-330)),
+            ("+08", Some(480)),
+            ("-05", Some(-300)),
+            ("\u{2212}05", Some(-300)),
+            ("+00:00", Some(0)),
+            ("-00:00", Some(0)),
+            ("\u{2212}00:00", Some(0)),
+            ("+23:59", Some(1439)),
+            ("\u{2212}23:59", Some(-1439)),
+        ] {
+            assert_eq!(parse_offset(input), expected, "{input:?}");
+        }
+        for invalid in [
+            "",
+            "+",
+            "-",
+            "\u{2212}",
+            "05:00",
+            "€05:00",
+            "€05",
+            "—05:00",
+            "–05:00",
+            "+0:800",
+            "+08::00",
+            "+080:0",
+            "+:0800",
+            "+0800:",
+            "+0:8",
+            "+08:",
+            "+:08",
+            "\u{2212}0:500",
+            "+08:0",
+            "+8:00",
+            "+08:00:00",
+            "+24:00",
+            "-24:00",
+            "+08:60",
+            "+０８:００",
+            "+é",
+        ] {
+            assert_eq!(parse_offset(invalid), None, "{invalid:?}");
         }
     }
 }

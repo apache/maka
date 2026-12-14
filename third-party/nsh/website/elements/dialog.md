@@ -115,6 +115,7 @@ and the explicit import takes its place. For the system's alert or action sheet,
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape and the Android back button close it natively. |
 | `closeOnBackdropPress` | `.close_on_backdrop_press(..)` | `boolean` | `true` | A press on the backdrop closes it. |
 | `closeOnSwipe` | `.close_on_swipe(..)` | `boolean` | `true` | Swiping a sheet down (iOS, phone browsers) closes it natively. |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | `true` | Desktops and the web: opening it gives the keyboard focus to its first control. With `false` no control in it has the focus until Tab moves it in. See [Keyboard focus](#keyboard-focus). |
 | `detents` | `.detents(vec![SheetDetent::Medium, SheetDetent::Large])` | `SheetDetent[]` | `[]` | iOS sheets (`pageSheet`, `formSheet`): the heights it rests at, `"medium"` (about half the screen), `"large"`, `{ height }` in points or `{ fraction }` of the large one (the `SheetDetent` values [`Sheet`](./sheet.md) takes). None: the system's full height. See [A sheet at half height](#a-sheet-at-half-height). |
 | `detent` | `.detent(..)` | `SheetDetent` | | The detent it rests at: it moves there when the value changes. The user's moves stand even when the app does not follow them. |
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | the smallest | The detent it opens at without `detent`. |
@@ -211,6 +212,37 @@ dialog()
 ```
 
 `onCancel` is called on every attempt, whether the flags let the dialog close or not.
+
+## Keyboard focus
+
+On the desktops and the web, opening a dialog gives the keyboard focus to its first control, unless a control in it
+takes the focus itself (an input's `autoFocus`, the app's `focus()`), and Tab goes round its controls while it shows.
+
+`autoFocus={false}` opens it with no control focused: the user moves into it with Tab. Use it for a confirmation that
+content the user does not control can open, such as a web page's script asking to open a link: a Return or Space the
+user was pressing then confirms nothing. Closing still gives the focus back. Phones move no focus when a dialog opens,
+so the prop changes nothing there.
+
+```tsx tabs
+<Dialog
+  open={confirm()}
+  role="alertdialog"
+  accessibilityLabel="Open this link?"
+  autoFocus={false}
+  onOpenChange={(e) => confirm.set(e.open)}
+>
+  …
+</Dialog>
+```
+
+```rust tabs
+dialog()
+    .role(AccessibilityRole::AlertDialog)
+    .label("Open this link?")
+    .auto_focus(false)
+    .on_cancel(move || confirm.set(false))
+    .child(card())
+```
 
 ## A sheet at half height
 
@@ -310,6 +342,69 @@ when(confirm, move || {
         )
 })
 ```
+
+The popup has no height limit of its own: a card taller than the window, or than the room the keyboard leaves, runs
+off the screen with its buttons. Keep the title and the actions fixed and let the body scroll: the popup is
+`max-h-full shrink` inside the safe area, and the body is a `Scroll` with `shrink`, so the buttons stay visible in a
+short window or with the keyboard up:
+
+```tsx tabs
+<Dialog
+  open={open()}
+  animation="fade"
+  onOpenChange={(e) => open.set(e.open)}
+  backdropClass="bg-black/40"
+  class="m-auto max-h-full w-80 shrink gap-3 rounded-2xl bg-white p-5"
+  style={{
+    marginTop: "calc(env(safe-area-inset-top) + 12px)",
+    marginBottom: "calc(env(safe-area-inset-bottom) + 12px)",
+  }}
+>
+  <Text style={{ fontSize: 20, fontWeight: "700" }}>Terms</Text>
+  <Scroll class="shrink">
+    <Text>{terms}</Text>
+  </Scroll>
+  <Button onPress={() => open.set(false)} class="items-center rounded-lg bg-blue-600 px-4 py-3 active:opacity-70">
+    <Text class="font-semibold text-white">Accept</Text>
+  </Button>
+</Dialog>
+```
+
+```rust tabs
+when(open, move || {
+    dialog()
+        .animation(ModalAnimation::Fade)
+        .on_cancel(move || open.set(false))
+        .flex_1()
+        .child(
+            // The backdrop: a press on it closes the dialog.
+            view()
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000066))
+                .on_press(move || open.set(false)),
+        )
+        .child(
+            view()
+                .m(auto())
+                .mt_safe_area_plus(px(12.0))
+                .mb_safe_area_plus(px(12.0))
+                .max_h(relative(1.0))
+                .flex_shrink(1.0)
+                .w_80()
+                .gap_3()
+                .rounded_2xl()
+                .bg(white())
+                .p_5()
+                .child(text("Terms").text_xl().font_weight(FontWeight::BOLD))
+                .child(scroll().flex_shrink(1.0).child(text(terms)))
+                .child(primary("Accept", move || open.set(false))),
+        )
+})
+```
+
+A dialog that fills the screen (`fullScreen` with `flex-1`) pads for the safe area itself, as in the first example,
+and needs none of this.
 
 For the system's alert or action sheet, use [`AlertDialog`](./alert-dialog.md) from `nsh/base`.
 

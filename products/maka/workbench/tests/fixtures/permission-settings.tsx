@@ -25,9 +25,10 @@ import { SystemPermissionSettings } from '../../app/SystemPermissionSettings';
 mount(() => {
   installWorkbenchLocaleCatalog();
   let microphone: 'notDetermined' | 'denied' = 'notDetermined';
+  let screenRecording: 'missing' | 'pendingRestart' = 'missing';
   const owner = createPermissionSettings({
     cancelMicrophoneRequest() {},
-    observePermissionSetting: async () => 'missing',
+    observePermissionSetting: async () => screenRecording,
     desktopPermissionSettings: async () => ({
       supported: true,
       application: 'Maka Dev',
@@ -35,8 +36,9 @@ mount(() => {
       canReveal: true,
       canRestart: true,
       microphone,
-      screen_recording: false,
-      accessibility: true,
+      screen_recording: screenRecording,
+      accessibility: 'effective',
+      input_monitoring: 'effective',
     }),
     hostPermissionSettings: async () => ({
       local: false,
@@ -57,7 +59,10 @@ mount(() => {
         microphone = 'denied';
         return;
       }
-      if (action === 'open' && grant === 'screen_recording') return;
+      if (action === 'open' && grant === 'screen_recording') {
+        screenRecording = 'pendingRestart';
+        return;
+      }
       throw Error('fixture: unavailable');
     },
   });

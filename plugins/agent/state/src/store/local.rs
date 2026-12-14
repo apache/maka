@@ -92,7 +92,7 @@ impl Store {
                     changes: vec![original],
                     contents,
                     steering: None,
-                    mode: Mode::Driver(claim.clone()),
+                    mode: Mode::Driver(claim.clone(), None),
                     artifacts: crate::artifacts::ArtifactBatch::new(normalized_artifacts),
                     precomputed_facts: Vec::new(),
                 },
@@ -191,7 +191,9 @@ impl<S: Statement> Statement for LocalWith<S> {
         // This statement contains exactly the one original result. Other facts
         // cannot cause an old business CAS to run again after an unknown commit.
         let business = if recorded.is_none() {
-            Some(self.business.execute(c)?)
+            let business = self.business.execute(c)?;
+            crate::artifacts::bind_projected_facts(c, self.append.run, &local.value.1.facts)?;
+            Some(business)
         } else {
             None
         };
@@ -236,7 +238,7 @@ fn target_has_local_result(c: &Connection, run: RunId, fact: &Fact) -> Result<bo
         Fact::LocalToolReturned { tool, .. } => {
             let body: Option<String> = c
                 .query_row(
-                    "SELECT body FROM agent_tools WHERE run=? AND key=?",
+                    "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND key=?",
                     params![run.to_string(), crate::fold::tool_key(tool)],
                     |row| row.get(0),
                 )

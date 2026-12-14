@@ -36,15 +36,25 @@ websocket = ["nsh-platform-macos/websocket"]
 updater = ["nsh-platform-macos/updater"]
 # SVG images and (Linux, Windows) HTTP for `fetch` and remote images.
 svg = ["nsh-platform-macos/svg"]
+# The official nshm a TSX app packages without building Rust (`nsh-cli`
+# `runtime_nshm.rs`): every module of `nsh-extra` and `nsh-icon`'s
+# `<Icon>`, each behind a gate of its own (`src/main.rs`), so `nsh package`
+# relinks the prebuilt runner with only the ones the app turns on. The
+# distribution's runner (`cargo xtask dist`) turns it on.
+nshm = ["dep:nsh-extra", "dep:nsh-icon"]
 
 [dependencies]
 log.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-base.workspace = true
+# The parts' registry type (`src/main.rs`).
+nsh-core.workspace = true
 nsh-platform-macos.workspace = true
 # The app's logs in the unified log (`unified_log`).
 nsh-platform-apple.workspace = true
 # Over-the-air packages of the app's code (`nsh_engine::updates`).
 nsh-engine.workspace = true
 serde_json.workspace = true
+nsh-extra = { workspace = true, optional = true, features = ["camera", "location", "photos", "push", "share", "speech"] }
+nsh-icon = { workspace = true, optional = true }

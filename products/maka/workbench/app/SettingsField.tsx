@@ -27,7 +27,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   lineWidth,
-  raisedShadow,
+  controlShadow,
   fontSizes,
   fontWeights,
   menuDetailTextStyle,
@@ -37,6 +37,7 @@ type SettingsInputProps = {
   label: string;
   value: string;
   change(value: string): void;
+  composing?(value: boolean): void;
   readonly?: boolean;
   disabled?: boolean;
   autoFocus?: boolean;
@@ -52,7 +53,7 @@ const inputStyle = (disabled?: boolean) => ({
   paddingHorizontal: 12,
   paddingVertical: 4,
   ...inputTextStyle,
-  ...raisedShadow(),
+  ...controlShadow(),
 });
 
 export function SettingsEditor(props: SettingsInputProps) {
@@ -65,6 +66,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       value={props.value}
       placeholder={props.placeholder}
       onChange={({ value }) => props.change(value)}
+      onCompositionChange={({ composing }) => props.composing?.(composing)}
       multiline
       submitBehavior="newline"
       readonly={props.readonly || props.disabled}
@@ -107,6 +109,7 @@ export function SettingsField(
         value={props.value}
         placeholder={props.placeholder}
         onChange={({ value }) => props.change(value)}
+        onCompositionChange={({ composing }) => props.composing?.(composing)}
         masked={props.masked}
         multiline={props.multiline}
         readonly={props.readonly || props.disabled}

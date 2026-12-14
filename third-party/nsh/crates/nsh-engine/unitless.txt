@@ -1,6 +1,7 @@
 # Public API of nsh-engine with bare floats that have no unit (docs/dev/geometry.md,
 # "Typed API"): one item path per line, then the reason.
 
+EnvironmentPins.font_scale                                       # a font scale factor
 EngineControl::zoom(scale)                                       # a zoom scale factor
 perf::PerfSnapshot.commits                                       # a rate (commits per second)
 perf::PerfSnapshot.dropped                                       # a share of frames, 0..1
@@ -12,6 +13,8 @@ perf::PerfSnapshot.refresh_rate                                  # a rate (Hz)
 perf::ProcessSample.cpu                                          # a percent of one core's time
 perf::ProcessSample.gpu                                          # a percent of time
 shader::ShaderView::set_size(scale)                              # pixels per point (a display scale factor)
+shader::ShaderView::update_size(scale)                           # pixels per point (a display scale factor)
 shader_off::ShaderView::set_size(_scale)                              # pixels per point (a display scale factor)
+shader_off::ShaderView::update_size(_scale)                           # pixels per point (a display scale factor)
 gpu::GpuViews::set_size(scale)                                   # pixels per point (a display scale factor)
 gpu_off::GpuViews::set_size(scale)                               # pixels per point (a display scale factor)

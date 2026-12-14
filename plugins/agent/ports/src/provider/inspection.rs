@@ -48,7 +48,7 @@ pub enum UsageCredential {
     AccessKey(UsageAccessKey),
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -88,14 +88,14 @@ pub enum UsageLimit {
     },
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UsagePeriod {
     Duration { seconds: u32 },
     Monthly,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageQuantity {
     pub used: f64,
@@ -105,7 +105,7 @@ pub struct UsageQuantity {
 }
 
 impl UsageLimit {
-    fn validate(&self) -> Result<(), Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         let valid_text = |value: Option<&str>| {
             value.is_none_or(|v| !v.trim().is_empty() && !v.chars().any(char::is_control))
         };

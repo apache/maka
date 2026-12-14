@@ -74,8 +74,11 @@ fn status(id: &str, entries: &HashMap<String, Entry>) -> RenderState {
 }
 pub(super) fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    if !platform_macos::session::has_graphic_access() {
-        return Err("cursor_unavailable: no interactive graphic session".into());
+    {
+        if !platform_macos::session::has_graphic_access() {
+            return Err("cursor_unavailable: no interactive graphic session".into());
+        }
+        crate::macos::ensure_background_process();
     }
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -227,7 +230,7 @@ fn serve() -> Result<(), String> {
                     id.clone(),
                     Entry {
                         spec: cursor,
-                        point: point.or(previous),
+                        point: previous,
                     },
                 );
                 let desired_theme = entries[&id].spec.theme_id();
@@ -256,31 +259,62 @@ fn serve() -> Result<(), String> {
                         std::thread::sleep(Duration::from_millis(8));
                     }
                 }
-                if let Some([x, y]) = point
+                let arrival_failed = if let Some([x, y]) = point
                     && entries[&id].spec.enabled
                 {
                     // The renderer owns arrival. A queued MoveTo or a visible
-                    // cursor does not acknowledge completion of its glide.
+                    // cursor does not acknowledge completion of its glide. On a
+                    // transient timeout or non-presentation (suppressed, dropped,
+                    // or cancelled move), report a per-update failure without
+                    // crashing the shared helper or poisoning later calls.
                     runtime.block_on(async {
+                        #[cfg(target_os = "macos")]
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to_presented(id.clone(), x, y),
+                        )
+                        .await
+                        .unwrap_or(false);
                         #[cfg(target_os = "linux")]
-                        let movement = platform::animate_cursor_to_for(id.clone(), x, y);
-                        #[cfg(not(target_os = "linux"))]
-                        let movement = platform::animate_cursor_to(id.clone(), x, y);
-                        tokio::time::timeout(Duration::from_secs(2), movement)
-                            .await
-                            .map_err(|_| "cursor renderer did not acknowledge arrival".to_owned())
-                    })?;
-                }
-                send(
-                    &id,
-                    OverlayCommand::BeginAction {
-                        action,
-                        delivery: None,
-                        target: None,
-                    },
-                );
-                Response::Render {
-                    state: status(&id, &entries),
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to_for(id.clone(), x, y),
+                        )
+                        .await
+                        .is_ok();
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                        let presented = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            platform::animate_cursor_to(id.clone(), x, y),
+                        )
+                        .await
+                        .is_ok();
+                        !presented
+                    })
+                } else {
+                    false
+                };
+                if arrival_failed {
+                    Response::UpdateFailed {
+                        error: "cursor renderer did not acknowledge arrival".into(),
+                    }
+                } else {
+                    if let Some(p) = point
+                        && let Some(entry) = entries.get_mut(&id)
+                    {
+                        entry.point = Some(p);
+                    }
+                    send(
+                        &id,
+                        OverlayCommand::BeginAction {
+                            action,
+                            delivery: None,
+                            target: None,
+                        },
+                    );
+                    Response::Render {
+                        state: status(&id, &entries),
+                    }
                 }
             }
         };

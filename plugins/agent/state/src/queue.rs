@@ -24,7 +24,7 @@ use maka_agent_facts::durable::*;
 use maka_event_log::{
     CommitTopic, StoreError,
     connection::Query,
-    root_store::{DataWriter, SessionWorkFence},
+    root_store::DataWriter,
     writeback::{Notification, Prepared, Statement},
 };
 use rusqlite::Connection;
@@ -53,6 +53,9 @@ pub struct PreparedRequest {
     pub id: RequestId,
     pub message_id: String,
     pub spec: RunSpec,
+    /// Original enqueue grant. Edits can narrow the grant on the current spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueue_memory_epoch: Option<u64>,
     /// Exact RootSourceMessage, including trusted attribution and submission digest.
     pub source: ContentRef,
     /// Native-owned immutable resource recovery descriptors, never live handles.
@@ -226,44 +229,6 @@ impl QueueStore {
             command,
             contents,
             followup: None,
-            work_fence: None,
-        })
-    }
-    /// Native supplies the original positive fence selected for this same Root and Session.
-    /// Retain that original owner through SQL settlement; this is not a grant.
-    pub fn prepare_after_stop(
-        &self,
-        session: String,
-        command: QueueCommand,
-        contents: Vec<ContentBlob>,
-        fence: SessionWorkFence,
-    ) -> maka_event_log::root_store::DataChange {
-        self.data.prepare(PreparedEnqueue {
-            session,
-            command,
-            contents,
-            followup: None,
-            work_fence: Some(Arc::new(fence)),
-        })
-    }
-    pub fn prepare_with<S: Statement>(
-        &self,
-        session: String,
-        command: QueueCommand,
-        contents: Vec<ContentBlob>,
-        followup: Option<Followup>,
-        fence: Option<SessionWorkFence>,
-        extra: S,
-    ) -> maka_event_log::root_store::DataChange {
-        self.data.prepare(WithExtra {
-            queue: PreparedEnqueue {
-                session,
-                command,
-                contents,
-                followup,
-                work_fence: fence.map(Arc::new),
-            },
-            extra,
         })
     }
     pub async fn execute(
@@ -278,7 +243,6 @@ impl QueueStore {
                 command,
                 contents,
                 followup: None,
-                work_fence: None,
             })
             .await
     }
@@ -287,6 +251,16 @@ impl QueueStore {
     }
     pub async fn read(&self, session: String) -> Result<Queue, StoreError> {
         self.data.query(Read(session)).await
+    }
+    pub async fn admittable_followup(
+        &self,
+        owner: RunOwner,
+        session: String,
+        completion_owner: String,
+    ) -> Result<Option<(u64, QueueEntry)>, StoreError> {
+        self.data
+            .query(ReadAdmittableFollowup(owner, session, completion_owner))
+            .await
     }
     pub async fn entry(
         &self,
@@ -456,7 +430,6 @@ pub struct PreparedEnqueue {
     pub command: QueueCommand,
     pub contents: Vec<ContentBlob>,
     pub followup: Option<Followup>,
-    pub work_fence: Option<Arc<SessionWorkFence>>,
 }
 impl PreparedEnqueue {
     fn execute_with_command(
@@ -519,7 +492,7 @@ impl PreparedEnqueue {
     /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
     pub fn execute_for_room(&self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
         let mut command = self.command.clone();
-        if self.followup.is_none() && matches!(command.edit, QueueEdit::Enqueue { .. }) {
+        if matches!(command.edit, QueueEdit::Enqueue { .. }) {
             sql::refresh_room_enqueue(c, &self.session, &mut command)?;
         }
         self.execute_with_command(c, command)
@@ -530,7 +503,7 @@ impl Statement for PreparedEnqueue {
     type Value = QueueCommit;
     type Output = QueueCommit;
     fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        vec![Arc::new((self.contents.clone(), self.work_fence.clone()))]
+        vec![Arc::new(self.contents.clone())]
     }
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         self.execute_with_command(c, self.command.clone())
@@ -568,6 +541,14 @@ impl Statement for Rebuild {
         PreparedEnqueue::isolated_rejection(error)
     }
 }
+struct ReadAdmittableFollowup(RunOwner, String, String);
+impl Query for ReadAdmittableFollowup {
+    type Output = Option<(u64, QueueEntry)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        sql::admittable_followup(c, &self.0, &self.1, &self.2)
+    }
+}
+
 struct ReadRevision(String);
 impl Query for ReadRevision {
     type Output = u64;
@@ -717,43 +698,5 @@ impl Query for ReadMessageEntry {
     type Output = Option<QueueEntry>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         sql::message_entry(c, &self.0, &self.1)
-    }
-}
-
-struct WithExtra<S> {
-    queue: PreparedEnqueue,
-    extra: S,
-}
-impl<S: Statement> Statement for WithExtra<S> {
-    type Value = (QueueCommit, S::Value);
-    type Output = QueueCommit;
-    const PREPARE_OFF_THREAD: bool = S::PREPARE_OFF_THREAD;
-    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
-        let mut retained = self.queue.retain();
-        retained.extend(self.extra.retain());
-        retained
-    }
-    fn prepare(mut self) -> Result<Self, StoreError> {
-        self.extra = self.extra.prepare()?;
-        Ok(self)
-    }
-    fn allows_optimistic_batch(&self) -> bool {
-        self.queue.allows_optimistic_batch() && self.extra.allows_optimistic_batch()
-    }
-    fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
-        let queue = self.queue.execute(c)?;
-        let extra = self.extra.execute(c)?;
-        Ok(Prepared {
-            value: (queue.value, extra.value),
-            changed: queue.changed || extra.changed,
-            notification: queue.notification.combine(extra.notification),
-        })
-    }
-    fn committed((queue, extra): Self::Value) -> Self::Output {
-        S::committed(extra);
-        queue
-    }
-    fn isolated_rejection(error: &StoreError) -> bool {
-        PreparedEnqueue::isolated_rejection(error)
     }
 }

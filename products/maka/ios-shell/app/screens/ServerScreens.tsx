@@ -17,12 +17,16 @@
  * under the License.
  */
 
-import { openUrl, safeAreaInsets, Scroll, token, View, type JSX } from 'nsh';
+import { List, openUrl, safeAreaInsets, Scroll, Text, token, View, type JSX } from 'nsh';
 import { NavPage, TextView } from 'nsh/base';
-import { MirrorBrowser } from '../../../../../plugins/shared/MirrorBrowser';
+import {
+  MirrorBrowser,
+  type MirrorTranscriptContext,
+} from '../../../../../plugins/shared/MirrorBrowser';
 import { ServerEnrollmentForm } from '../../../../../plugins/shared/ServerEnrollmentForm';
 import {
   formatCompactTime,
+  type MirrorMessage,
   type ServerInvite,
   type ServerUiTheme,
   type SessionRef,
@@ -32,11 +36,13 @@ import { tr } from '../locale';
 import {
   configureServer,
   connectSavedHost,
+  directoryStatus,
+  joinedServer,
   hostById,
-  hostConnectionState,
+  manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, Icon } from '../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -53,7 +59,7 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
       line: token('separator'),
       text: token('foreground'),
       secondary: token('muted-foreground'),
-      muted: token('tertiary-foreground'),
+      muted: token('muted-foreground'),
       danger: token('destructive'),
       warning: token('warning-ink'),
     },
@@ -76,17 +82,83 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
   };
 }
 
+export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
+  const insets = safeAreaInsets();
+  return (
+    <NavPage
+      style={{ flex: 1 }}
+      title={tr('Maka Server')}
+      hidesBottomBarWhenPushed
+      headerShadowVisible={false}
+      header={
+        <ScreenHeader title={tr('Maka Server')} backLabel={tr('Settings')} onBack={props.back} />
+      }
+    >
+      <Scroll
+        style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        contentStyle={{
+          paddingTop: 16,
+          paddingBottom: Math.max(insets().bottom, 16) + 16,
+          paddingLeft: insets().left,
+          paddingRight: insets().right,
+        }}
+      >
+        <InsetGroup header={tr('Joined server')}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 4 }}>
+            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+              {joinedServer()!.origin}
+            </Text>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {directoryStatus() ?? tr('Computers up to date')}
+            </Text>
+          </View>
+        </InsetGroup>
+        <InsetGroup>
+          <GroupRow title={tr('Use a new invitation')} chevron onPress={props.replace} />
+        </InsetGroup>
+      </Scroll>
+    </NavPage>
+  );
+}
+
 export function ServerEnrollmentScreen(props: {
   invitation?: ServerInvite;
   scan?(): void;
+  backLabel?: string;
+  onBack?(): void;
   close(): void;
 }) {
-  const insets = safeAreaInsets();
   return (
-    <NavPage title={tr('Maka Server')} hidesBottomBarWhenPushed>
+    <NavPage
+      style={{ flex: 1 }}
+      title={tr('Maka Server')}
+      hidesBottomBarWhenPushed
+      headerShadowVisible={false}
+      header={
+        <ScreenHeader
+          title={tr('Maka Server')}
+          backLabel={props.backLabel}
+          onBack={props.onBack ?? props.close}
+        />
+      }
+    >
+      <ServerEnrollmentContent />
+    </NavPage>
+  );
+
+  function ServerEnrollmentContent() {
+    const insets = safeAreaInsets();
+    return (
       <Scroll
         style={{ flex: 1, backgroundColor: token('grouped-bg') }}
-        contentStyle={{ padding: 16, paddingBottom: Math.max(insets().bottom, 16) + 16 }}
+        keyboardDismissMode="interactive"
+        keyboardShouldPersistTaps="handled"
+        contentStyle={{
+          paddingTop: 16,
+          paddingLeft: Math.max(16, insets().left),
+          paddingRight: Math.max(16, insets().right),
+          paddingBottom: Math.max(insets().bottom, 16) + 16,
+        }}
       >
         <ServerEnrollmentForm
           theme={iosServerTheme}
@@ -102,7 +174,7 @@ export function ServerEnrollmentScreen(props: {
             invite: tr('Server invite token'),
             pin: tr('Certificate SHA-256 (optional)'),
             fingerprint: tr('Certificate fingerprint'),
-            join: tr('Join Maka Server'),
+            join: joinedServer() ? tr('Replace Maka Server') : tr('Join Maka Server'),
             joining: tr('Connecting…'),
             joinFailed: tr('Could not join Maka Server.'),
           })}
@@ -121,7 +193,261 @@ export function ServerEnrollmentScreen(props: {
           )}
         />
       </Scroll>
-    </NavPage>
+    );
+  }
+}
+
+type CompactMirrorRow =
+  | { kind: 'message'; key: string; message: MirrorMessage }
+  | { kind: 'activity'; key: string; count: number; createdAtMs: number | null };
+
+function activityLabel(row: CompactMirrorRow) {
+  if (row.kind !== 'activity') return;
+  const label = tr('Used {count, plural, one {# tool} other {# tools}}', { count: row.count });
+  return row.createdAtMs == null ? label : `${label} · ${formatCompactTime(row.createdAtMs)}`;
+}
+
+function compactMirrorMessages(messages: readonly MirrorMessage[]): CompactMirrorRow[] {
+  const out: CompactMirrorRow[] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const current = messages[i]!;
+    if (current.role === 'tool_call' || current.role === 'tool_result') {
+      let j = i;
+      let calls = 0;
+      let lastTime = current.createdAtMs;
+      while (
+        j < messages.length &&
+        (messages[j]!.role === 'tool_call' || messages[j]!.role === 'tool_result')
+      ) {
+        if (messages[j]!.role === 'tool_call') calls++;
+        if (messages[j]!.createdAtMs != null) lastTime = messages[j]!.createdAtMs;
+        j++;
+      }
+      out.push({
+        kind: 'activity',
+        key: `activity:${current.messageId}`,
+        count: calls > 0 ? calls : j - i,
+        createdAtMs: lastTime,
+      });
+      i = j;
+      continue;
+    }
+    out.push({ kind: 'message', key: current.messageId, message: current });
+    i++;
+  }
+  return out;
+}
+
+function MirrorMessageView(props: { message(): MirrorMessage }) {
+  const role = () => props.message().role;
+  const time = () => props.message().createdAtMs;
+  return (
+    <If
+      when={role() === 'user'}
+      else={
+        <If
+          when={role() === 'failure'}
+          else={
+            <View style={{ width: '100%', gap: 4 }}>
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                {role() === 'assistant' ? tr('Assistant') : role()}
+                {time() != null ? ` · ${formatCompactTime(time()!)}` : ''}
+              </Text>
+              <TextView
+                markdown={props.message().bodyText}
+                classes={{ codeBlockHeader: 'px-3 text-foreground' }}
+                selectable
+                styles={{
+                  root: { color: token('foreground') },
+                  paragraph: {
+                    color: token('foreground'),
+                    fontSize: type.body.fontSize,
+                    lineHeight: 24,
+                  },
+                }}
+                onLinkPress={({ url }) => void openUrl(url)}
+              />
+            </View>
+          }
+        >
+          <View
+            style={{
+              width: '100%',
+              padding: 12,
+              borderRadius: 12,
+              borderCurve: 'continuous',
+              backgroundColor: token('destructive-tint'),
+              gap: 4,
+            }}
+          >
+            <Text style={{ ...type.caption, fontWeight: '600', color: token('destructive') }}>
+              {tr('Failed')}
+              {time() != null ? ` · ${formatCompactTime(time()!)}` : ''}
+            </Text>
+            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+              {props.message().bodyText}
+            </Text>
+          </View>
+        </If>
+      }
+    >
+      <View style={{ alignItems: 'flex-end', gap: 4 }}>
+        <View
+          style={{
+            maxWidth: '84%',
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderRadius: 18,
+            borderCurve: 'continuous',
+            backgroundColor: token('user-bubble-tint'),
+          }}
+        >
+          <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+            {props.message().bodyText}
+          </Text>
+        </View>
+        <If when={time() != null}>
+          <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+            {formatCompactTime(time()!)}
+          </Text>
+        </If>
+      </View>
+    </If>
+  );
+}
+
+function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
+  const insets = safeAreaInsets();
+  const rows = () => compactMirrorMessages(props.ctx.messages());
+  const loadMoreIfReady = () => {
+    if (props.ctx.hasMore() && !props.ctx.busy() && !props.ctx.failure()) {
+      props.ctx.loadMore();
+    }
+  };
+  return (
+    <List
+      each={rows()}
+      keyExtractor={(item) => item.key}
+      estimatedItemSize={72}
+      style={{ flex: 1 }}
+      keyboardDismissMode="interactive"
+      keyboardShouldPersistTaps="handled"
+      onLoadMore={loadMoreIfReady}
+      loadMoreThreshold={0.5}
+      contentStyle={{
+        paddingLeft: Math.max(spacing.pageX, insets().left),
+        paddingRight: Math.max(spacing.pageX, insets().right),
+        paddingVertical: 16,
+        gap: 12,
+      }}
+      header={
+        <If when={props.ctx.approvals().length > 0}>
+          <View
+            style={{
+              backgroundColor: token('inline-card'),
+              borderRadius: 12,
+              borderCurve: 'continuous',
+              padding: 12,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 3,
+                  backgroundColor: token('warning-ink'),
+                }}
+              />
+              <Text style={{ ...type.subheadline, fontWeight: '600', color: token('foreground') }}>
+                {tr('Pending approvals')}
+              </Text>
+            </View>
+            <Each of={props.ctx.approvals()} key={(approval) => approval.requestId}>
+              {(approval) => (
+                <View style={{ gap: 2 }}>
+                  <Text style={{ ...type.body, color: token('foreground') }}>
+                    {approval().summary}
+                  </Text>
+                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                    {formatCompactTime(approval().createdAtMs)}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+      }
+      empty={
+        <If when={props.ctx.busy()}>
+          <Text
+            style={{
+              ...type.subheadline,
+              color: token('muted-foreground'),
+              textAlign: 'center',
+              paddingVertical: 20,
+            }}
+          >
+            {tr('Loading…')}
+          </Text>
+        </If>
+      }
+      footer={
+        <View style={{ alignItems: 'center', paddingVertical: 8 }}>
+          <If
+            when={props.ctx.busy() && rows().length > 0}
+            else={
+              <If when={props.ctx.hasMore() && !props.ctx.failure()}>
+                <ActionButton
+                  title={tr('Load more')}
+                  variant="quiet"
+                  compact
+                  onPress={loadMoreIfReady}
+                />
+              </If>
+            }
+          >
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {tr('Loading…')}
+            </Text>
+          </If>
+        </View>
+      }
+    >
+      {(item) => (
+        <Each of={[item()]} key={(entry) => entry.key}>
+          {(entry) => (
+            <If
+              when={entry().kind === 'activity'}
+              else={
+                <MirrorMessageView
+                  message={() =>
+                    (entry() as Extract<CompactMirrorRow, { kind: 'message' }>).message
+                  }
+                />
+              }
+            >
+              <View
+                style={{
+                  alignSelf: 'flex-start',
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 10,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('inline-card'),
+                }}
+              >
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {activityLabel(entry())}
+                </Text>
+              </View>
+            </If>
+          )}
+        </Each>
+      )}
+    </List>
   );
 }
 
@@ -129,46 +455,34 @@ export function ServerMirror(props: {
   rootId?: string;
   session(): SessionRef | null;
   open(ref: SessionRef): void;
+  onTitle?(title: string): void;
 }) {
-  const insets = safeAreaInsets();
-  const isManuallyDisconnected = () => {
+  const generation = joinedServer()!.generation;
+  const needsConnect = () => {
     const id = props.session()?.rootId ?? props.rootId;
-    if (!id) return false;
-    const state = hostConnectionState(id);
-    return (
-      (state.status === 'offline' || state.status === 'error') && state.autoReconnect === false
-    );
+    return id && manualHostConnection(id);
+  };
+  const mirrorTitle = () => {
+    const id = props.session()?.rootId ?? props.rootId;
+    return id ? (hostById(id)?.hostName ?? tr('Offline mirror')) : tr('Search across computers');
   };
   return (
     <View
       style={{
         flex: 1,
         backgroundColor: token('canvas'),
-        paddingBottom: insets().bottom,
       }}
     >
       <MirrorBrowser
-        read={readMirror}
+        read={(request) => readMirror(generation, request)}
         session={props.session}
         rootId={props.rootId}
         open={props.open}
-        connect={isManuallyDisconnected() ? (id) => void connectSavedHost(id) : undefined}
+        onTitle={props.onTitle}
+        hideHeaderTitle
+        connect={needsConnect() ? (id) => void connectSavedHost(id) : undefined}
         theme={() => iosServerTheme('canvas')}
-        renderMarkdown={(body) => (
-          <TextView
-            markdown={body}
-            classes={{ codeBlockHeader: 'px-3 text-foreground' }}
-            selectable
-            styles={{
-              paragraph: {
-                color: token('foreground'),
-                fontSize: type.body.fontSize,
-                lineHeight: 24,
-              },
-            }}
-            onLinkPress={({ url }) => void openUrl(url)}
-          />
-        )}
+        renderTranscript={(ctx) => <MirrorTranscriptList ctx={ctx} />}
         formatError={(cause) =>
           cause instanceof Error && cause.message.trim()
             ? cause.message
@@ -176,7 +490,7 @@ export function ServerMirror(props: {
         }
         hostName={(id) => hostById(id)?.hostName ?? id}
         labels={() => ({
-          title: tr('Maka Server'),
+          title: mirrorTitle,
           offline: tr('Offline mirror · Read only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
@@ -191,7 +505,6 @@ export function ServerMirror(props: {
           clear: tr('Clear'),
           clearSearch: tr('Clear search'),
           next: tr('Load more'),
-          back: tr('Back'),
           empty: tr('No mirrored conversations found.'),
           tooLarge: tr(
             'A message exceeds the mirror page limit. Open the live conversation to read it.',

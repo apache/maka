@@ -31,6 +31,10 @@ Describe any breaking changes introduced by this pull request. If none, remove t
 
 For changes to a hot path: before / after `nsh test --trace` timings and mount item counts. If none, remove this section.
 
+## Design record
+
+For changes to a core mechanism (algorithms, inner data structures and protocols, formats, tuning, thresholds, performance analyses): the [`longbridge/nsh-docs`](https://github.com/longbridge/nsh-docs) pull request or commit that records it. Otherwise `None` and why; without access to nsh-docs, `Maintainers`.
+
 ## How to Test
 
 Please describe the tests that you ran to verify your changes. Provide instructions so we can reproduce.
@@ -38,6 +42,7 @@ Please describe the tests that you ran to verify your changes. Provide instructi
 ## Checklist
 
 - [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document and followed the guidelines.
+- [ ] If this changes `crates/gpui`, it is one of the changes the [GPUI backend's scope](../docs/dev/gpui.md#scope) accepts, and the description says which.
 - [ ] Reviewed the changes in this PR and confirmed AI generated code (if any) is accurate.
 - [ ] Passed `cargo test --workspace`, `cargo +nightly fmt --all` and clippy (including the Catalyst and Android runs for platform code).
 - [ ] Changes to what apps use keep what released versions shipped and come with a case in `tests/compat/` (`cargo xtask compat`).

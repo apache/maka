@@ -17,20 +17,21 @@
  * under the License.
  */
 
-import { fontScale, Image, Scroll, Text, View, token } from 'nsh';
-import { Button, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { fontScale, Image, resource, Scroll, signal, Text, View, token } from 'nsh';
+import type { MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import type { AgentAttachmentImageSource } from '../../state/attachmentPreview';
 import {
   isPreviewableImage,
+  isVideo,
   type AttachmentComposer,
   type AttachmentInfo,
   type DraftAttachment,
-  type PickerKind,
   type ReadyAttachment,
 } from '../../state/attachments';
+import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
-import { glassSurfaceStyle, Icon } from '../../ui';
+import { Button, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
 const attachmentStripGap = 8;
@@ -48,6 +49,16 @@ export function sizeLabel(bytes: number) {
 }
 
 function status(item: DraftAttachment): string {
+  if (item.kind === 'captureFailed')
+    return item.tooLarge
+      ? tr('{name} exceeds 16 MiB', { name: item.info.name })
+      : tr('Invalid file');
+  if ('media' in item)
+    return item.kind === 'encodeFailed'
+      ? tr('Could not compress video')
+      : item.video
+        ? tr('Compressing…')
+        : tr('Preparing…');
   if (item.kind === 'ready') return tr('Uploaded');
   if (item.kind === 'uploading') {
     switch (item.phase) {
@@ -60,6 +71,8 @@ function status(item: DraftAttachment): string {
     }
   }
   switch (item.reason) {
+    case 'too_large':
+      return tr('{name} exceeds 16 MiB', { name: item.info.name });
     case 'unconfirmed':
       return tr('Could not confirm upload');
     case 'invalid_file':
@@ -73,52 +86,40 @@ function status(item: DraftAttachment): string {
   }
 }
 
-export function attachmentPickerItems(disabled: boolean): MenuButtonItem[] {
-  return [
-    { id: 'photos', label: tr('Photo Library'), icon: 'photo.on.rectangle', disabled },
-    { id: 'files', label: tr('Choose Files'), icon: 'doc', disabled },
+export function attachmentPickerItems(composer: AttachmentComposer): MenuButtonItem[] {
+  const disabled = !composer.canPick();
+  const items: MenuButtonItem[] = [
+    { id: 'photos', label: tr('Photos and videos'), icon: 'photo.on.rectangle', disabled },
+    { id: 'camera', label: tr('Take a photo or video'), icon: 'camera', disabled },
+    { id: 'files', label: tr('Files'), icon: 'doc', disabled },
   ];
-}
-
-export function AttachmentMenu(props: { composer: AttachmentComposer; failed: boolean }) {
-  return (
-    <MenuButton
-      testID="chat-add-attachments"
-      accessibilityLabel={tr('Add attachments')}
-      items={attachmentPickerItems(!props.composer.canPick())}
-      onSelect={({ id }) => void props.composer.pick(id as PickerKind)}
-      activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-      style={{
-        ...glassSurfaceStyle(22),
-        width: 44,
-        height: 44,
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <AttachmentMenuGlyph failed={props.failed} />
-    </MenuButton>
-  );
-}
-
-export function AttachmentMenuGlyph(props: { compact?: boolean; failed?: boolean }) {
-  return (
-    <Icon
-      name={props.compact ? (props.failed ? 'warning' : 'more') : 'plus'}
-      size={20}
-      color={token(props.failed ? 'glass-destructive' : 'glass-foreground')}
-    />
-  );
+  if (composer.scanAvailable()) {
+    items.push({ id: 'scan', label: tr('Scan Documents'), icon: 'doc.viewfinder', disabled });
+  }
+  return items;
 }
 
 function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {
   return (
     <Icon
-      name={props.failed ? 'warning' : props.mimeType.startsWith('image/') ? 'photo' : 'file'}
+      name={
+        props.failed
+          ? 'warning'
+          : isVideo(props.mimeType)
+            ? 'play'
+            : props.mimeType.startsWith('image/')
+              ? 'photo'
+              : 'file'
+      }
       color={token(props.failed ? 'glass-destructive' : 'glass-foreground')}
       size={18}
     />
   );
+}
+
+function durationLabel(seconds: number) {
+  const time = Math.max(1, Math.round(seconds));
+  return Math.floor(time / 60) + ':' + String(time % 60).padStart(2, '0');
 }
 
 function AttachmentRow(props: {
@@ -129,12 +130,36 @@ function AttachmentRow(props: {
 }) {
   const item = () => props.item;
   const label = () => item().info.name;
-  const size = () => sizeLabel(item().info.bytes);
+  const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
-  const previewable = () => isPreviewableImage(item().info.mimeType);
-  const preview = () => (previewable() ? item().local?.url : undefined);
+  const preview = () =>
+    item().video?.thumbnail ??
+    (isPreviewableImage(item().info.mimeType) ? item().local?.url : undefined);
+  const sharing = signal(false);
+  const recording = () => {
+    const entry = item();
+    if (
+      (entry.kind === 'captureFailed' || entry.kind === 'encodeFailed') &&
+      entry.picker === 'camera'
+    )
+      return entry.media;
+  };
+  const shareRecording = async () => {
+    const media = recording();
+    if (!media || sharing()) return;
+    sharing.set(true);
+    try {
+      await media.shareOriginal();
+    } catch (cause) {
+      console.warn('Could not share recording', cause);
+      showToast(tr('Could not share attachment'));
+    } finally {
+      sharing.set(false);
+    }
+  };
   const action = () => {
     const entry = item();
+    if (entry.kind === 'encodeFailed') return 'retry';
     return entry.kind === 'failed' && entry.action !== 'remove' ? entry.action : null;
   };
   const buttonStyle = {
@@ -145,7 +170,7 @@ function AttachmentRow(props: {
     borderRadius: 8,
     paddingHorizontal: 4,
   } as const;
-  const canPreview = () => previewable() && (item().local !== undefined || item().kind === 'ready');
+  const canPreview = () => item().local !== undefined || item().kind === 'ready';
   const summaryStyle = {
     flex: 1,
     minWidth: 0,
@@ -160,10 +185,27 @@ function AttachmentRow(props: {
         else={<AttachmentGlyph mimeType={item().info.mimeType} failed={item().kind === 'failed'} />}
       >
         {(url) => (
-          <Image
-            src={url()}
-            style={{ width: 36, height: 36, borderRadius: 6, objectFit: 'cover' }}
-          />
+          <View style={{ width: 48, height: 44, borderRadius: 8, overflow: 'hidden' }}>
+            <Image src={url()} style={{ width: 48, height: 44, objectFit: 'cover' }} />
+            <If when={item().video}>
+              {(video) => (
+                <View
+                  style={{
+                    position: 'absolute',
+                    right: 2,
+                    bottom: 2,
+                    paddingHorizontal: 4,
+                    borderRadius: 4,
+                    backgroundColor: token('image-viewer-glass'),
+                  }}
+                >
+                  <Text style={{ ...type.caption, color: token('image-viewer-foreground') }}>
+                    {durationLabel(video().duration)}
+                  </Text>
+                </View>
+              )}
+            </If>
+          </View>
         )}
       </If>
       <View style={{ flex: 1, minWidth: 0 }}>
@@ -178,7 +220,8 @@ function AttachmentRow(props: {
           {label()}
         </Text>
         <Text style={{ ...type.caption, color: token('glass-foreground'), numberOfLines: 1 }}>
-          {size()} · {detail()}
+          {size() ? size() + ' · ' : ''}
+          {detail()}
         </Text>
       </View>
     </>
@@ -216,12 +259,23 @@ function AttachmentRow(props: {
       >
         <Button
           accessibilityLabel={tr('Preview {name}', { name: label() })}
-          accessibilityHint={size() + ' · ' + detail()}
+          accessibilityHint={[size(), detail()].filter(Boolean).join(' · ')}
           onPress={() => props.onPreview(item())}
           activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
           style={{ ...summaryStyle, minHeight: 44, borderRadius: 8 }}
         >
           {summary()}
+        </Button>
+      </If>
+      <If when={recording()}>
+        <Button
+          accessibilityLabel={tr('Share or save')}
+          disabled={sharing()}
+          onPress={() => void shareRecording()}
+          style={buttonStyle}
+          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        >
+          <Icon name="share" color={token('glass-foreground')} size={18} />
         </Button>
       </If>
       <If when={action()}>
@@ -244,11 +298,10 @@ function AttachmentRow(props: {
       <Button
         accessibilityLabel={tr('Remove {name}', { name: label() })}
         onPress={() => props.composer.remove(item().key)}
-        hitSlop={5}
         style={{
-          width: 34,
-          height: 34,
-          borderRadius: 17,
+          width: 44,
+          height: 44,
+          borderRadius: 22,
           alignItems: 'center',
           justifyContent: 'center',
         }}
@@ -301,10 +354,10 @@ export function AttachmentStrip(props: {
   );
 }
 
-export type OnAttachmentPreview = (
-  info: AttachmentInfo,
-  source: AgentAttachmentImageSource,
-) => void;
+export type OnAttachmentPreview = {
+  open(info: AttachmentInfo, source: AgentAttachmentImageSource): void;
+  duration(source: AgentAttachmentImageSource): Promise<number | undefined> | undefined;
+};
 
 const chipStyle = {
   flexDirection: 'row',
@@ -326,12 +379,15 @@ export function HistoryAttachments<T extends AttachmentInfo>(props: {
       <View style={{ gap: 4 }}>
         <Each of={props.items}>
           {(item, index) => {
-            const source = () =>
-              isPreviewableImage(item().mimeType) ? props.source(item(), index()) : undefined;
+            const source = () => props.source(item(), index());
             return (
               <If when={source()} else={<AttachmentChip item={item()} />}>
-                {(image) => (
-                  <AttachmentChip item={item()} onPress={() => props.onPreview(item(), image())} />
+                {(location) => (
+                  <AttachmentChip
+                    item={item()}
+                    onPress={() => props.onPreview.open(item(), location())}
+                    duration={() => props.onPreview.duration(location())}
+                  />
                 )}
               </If>
             );
@@ -355,11 +411,41 @@ export function UploadedAttachments(props: {
   );
 }
 
-function AttachmentChip(props: { item: AttachmentInfo; onPress?: () => void }) {
-  const detail = () => sizeLabel(props.item.bytes);
+function AttachmentChip(props: {
+  item: AttachmentInfo;
+  onPress?: () => void;
+  duration?: () => Promise<number | undefined> | undefined;
+}) {
+  const duration = resource(
+    () => (isVideo(props.item.mimeType) ? props.duration?.() : undefined),
+    (read) => read,
+  );
+  const detail = () =>
+    [
+      duration.state() === 'ready' && duration() ? durationLabel(duration()!) : '',
+      sizeLabel(props.item.bytes),
+    ]
+      .filter(Boolean)
+      .join(' · ');
   const content = () => (
     <>
-      <AttachmentGlyph mimeType={props.item.mimeType} />
+      <If
+        when={isVideo(props.item.mimeType)}
+        else={<AttachmentGlyph mimeType={props.item.mimeType} />}
+      >
+        <View
+          style={{
+            width: 36,
+            height: 36,
+            borderRadius: 18,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: token('glass-primary-pressed-bg'),
+          }}
+        >
+          <Icon name="play" size={16} color={token('glass-primary-fg')} />
+        </View>
+      </If>
       <Text
         style={{
           ...type.footnote,

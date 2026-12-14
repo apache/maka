@@ -324,6 +324,22 @@ pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState) -> bool {
     true
 }
 
+thread_local! {
+    /// Baked continuous shadows, most recent first.
+    static SHADOWS: RefCell<VecDeque<(ContinuousShadow, f32, gsk::RenderNode, usize)>> =
+        const { RefCell::new(VecDeque::new()) };
+    /// Shadows recently drawn without a baked image.
+    static SEEN: RefCell<VecDeque<(ContinuousShadow, f32)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// Lets go of the baked shadows (the app went to the background): they
+/// are baked again when next drawn.
+pub(crate) fn clear_caches() {
+    SHADOWS.with_borrow_mut(VecDeque::clear);
+    SEEN.with_borrow_mut(VecDeque::clear);
+}
+
 /// A shadow's immutable render inputs, in widget-local coordinates.
 #[derive(Clone, PartialEq)]
 struct ContinuousShadow {
@@ -352,13 +368,6 @@ impl ContinuousShadow {
         // Render immutable decoration once, without downloading its pixels.
         // Only widget-local shape/color/blur and device scale affect the image;
         // movement and ancestor opacity are applied by the parent snapshot.
-        thread_local! {
-            static SHADOWS: RefCell<VecDeque<(ContinuousShadow, f32, gsk::RenderNode, usize)>> =
-                const { RefCell::new(VecDeque::new()) };
-            /// Shadows recently drawn without a baked image.
-            static SEEN: RefCell<VecDeque<(ContinuousShadow, f32)>> =
-                const { RefCell::new(VecDeque::new()) };
-        }
         let native = widget.native();
         // Preserve vector quality for scale/rotation/perspective transforms,
         // including transforms inherited from an ancestor.

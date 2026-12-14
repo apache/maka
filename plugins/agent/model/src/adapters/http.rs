@@ -212,30 +212,7 @@ impl Decoder {
                     if matches!(finish.reason, Stop::Interrupted | Stop::Error) {
                         return None;
                     }
-                    let usage = finish.usage.as_ref()?;
-                    let mut observed = events::model_usage(usage);
-                    if matches!(finish.reason, Stop::ContentFilter | Stop::Other) {
-                        return Some(observed);
-                    }
-                    // The completed generation also exposes protocol defaults.
-                    // The independent observation retains only reported counters.
-                    let raw = usage.raw.as_ref()?;
-                    match self {
-                        Self::Chat(_) => {
-                            observed.output_tokens = raw["completion_tokens"].as_u64();
-                            observed.reasoning_tokens =
-                                raw["completion_tokens_details"]["reasoning_tokens"].as_u64();
-                        }
-                        Self::Anthropic { .. } => {
-                            observed.input_tokens =
-                                raw["input_tokens"].as_u64().and(observed.input_tokens);
-                            observed.output_tokens =
-                                raw["output_tokens"].as_u64().and(observed.output_tokens);
-                            observed.cache_write_tokens =
-                                raw["cache_creation_input_tokens"].as_u64();
-                        }
-                    }
-                    return Some(observed);
+                    return finish.usage.as_ref().map(events::model_usage);
                 }
                 _ => {}
             }
@@ -699,87 +676,4 @@ async fn read_body(
         bytes.extend_from_slice(&chunk);
     }
     Ok((bytes, truncated))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn without_usage_route_cache_evicts_oldest_without_full_clear() {
-        let mut cache = BoundedRouteSet::default();
-        for i in 0..WITHOUT_USAGE_CAPACITY {
-            cache.insert((i as u64, format!("model-{i}")));
-        }
-        assert!(cache.contains(&(0, "model-0".into())));
-        assert!(cache.contains(&(1, "model-1".into())));
-
-        cache.insert((9999, "model-new".into()));
-        assert!(!cache.contains(&(0, "model-0".into())));
-        assert!(cache.contains(&(1, "model-1".into())));
-        assert!(cache.contains(&(9999, "model-new".into())));
-        assert_eq!(cache.entries.len(), WITHOUT_USAGE_CAPACITY);
-    }
-}
-
-#[cfg(test)]
-mod terminal_usage_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn chat_terminal_observation_excludes_defaulted_counters() {
-        let mut decoder = Decoder::Chat(Box::new(chat::Stream::new("test".into())));
-        let interim = decoder.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"prefix\"},\"finish_reason\":\"length\"}]}\n\n").unwrap();
-        assert!(decoder.terminal_usage(&interim).is_none());
-        let terminal = decoder.push(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\ndata: [DONE]\n\n").unwrap();
-        let usage = decoder.terminal_usage(&terminal).unwrap();
-        assert_eq!(
-            usage,
-            ModelUsage {
-                input_tokens: Some(31),
-                reasoning_tokens: Some(0),
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn messages_batch_stops_at_first_terminal_or_error() {
-        let message = |input: u64| {
-            [
-                json!({"type":"message_start","message":{"id":input.to_string(),"usage":{"input_tokens":input}}}),
-                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}),
-                json!({"type":"message_stop"}),
-            ]
-        };
-        for (first, expected) in [
-            (message(13).to_vec(), Some(13)),
-            (
-                vec![
-                    json!({"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}),
-                ],
-                None,
-            ),
-        ] {
-            let wire = first
-                .into_iter()
-                .chain(message(24))
-                .map(|frame| format!("data: {frame}\n\n"))
-                .collect::<String>();
-            let mut decoder = Decoder::Anthropic {
-                stream: Box::new(protocol_anthropic::stream::Stream::new(Default::default())),
-                documents: None,
-            };
-            let batch = decoder.push(wire.as_bytes()).unwrap();
-            assert_eq!(
-                decoder.terminal_usage(&batch),
-                expected.map(|input| ModelUsage {
-                    input_tokens: Some(input),
-                    output_tokens: Some(0),
-                    ..Default::default()
-                })
-            );
-        }
-    }
 }

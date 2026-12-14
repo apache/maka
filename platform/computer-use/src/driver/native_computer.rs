@@ -114,7 +114,7 @@ impl Driver {
             invocation.turn().to_owned(),
             invocation.execution_correlation().clone(),
         );
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Driver::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         let device = driver.lock().await.native_input.clone();
         let mut device = device.lock().await;

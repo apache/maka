@@ -18,20 +18,20 @@
  */
 
 import { formatCount } from './numberFormat';
-import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
+import { Popover } from 'nsh/base';
 
 import type {
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { type AnswerSource, AnswerSourceList } from './AnswerSources';
-import { toast } from './toastStore';
 import { useHost } from './host';
 import { accessibleLinkNames, inspectorAttachmentKinds, type SessionLink } from './sessionLinks';
 import { Icon } from './Icon';
+import { copyLinkToClipboard, LinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
-import { createText, errorText, renderText } from './text';
+import { createText, errorText } from './text';
 import {
   basenameLabel,
   type GitHubPullSummary,
@@ -40,6 +40,7 @@ import {
   type GitWorktreeEntry,
 } from './reviewState';
 import {
+  Button,
   C,
   captionTextStyle,
   IconButton,
@@ -53,6 +54,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -251,10 +253,10 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const panelColor = () => (props.floating ? C.floating : C.card);
+  const panelColor = () => (props.floating ? C.floating : C.sheet);
   const sectionTitleStyle = sectionHeaderTextStyle;
   const divider = () => (
-    <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
+    <View style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: 12 }} />
   );
 
   function LinksSection() {
@@ -282,17 +284,8 @@ export function SessionInspector(props: {
                   const kind = attachmentKind(link);
                   const name = () => link().label || link().target;
                   const accessibleName = () => accessibleNames().get(link().key) || name();
-                  const copy = async () => {
-                    try {
-                      await Clipboard.writeText(link().target);
-                      toast.show({ id: 'session-link.copy', message: tr('Copied') });
-                    } catch (reason) {
-                      toast.show({
-                        id: 'session-link.copy',
-                        tone: 'danger',
-                        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
-                      });
-                    }
+                  const copy = () => {
+                    void copyLinkToClipboard(link().target);
                   };
                   return (
                     <View
@@ -306,14 +299,10 @@ export function SessionInspector(props: {
                         height: linkRowHeight,
                       }}
                     >
-                      <Button
-                        ref={(node) => {
-                          ref = node;
-                        }}
-                        role="link"
-                        accessibilityLabel={accessibleName() + ', ' + tr(kind())}
-                        tooltip={textTooltip(() => link().target)}
-                        onPress={() =>
+                      <LinkContextMenu
+                        style={{ flex: 1, minWidth: 0 }}
+                        url={() => link().target}
+                        onOpen={() =>
                           void props.openSessionLink(
                             link().target,
                             () => {
@@ -324,40 +313,60 @@ export function SessionInspector(props: {
                             link().sessionId,
                           )
                         }
-                        style={{
-                          ...menuRowStyle(),
-                          flex: 1,
-                          minWidth: 0,
-                          minHeight: linkRowHeight,
-                          paddingVertical: 0,
-                          alignItems: 'baseline',
-                        }}
-                        hoverStyle={menuRowHoverStyle()}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <Text
-                          style={[
-                            {
-                              ...captionTextStyle,
-                              flex: 1,
+                        trigger={
+                          <Button
+                            ref={(node) => {
+                              ref = node;
+                            }}
+                            role="link"
+                            accessibilityLabel={accessibleName() + ', ' + tr(kind())}
+                            tooltip={textTooltip(() => link().target)}
+                            onPress={() =>
+                              void props.openSessionLink(
+                                link().target,
+                                () => {
+                                  if (!ref) return false;
+                                  ref.focus();
+                                  return true;
+                                },
+                                link().sessionId,
+                              )
+                            }
+                            style={{
+                              ...menuRowStyle(),
+                              width: '100%',
                               minWidth: 0,
-                              color: C.accentText,
-                            },
-                            { numberOfLines: 1, textOverflow: 'ellipsis' },
-                          ]}
-                        >
-                          {name()}
-                        </Text>
-                        <Text
-                          style={{
-                            ...menuDetailTextStyle,
-                            flexShrink: 0,
-                            color: C.secondary,
-                          }}
-                        >
-                          {tr(kind())}
-                        </Text>
-                      </Button>
+                              minHeight: linkRowHeight,
+                              paddingVertical: 0,
+                              alignItems: 'baseline',
+                            }}
+                            focusStyle={quietFocusStyle()}
+                          >
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  flex: 1,
+                                  minWidth: 0,
+                                  color: C.accentText,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {name()}
+                            </Text>
+                            <Text
+                              style={{
+                                ...menuDetailTextStyle,
+                                flexShrink: 0,
+                                color: C.secondary,
+                              }}
+                            >
+                              {tr(kind())}
+                            </Text>
+                          </Button>
+                        }
+                      />
                       <View style={{ opacity: hovered() || focused() ? 1 : 0 }}>
                         <IconButton
                           compact
@@ -409,10 +418,10 @@ export function SessionInspector(props: {
         ...(props.floating
           ? {
               borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderColor: C.lineSoft,
               boxShadow: floatingElevation(),
             }
-          : {}),
+          : sheetStyle(12)),
         overflow: 'hidden',
       }}
     >
@@ -452,7 +461,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="refresh" size={12} color={C.muted} />
@@ -542,7 +550,6 @@ export function SessionInspector(props: {
                         paddingVertical: 0,
                         alignItems: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="more" size={14} color={C.muted} />
@@ -558,10 +565,9 @@ export function SessionInspector(props: {
                           props.openFiles?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="folder" size={14} color={C.muted} />
+                        <Icon name="folder" size={14} color={C.secondary} />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Files')}</Text>
                       </Button>
                     </If>
@@ -573,10 +579,9 @@ export function SessionInspector(props: {
                           props.openLaunchpad?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name="globe" size={14} color={C.muted} />
+                        <Icon name="globe" size={14} color={C.secondary} />
                         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('New tab')}</Text>
                       </Button>
                     </If>
@@ -597,11 +602,11 @@ export function SessionInspector(props: {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
+                hoverStyle={quietHoverStyle()}
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="diff" size={14} color={C.muted} />
+                <Icon name="diff" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Changes')}</Text>
                 <If
                   when={
@@ -683,7 +688,7 @@ export function SessionInspector(props: {
                         alignItems: 'center',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
+                      hoverStyle={quietHoverStyle()}
                       activeStyle={quietActiveStyle()}
                       focusStyle={quietFocusStyle()}
                     >
@@ -738,7 +743,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="plus" size={14} color={C.muted} />
@@ -769,7 +773,7 @@ export function SessionInspector(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={quietHoverStyle()}
                     activeStyle={quietActiveStyle()}
                     focusStyle={quietFocusStyle()}
                   >
@@ -784,7 +788,7 @@ export function SessionInspector(props: {
                               : 'file'
                       }
                       size={14}
-                      color={C.muted}
+                      color={C.secondary}
                     />
                     <Text
                       style={[
@@ -811,7 +815,6 @@ export function SessionInspector(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
                 <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>

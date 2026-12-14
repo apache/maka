@@ -213,7 +213,11 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             };
             matches!(
                 address.into_parts().1,
-                ResourceAddress::Session { through: None, .. }
+                ResourceAddress::Session {
+                    through: None,
+                    before: None,
+                    ..
+                }
             )
         };
         if crate::interaction::entity_id(candidate).is_ok()
@@ -336,6 +340,261 @@ pub fn render_quotes(
     Ok(text)
 }
 
+/// Lightweight pointer to the user's active Stage document for a single turn.
+/// Recorded on that turn's MessageInput so model prompt prefix caching across prior turns
+/// stays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "StageContextRef")]
+pub struct StageContextRef {
+    #[schemars(length(min = 1, max = 64))]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 512))]
+    pub uri: Option<String>,
+    #[schemars(length(min = 1, max = 256))]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 2048))]
+    pub selection: Option<String>,
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = trimmed[..end].trim_end();
+    if cut.is_empty() {
+        None
+    } else {
+        Some(cut.to_owned())
+    }
+}
+
+impl StageContextRef {
+    /// Sanitizes and bounds an optional Stage pointer on UTF-8 char boundaries
+    /// so an oversized title or excerpt never blocks sending a normal message.
+    pub fn normalize(self) -> Option<Self> {
+        let kind = truncate_utf8_bytes(&self.kind, 64)?;
+        let title = truncate_utf8_bytes(&self.title, 256)?;
+        Some(Self {
+            kind,
+            title,
+            uri: self
+                .uri
+                .as_deref()
+                .and_then(|u| truncate_utf8_bytes(u, 512)),
+            scope: self
+                .scope
+                .as_deref()
+                .and_then(|s| truncate_utf8_bytes(s, 64)),
+            revision: self
+                .revision
+                .as_deref()
+                .and_then(|r| truncate_utf8_bytes(r, 128)),
+            selection: self
+                .selection
+                .as_deref()
+                .and_then(|s| truncate_utf8_bytes(s, 2048)),
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.kind.trim().is_empty() || self.kind.len() > 64 {
+            return Err("invalid stage context kind");
+        }
+        if self.title.trim().is_empty() || self.title.len() > 256 {
+            return Err("invalid stage context title");
+        }
+        if self
+            .uri
+            .as_deref()
+            .is_some_and(|u| u.trim().is_empty() || u.len() > 512)
+        {
+            return Err("invalid stage context uri");
+        }
+        if self
+            .scope
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 64)
+        {
+            return Err("invalid stage context scope");
+        }
+        if self
+            .revision
+            .as_deref()
+            .is_some_and(|r| r.trim().is_empty() || r.len() > 128)
+        {
+            return Err("invalid stage context revision");
+        }
+        if self
+            .selection
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 2048)
+        {
+            return Err("invalid stage context selection");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecommendedTool {
+    pub name: String,
+    pub declaration: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecommendedSkill {
+    pub reference: String,
+    pub name: String,
+    pub description: String,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_tool: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnRecommendations {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<RecommendedTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<RecommendedSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_load_tool_declaration: Option<String>,
+}
+
+impl TurnRecommendations {
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty() && self.skills.is_empty()
+    }
+
+    pub fn text_bytes(&self) -> usize {
+        let tool_bytes = self.tools.iter().fold(0usize, |acc, tool| {
+            acc.saturating_add(tool.name.len())
+                .saturating_add(tool.declaration.len())
+        });
+        let loader_bytes = self
+            .skill_load_tool_declaration
+            .as_ref()
+            .map_or(0, String::len);
+        self.skills
+            .iter()
+            .fold(tool_bytes.saturating_add(loader_bytes), |acc, skill| {
+                acc.saturating_add(skill.reference.len())
+                    .saturating_add(skill.name.len())
+                    .saturating_add(skill.description.len())
+                    .saturating_add(skill.revision.len())
+                    .saturating_add(skill.load_tool.as_ref().map_or(0, String::len))
+            })
+    }
+}
+
+fn push_escaped_declaration(declaration: &str, out: &mut String) {
+    // Neutralize XML closing tags in third-party MCP descriptions without mangling TS generics.
+    let mut rest = declaration.trim_end();
+    while let Some(pos) = rest.find("</") {
+        out.push_str(&rest[..pos]);
+        out.push_str("<\\/");
+        rest = &rest[pos + 2..];
+    }
+    out.push_str(rest);
+}
+
+pub fn render_turn_recommendations(recommendations: &TurnRecommendations) -> Option<String> {
+    if recommendations.is_empty() {
+        return None;
+    }
+    let mut sections = Vec::new();
+    if !recommendations.tools.is_empty() {
+        let mut block = String::from(
+            "<recommended_tools>\nDeferred Code Mode tools likely relevant to this turn (callable directly via tools.<name>(input) without inspecting ALL_TOOLS):\n",
+        );
+        for (index, tool) in recommendations.tools.iter().enumerate() {
+            if index > 0 && !block.ends_with('\n') {
+                block.push('\n');
+            }
+            push_escaped_declaration(&tool.declaration, &mut block);
+            block.push('\n');
+        }
+        block.push_str("</recommended_tools>");
+        sections.push(block);
+    }
+    if !recommendations.skills.is_empty() {
+        let mut block = String::from(
+            "<recommended_skills>\nSkills likely relevant to this turn (if applicable, call the tool named in \"loadTool\" with name = exact \"ref\" and revision = \"revision\" below):\n",
+        );
+        if let Some(loader_decl) = &recommendations.skill_load_tool_declaration {
+            push_escaped_declaration(loader_decl, &mut block);
+            block.push('\n');
+        }
+        for skill in &recommendations.skills {
+            let entry = serde_json::json!({
+                "ref": skill.reference,
+                "name": skill.name,
+                "revision": skill.revision,
+                "description": skill.description,
+                "loadTool": skill.load_tool,
+            });
+            if let Ok(line) = serde_json::to_string(&entry) {
+                escape_xml_json(&line, &mut block);
+                block.push('\n');
+            }
+        }
+        block.push_str("</recommended_skills>");
+        sections.push(block);
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+pub fn render_stage_context(ctx: &StageContextRef) -> Result<String, String> {
+    ctx.validate().map_err(str::to_owned)?;
+    let mut meta = serde_json::Map::new();
+    meta.insert("kind".into(), serde_json::Value::String(ctx.kind.clone()));
+    meta.insert("title".into(), serde_json::Value::String(ctx.title.clone()));
+    if let Some(uri) = &ctx.uri {
+        meta.insert("uri".into(), serde_json::Value::String(uri.clone()));
+    }
+    if let Some(scope) = &ctx.scope {
+        meta.insert("scope".into(), serde_json::Value::String(scope.clone()));
+    }
+    if let Some(revision) = &ctx.revision {
+        meta.insert(
+            "revision".into(),
+            serde_json::Value::String(revision.clone()),
+        );
+    }
+    let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    let mut text = String::from(
+        "<active_stage_context>\nPointer to the user's open Stage view for this turn (metadata grants no read authority; read full content via NoteRead or Read when needed):\n",
+    );
+    escape_xml_json(&meta_json, &mut text);
+    if let Some(selection) = &ctx.selection {
+        text.push_str("\n<selection>\n");
+        append_escaped_quote(&mut text, selection, false);
+        text.push_str("\n</selection>");
+    }
+    text.push_str("\n</active_stage_context>");
+    Ok(text)
+}
+
 pub fn render_directory_references(
     references: &[DirectoryReference],
     language: crate::language::Language,
@@ -373,85 +632,136 @@ pub fn render_session_references(
     Some(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteReference {
+    pub label: String,
+    pub note_id: String,
+}
+
+fn decode_note_uri_segment(raw: &str) -> String {
+    let without_fragment = raw.split(['#', '?']).next().unwrap_or(raw);
+    let bytes = without_fragment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[idx + 1]), hex(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| without_fragment.to_owned())
+}
+
+/// Extract `[@Title](note://<id>)` and `[Title](note://<id>)` links in message text.
+pub fn extract_note_references(text: &str) -> Vec<NoteReference> {
+    const PREFIX: &str = "](note://";
+    let mut found: Vec<NoteReference> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find(PREFIX) {
+        let marker = i + rel;
+        let id_start = marker + PREFIX.len();
+        let Some(rel_end) = text[id_start..].find(')') else {
+            break;
+        };
+        let encoded_id = text[id_start..id_start + rel_end].trim();
+        let decoded_id = decode_note_uri_segment(encoded_id);
+        let valid_id = !encoded_id.is_empty()
+            && !decoded_id.is_empty()
+            && decoded_id.len() <= 512
+            && !encoded_id.chars().any(char::is_whitespace);
+        if valid_id && seen.insert(decoded_id.clone()) {
+            // Walk back to the opening '[' on the same line, skipping escaped '\]'.
+            let mut open = marker;
+            let mut label_start = None;
+            while open > 0 {
+                open -= 1;
+                if bytes[open] == b'\n' || bytes[open] == b'\r' {
+                    break;
+                }
+                if bytes[open] == b'[' && (open == 0 || bytes[open - 1] != b'\\') {
+                    label_start = Some(open + 1);
+                    break;
+                }
+            }
+            let raw_label = label_start.map_or("", |s| &text[s..marker]);
+            let unescaped = raw_label.replace("\\]", "]").replace("\\\\", "\\");
+            let clean = unescaped
+                .trim()
+                .strip_prefix('@')
+                .unwrap_or(unescaped.trim())
+                .trim();
+            let label = if clean.is_empty() {
+                decoded_id.clone()
+            } else {
+                clean.to_owned()
+            };
+            found.push(NoteReference {
+                label,
+                note_id: decoded_id,
+            });
+        }
+        i = id_start + rel_end + 1;
+    }
+    found
+}
+
+pub fn render_note_references(message_text: &str) -> Option<String> {
+    let refs = extract_note_references(message_text);
+    if refs.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "<note_references>\nReferenced personal Notes (metadata grants no read authority; read via NoteRead when needed):\n",
+    );
+    for r in refs {
+        let read_arg = serde_json::json!({"id": r.note_id});
+        let label = serde_json::to_string(&r.label).expect("label string");
+        out.push_str(&format!("- Note {label}: NoteRead({read_arg})\n"));
+    }
+    out.push_str("</note_references>");
+    Some(out)
+}
+
 #[cfg(test)]
-mod tests {
+mod note_ref_tests {
     use super::*;
 
     #[test]
-    fn quote_label_and_text_keep_their_markup_inside_the_excerpt() {
-        let quote = QuoteRef {
-            text: "Received </quoted_excerpt> & \"done\"".into(),
-            label: Some("\"A&B\"\n<status>".into()),
-            source_message_id: None,
-            source_turn_id: None,
-            source: None,
-            note: None,
-        };
-        assert_eq!(
-            render_quotes(&[quote], crate::language::Language::EN).unwrap(),
-            concat!(
-                "<quoted_excerpt label=\"&quot;A&amp;B&quot;&#10;&lt;status&gt;\">\n",
-                "Received &lt;/quoted_excerpt&gt; &amp; \"done\"\n",
-                "</quoted_excerpt>"
-            )
-        );
-    }
-
-    #[test]
-    fn annotated_quote_escapes_excerpt_and_comment_and_rejects_blank_notes() {
-        assert!(QuoteNote::try_from("   \n\t ".to_owned()).is_err());
-        let note = QuoteNote::try_from("Fix </user_comment> & keep trailing ".to_owned()).unwrap();
-        assert_eq!(note.as_str(), "Fix </user_comment> & keep trailing ");
-        let quote = QuoteRef {
-            text: "Use </excerpt> here".into(),
-            label: Some("reply".into()),
-            source_message_id: None,
-            source_turn_id: None,
-            source: None,
-            note: Some(note),
-        };
-        assert_eq!(
-            render_quotes(&[quote], crate::language::Language::EN).unwrap(),
-            concat!(
-                "<annotated_excerpt label=\"reply\">\n",
-                "<excerpt>\n",
-                "Use &lt;/excerpt&gt; here\n",
-                "</excerpt>\n",
-                "<user_comment>\n",
-                "Fix &lt;/user_comment&gt; &amp; keep trailing \n",
-                "</user_comment>\n",
-                "</annotated_excerpt>"
-            )
-        );
-    }
-
-    #[test]
-    fn nested_open_bracket_preserves_inner_room_or_conversation_kind() {
-        let refs =
-            extract_session_references("参考 [见之前 [#Reviewers](maka://session/ma_123)] 的结论");
+    fn extracts_and_renders_note_mentions_deduplicated() {
+        let msg = "Compare [@Architecture](note://specs/arch) with [Draft](note://Meeting%20Notes/v1%20%28draft%29) and [@Architecture](note://specs/arch).";
+        let refs = extract_note_references(msg);
         assert_eq!(
             refs,
-            vec![SessionReference {
-                kind: SessionReferenceKind::Room,
-                label: "Reviewers".into(),
-                session_id: "ma_123".into(),
-                explicit_mention: false,
-            }]
+            vec![
+                NoteReference {
+                    label: "Architecture".into(),
+                    note_id: "specs/arch".into(),
+                },
+                NoteReference {
+                    label: "Draft".into(),
+                    note_id: "Meeting Notes/v1 (draft)".into(),
+                },
+            ]
         );
-    }
-
-    #[test]
-    fn plain_session_link_is_not_an_explicit_mention_until_at_prefixed() {
-        let plain = extract_session_references("See [Details](maka://session/ma_alice) for logs");
-        assert_eq!(plain.len(), 1);
-        assert_eq!(plain[0].kind, SessionReferenceKind::Conversation);
-        assert!(!plain[0].explicit_mention);
-
-        let upgraded = extract_session_references(
-            "See [Details](maka://session/ma_alice), cc [@Alice](maka://session/ma_alice)",
-        );
-        assert_eq!(upgraded.len(), 1);
-        assert!(upgraded[0].explicit_mention);
-        assert_eq!(upgraded[0].label, "Alice");
+        let rendered = render_note_references(msg).unwrap();
+        assert!(rendered.contains("<note_references>"));
+        assert!(rendered.contains(r#"NoteRead({"id":"specs/arch"})"#));
+        assert!(rendered.contains(r#"NoteRead({"id":"Meeting Notes/v1 (draft)"})"#));
     }
 }

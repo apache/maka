@@ -44,10 +44,11 @@ pub(crate) struct Java {
     pub(crate) activities_can_start: JStaticMethodID,
     pub(crate) activities_output_file: JStaticMethodID,
     pub(crate) activities_content_uri: JStaticMethodID,
-    /// `com.longbridge.nsh.Picker`: the picker's image preparation (any
-    /// thread).
+    /// `com.longbridge.nsh.Picker`: the decoding and encoding of the
+    /// picker's image preparation (any thread).
     pub(crate) picker: GlobalRef,
-    pub(crate) picker_prepare_file: JStaticMethodID,
+    pub(crate) picker_probe: JStaticMethodID,
+    pub(crate) picker_encode: JStaticMethodID,
     /// `com.longbridge.nsh.NativeProxy`: Java interfaces implemented in
     /// Rust ([`crate::proxy`]; any thread).
     pub(crate) proxy: GlobalRef,
@@ -65,6 +66,9 @@ pub(crate) struct Java {
     /// `runMainThreadTasks()`: posts `Native.runMainThreadTasks` to the UI
     /// thread, after the batches before it.
     pub(crate) view_run_main_thread_tasks: JMethodID,
+    /// `keyboardSettled()`: posts the keyboard's settling to the UI thread,
+    /// after the batches before it.
+    pub(crate) view_keyboard_settled: JMethodID,
     /// `nativeView(int)`: the view of a node, or null (UI thread;
     /// [`crate::native_view`]).
     pub(crate) view_native_view: JMethodID,
@@ -78,6 +82,10 @@ pub(crate) struct Java {
     /// `shadersInSight(int[])`: which of these shader views can be seen
     /// (UI thread).
     pub(crate) view_shaders_in_sight: JMethodID,
+    /// `gpuReady()`: asks for a frame on the UI thread, for a GPU view's
+    /// renderer that has frames or events while none is asked for (any
+    /// thread; [`crate::gpu`]).
+    pub(crate) view_gpu_ready: JMethodID,
     pub(crate) view_app_stopped: JMethodID,
     pub(crate) view_host_message: JMethodID,
     pub(crate) view_open_url_message: JMethodID,
@@ -125,7 +133,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         text_prepare: env.get_static_method_id(
             text_class,
             "prepare",
-            "(Ljava/lang/String;[I[F[Ljava/lang/String;IIIFIFFF[F)Ljava/lang/Object;",
+            "(Ljava/lang/String;[I[F[Ljava/lang/String;IIIFFIFFF[FLjava/lang/String;IZFF)Ljava/lang/Object;",
         )?,
         text_measure: env.get_static_method_id(text_class, "measure", "(Ljava/lang/Object;F)J")?,
         text_layout: env.get_static_method_id(
@@ -157,7 +165,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         text_register_font: env.get_static_method_id(
             text_class,
             "registerFont",
-            "(Ljava/lang/String;[BIZ)Ljava/lang/String;",
+            "(Ljava/lang/String;[BIIZ)Ljava/lang/String;",
         )?,
         net_fetch: env.get_static_method_id(
             net_class,
@@ -198,10 +206,11 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "contentUri",
             "(Ljava/lang/String;)[Ljava/lang/Object;",
         )?,
-        picker_prepare_file: env.get_static_method_id(
+        picker_probe: env.get_static_method_id(picker_class, "probe", "([B)[Ljava/lang/Object;")?,
+        picker_encode: env.get_static_method_id(
             picker_class,
-            "prepareFile",
-            "(Ljava/lang/String;Ljava/lang/String;IFZ)[Ljava/lang/Object;",
+            "encode",
+            "([BIIIZF)[Ljava/lang/Object;",
         )?,
         proxy_create: env.get_static_method_id(
             proxy_class,
@@ -223,6 +232,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
         view_request_frame: env.get_method_id(view_class, "requestJsFrame", "()V")?,
         view_run_main_thread_tasks: env.get_method_id(view_class, "runMainThreadTasks", "()V")?,
+        view_keyboard_settled: env.get_method_id(view_class, "keyboardSettled", "()V")?,
         view_native_view: env.get_method_id(view_class, "nativeView", "(I)Landroid/view/View;")?,
         view_presenting_activity: env.get_method_id(
             view_class,
@@ -235,6 +245,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "(ILjava/nio/ByteBuffer;IIZF)V",
         )?,
         view_shaders_in_sight: env.get_method_id(view_class, "shadersInSight", "([I)[Z")?,
+        view_gpu_ready: env.get_method_id(view_class, "gpuReady", "()V")?,
         view_app_stopped: env.get_method_id(view_class, "appStopped", "()V")?,
         view_host_message: env.get_method_id(
             view_class,

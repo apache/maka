@@ -89,7 +89,7 @@ impl Clipboard {
         sys: System,
     ) -> Result<crate::element::ClipboardWrite, JsError> {
         granted(&sys)?;
-        Ok(crate::prelude::set_clipboard(text).await)
+        Ok(crate::prelude::set_clipboard_text(text).await)
     }
 
     /// Puts `item` on the clipboard, replacing what it holds: its
@@ -119,7 +119,7 @@ impl Clipboard {
     /// notice).
     pub(crate) async fn has_text(sys: System) -> Result<bool, JsError> {
         granted(&sys)?;
-        Ok(crate::prelude::clipboard_has_string().await)
+        Ok(crate::prelude::clipboard_has_text().await)
     }
 
     /// Puts the image of `src`, a base64 `data:` URL or the `url`

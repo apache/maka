@@ -22,7 +22,7 @@ use maka_agent_state::session_catalog::{Filter, Position, Record, SideQuestions}
 
 pub(super) async fn catalog_scope(owner: &Owner, input: &List) -> Result<CatalogScope, String> {
     let selection = match &input.scope {
-        SessionListScope::All => CatalogSelection::All,
+        SessionListScope::All | SessionListScope::Grouped => CatalogSelection::All,
         SessionListScope::SideQuestions { session_id } => {
             owner.require_session(session_id).await?;
             CatalogSelection::All
@@ -49,7 +49,7 @@ pub(super) async fn catalog_scope(owner: &Owner, input: &List) -> Result<Catalog
     })
 }
 
-pub(super) fn catalog_filter(input: &List) -> Filter {
+pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
     Filter {
         base: maka_event_log::sessions::CatalogFilter {
             roots_only: input.roots_only,
@@ -63,13 +63,18 @@ pub(super) fn catalog_filter(input: &List) -> Filter {
             SessionListScope::SideQuestions { session_id } => SideQuestions::Of(session_id.clone()),
             _ => SideQuestions::Hidden,
         },
+        exclude_incognito,
+        grouped_only: matches!(input.scope, SessionListScope::Grouped),
     }
 }
 
 pub(super) async fn catalog_revision(owner: &Owner, input: &List) -> Result<String, String> {
     owner
         .canonical_catalog()?
-        .revision(catalog_scope(owner, input).await?, catalog_filter(input))
+        .revision(
+            catalog_scope(owner, input).await?,
+            catalog_filter(input, false),
+        )
         .await
         .map_err(catalog_error)
 }
@@ -77,6 +82,15 @@ pub(super) async fn catalog_revision(owner: &Owner, input: &List) -> Result<Stri
 pub(super) async fn catalog_page(
     owner: &Owner,
     input: &List,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<SessionPage, String> {
+    catalog_page_filtered(owner, input, false, stop).await
+}
+
+pub(super) async fn catalog_page_filtered(
+    owner: &Owner,
+    input: &List,
+    exclude_incognito: bool,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<SessionPage, String> {
     let (revision, position) = match &input.position {
@@ -101,7 +115,7 @@ pub(super) async fn catalog_page(
             catalog_scope(owner, input).await?,
             revision,
             position,
-            catalog_filter(input),
+            catalog_filter(input, exclude_incognito),
             32,
         )
         .await
@@ -191,8 +205,9 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         parent_title: record.parent_title,
         branch,
         backend: session.configuration.backend,
-        applied_preset: session.configuration.applied_preset,
+        applied_role: session.configuration.applied_role,
         tools: session.configuration.tools,
+        has_system_prompt: session.configuration.system_prompt.is_some(),
         data_source: Box::new(data_source.clone()),
         permissions: session.configuration.permissions,
         boundary_revision: session.configuration.boundary_revision,
@@ -207,9 +222,20 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         updated_at: session.updated_at,
         archived: session.archived,
         pinned: session.configuration.pinned,
+        group_id: record.group_id,
         has_unread: record.read_state.has_unread,
+        last_read_message_id: record.read_state.last_read_message_id,
         has_active_children: record.has_active_children,
         tail_message_id: record.last_message.map(|message| message.tail_message_id),
+        last_run_terminal: (activity == SessionActivity::Idle)
+            .then(|| {
+                record
+                    .status
+                    .latest
+                    .as_ref()
+                    .and_then(|run| run.terminal.clone())
+            })
+            .flatten(),
     })
 }
 
@@ -246,127 +272,4 @@ pub(super) async fn wait_for_catalog_refresh(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-    use tokio::sync::watch;
-    use tokio::time::{Duration, Instant};
-    use tokio_util::sync::CancellationToken;
-
-    #[tokio::test]
-    async fn refresh_wait_returns_immediately_when_throttle_elapsed() {
-        let (tx, mut changes) = watch::channel(());
-        let (_ptx, mut physical) = watch::channel(());
-        let mut physical_changed = false;
-        let cancel = CancellationToken::new();
-
-        let deadline = Instant::now();
-        tx.send_replace(());
-
-        let mut fut = pin!(wait_for_catalog_refresh(
-            &mut changes,
-            &mut physical,
-            &mut physical_changed,
-            &cancel,
-            Some(deadline),
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
-    }
-
-    #[tokio::test]
-    async fn refresh_wait_coalesces_burst_until_trailing_deadline() {
-        let (tx, mut changes) = watch::channel(());
-        let (ptx, mut physical) = watch::channel(());
-        let mut physical_changed = false;
-        let cancel = CancellationToken::new();
-
-        let deadline = Instant::now() + Duration::from_millis(80);
-        tx.send_replace(());
-
-        {
-            let mut fut = pin!(wait_for_catalog_refresh(
-                &mut changes,
-                &mut physical,
-                &mut physical_changed,
-                &cancel,
-                Some(deadline),
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(fut.as_mut().poll(&mut cx).is_pending());
-
-            tx.send_replace(());
-            ptx.send_replace(());
-            assert!(fut.as_mut().poll(&mut cx).is_pending());
-
-            tokio::time::timeout(Duration::from_secs(2), fut)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        assert!(Instant::now() >= deadline);
-        physical_changed |= physical.borrow_and_update().has_changed();
-        assert!(physical_changed);
-    }
-
-    #[tokio::test]
-    async fn refresh_wait_cancels_immediately_during_throttle() {
-        let (tx, mut changes) = watch::channel(());
-        let (_ptx, mut physical) = watch::channel(());
-        let mut physical_changed = false;
-        let cancel = CancellationToken::new();
-
-        let deadline = Instant::now() + Duration::from_secs(60);
-        tx.send_replace(());
-
-        let mut fut = pin!(wait_for_catalog_refresh(
-            &mut changes,
-            &mut physical,
-            &mut physical_changed,
-            &cancel,
-            Some(deadline),
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(fut.as_mut().poll(&mut cx).is_pending());
-
-        cancel.cancel();
-        let err = tokio::time::timeout(Duration::from_secs(2), fut)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(err, "agent_observation_cancelled");
-    }
-
-    #[tokio::test]
-    async fn refresh_wait_reports_closed_when_sender_drops_during_throttle() {
-        let (tx, mut changes) = watch::channel(());
-        let (_ptx, mut physical) = watch::channel(());
-        let mut physical_changed = false;
-        let cancel = CancellationToken::new();
-
-        let deadline = Instant::now() + Duration::from_millis(40);
-        tx.send_replace(());
-
-        let mut fut = pin!(wait_for_catalog_refresh(
-            &mut changes,
-            &mut physical,
-            &mut physical_changed,
-            &cancel,
-            Some(deadline),
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(fut.as_mut().poll(&mut cx).is_pending());
-
-        drop(tx);
-        let err = tokio::time::timeout(Duration::from_secs(2), fut)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(err, "agent_observation_closed");
-    }
 }

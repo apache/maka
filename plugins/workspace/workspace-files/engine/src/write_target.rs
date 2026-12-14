@@ -47,7 +47,7 @@ pub(crate) enum ReadMode {
 fn identity(metadata: &Metadata) -> Identity {
     (metadata.dev(), metadata.ino())
 }
-fn io_error(error: io::Error) -> ToolError {
+pub(crate) fn io_error(error: io::Error) -> ToolError {
     ToolError::Io {
         kind: error.kind(),
         message: format!("Write filesystem error: {error}"),
@@ -84,6 +84,24 @@ impl Target {
             }
         }
         Err(error)
+    }
+
+    pub(crate) fn capture_in_route(
+        route: crate::scoped::Route,
+        read: ReadMode,
+        create_parents: bool,
+    ) -> Result<Self, ToolError> {
+        if create_parents {
+            route
+                .root
+                .ensure_write_parents(&route.relative)
+                .map_err(io_error)?;
+        }
+        let (root, managed) = route
+            .root
+            .authorize_write(&route.relative)
+            .map_err(io_error)?;
+        Self::capture_route(root, &route.relative, read, managed)
     }
 
     fn capture_route(

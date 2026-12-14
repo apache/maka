@@ -97,6 +97,7 @@ fn formatting() -> impl IntoElement {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
+| `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | 无 | 开关按钮排列的方向，决定在它们之间移动焦点的方向键：`"horizontal"` 用 Left 和 Right，`"vertical"` 用 Up 和 Down；另一组方向键留给页面。没有它时两组方向键都移动，视作任意布局，屏幕阅读器不报告方向。它不负责排列这一组：布局由应用的 `class` 决定（排成一行用 `flex-row`）。在 `Toolbar` 里以工具栏的方向为准。在创建这一组时读取。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 组里的每个开关按钮都被禁用，不论它自己的 `disabled`。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 这一组的开关按钮，以及应用在它们之间布置的任何东西（一条分隔线）。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 这一组的布局和外观：默认是一列，`flex-row` 排成一行。 |
@@ -175,7 +176,7 @@ fn formatting() -> impl IntoElement {
 ## 无障碍
 
 - 开关按钮对屏幕阅读器是一个元素，角色为 `"button"`，带按下状态：一个开关按钮。它的标签是子元素的文字，或 `accessibilityLabel`。
-- `ToggleGroup` 的角色是 `"toolbar"`：屏幕阅读器把里面的开关按钮当作一个工具栏，每个仍是独立的元素。
+- `ToggleGroup` 的角色是 `"toolbar"`：屏幕阅读器把里面的开关按钮当作一个工具栏，每个仍是独立的元素。它把 `axis` 报告为方向，因此一列会读作垂直工具栏；没有它时不报告方向。放在 `Toolbar` 里时，这一组是工具栏的一个分组，由工具栏报告它的方向。
 - `disabled` 按平台的方式播报（VoiceOver、TalkBack、UI Automation、浏览器的无障碍树）。
 - 在 macOS 和 Web 上，这一组在键盘焦点里只占一站，方向键在其中的开关按钮之间移动（见下文）。
 
@@ -193,7 +194,7 @@ fn formatting() -> impl IntoElement {
 | Home、End | 把焦点移到第一个或最后一个开关按钮。 |
 | Space、Return | 按下获得焦点的开关按钮。 |
 
-方向键跳过禁用的开关按钮，且不按下任何东西：开关按钮只在被按压时改变。两组方向键都能移动，不论这一组的布局如何，布局是应用的类。在从右到左的布局里，Left 和 Right 互换：Left 移到下一个开关按钮，Right 移到上一个；Up、Down、Home 和 End 不变。`focus-visible:` 样式显示焦点在哪里。`ToggleGroup` 之外的 `Toggle` 自己占一站。
+有 `axis` 时只有对应的一组方向键会移动：水平组用 Left 和 Right，垂直组用 Up 和 Down，另一组留给页面。没有它时两组都移动，不论这一组的布局（布局是应用的类）。方向键跳过禁用的开关按钮，且不按下任何东西：开关按钮只在被按压时改变。在从右到左的布局里，Left 和 Right 互换：Left 移到下一个开关按钮，Right 移到上一个；Up、Down、Home 和 End 不变。`focus-visible:` 样式显示焦点在哪里。`ToggleGroup` 之外的 `Toggle` 自己占一站。
 
 ## 平台说明
 

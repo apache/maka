@@ -29,6 +29,7 @@ enum OwnedChild {
     Direct {
         pid: Pid,
         reaped: bool,
+        runtime: tokio::runtime::Handle,
     },
 }
 
@@ -37,7 +38,7 @@ impl OwnedChild {
         match self {
             Self::Tokio(child) => child.wait().await,
             #[cfg(target_os = "macos")]
-            Self::Direct { pid, reaped } => {
+            Self::Direct { pid, reaped, .. } => {
                 let status = reap_exited(*pid)?;
                 *reaped = true;
                 Ok(status)
@@ -73,7 +74,11 @@ impl Group {
     #[cfg(target_os = "macos")]
     pub fn from_pid(pid: Pid, changed: tokio::signal::unix::Signal) -> Self {
         Self {
-            child: OwnedChild::Direct { pid, reaped: false },
+            child: OwnedChild::Direct {
+                pid,
+                reaped: false,
+                runtime: tokio::runtime::Handle::current(),
+            },
             pid,
             status: None,
             changed,
@@ -96,6 +101,16 @@ impl Group {
     pub fn reaped(&self) -> bool {
         self.status.is_some()
     }
+    fn root_is_exited(&self) -> bool {
+        matches!(
+            waitid(
+                WaitId::Pid(self.pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ),
+            Ok(Some(_))
+        )
+    }
+
     pub fn interrupt(&mut self) -> io::Result<bool> {
         if self.status.is_some() {
             return Ok(false);
@@ -103,6 +118,8 @@ impl Group {
         match rustix::process::kill_process_group(self.pid, Signal::TERM) {
             Ok(()) => Ok(true),
             Err(rustix::io::Errno::SRCH) => Ok(false),
+            // macOS can reject signalling a group whose root is already a zombie.
+            Err(rustix::io::Errno::PERM) if self.root_is_exited() => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
@@ -138,17 +155,7 @@ impl Group {
                 // macOS can reject signalling a group whose root is already a
                 // zombie. This is only a signal result; wait still reaps the
                 // root and independently confirms that every group member left.
-                Err(rustix::io::Errno::PERM)
-                    if matches!(
-                        waitid(
-                            WaitId::Pid(self.pid),
-                            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-                        ),
-                        Ok(Some(_))
-                    ) =>
-                {
-                    false
-                }
+                Err(rustix::io::Errno::PERM) if self.root_is_exited() => false,
                 Err(error) => return Err(error.into()),
             };
             self.signalled = true;
@@ -202,7 +209,7 @@ fn reap_exited(pid: Pid) -> io::Result<ExitStatus> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn reap_orphan(pid: Pid) {
+pub(crate) fn reap_orphan(pid: Pid, runtime: Option<tokio::runtime::Handle>) {
     let raw = pid.as_raw_nonzero().get();
     let mut status: libc::c_int = 0;
     // SAFETY: pid is our unreaped child; WNOHANG never blocks Drop.
@@ -212,7 +219,7 @@ pub(crate) fn reap_orphan(pid: Pid) {
     {
         return;
     }
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+    if let Some(handle) = runtime.or_else(|| tokio::runtime::Handle::try_current().ok()) {
         handle.spawn(async move {
             let mut sigchld =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
@@ -273,8 +280,13 @@ impl Drop for Group {
             let _ = self.terminate();
         }
         #[cfg(target_os = "macos")]
-        if let OwnedChild::Direct { pid, reaped: false } = self.child {
-            reap_orphan(pid);
+        if let OwnedChild::Direct {
+            pid,
+            reaped: false,
+            runtime,
+        } = &self.child
+        {
+            reap_orphan(*pid, Some(runtime.clone()));
         }
     }
 }

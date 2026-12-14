@@ -215,7 +215,37 @@ pub fn Root() -> impl IntoElement {
 
 ## Font features
 
-`fontVariant` turns on OpenType features of the font: `"tabular-nums"`, `"proportional-nums"`, `"lining-nums"`, `"oldstyle-nums"` and `"small-caps"` (`.tabular_nums()`, `.small_caps()`, ... in Rust; [Text](./text.md#text-styles)). The font has to contain them; system fonts do.
+`fontVariant` turns on OpenType features of the font: `"tabular-nums"`, `"proportional-nums"`, `"lining-nums"`, `"oldstyle-nums"` and `"small-caps"` (`.tabular_nums()`, `.small_caps()`, ... in Rust; [Text](./text.md#text-styles)). The font has to contain them; support varies by font.
+
+Prefer `fontVariant` and its classes (such as `tabular-nums`) for features they already cover. Use `fontFeatureSettings` to select individual OpenType features, including stylistic sets and ligatures:
+
+```tsx
+<Text style={{ fontFeatureSettings: '"liga" off, "ss01" 2' }}>Office</Text>
+```
+
+In Rust, pass a typed list to `FontFeatureSettings::new`:
+
+```rust
+use nsh_core::{FontFeatureSettings, prelude::*};
+
+text("Office").font_feature_settings(
+    FontFeatureSettings::new(&[(*b"liga", 0), (*b"ss01", 2)]).unwrap(),
+)
+```
+
+Tailwind: `font-features-['liga'_off,'ss01'_2]` or `font-features-[normal]`.
+
+- Tags are exactly four ASCII letters, digits or underscores (`[A-Za-z0-9_]{4}`), enclosed in single or double quotes. CSS string escapes are accepted.
+- A missing value or `on` means 1; `off` means 0. Numeric values range from 0 to 2,147,483,647.
+- CSS comments are not supported. Both the input and the normalized CSS value must fit within 1,024 bytes (the Rust constructor checks the normalized value too). Repeated tags use the last value. Invalid or oversized settings are rejected.
+- Settings inherit through the text tree. `normal` clears inherited explicit settings, but does not clear `fontVariant`. Explicit tags override matching variant tags; other variant tags remain in effect.
+- NSH retains each distinct setting for the lifetime of the process. Reuse a small set of settings rather than generating new combinations continuously.
+- For frequently changing numbers, prefer `tabular-nums` where possible. On the web, explicit feature settings require measuring whole strings rather than reusing individual digit and pair widths.
+
+NSH supports these settings on macOS, iOS, Android, Linux, Windows, GPUI and web; terminals ignore them. The actual glyphs and metrics depend on the font and shaping engine. The tag syntax is restricted to the forms understood by native feature-string parsers. Browser and native shaping may differ, including for fallback fonts.
+
+On macOS and iOS, nonzero `letterSpacing` takes precedence over `"kern" 0` when laying out text.
+On Windows, `fontFeatureSettings` applies to text and input placeholders, but not to the editable text of native RichEdit inputs.
 
 ## Related
 

@@ -55,6 +55,10 @@ pub(crate) struct NshViewIvars {
     /// `clipPath`: outside it, touches reach neither the view nor its
     /// subviews.
     clip: std::cell::Cell<Option<ClipInset>>,
+    /// The view that holds the children inside interactive glass
+    /// (`Decor::set_glass`): a touch on it, between the children, is a touch
+    /// on this view, which must land inside the glass for it to react.
+    glass: RefCell<Option<Retained<UIView>>>,
     /// An `increment` / `decrement` reported whose value has not arrived
     /// yet, and the value VoiceOver read since (`Some` once it asked).
     step: RefCell<Option<Option<String>>>,
@@ -179,11 +183,13 @@ define_class!(
         /// The same stop is a UIKit focus item, so the system's own Tab
         /// traversal reaches it from the window's initial focus (where
         /// available) and the focus engine follows the responder where it
-        /// is visible: the engine passes over a transparent one, as Tab
-        /// does.
+        /// is visible: the engine passes over a transparent one, and one
+        /// inside a `disabled` view, as Tab does.
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
-            self.is_focus_stop() && crate::keyboard::visible(self)
+            self.is_focus_stop()
+                && crate::keyboard::visible(self)
+                && !crate::keyboard::in_disabled_subtree(self)
         }
 
         /// UIKit focus entered or left this item: the first responder
@@ -380,15 +386,30 @@ impl NshView {
             }
             PointerEvents::Auto => hit(),
             PointerEvents::None => None,
-            PointerEvents::BoxNone => {
-                hit().filter(|v| !std::ptr::eq::<UIView>(&**v, self.as_ref()))
-            }
+            PointerEvents::BoxNone => hit().filter(|v| !self.is_own_box(v)),
             PointerEvents::BoxOnly => {
                 let visible =
                     self.isUserInteractionEnabled() && !self.isHidden() && self.alpha() > 0.01;
-                (visible && self.inside(point, event)).then(|| Retained::into_super(self.retain()))
+                (visible && self.inside(point, event)).then(|| {
+                    // Inside interactive glass, so that it reacts as well.
+                    let glass = self.ivars().glass.borrow().clone();
+                    glass.unwrap_or_else(|| Retained::into_super(self.retain()))
+                })
             }
         }
+    }
+
+    /// Whether `hit` is this view's own box rather than one of its children:
+    /// the view itself, or its interactive glass up to the view that holds
+    /// the children in it.
+    fn is_own_box(&self, hit: &UIView) -> bool {
+        std::ptr::eq::<UIView>(hit, self.as_ref())
+            || self
+                .ivars()
+                .glass
+                .borrow()
+                .as_ref()
+                .is_some_and(|g| std::ptr::eq::<UIView>(hit, &**g) || g.isDescendantOfView(hit))
     }
 
     /// The point is outside the view (and its hit slop) but in the area
@@ -737,6 +758,12 @@ impl NshView {
         self.ivars().clip.set(clip);
     }
 
+    /// The view that holds the children inside interactive glass, while
+    /// there is one.
+    pub(crate) fn set_glass(&self, glass: Option<Retained<UIView>>) {
+        self.ivars().glass.replace(glass);
+    }
+
     /// Replaces the label of the props set last (`MountItem::AccessibilityLabel`).
     pub(crate) fn set_accessibility_label(&self, label: Option<std::sync::Arc<str>>) {
         self.ivars().props.borrow_mut().accessibility.label = label;
@@ -898,6 +925,9 @@ fn traits(props: &ViewProps) -> UIAccessibilityTraits {
                 UIAccessibilityTraitHeader
             }
             AccessibilityRole::Summary => UIAccessibilityTraitSummaryElement,
+            // UIKit has no status trait; a view given the role keeps no trait of
+            // its own (unlike `Summary`, which marks an app-launch summary).
+            AccessibilityRole::Status => UIAccessibilityTraitNone,
             AccessibilityRole::Progressbar | AccessibilityRole::Timer => {
                 UIAccessibilityTraitUpdatesFrequently
             }
@@ -1048,6 +1078,8 @@ mod tests {
         assert_eq!(traits_of(AccessibilityRole::Adjustable, &[]), adjustable);
         // UIKit has no text field trait to give a text box.
         assert_eq!(traits_of(AccessibilityRole::Textbox, &[]), 0);
+        // UIKit has no status trait to give a status element.
+        assert_eq!(traits_of(AccessibilityRole::Status, &[]), 0);
         // Without them every role keeps its traits.
         assert_eq!(traits_of(AccessibilityRole::Image, &[]), image);
         assert_eq!(

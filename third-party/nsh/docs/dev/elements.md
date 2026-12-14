@@ -13,13 +13,13 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 | `<Canvas draw>` | `CanvasView` (drawRect replay) | see [canvas.md](canvas.md) |
 | `<Shader source>` | `NshView` + a sublayer with the rendered frame | a WGSL `shade(uv)` drawn under the children; `uniforms`, `paused`; see [shaders.md](shaders.md) |
 | `<List each>` | UIScrollView + recycled cells | see [scrolling-and-lists.md](scrolling-and-lists.md) |
-| `<Input>` | UITextField / UITextView in a container | `value` / `defaultValue` / `onChange` (`{ value }`) / `onSubmit` / `onFocus` / `onBlur`, `placeholder` (its color: the `placeholderColor` style key, `placeholder:text-*`), `masked`, `keyboardType` (React Native's values: `number-pad` digits only, `decimal-pad`, `numeric` = iOS's decimal pad / Android's signed decimal, `numbers-and-punctuation` = iOS's numbers and punctuation / Android's signed decimal, `email-address`, `phone-pad`, `url`), `ios={{ keyboardAppearance }}` (`default` / `light` / `dark`; Android's keyboards follow the system theme), `returnKeyType`, `autoCapitalize`, `autoCorrect`, `multiline`, `maxLength`, `readonly`, `autoFocus`, `selectTextOnFocus` (decided natively as the focus arrives: a plain focusing click selects once the platform's own click tracking ends, keeping a drag's, a Shift-click's or a double click's selection), the `selectionColor` style key (`selection:text-*`), `submitBehavior` (`submit` / `blurAndSubmit` / `newline`, resolved with `multiline` by `InputConfig::submit()`, which is all platforms read; a multiline input that submits takes no line break from return, but does from Shift / Option / Alt+Return on hardware keyboards, and a return that commits an IME composition never submits), `selectedRange` + `onSelectionChange` (UTF-16 `start` / `end`), `onCaretMove` (where the caret is: `bounds` in the input, `pageBounds` in the root view; "Caret" below), `onPaste` + `pasteBehavior` (what was pasted, and whether the input inserts its text; "Paste" below), `onKeyPress` (`key`: the text, `Backspace`, `Enter`), `onCompositionChange` (`composing`, `text`: an input method's composition as it starts, changes and ends, its end after the `onChange` of the committed text; each platform tracks the composition natively and holds a `value` the app sets during one until it ends, since setting the text would end it and commit the text being composed), `autoComplete` (autofill; `ios={{ textContentType }}` for iOS's names), `caret` (`false` hides the caret), `onContentSizeChange` (the value's size, for growing inputs: reported by the core after any layout that follows a change of the text or the content width, one empty line's for an empty input though it is sized by its placeholder); ref `setSelection(start, end)`, `insertText(text)` |
+| `<Input>` | UITextField / UITextView in a container | `value` / `defaultValue` / `onChange` (`{ value }`) / `onSubmit` / `onFocus` / `onBlur`, `placeholder` (its color: the `placeholderColor` style key, `placeholder:text-*`), `masked`, `keyboardType` (React Native's values: `number-pad` digits only, `decimal-pad`, `numeric` = iOS's decimal pad / Android's signed decimal, `numbers-and-punctuation` = iOS's numbers and punctuation / Android's signed decimal, `email-address`, `phone-pad`, `url`), `ios={{ keyboardAppearance }}` (`default` / `light` / `dark`; Android's keyboards follow the system theme), `returnKeyType`, `autoCapitalize`, `autoCorrect`, `multiline`, `maxLength`, `readonly`, `autoFocus`, `selectTextOnFocus` (decided natively as the focus arrives: a plain focusing click selects once the platform's own click tracking ends, keeping a drag's, a Shift-click's or a double click's selection), the `selectionColor` style key (`selection:text-*`), `submitBehavior` (`submit` / `blurAndSubmit` / `newline`, resolved with `multiline` by `InputConfig::submit()`, which is all platforms read; a multiline input that submits takes no line break from return, but does from Shift / Option / Alt+Return on hardware keyboards, and a return that commits an IME composition never submits), `selectedRange` + `onSelectionChange` (UTF-16 `start` / `end`), `onCaretMove` (where the caret is: `bounds` in the input, `pageBounds` in the root view; "Caret" below), `onPaste` + `pasteBehavior` (what was pasted, and whether the input inserts its text; "Paste" below), `onKeyPress` (`key`: the text, `Backspace`, `Enter`), `onCompositionChange` (`composing`, `text`: an input method's composition as it starts, changes and ends, its end after the `onChange` of the committed text; each platform tracks the composition natively and holds a `value` the app sets during one until it ends, since setting the text would end it and commit the text being composed), `autoComplete` (autofill; `ios={{ textContentType }}` for iOS's names), `caret` (`false` hides the caret), `onContentSizeChange` (the value's size, for growing inputs: reported by the core after any layout that follows a change of the text or the content width, one empty line's for an empty input though it is sized by its placeholder); ref `setSelection(start, end)`, `insertText(text)`, `commitComposition()` (ends the composition as the user's commit would, so a value held for its end applies now: iOS sets the held value, which ends the marked text, or unmarks it and counts UIKit's change callback that finds the known text as no edit; Android drops the composing spans and restarts the input; macOS unmarks after `discardMarkedText`; the web sets the held value or blurs and refocuses the field unreported; Windows `CPS_COMPLETE`, or `CPS_CANCEL` with a held value, which then replaces it; Linux resets the input method and sets a held value) |
 | `<NavStack>` / `<NavPage>` | UINavigationController | `createNavStack(routes)`: `push` / `pop` / `popToRoot` / `replace` / `setRoutes` / `remove`; pages keep their state while stacked; on iOS and Android the system header (content below the header UIKit shows: the platform measures it, `Core::set_screen_header`; `title`, `headerLeft` / `headerRight` / `headerTitle` elements, `headerTransparent`, `headerVisible`, `headerBackVisible`, `headerLargeTitle`, `headerBackTitle`, colors from `headerStyle` / `headerClass`, in Rust `header_style_with(|s| ..)`: typed styles in `headerClass`'s place); on the desktops and the web the page's `header` slot (the app's element, which the core places at the top of the page, full width, with the content below it; NSH draws nothing else there); swipe back (`popOnSwipe`: the interactive gesture only); `statusBar` (below); `popOnBack={false}` keeps the user on a page (no swipe; the back buttons and keys send `onBackPress` instead of popping); `onBackPress` is sent on every back press while the app listens; `onDismiss` after the user popped it |
 | `<SplitView>` | UISplitViewController | `nsh/base`'s, a Rust component: `sidebar`, `content` (optional: three columns), `detail` slots, each a `NavStack`; `columnVisibility` (`"automatic"` / `"all"` / `"doubleColumn"` / `"detailOnly"`) with `onColumnVisibilityChange({ columnVisibility })`, controlled (what the user shows and the app does not take is shown again, `automatic` aside). On iOS and Mac Catalyst a native component (`SPLIT_VIEW_COMPONENT`) whose columns are the stacks' `UINavigationController`s, collapsed into one compact stack of their pages where the window is horizontally compact; elsewhere a dock area (the sidebar its left dock) of fixed widths, one column at a time where the window is horizontally compact (`horizontalSizeClass()`); see [dock.md](dock.md) "SplitView" |
-| `<Dialog>` | presented UIViewController | `open` (default true), `animation`, `onOpen`, `onClose`, `onCancel` (every close attempt), `onOpenChange({ open, reason })` (`"cancel"` / `"backdropPress"` / `"swipe"`); `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe` (default true; iOS sheets swipe away, Escape and Android back close natively, then `onCancel` + `onOpenChange({ open: false, reason })` + `onClose`; on iOS, a dismissal by other code (AVKit's close button of a video filling it) is reported as Escape's, `"cancel"`, from `ModalController`'s `viewDidDisappear:`; the renderer keeps a removed dialog's `onClose` until the platform reports it, `dom.rs` `dismissed`); `class` / `style` style the popup (the view holding the children), `backdropClass` / `backdropStyle` add a backdrop part behind it (none otherwise) whose presses are close attempts; `presentation` (iOS: `fullScreen` over a clear background, `pageSheet` / `formSheet` keep the system's sheet background; ignored on Android, the desktops and the web, where a dialog is a transparent layer over the whole window); `detents` / `detent` / `defaultDetent` / `grabber` / `largestUndimmedDetent` / `onDetentChange({ detent })` (iOS sheets: the sheet presentation controller's detents and grabber, the core's `SheetDetent` that `Sheet` shares; ignored elsewhere, where `Sheet` is the app's sheet); a `NavStack` inside a dialog is the dialog controller's child navigation controller; `statusBar` (below); `ios={{ supportedOrientations }}`, `android={{ statusBarTranslucent }}` (otherwise the content starts below the status bar) |
+| `<Dialog>` | presented UIViewController | `open` (default true), `animation`, `onOpen`, `onClose`, `onCancel` (every close attempt), `onOpenChange({ open, reason })` (`"cancel"` / `"backdropPress"` / `"swipe"`); `autoFocus` (default true: on the desktops and the web the core gives an opening dialog's first control the focus; `false` focuses none, Tab moves in); `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe` (default true; iOS sheets swipe away, Escape and Android back close natively, then `onCancel` + `onOpenChange({ open: false, reason })` + `onClose`; on iOS, a dismissal by other code (AVKit's close button of a video filling it) is reported as Escape's, `"cancel"`, from `ModalController`'s `viewDidDisappear:`; the renderer keeps a removed dialog's `onClose` until the platform reports it, `dom.rs` `dismissed`); `class` / `style` style the popup (the view holding the children), `backdropClass` / `backdropStyle` add a backdrop part behind it (none otherwise) whose presses are close attempts; `presentation` (iOS: `fullScreen` over a clear background, `pageSheet` / `formSheet` keep the system's sheet background; ignored on Android, the desktops and the web, where a dialog is a transparent layer over the whole window); `detents` / `detent` / `defaultDetent` / `grabber` / `largestUndimmedDetent` / `onDetentChange({ detent })` (iOS sheets: the sheet presentation controller's detents and grabber, the core's `SheetDetent` that `Sheet` shares; ignored elsewhere, where `Sheet` is the app's sheet); a `NavStack` inside a dialog is the dialog controller's child navigation controller; `statusBar` (below); `ios={{ supportedOrientations }}`, `android={{ statusBarTranslucent }}` (otherwise the content starts below the status bar) |
 | `<Overlay>` | a `NshView` in the root view (the surface's, or the dialog's around it) | its children on top of that root view, outside the parent's layout and clipping; `anchor` (a ref, `{ x, y }` or `{ origin, size }`), `placement`, `align`, `offset`, `margin`, `onPosition`, `onPressOutside`, `onCancel` ("Overlays" below) |
 | `<InputAccessoryView>` | a NshView set as `inputAccessoryView` | `nativeID`; inputs name it with `ios={{ inputAccessoryViewID }}`. A layout root as wide as the window and as tall as its content; the core resolves the id (`InputConfig::accessory`). Renders nothing on Android |
-| `<WebView>` | WKWebView (WebKit loaded on first use) | `src` (a URL) or `html` (inline HTML, shown instead of `src`) + `baseUrl`, `injectedJavaScript(BeforeContentLoaded)`, `onMessage` (pages call `window.nsh.postMessage`), `onLoad*`, `onNavigationStateChange`, `onDownload` (iOS/macOS's `WKDownload`, WebKitGTK's session downloads or WebView2's `DownloadStarting` into the app's data directory's `downloads/<id>/`, only with a listener; a Rust `onDownloadPending` listener chooses destinations instead), `incognito` (website data of its own, in memory: each platform makes the web view from its first props, and the core keeps the prop from changing afterwards), Rust's `url_scheme(scheme, handler)` (URL schemes the page loads from the app, `nsh_core::web_resource`: the handler is called on the main thread with a request answered once, from any thread; read when the web view is made, as `incognito`; iOS and macOS `WKURLSchemeHandler` in `nsh-platform-apple`, Linux `webkit_web_context_register_uri_scheme`); ref: `reload()`, `goBack()`, `goForward()`, `postMessage(data)`, `injectJavaScript(js)`, `load({ src, headers })` (headers on the document request only: `NSMutableURLRequest` + `loadRequest`) |
+| `<WebView>` | WKWebView (WebKit loaded on first use) | `src` (a URL) or `html` (inline HTML, shown instead of `src`) + `baseUrl`, `injectedJavaScript(BeforeContentLoaded)`, `onMessage` (pages call `window.nsh.postMessage`), `onLoad*`, `onNavigationStateChange`, `onDownload` (iOS/macOS's `WKDownload`, WebKitGTK's session downloads or WebView2's `DownloadStarting` into the app's data directory's `downloads/<id>/`, only with a listener; a Rust `onDownloadPending` listener chooses destinations instead), `incognito` (website data of its own, in memory: each platform makes the web view from its first props, and the core keeps the prop from changing afterwards), Rust's `url_scheme(scheme, handler)` (URL schemes the page loads from the app, `nsh_core::web_resource`: the handler is called on the main thread with a request answered once, from any thread; read when the web view is made, as `incognito`; iOS and macOS `WKURLSchemeHandler` in `nsh-platform-apple`, Linux `webkit_web_context_register_uri_scheme`, Windows WebView2's custom scheme registrations, fixed with the environment, and `WebResourceRequested`); ref: `reload()`, `goBack()`, `goForward()`, `postMessage(data)`, `injectJavaScript(js)`, `load({ src, headers })` (headers on the document request only: `NSMutableURLRequest` + `loadRequest`) |
 | `gpuView` (`nsh`'s `gpuView`) | `NshView` + the renderer's frame under the children | a renderer the app's Rust crate registered by name draws the box with wgpu on a render thread; own props, animated props and events as `nativeComponent`'s; see [gpu-views.md](gpu-views.md) |
 | `nativeComponent` (`nsh`'s `nativeComponent`) | a `NshView` box filled by the registered component's view; own props may be bound to animated values | see [embedding.md](embedding.md) |
 | `<Video>` | AVPlayerLayer / AVPlayerViewController (AVFoundation loaded on first use) | `src` (a URL), `paused`, `muted`, `volume`, `rate`, `repeat`, the `objectFit` style (`object-*`), `controls`, `onLoad` / `onProgress` / `onEnd` / `onBuffer` / `onError`; ref: `seek(seconds)` |
@@ -316,26 +316,32 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   A shown overlay's content is in the Tab order where the app put the overlay, not where its native view is (at the
   end of its root view), as WAI-ARIA's non-modal popups have it: a popover's content right after its trigger, so
   Shift+Tab from it goes back to the trigger and Tab past its last stop goes on to what follows the popover. A list
-  of options or a menu (a select's list, a `Menu`) keeps its place: those move the focus with their own keys, and
-  Tab leaves them for the control after their trigger. The core
+  of options or a menu (a select's list, a `Menu`) keeps its place: those move the focus with their own keys. Tab
+  or Shift+Tab in an open `Menu` closes every level and, in the same press, moves the focus to the stop after its
+  trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
+  its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
+  (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
   sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
-  `MountItem::TreeOrder`, which has overlays there already. On macOS, Linux and the web the toolkit orders Tab
-  (AppKit's key view loop and GTK's focus chain by position on screen, the browser by the DOM, where an overlay's
-  view is the last of its root view). Dialogs keep the focus inside them (the newest modal is the focus scope)
-  whatever this order.
+  `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
+  in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
+  where that order and the DOM's agree, the runtime elsewhere (`overlayTab`). On macOS and Linux the toolkit orders
+  Tab (AppKit's key view loop and GTK's focus chain by position on screen). Dialogs keep the focus inside them (the
+  newest modal is the focus scope) whatever this order.
   A link in text (a nested `<Text>` that takes presses, `AttributedText::links`) is a stop of its own: the core marks
   each `TextLink` with `focus_stop` (the span's `ViewProps::focus_stop(true)`: unless `focusable={false}` or
   disabled), Tab reaches it after its text view, in text order (nested links inside the one around them), the
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
-  headless driver walks links (`Screen::tab_stops`); the TUI is next; macOS, the web, Windows, Linux and GPUI follow
-  in a later change, drawing their focus cue over the link's rects.
+  headless driver walks links (`Screen::tab_stops`), the TUI and the web (`linkStops`, the browser's ring on the link's
+  elements) too; macOS, Windows, Linux and GPUI follow in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
   `focusVisible` and treats it as keyboard focus whatever its heuristics say after a click (`focusPressable`), the
-  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. Linux grabs the
+  headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
+  focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
+  root's (`dismiss_keyboard`) ends any editing. Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until
@@ -378,7 +384,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   dropdown under its field) can be touched where they are drawn: UIKit and Android only look for a touch's target
   inside a view's bounds, so the core mounts, for each view whose descendants reach outside it, the area they cover
   (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
-  when it changes; clipping views, scroll views, lists and stacks have none). A child's slop reaching out of its parent
+  when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
+  (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
+  ancestors, as it does when hit slop changes without layout (`Core::flush_overflow`). A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
@@ -488,11 +496,19 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
   changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
-  themselves. `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
+  themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
+  `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
+  The Web encoder retains the scalar form for one id and uses an array for multiple ids. AppKit returns linked UI
+  elements, UIA returns ControllerFor providers and GTK sets the `CONTROLS` relation in `access::end_batch` once the
+  batch's widgets and input editors exist. UIKit and Android have no mapping in NSH.
+  `accessibilityDescribedBy` (`aria-describedby`) names the element whose text describes this one (a
   field's error line), looked up the same way into `Accessibility::described_by`; while that element is there, its
   text (its labels and texts, the hidden ones left out) is also `Accessibility::description`, in the place of the
   element's own `accessibilityDescription`, so every platform reads it where it reads a description; the web also
-  sets `aria-describedby` on the focused element. Views without a label read their texts. The props go as one `MountItem::ViewProps`, except
+  sets `aria-describedby` on the focused element. Views without a label read their texts. An element with a `tooltip`
+  and no name of its own (no `accessibilityLabel`, no labels or texts inside it: an icon-only button) takes the
+  tooltip's text as its `Accessibility::label` while the tooltip is plain text (texts in views only), as the web's
+  `title` does; the element's own label is kept apart and wins (`core/relations.rs`). The props go as one `MountItem::ViewProps`, except
   a label changing alone on mounted props (one that follows app state: a count, a price), which goes as
   `MountItem::AccessibilityLabel`. Android tells TalkBack when new props change what a mounted view's node says,
   as its own widgets do (`A11y.changed`, the choice in `A11yChanges`): a new state description (mixed, expanded,
@@ -531,7 +547,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (presses nothing inside handled), keys named by their HID usage (`Key::from_hid_usage`) and the character they
   type, a `repeat` binding firing on a timer of its own while the key is held (UIKit sends a held key's press once);
   a Tab the table binds, or a mounted capture takes, becomes a prioritized `UIKeyCommand` so UIKit's focus traversal
-  does not take it first (Command+Tab stays the system's); Android in `NshView.dispatchKeyEvent` and a modal's
+  does not take it first (Command+Tab stays the system's), and a multiline input registers Tab and Shift+Tab the
+  same way so they move the focus instead of typing a tab (Option+Tab types one, as on macOS); Android in `NshView.dispatchKeyEvent` and a modal's
   container (one `KeyDispatch` per window, before the focused view, after the input method) through `Native.keyDown`
   / `keyUp` / `keyShortcut`, with the table kept in Rust (`keymap.rs`) and each view's `captureKeys` rule encoded in
   its `ViewProps` for `Mounter.java` / `KeyCaptures.java`, which decides on the UI thread. Both leave a composing
@@ -544,7 +561,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`SharedString`: the DOM's spelling for named keys, else the character the layout reports, its case kept), the
   physical `code` in the DOM's spelling (`"KeyA"`, `"ArrowLeft"`, `"NumpadEnter"`, `"ShiftLeft"`; `""` when the
   source has no genuine physical identity — GPUI's logical events, synthetic input — and never inferred from
-  `key`), modifiers, repeat and `default_prevented`. `default_prevented` is DOM-shaped observable state: the
+  `key`), modifiers, repeat, `default_prevented` and `cancelled` (set on `KeyUp` when the platform cancelled the
+  release, such as Android's `FLAG_CANCELED` or `onBackCancelled`). `default_prevented` is DOM-shaped observable state: the
   mounted capture rule's decision for that one transition, computed before the platform runs a default. It is not
   a veto a listener can cast: the UI thread never waits for JS or Rust callbacks, which are told afterwards, so
   GTK's propagation loop, AppKit's default handling and beep, Win32's `TranslateMessage` and `DefWindowProc`, and
@@ -575,7 +593,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   unknown code is never derived from the key code; `repeat` is `getRepeatCount() > 0`; and `default_prevented` is
   the rule `KeyCaptures.java` matched before Android's defaults. A system key (Back, Home, volume, media, camera,
   call) is never captured, not even by `all`, and is still notified; a `KeyUp` is notified at the focus that has it
-  now, even when the app's shortcuts owned the press.
+  now, even when the app's shortcuts owned the press or Android cancelled the release (`FLAG_CANCELED` / `onBackCancelled`,
+  which reports `cancelled: true` with `default_prevented: false`).
   The generated props are common host props, as `focusable` is: a `Scroll`, `List` or `Overlay` can listen or
   capture for a focused descendant with the same typed Rust and TSX interface as `View`.
 - **System UI**: the status bar follows UIKit, where the topmost view controller's `preferredStatusBarStyle` decides
@@ -703,16 +722,16 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `UIImage` PNGs, file URLs, and the data of items that are no text, link or image, as a document copied in Files,
   named as its item provider suggests) and `canPerformAction:withSender:`; with a `maxLength` they insert the clipped text
   themselves (`paste_text`, the test agent's paste too) instead of UIKit's `paste:`; Android: `setOnReceiveContentListener` (API 31;
-  the clipboard and keyboards' rich content; images read from their content URIs, through `Native.paste`; the text
+  the clipboard and keyboards' rich content; images opened from their content URIs and read by Rust into native memory, through `Native.paste`; the text
   goes back to the EditText while it inserts) and `onTextContextMenuItem` before; on every version a paste from the
   EditText's text toolbar ends that toolbar, one that inserted nothing included; macOS: `TextArea` and a field
   editor of NSH's (`FieldEditor`, from `FieldCell`'s `fieldEditorForView:`, one per window; masked fields keep
   AppKit's) override `paste:` / `pasteAsPlainText:` and `validateUserInterfaceItem:`; Windows and GPUI: their own
   editors' paste (the clipboard's PNG or bitmap, `CF_HDROP`; GPUI's `ClipboardEntry::Image` / `ExternalPaths`);
   Linux: the `paste-clipboard` signal (stopped for `"report"`); web: the field's `paste` event (`preventDefault` for
-  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header). `nsh test`'s
-  `app.paste(selector, { text, html, files, uris })` pastes as the user does (files are paths whose bytes are read):
-  headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
+  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header, each file in WebAssembly memory
+  of its own that the engine takes over). `nsh test`'s `app.paste(selector, { text, html, files, uris })` pastes as
+  the user does (files are paths whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
   clipboard untouched. `onPaste` is kind 64: `EventMask` has two words.
 - **Edit menu** (internal, for components that draw their own selection: `RichEditor` on touch screens):
   `ElementRef::open_edit_menu(bounds, actions)` on a focused input (`Command::OpenEditMenu`, `bounds` in the root
@@ -725,6 +744,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the system's Cut, Copy, Paste and Select all. Chosen actions come back as `EventKind::EditAction` (`action`: `cut`,
   `copy`, `selectAll`); Paste is the input's own paste (`onPaste`). Other platforms ignore it. Headless, `app.menu()` lists
   it with the platform's labels and `chooseMenuItem` chooses from it (Paste pastes the test's clipboard).
+- **Keyboard trackpad** (internal, for components that draw their own caret: `RichEditor`'s sink): an input that
+  listens to `EventKind::FloatingCursor` (`onFloatingCursor`) gets the keyboard's trackpad instead of moving its own
+  caret with it. iOS 17 and later (`input.rs`; earlier systems keep UIKit's, `reports_trackpad`): `Field` and `Area`
+  override `beginFloatingCursorAtPoint:` / `updateFloatingCursorAtPoint:` / `endFloatingCursor` and report them
+  (`phase`: `start`, `move`, `end`; `position`: the trackpad's point in the input, none at the end) instead of
+  calling UIKit's, and while the gesture runs and the input has the focus `closestPositionToPoint:` answers its
+  caret, so the keyboard's own selecting at each point moves nothing. Only the moves between points mean anything:
+  the first says nothing of where the caret is. The listening is set with the events (`set_view_events`) and kept
+  across a field and text view swap (`Input::configure`). Other platforms send nothing.
 
 Text, styles, scrolling and lists, animation, canvases and images have their own pages.
 
@@ -752,7 +780,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `"center"` (default), `"end"`; start and end follow the direction above and below); `offset` from the anchor; then
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
-  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window). An anchored overlay is laid out in
+  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
+  `Core::set_root_overlay_area`: Windows' work area of the window's display, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
   within that area less the frame drawn a Cell outside its box. A side placement (`"left"`, `"right"`) is laid out in
   the whole area too: the side's room is the `available` of `onPosition`, which an overlay follows to fit it. Rust's
@@ -779,11 +808,36 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   and the view its place in its parent (`Core::covering`, `OverlayState::covered`), so the overlay stays put while
   its rows scroll; without the view (not rendered, nothing selected) the overlay is placed on its side as usual.
 - **Dismissal is reported, never decided**: `onPressOutside` (a finger or button went down outside the overlay, its
-  anchor and the overlays inside it: while an overlay listens, the shown overlays, its anchor and root view listen to
-  touches, and the core reads each touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
+  anchor and the overlays inside it, skipping overlays on their way out (`OverlayProp::Closing`, which `nsh-base`'s
+  popups set through `PopupPresence::part`): while an open overlay listens, the shown overlays, its anchor and root
+  view listen to touches, the root view gets `onPressOutside` for secondary-click dismiss, and the core reads each
+  touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
-  overlay listening only: the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
-  the back button before the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+  overlay listening only, not one on its way out (`OverlayProp::Closing`, which `nsh-base`'s popups set through
+  `PopupPresence::part`), for the back button and the escape gesture, not one that hears only Escape
+  (`OverlayProp::EscapeOnly`, `nsh-base`'s toast stack, for which the root does not listen to back), and only
+  while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
+  core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
+  like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
+  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends, goes to the main window's, before
+  the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+- **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
+  the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
+  `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
+  core places them in it and marks each so placed `ViewProps::beyond_root` (with `overlay_anchor`; never in a
+  terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
+  is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
+  window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,
+  `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
+  (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
+  anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
+  that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement, size)`); the core takes that origin and
+  side while the anchor and the overlay's size are those it was placed for, and reports them to `onPosition`. A `size`
+  less than the overlay's (the compositor shrank a popup the screen had no room for) is its room beside that anchor: it
+  is laid out in it and told it as `available`, so a list scrolls within what is on screen. A press beyond
+  the root view reaches the core as `Core::presses_beyond_root` (every overlay watching presses) or
+  `Core::presses_beyond_root_of(root, page)` (those shown in that root view only: a press on one desktop window's
+  frame leaves the other windows' menus open).
 - **Hints (tooltips)**: an overlay with `OverlayConfig::hint` (Rust `overlay().hint(delay)`, `OverlayProp::Hint`; no
   JS prop) is shown by the core, as GPUI's tooltips are. While it is in the view on a desktop (the environment's idiom),
   its anchor (its parent, the nearest node with a layout, when it has none) listens to `onMouseEnter` / `onMouseLeave` and
@@ -795,7 +849,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `TooltipDefaults` grace period, Radix's `skipDelayDuration`): `onMouseLeave` of an anchor whose hint the pointer
   showed, in the view, starts the grace period (`Overlays::grace_from`, on the engine's clock), and `onMouseEnter`
   within the grace period (`HINT_GRACE_PERIOD`, 300 ms, fixed), or while another hint the pointer showed is
-  still in the view (an anchor inside another), shows it at once instead of starting the task (`Core::hint_skips_delay`).
+  still in the view (an anchor inside another), shows it at once instead of starting the task (`Core::hint_skips_delay`), asking with `HintReason::Instant` so its
+  owner skips its entrance too (`Tooltip` mounts in its look, without its starting look: Radix's `instant-open`).
   A touch down on an anchor or Escape ends the period (acting on the anchor, as `gpui-component`'s press hides its
   tooltip with none); hints the focus or the owner showed start none. A hint whose delay never ends (`HINT_ENDLESS`,
   `Tooltip`'s `delay` of `Infinity`) takes no part and still waits. In every idiom the focus the keyboard moved shows it too (WAI-ARIA's tooltip
@@ -812,11 +867,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   including after Escape; the restored focus keeps its ring. The next user action resumes normal
   hint handling, so fresh hover or keyboard navigation can show one again. The hint shows once the keyboard moves the focus to the anchor (a move inside the
   anchor decides nothing again). Before any input the focus counts as the keyboard's (an `autoFocus`), as it
-  does for `focus-visible:`. While a hint is shown the core binds Escape (`Overlays::hint_escape`, the same
-  `ESCAPE_BINDING`): Escape hides the top shown hint, or goes to `onCancel` when the top overlay is no hint
-  (`overlay_escape`); a hint Escape or a press hid shows for the focus again only once the keyboard brings the focus
-  back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
-  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `Escape`, `View`), and `OverlayConfig::open`
+  does for `focus-visible:`. A hint binds no key, as the desktops' tooltips take none: Escape does with
+  one shown what it does without it. A hint a press hid shows for the focus again only once the keyboard brings the
+  focus back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
   `open` says so. The overlay should not take the pointer (`pointerEvents: "none"`).
@@ -890,6 +944,17 @@ put `html { overflow: hidden !important; }` in each document (Android from `WebB
 as the document starts and when the prop changes, never by keeping moves from the
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
+
+A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
+button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'
+`elementFullscreenEnabled` and WebKit takes the screen. Android's `WebBox` puts the view
+WebView hands to `WebChromeClient.onShowCustomView` over the root view of the web view's
+window (the activity's, or a modal's dialog) and hides the system bars
+(`SystemUi.hideBars`) until `onHideCustomView`. While it is up, Back leaves it before
+anything else (`Mounter.handleBack`, `ModalHost.backPressed`) and the status bar the app
+asks for waits until it ends. Windows and Linux do not handle the request yet: WebView2
+shows the element at the web view's own size, and WebKitGTK's default handler is left as
+it is.
 
 
 

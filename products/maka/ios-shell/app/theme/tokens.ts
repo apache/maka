@@ -18,6 +18,7 @@
  */
 
 import { setTheme } from 'nsh';
+import canvas from './canvas.json' with { type: 'json' };
 
 const imageViewer = {
   'image-viewer-bg': '#000000',
@@ -35,7 +36,7 @@ const light = {
   ...imageViewer,
   background: '#F2F2F7',
   'grouped-bg': '#F2F2F7',
-  canvas: '#FFFFFF',
+  canvas: canvas.light,
   'inline-card': '#F2F2F7',
   'inline-command': '#FFFFFF',
   surface: '#FFFFFF',
@@ -53,7 +54,7 @@ const light = {
   separator: 'rgba(60, 60, 67, 0.22)',
   border: 'rgba(60, 60, 67, 0.14)',
   foreground: '#000000',
-  'muted-foreground': 'rgba(60, 60, 67, 0.68)',
+  'muted-foreground': 'rgba(60, 60, 67, 0.74)',
   'tertiary-foreground': 'rgba(60, 60, 67, 0.36)',
   'glass-foreground': '#171719',
   'glass-muted': '#4F4F57',
@@ -63,7 +64,7 @@ const light = {
   'glass-destructive': '#9C3040',
   'glass-destructive-pressed-bg': '#F4DFE3',
   'glass-action-bg': '#E3EEF7',
-  'glass-action-pressed-bg': '#CCDFEE',
+  'glass-action-pressed-bg': '#D9E8F2',
   primary: '#1A6AA8',
   'primary-foreground': '#FFFFFF',
   'primary-tint': 'rgba(26, 106, 168, 0.12)',
@@ -107,7 +108,7 @@ export function installTheme() {
         ...imageViewer,
         background: '#000000',
         'grouped-bg': '#000000',
-        canvas: '#000000',
+        canvas: canvas.dark,
         'inline-card': '#1C1C1E',
         'inline-command': '#2C2C2E',
         surface: '#1C1C1E',

@@ -22,9 +22,10 @@ import { appIconLabel } from './appIconCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { dictationPreferences as dictation } from './dictationPreferences';
-import { colorScheme, Image, inputAction, platform, signal, Text, View } from 'nsh';
-import { Button, Menu, MenuItem } from 'nsh/base';
+import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
+import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
+import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
+import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
   LanguagePreference,
   ProfileAvatar as Avatar,
@@ -37,27 +38,45 @@ import {
   type GeneralSettingsOwner,
 } from './generalSettingsState.ts';
 import { ComposerToolbarSettings } from './ComposerToolbarSettings';
+import { PromptTemplatesSettings } from './PromptTemplatesSettings';
+import { promptTemplates } from './promptTemplates';
 import { composerToolbar } from './composerToolbar';
-import { appUpdater } from './appUpdater';
+import {
+  appUpdater,
+  canConfigureScheduledRestart,
+  formatRestartTime,
+  RESTART_HOUR_CHOICES,
+  restartMinuteChoices,
+  splitRestartTime,
+} from './appUpdater';
+import { whatsNew } from './whatsNewState';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
 import { uiScale } from './uiScale';
 import {
   appearance,
   colorThemes,
+  exportImageThemes,
+  maxFontWeight,
   maxTextSize,
+  minFontWeight,
   minTextSize,
   trayIcons,
   type ChatLineSpacing,
+  type ExportImageTheme,
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
+import { trayMenuPreferences } from './trayMenuPreferences';
+import { TrayMenuSettings } from './TrayMenuSettings';
 import { unchanged } from './look';
 import { lookLabel, ThemeEditor, themeLabel } from './ThemeEditor';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { ProfileAvatar } from './ProfileAvatar';
 import { Icon } from './Icon';
 import {
+  cardRaisedActiveStyle,
+  cardRaisedHoverStyle,
   SettingsBody,
   SettingsButton,
   SettingsDiscard,
@@ -71,14 +90,20 @@ import {
   SettingsTextArea,
 } from './SettingsPage';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
+  controlDisabledStyle,
   floatingStyle,
   IconButton,
+  interactiveTransition,
   menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   quietFocusStyle,
+  radius,
+  stateLayer,
 } from './ui';
 
 const avatarChoices = [
@@ -89,7 +114,12 @@ const avatarChoices = [
   { avatar: 'amber', label: 'Amber avatar' },
 ] satisfies { avatar: Avatar | null; label: MessageKey }[];
 
-export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnection: () => void }) {
+export function GeneralSettings(props: {
+  owner: GeneralSettingsOwner;
+  addConnection: () => void;
+  reservedSlashTriggers?: () => ReadonlySet<string>;
+  createPromptTemplate?: () => number;
+}) {
   const owner = props.owner;
   return (
     <>
@@ -102,7 +132,16 @@ export function GeneralSettings(props: { owner: GeneralSettingsOwner; addConnect
           if (request.kind === 'dictation')
             return <DictationSettings addConnection={props.addConnection} />;
           if (request.kind === 'appIcon') return <AppIconSettings />;
+          if (request.kind === 'trayMenu') return <TrayMenuSettings />;
           if (request.kind === 'theme') return <ThemeEditor />;
+          if (request.kind === 'promptTemplates')
+            return (
+              <PromptTemplatesSettings
+                owner={owner}
+                reservedSlashTriggers={props.reservedSlashTriggers ?? (() => new Set())}
+                createTrigger={props.createPromptTemplate}
+              />
+            );
           if (request.kind === 'predictions')
             return <PredictionSettings owner={owner} request={request} />;
           return <PreferenceEditor owner={owner} request={request} />;
@@ -123,7 +162,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   const owner = props.owner;
   const request = props.request;
   const facts = owner.facts;
-  if (platform.os === 'macos' && platform.idiom !== 'terminal')
+  if (supportsDictation())
     void dictation
       .initialize()
       .then(() => (dictation.enabled() ? dictation.refresh() : undefined))
@@ -132,8 +171,9 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
     inputAction(owner.toggle, { request, kind });
   const open = (kind: 'personalization' | 'compaction' | 'shell' | 'predictions') =>
     inputAction(owner.open, { request, kind });
+  const scrollTick = signal(0);
   return (
-    <SettingsBody>
+    <SettingsBody onScroll={() => scrollTick.set(scrollTick() + 1)}>
       <SettingsSection>
         <SettingsAnchor id="personalization">
           <SettingsRow
@@ -150,8 +190,15 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         <SettingsSection title={tr('Appearance & language')}>
           <If when={appearance.supported}>
             <AppearanceRows
-              openTheme={inputAction(owner.openAppearance, { request, kind: 'theme' as const })}
-              openAppIcon={inputAction(owner.openAppearance, { request, kind: 'appIcon' as const })}
+              openTheme={inputAction(owner.openLocalEditor, { request, kind: 'theme' as const })}
+              openAppIcon={inputAction(owner.openLocalEditor, {
+                request,
+                kind: 'appIcon' as const,
+              })}
+              openTrayMenu={inputAction(owner.openLocalEditor, {
+                request,
+                kind: 'trayMenu' as const,
+              })}
             />
           </If>
           {/* A terminal without pixel scaling is sized by its font; a desktop window has neither. */}
@@ -180,7 +227,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         </SettingsSection>
       </SettingsAnchor>
       <If when={composerToolbar.supported}>
-        <ComposerToolbarSettings />
+        <ComposerToolbarSettings scrollTick={scrollTick} />
       </If>
       <If
         when={facts()}
@@ -192,7 +239,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
       >
         <SettingsAnchor id="conversations">
           <SettingsSection title={tr('Conversations')}>
-            <If when={platform.os === 'macos' && platform.idiom !== 'terminal'}>
+            <If when={supportsDictation()}>
               <SettingsAnchor id="dictation">
                 <SettingsRow
                   label={tr('Dictation')}
@@ -302,6 +349,24 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               />
             </SettingsAnchor>
           </If>
+          <SettingsAnchor id="prompt-templates">
+            <SettingsRow
+              label={tr('Prompt templates')}
+              description={
+                promptTemplates.templates(owner.rootId).length > 0
+                  ? tr('promptTemplates.count', {
+                      count: promptTemplates.templates(owner.rootId).length,
+                    })
+                  : tr('Reusable / shortcuts for the composer.')
+              }
+              accessibilityLabel={tr('Manage prompt templates')}
+              opens
+              onPress={inputAction(owner.openLocalEditor, {
+                request,
+                kind: 'promptTemplates' as const,
+              })}
+            />
+          </SettingsAnchor>
         </SettingsSection>
       </SettingsAnchor>
       <UpdatesSection />
@@ -310,6 +375,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
 }
 
 function DictationSettings(props: { addConnection(): void }) {
+  void dictation.initialize();
   if (dictation.enabled()) void dictation.refresh().catch((e) => dictation.error.set(String(e)));
   return (
     <SettingsBody>
@@ -323,6 +389,7 @@ function DictationSettings(props: { addConnection(): void }) {
             onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
           />
         </SettingsAnchor>
+        <DictationMicrophoneSelect />
       </SettingsSection>
       <If when={dictation.enabled()}>
         <SettingsSection>
@@ -458,7 +525,6 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
                   accessibilityLabel={tr('Change avatar')}
                   disabled={owner.disabled()}
                   style={{ padding: 4, borderRadius: 24 }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <ProfileAvatar name={name()} avatar={avatar()} size={40} />
@@ -595,6 +661,68 @@ function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request:
   );
 }
 
+function TimePartSelect(props: {
+  label: string;
+  value: string;
+  choices: { value: string; title: string }[];
+  onSelect(next: string): void;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  return (
+    <Select
+      items={props.choices}
+      value={props.value}
+      onChange={({ value }) => {
+        if (value !== null && value !== props.value) props.onSelect(value);
+      }}
+      accessibilityLabel={props.label}
+      offset={4}
+      margin={8}
+      align="end"
+      popupStyle={{
+        ...floatingStyle(),
+        minWidth: 88,
+        maxHeight: Math.min(280, Math.max(0, windowSize().height - 16)),
+      }}
+      trigger={
+        <View
+          style={{
+            ...interactiveTransition(),
+            minHeight: terminal ? 16 : 28,
+            paddingLeft: terminal ? 0 : 10,
+            paddingRight: terminal ? 0 : 6,
+            borderRadius: terminal ? radius(8) : radius(PILL),
+            backgroundColor: terminal ? undefined : C.cardRaised,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+          }}
+          hoverStyle={cardRaisedHoverStyle()}
+          activeStyle={cardRaisedActiveStyle()}
+          focusVisibleStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Text style={{ ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text }}>
+            {props.value}
+          </Text>
+          <Icon name="down" color={C.muted} size={14} />
+        </View>
+      }
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      renderItem={(item) => (
+        <View style={menuRowStyle()}>
+          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+          <View style={{ width: 16 }}>
+            <If when={item.value === props.value}>
+              <Icon name="check" color={C.accentText} />
+            </If>
+          </View>
+        </View>
+      )}
+    />
+  );
+}
+
 function UpdatesSection() {
   appUpdater.init();
   const channelLabel = () => {
@@ -653,6 +781,10 @@ function UpdatesSection() {
     const status = appUpdater.snapshot()?.status;
     return status === 'checking' || status === 'downloading' || status === 'installing';
   };
+  const prefs = () => appUpdater.preferences();
+  const timeParts = () => splitRestartTime(prefs().scheduledRestartTime);
+  const canSchedule = () => canConfigureScheduledRestart(appUpdater.snapshot());
+
   return (
     <If when={appUpdater.snapshot() !== null}>
       <SettingsAnchor id="updates">
@@ -710,13 +842,86 @@ function UpdatesSection() {
               </If>
             }
           />
+          <If when={appUpdater.snapshot()?.channel !== 'dev'}>
+            <SettingsSwitch
+              label={tr('Automatically check and download updates')}
+              description={tr('Check for and download updates in the background.')}
+              detail={
+                <If when={!!appUpdater.preferencesError()}>
+                  <Text style={{ ...captionTextStyle, color: C.danger }}>
+                    {appUpdater.preferencesError() ?? ''}
+                  </Text>
+                </If>
+              }
+              checked={prefs().autoCheckAndDownload}
+              onPress={() =>
+                void appUpdater.setPreferences({
+                  autoCheckAndDownload: !prefs().autoCheckAndDownload,
+                })
+              }
+            />
+            <If when={canSchedule()}>
+              <SettingsSwitch
+                label={tr('Schedule daily restart to install updates')}
+                description={tr('Restart at the scheduled time when no tasks are running.')}
+                checked={prefs().scheduledRestartEnabled}
+                onPress={() =>
+                  void appUpdater.setPreferences({
+                    scheduledRestartEnabled: !prefs().scheduledRestartEnabled,
+                  })
+                }
+              />
+              <If when={prefs().scheduledRestartEnabled}>
+                <SettingsRow
+                  label={tr('Daily restart time')}
+                  trailing={
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <TimePartSelect
+                        label={tr('Restart hour')}
+                        value={timeParts().hour}
+                        choices={RESTART_HOUR_CHOICES}
+                        onSelect={(hour) =>
+                          void appUpdater.setPreferences({
+                            scheduledRestartTime: formatRestartTime(hour, timeParts().minute),
+                          })
+                        }
+                      />
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>:</Text>
+                      <TimePartSelect
+                        label={tr('Restart minute')}
+                        value={timeParts().minute}
+                        choices={restartMinuteChoices(timeParts().minute)}
+                        onSelect={(minute) =>
+                          void appUpdater.setPreferences({
+                            scheduledRestartTime: formatRestartTime(timeParts().hour, minute),
+                          })
+                        }
+                      />
+                    </View>
+                  }
+                />
+              </If>
+            </If>
+            <If when={appUpdater.whatsNew() !== null}>
+              <SettingsAnchor id="whats-new">
+                <SettingsRow
+                  label={tr("What's New")}
+                  description={tr('See what changed in {version}.', {
+                    version: appUpdater.snapshot()?.currentVersion ?? '',
+                  })}
+                  opens
+                  onPress={whatsNew.openManual}
+                />
+              </SettingsAnchor>
+            </If>
+          </If>
         </SettingsSection>
       </SettingsAnchor>
     </If>
   );
 }
 
-function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
+function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTrayMenu(): void }) {
   return (
     <>
       <SettingsAnchor id="appearance">
@@ -784,6 +989,38 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           }
         />
       </SettingsAnchor>
+      <SettingsAnchor id="text-weight">
+        <SettingsRow
+          label={tr('Text weight')}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <IconButton
+                label={tr('Lighter text')}
+                icon="minus"
+                disabled={appearance.fontWeight() <= minFontWeight}
+                onPress={() => appearance.stepFontWeight(-1)}
+              />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  minWidth: 32,
+                  textAlign: 'center',
+                  color: C.text,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
+                {String(appearance.fontWeight())}
+              </Text>
+              <IconButton
+                label={tr('Bolder text')}
+                icon="plus"
+                disabled={appearance.fontWeight() >= maxFontWeight}
+                onPress={() => appearance.stepFontWeight(1)}
+              />
+            </View>
+          }
+        />
+      </SettingsAnchor>
       <SettingsAnchor id="chat-line-spacing">
         <SettingsSelect
           label={tr('Chat body line spacing')}
@@ -795,20 +1032,52 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           change={(value) => appearance.chooseChatLineSpacing(value as ChatLineSpacing)}
         />
       </SettingsAnchor>
-      <SettingsSelect
-        label={trayIconRowLabel()}
-        value={appearance.trayIcon()}
-        preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
-        choicePreview={(value) =>
-          value === 'none' ? (
-            <View style={{ width: 18, height: 18 }} />
-          ) : (
-            <TrayArtwork icon={value as ShownTrayIcon} />
-          )
-        }
-        choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
-        change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
-      />
+      <SettingsAnchor id="export-image-theme">
+        <SettingsSelect
+          label={tr('Message image export theme')}
+          value={appearance.exportImageTheme()}
+          choices={exportImageThemes.map((theme) => ({
+            value: theme,
+            title: exportImageThemeLabel(theme),
+          }))}
+          change={(value) => appearance.chooseExportImageTheme(value as ExportImageTheme)}
+        />
+      </SettingsAnchor>
+      <SettingsAnchor id="tray-icon">
+        <SettingsSelect
+          label={trayIconRowLabel()}
+          value={appearance.trayIcon()}
+          preview={<If when={trayIconShown()}>{(icon) => <TrayArtwork icon={icon()} />}</If>}
+          choicePreview={(value) =>
+            value === 'none' ? (
+              <View style={{ width: 18, height: 18 }} />
+            ) : (
+              <TrayArtwork icon={value as ShownTrayIcon} />
+            )
+          }
+          choices={trayIcons.map((icon) => ({ value: icon, title: trayIconLabel(icon) }))}
+          change={(value) => appearance.chooseTrayIcon(value as TrayIcon)}
+        />
+      </SettingsAnchor>
+      <If when={trayMenuPreferences.supported}>
+        <SettingsAnchor id="tray-menu">
+          <SettingsRow
+            label={platform.os === 'macos' ? tr('Menu bar menu') : tr('System tray menu')}
+            description={
+              appearance.trayIcon() === 'none'
+                ? tr('Shown when icon is visible')
+                : tr('{count} items', {
+                    count: String(
+                      trayMenuPreferences.items().filter((item) => item.kind !== 'separator')
+                        .length,
+                    ),
+                  })
+            }
+            opens
+            onPress={props.openTrayMenu}
+          />
+        </SettingsAnchor>
+      </If>
     </>
   );
 }
@@ -829,6 +1098,12 @@ function TrayArtwork(props: { icon: ShownTrayIcon }) {
 
 function trayIconRowLabel() {
   return platform.os === 'macos' ? tr('Menu bar icon') : tr('System tray icon');
+}
+
+function exportImageThemeLabel(theme: ExportImageTheme) {
+  if (theme === 'light') return tr('Light');
+  if (theme === 'dark') return tr('Dark');
+  return tr('Follow app');
 }
 
 function trayIconLabel(icon: TrayIcon) {

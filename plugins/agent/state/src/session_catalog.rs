@@ -28,7 +28,7 @@ use maka_event_log::{
     sessions::{CatalogFilter, CatalogScope, SessionRecord},
     writeback::{Notification, Prepared, Statement},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 const CATALOG_SCHEMA_VERSION: u32 = 1;
@@ -47,6 +47,7 @@ mod planned;
 mod query;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, run_status,
+    sets_message_backend,
 };
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
@@ -58,6 +59,8 @@ pub struct Filter {
     pub needs_you_only: bool,
     pub room: Option<bool>,
     pub side: SideQuestions,
+    pub exclude_incognito: bool,
+    pub grouped_only: bool,
 }
 /// Which sessions a read keeps with respect to side questions.
 #[derive(Clone, Debug, Serialize)]
@@ -120,6 +123,7 @@ pub struct Record {
     pub has_active_children: bool,
     pub ancestor_ids: Vec<String>,
     pub parent_title: Option<String>,
+    pub group_id: Option<String>,
     pub control_revision: u64,
     pub status: Status,
     pub read_state: ReadState,
@@ -133,6 +137,12 @@ pub struct Page {
     pub pending_session_count: u64,
     pub next_cursor: Option<String>,
     pub previous_cursor: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct IdPage {
+    pub revision: String,
+    pub sessions: Vec<Record>,
+    pub next_after_id: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -230,6 +240,34 @@ impl SessionCatalog {
         })
         .await
     }
+    pub async fn page_by_id(
+        &self,
+        id_prefix: Option<String>,
+        expected_revision: Option<String>,
+        after_id: Option<String>,
+        limit: u32,
+    ) -> Result<IdPage, StoreError> {
+        crate::session_history::snapshot::run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadPageById {
+                catalog: self.clone(),
+                id_prefix: id_prefix.clone(),
+                expected_revision: expected_revision.clone(),
+                after_id: after_id.clone(),
+                limit,
+            })
+        })
+        .await
+    }
+    /// O(1) primary-key lookup of a session's stored lineage in `agent_catalog_controls`.
+    pub async fn lineage(&self, session: &str) -> Result<Option<Lineage>, StoreError> {
+        self.check_session(session)?;
+        self.data
+            .query(ReadLineage {
+                catalog: self.clone(),
+                session: session.to_owned(),
+            })
+            .await
+    }
     pub async fn record(&self, session: &str) -> Result<Option<Record>, StoreError> {
         let page = self
             .page(
@@ -245,6 +283,8 @@ impl SessionCatalog {
                     needs_you_only: false,
                     room: None,
                     side: SideQuestions::Any,
+                    exclude_incognito: false,
+                    grouped_only: false,
                 },
                 1,
             )
@@ -278,6 +318,26 @@ impl SessionCatalog {
         Ok(())
     }
 }
+struct ReadLineage {
+    catalog: SessionCatalog,
+    session: String,
+}
+impl Query for ReadLineage {
+    type Output = Option<Lineage>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = self.catalog.owner_key()?;
+        let raw: Option<Option<String>> = c
+            .query_row(
+                "SELECT lineage FROM agent_catalog_controls WHERE owner=?1 AND session=?2",
+                params![owner, self.session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.flatten()
+            .map(|json| serde_json::from_str(&json).map_err(StoreError::from))
+            .transpose()
+    }
+}
 struct ReadRevision {
     catalog: SessionCatalog,
     scope: CatalogScope,
@@ -301,6 +361,19 @@ impl Query for ReadPage {
     type Output = crate::session_history::snapshot::IndexedRead<Page>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         query::page(c, self)
+    }
+}
+struct ReadPageById {
+    catalog: SessionCatalog,
+    id_prefix: Option<String>,
+    expected_revision: Option<String>,
+    after_id: Option<String>,
+    limit: u32,
+}
+impl Query for ReadPageById {
+    type Output = crate::session_history::snapshot::IndexedRead<IdPage>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        query::page_by_id(c, self)
     }
 }
 pub struct ControlStatement(SessionCatalog, String, ControlCommand);

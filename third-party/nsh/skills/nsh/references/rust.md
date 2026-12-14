@@ -402,7 +402,7 @@ fn Regions() -> impl IntoElement {
 | A style on a signal | `.style_when(cond, \|s\| ..)` or a bound setter | `when` around two copies of the element |
 | Hide without disposing state | `.style_when(cond, \|s\| s.hidden())` | `when`, which disposes it |
 | A short list that changes | `each(items, key, row)` | `dynamic` plus `.map`, which remakes every row |
-| A long or unbounded list | `virtual_list` ([rust-ui.md](rust-ui.md#lists-and-virtualized-data)) | `each` in a `scroll` |
+| A long or unbounded list | `list` ([rust-ui.md](rust-ui.md#lists-and-virtualized-data)) | `each` in a `scroll` |
 | Choice among several shapes | `dynamic` | |
 
 `dynamic` disposes everything it made on each run, signals and scroll offsets included. Read only what selects the
@@ -426,7 +426,7 @@ fn Grid() -> impl IntoElement {
 }
 ```
 
-Return the concrete type (`View`, `VirtualList`) from a helper that a caller might key: `.key` is not on
+Return the concrete type (`View`, `List`) from a helper that a caller might key: `.key` is not on
 `impl IntoElement`.
 
 ### Keys and identity
@@ -439,7 +439,7 @@ Return the concrete type (`View`, `VirtualList`) from a helper that a caller mig
 - `.key(..)` on an element identifies it among the siblings of a region. A new key forces a new element and new state,
   which is how to reset something on purpose (`cards-{columns}` above drops the old state).
 - Give each `nav_page` a key, its route, so the pages below keep their state.
-- `virtual_list` needs `.keys(move || ..)` when rows are inserted or removed anywhere but the end.
+- `list` needs `.keys(move || ..)` when rows are inserted or removed anywhere but the end.
 
 ## Owning state
 
@@ -769,6 +769,15 @@ them. `cleanup(|| ..)` is for what NSH does not own, such as a socket or a handl
 **Do not make owned things in a loop of a long-lived owner.** A `spawn` from a listener lives until the owner goes, or
 until it ends by itself. A task that never ends started per press is a leak; hold it and cancel it, as above.
 
+## App files
+
+`nsh_core::data_dir()` returns the NSH app's directory for persistent files and matches
+`nsh_core::prelude::data_dir()` in components. `nsh_core::cache_dir()` returns the app's directory for files
+it can regenerate. Android defaults to `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
+Read the paths on the engine thread and move the owned paths into background work. Handle `None`
+when a directory is unavailable, including on the web or when disk caching is disabled for the cache path.
+Create the directory before writing.
+
 ## Desktop
 
 Do not guess these APIs; read the doc first.
@@ -784,7 +793,7 @@ Do not guess these APIs; read the doc first.
 - A `text(..)` or setter with a value that should change: is it a closure?
 - A `.when(..)` or `.child(option)` on something that changes: should it be `when(..)` or `.style_when(..)`?
 - `signal(props.x.get())` in a body: remove it, and read the prop.
-- Any local signal inside a `virtual_list` cell holding per-item state: move it to data keyed by id.
+- Any local signal inside a `list` cell holding per-item state: move it to data keyed by id.
 - A pressable without `.role(AccessibilityRole::Button)` and a `.label(..)` when it has no text: use `button()`.
 - `rgb(..)` in app code: use a token.
 - `cargo check --all-targets`, then a `Headless` test of what changed ([rust-testing.md](rust-testing.md)).

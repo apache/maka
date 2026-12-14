@@ -43,12 +43,16 @@ use nsh_core::{
     AccessibilityState, RevealOptions, ScrollAlignment,
     element::{LayoutAnimation, LayoutCurve, LayoutTransition, Renderer},
     geometry::{Bounds, Point, Points, Size},
+    keymap::{OverFocused, When},
     prelude::*,
 };
 
 use super::{
     area::Group,
-    dock_area::{AreaCx, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag, Zone},
+    dock_area::{
+        AreaCx, DockAreaEvent, DockDropIndicator, DockPanel, DockTab, DropAt, GroupRefs, TabDrag,
+        Zone,
+    },
     drag::{DropPlaceholderBounds, split_placement_at},
     layout::{InsertTarget, NodeId, PanelId},
 };
@@ -89,20 +93,25 @@ pub(crate) fn tab_value(a: AreaCx, panel: &PanelId) -> Option<DockTab> {
 
 /// The toolbar at the end of the tab bar of `group`: what `renderToolbar`
 /// draws for its displayed tab, nothing without the prop or a shown panel.
+/// It takes the room the tabs leave in the bar, so what it draws can fill
+/// it (`flex-1`) or sit at its end (`ml-auto`).
 pub(crate) fn toolbar(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, |a| a.props.render_toolbar.get())
+    bar_part(a, group, true, |a| a.props.render_toolbar.get())
 }
 
 /// The content at the start of the tab bar of `group`, before its tabs:
 /// what `renderTabBarPrefix` draws for its displayed tab, nothing without
 /// the prop or a shown panel.
 pub(crate) fn prefix(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, |a| a.props.render_tab_bar_prefix.get())
+    bar_part(a, group, false, |a| a.props.render_tab_bar_prefix.get())
 }
 
+/// The render of `group`'s displayed tab by `renderer`, in a view of its
+/// own; with `grow`, that view takes the room left in the bar.
 fn bar_part(
     a: AreaCx,
     group: Memo<Option<Group>>,
+    grow: bool,
     renderer: impl Fn(AreaCx) -> Option<Renderer<DockTab>> + 'static,
 ) -> AnyElement {
     let value = computed(move || {
@@ -112,20 +121,30 @@ fn bar_part(
     dynamic(move || {
         let render = renderer(a)?;
         let value = value.get()?;
-        Some(render.render(value.panel.to_string(), value))
+        let part = render.render(value.panel.to_string(), value);
+        Some(match grow {
+            // From what it draws, it grows into the room the tabs leave
+            // and never shrinks below it: the tabs scroll first. Not
+            // `flex-1`, whose zero basis lets it collapse to nothing
+            // and its content draw over the tabs.
+            true => part.flex_grow(1.0).flex_shrink_0(),
+            false => part,
+        })
     })
 }
 
 /// The tabs of a tab bar: `tabs` in a row in a horizontal scroll view, so
 /// tabs that do not fit scroll instead of running past the bar's end. The
 /// scroll view is as wide as its tabs and shrinks to the room the bar
-/// leaves it.
-pub(crate) fn tab_strip(tabs: impl IntoElement) -> AnyElement {
+/// leaves it. Its laid-out width goes to `width`, for the displayed tab
+/// to come back into view when the bar narrows.
+pub(crate) fn tab_strip(width: Signal<Option<Points>>, tabs: impl IntoElement) -> AnyElement {
     scroll()
         .horizontal()
         .scrollbar(false)
         .flex_shrink(1.0)
         .min_w(px(0.0))
+        .on_layout(move |frame: &Bounds<Points>| width.set(Some(frame.size.width)))
         .child(view().flex_row().child(tabs))
         .into_element()
 }
@@ -151,6 +170,7 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
     };
     a.register(refs.clone());
     let tab_refs = refs.tabs.clone();
+    let strip = signal(None::<Points>);
     let content = refs.content.expect("a group's content");
     view()
         .flex_1()
@@ -166,18 +186,21 @@ pub(crate) fn tab_group(a: AreaCx, node: NodeId) -> AnyElement {
                 .app_class(a.props.tab_bar_class)
                 .inline_style(a.props.tab_bar_style)
                 .child(prefix(a, group))
-                .child(tab_strip(each(
-                    move || tabs.get(),
-                    |panel: &PanelId| panel.clone(),
-                    move |panel, _| {
-                        let id = panel.get_untracked();
-                        let value = {
-                            let id = id.clone();
-                            computed(move || tab_value(a, &id))
-                        };
-                        tab(a, id, Some(node), value, content, tab_refs.clone())
-                    },
-                )))
+                .child(tab_strip(
+                    strip,
+                    each(
+                        move || tabs.get(),
+                        |panel: &PanelId| panel.clone(),
+                        move |panel, _| {
+                            let id = panel.get_untracked();
+                            let value = {
+                                let id = id.clone();
+                                computed(move || tab_value(a, &id))
+                            };
+                            tab(a, id, Some(node), value, content, tab_refs.clone(), strip)
+                        },
+                    ),
+                ))
                 .child(toolbar(a, group)),
         )
         .child(
@@ -409,6 +432,7 @@ pub(crate) fn tab(
     value: Memo<Option<DockTab>>,
     content: ElementRef,
     tabs: Rc<RefCell<Vec<(PanelId, ElementRef)>>>,
+    strip: Signal<Option<Points>>,
 ) -> View {
     let me = element_ref();
     tabs.borrow_mut().push((panel.clone(), me));
@@ -436,9 +460,17 @@ pub(crate) fn tab(
     let selected = move || value.with(|v| v.as_ref().is_some_and(|v| v.active));
     // The tab that becomes the displayed one (a press in another group,
     // the ref's `selectPanel`, a panel added) comes into view in its bar's
-    // scroll view, by as little as shows it.
+    // scroll view, by as little as shows it; and again when that scroll
+    // view changes width, so a bar that narrows keeps it in view (#4713).
+    // A bar that widens leaves the strip where it is: the user may have
+    // scrolled it.
+    let last = Cell::new((false, None::<Points>));
     effect(move || {
-        if selected() {
+        let width = strip.get();
+        let now = selected();
+        let (was, before) = last.replace((now, width));
+        let narrowed = matches!((before, width), (Some(b), Some(w)) if w < b);
+        if now && (!was || narrowed || before.is_none()) {
             me.reveal(RevealOptions::default().vertical(ScrollAlignment::Nearest));
         }
     });
@@ -595,6 +627,32 @@ fn slot_line(
     }
 }
 
+/// Escape cancels a drag of one of `a`'s tabs, as a desktop's own drags
+/// do: the drop indicator goes and the release moves nothing. The key is
+/// the area's only while a drag runs (in a text field, or over a focused
+/// control's own Escape, too); otherwise it goes on to what else takes it,
+/// such as a compact drawer's dismissal. An open overlay's Escape comes
+/// before every binding: the compact drawer's cancels the drag itself
+/// (`compact`), while an area inside another overlay with `onCancel` (a
+/// dialog, a sheet) loses Escape to it, which closes it and drops nothing.
+pub(crate) fn cancel_drag_on_escape(a: AreaCx) {
+    let dragging = computed(move || a.drag.with(|d| d.is_some()));
+    effect(move || {
+        if !dragging.get() {
+            return;
+        }
+        on_key_with(
+            "escape",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| a.cancel_drag(),
+        );
+    });
+}
+
 impl AreaCx {
     /// Registers the views of a group for drags to measure, while the view
     /// making them lives.
@@ -695,6 +753,10 @@ impl AreaCx {
         };
         self.cancel_drag();
         let Some(at) = drag.target else {
+            if self.outside_window(pointer) {
+                let screen = self.screen_point(pointer);
+                self.emit(DockAreaEvent::PanelDropOutside(drag.panel, screen));
+            }
             return;
         };
         let target = match at.side {
@@ -715,6 +777,33 @@ impl AreaCx {
         self.edit(|area| area.move_panel(drag.panel, target));
     }
 
+    /// Whether a tab released at `pointer` (in the root view's
+    /// coordinates) left the area's window: on the desktops (not a
+    /// terminal, whose window is the terminal's), the pointer past the root
+    /// view's edges, that root view being the window's content. A modal's
+    /// (a `Dialog` shown in the window) starts its own coordinates: past
+    /// its edges may still be in the window, so an area in one reports
+    /// nothing. The window's content is as wide as its root view whatever
+    /// its title bar takes; a modal on the desktops is narrower.
+    fn outside_window(self, pointer: Point<Points>) -> bool {
+        if !os().is_desktop() || crate::terminal::is_terminal() {
+            return false;
+        }
+        let root = self.root.get();
+        if root.width <= Points::ZERO || root.height <= Points::ZERO {
+            return false;
+        }
+        if let Some(content) = self.window_content_size()
+            && (content.width - root.width).0.abs() > 1.0
+        {
+            return false;
+        }
+        pointer.x < Points::ZERO
+            || pointer.y < Points::ZERO
+            || pointer.x >= root.width
+            || pointer.y >= root.height
+    }
+
     /// The drag ended without a drop.
     pub(crate) fn cancel_drag(self) {
         self.drag.set(None);
@@ -731,7 +820,9 @@ impl AreaCx {
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
         {
-            return self.resolve_bar(drag, zone, at);
+            return self
+                .resolve_bar(drag, zone, at)
+                .filter(|t| !self.is_own_slot(drag, t));
         }
         if !self.droppable() {
             return None;
@@ -756,6 +847,19 @@ impl AreaCx {
                 line: None,
             })
         })
+    }
+
+    /// Whether `target` is the slot `drag`'s panel already holds: a drop
+    /// there moves nothing, so it shows no insertion line (as the source
+    /// group's own content shows no indicator) and drops nothing.
+    fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
+        target.side.is_none()
+            && self.area.with(|area| {
+                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
+                    && area.group(target.group).is_some_and(|g| {
+                        g.panels.iter().position(|p| *p == drag.panel) == target.index
+                    })
+            })
     }
 
     /// Over a tab bar: the slot the pointer is at. The compact strip lists

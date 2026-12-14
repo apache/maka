@@ -210,6 +210,7 @@ pub(crate) struct Highlighter {
     /// The language's highlighter guesses: false once a guess said it
     /// does not.
     guesses: bool,
+    version: u64,
     /// How many lines jobs highlighted, for the tests of what an edit
     /// costs.
     #[cfg(test)]
@@ -241,6 +242,7 @@ pub(crate) struct Done {
 /// highlighting from the text's start ([`Highlighter::guess`]).
 pub(crate) struct Guess {
     id: u64,
+    version: u64,
     parser: Box<dyn EditorHighlighter>,
     text: EditorText,
     first: usize,
@@ -251,6 +253,7 @@ pub(crate) struct Guess {
 /// What a [`Guess`] found: the tokens of its lines.
 pub(crate) struct Guessed {
     id: u64,
+    version: u64,
     tokens: EditorTokens,
     /// The highlighter guesses (false: it found nothing, and the
     /// language's highlighters are not asked again).
@@ -282,6 +285,7 @@ impl Highlighter {
             text: Rope::new(),
             text_lines: 1,
             guesses: true,
+            version: 0,
             #[cfg(test)]
             parses: 0,
         })
@@ -353,6 +357,36 @@ impl Highlighter {
         self.edited_keeping(edit, keep);
     }
 
+    /// Applies a line replacement in a diff, keeping the colors of text
+    /// shared by corresponding lines until the parser revisits them.
+    pub(crate) fn edited_replacing_lines(
+        &mut self,
+        edit: EditorTextEdit,
+        lines: impl Iterator<Item = Option<LineEdit>>,
+    ) {
+        let first = edit.first_line;
+        let kept: Vec<_> = lines
+            .take(self.tokens.len().saturating_sub(first))
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let line = line?;
+                let index = first + index;
+                let tokens = &self.tokens.get(index)?.as_ref()?.tokens;
+                Some((index, keep(tokens, tokens, line, true).0))
+            })
+            .collect();
+        self.edited_keeping(edit, None);
+        for (index, tokens) in kept {
+            if let Some(slot) = self.tokens.get_mut(index) {
+                *slot = Some(Known {
+                    tokens,
+                    guessed: true,
+                    kept: true,
+                });
+            }
+        }
+    }
+
     /// Everything changed (a new text, a new highlighter): highlights the
     /// text of `buffer` again, from the start.
     pub(crate) fn reset(&mut self, buffer: &Buffer) {
@@ -420,9 +454,12 @@ impl Highlighter {
             Some(keep(&old_first, &old_last, line_edit, new_count == 1))
         });
         splice(&mut self.tokens, first, old_count, new_count, || None);
-        if let Some(slot) = self.tokens.get_mut(first) {
+        if new_count > 0
+            && let Some(slot) = self.tokens.get_mut(first)
+        {
             *slot = None;
         }
+        self.version += 1;
         self.frontier = self.frontier.min(first);
         self.current_to = None;
         match &mut self.parser {
@@ -582,6 +619,7 @@ impl Highlighter {
         }
         Some(Guess {
             id: self.id,
+            version: self.version,
             parser: self.syntax.make()?,
             text: EditorText::new(rope.clone()),
             first,
@@ -591,10 +629,10 @@ impl Highlighter {
     }
 
     /// Shows a guess's tokens on the lines the highlighting from the start
-    /// has not reached (a guess made before an edit is dropped by the
-    /// caller). Returns the lines whose tokens changed.
+    /// has not reached. A guess for an earlier text is dropped. Returns
+    /// the lines whose tokens changed.
     pub(crate) fn guessed(&mut self, guessed: Guessed) -> Range<usize> {
-        if guessed.id != self.id {
+        if guessed.id != self.id || guessed.version != self.version {
             return 0..0;
         }
         if !guessed.guessed {
@@ -663,6 +701,7 @@ impl Guess {
                 .guess(&self.text, self.first, self.offset, self.last, &mut tokens);
         Guessed {
             id: self.id,
+            version: self.version,
             tokens,
             guessed,
         }
@@ -856,6 +895,10 @@ mod syntect_lines {
         parsed: usize,
         /// Where line `parsed` starts in the text.
         offset: usize,
+        /// How many of `lines` are not done: none left means a parse that
+        /// converges has nothing more to parse, and skips to the end at
+        /// once instead of walking every line after.
+        undone: usize,
         /// The state at line `parsed`'s start when it has no checkpoint
         /// (parsing goes on from the line before).
         state: Option<State>,
@@ -887,6 +930,7 @@ mod syntect_lines {
                 }],
                 parsed: 0,
                 offset: 0,
+                undone: 1,
                 state: None,
                 line: String::new(),
             })
@@ -922,6 +966,14 @@ mod syntect_lines {
             self.parsed > last_line || self.parsed >= self.lines.len()
         }
 
+        /// Keeps the first `len` lines.
+        fn truncate(&mut self, len: usize) {
+            if len < self.lines.len() {
+                self.undone -= self.lines[len..].iter().filter(|l| !l.done).count();
+                self.lines.truncate(len);
+            }
+        }
+
         /// See [`EditorHighlighter::edited`].
         fn edited_lines(&mut self, first: usize, old_count: usize, new_count: usize) {
             if first >= self.lines.len() {
@@ -950,13 +1002,26 @@ mod syntect_lines {
                 self.state = None;
             }
             let start = self.lines[first].start.take();
+            let end = (first + old_count).min(self.lines.len());
+            self.undone -= self.lines[first..end].iter().filter(|l| !l.done).count();
             splice(&mut self.lines, first, old_count, new_count, Line::default);
+            // The lines `splice` added, none done.
+            self.undone += self
+                .lines
+                .len()
+                .min(first + new_count)
+                .saturating_sub(first);
             if self.lines.len() == first {
                 self.lines.push(Line::default());
+                self.undone += 1;
             }
             let line = &mut self.lines[first];
             line.start = start;
-            line.done = false;
+            if line.done {
+                // An old line now first (the edit's lines were removed).
+                line.done = false;
+                self.undone += 1;
+            }
         }
 
         /// Parses on (see [`EditorHighlighter::highlight`]), giving each
@@ -973,12 +1038,13 @@ mod syntect_lines {
                 return;
             };
             let set = syntaxes();
+            debug_assert_eq!(self.undone, self.lines.iter().filter(|l| !l.done).count());
             while self.parsed < self.lines.len() && self.parsed <= last_line {
                 if self.offset > text.len() {
                     // Edits the highlighter was not told of: the text ends
                     // before the lines known.
                     log::warn!("editor: the highlighter missed an edit");
-                    self.lines.truncate(self.parsed.max(1));
+                    self.truncate(self.parsed.max(1));
                     self.parsed = self.parsed.min(self.lines.len() - 1);
                     break;
                 }
@@ -1002,24 +1068,43 @@ mod syntect_lines {
                 };
                 out.push(index, parse(&mut state, &self.line, content, set));
                 let line = &mut self.lines[index];
+                if !line.done {
+                    self.undone -= 1;
+                }
                 line.done = true;
                 line.len = len;
                 self.parsed = index + 1;
                 self.offset += len;
                 if !newline {
                     // The last line of the text.
-                    self.lines.truncate(index + 1);
+                    self.truncate(index + 1);
                     break;
                 }
                 let next = index + 1;
                 if next == self.lines.len() {
                     self.lines.push(Line::default());
+                    self.undone += 1;
                 }
                 let line = &mut self.lines[next];
                 if line.done && line.start.as_ref() == Some(&state) {
                     // Converged: the lines parsed before from here on
                     // hold, up to the next one an edit left unparsed,
                     // whose parse starts at the kept state before it.
+                    if self.undone == 0 {
+                        // No such line: every line is done, so the text
+                        // ends where the lines do.
+                        debug_assert_eq!(
+                            self.offset
+                                + self.lines[self.parsed..]
+                                    .iter()
+                                    .map(|l| l.len)
+                                    .sum::<usize>(),
+                            text.len()
+                        );
+                        self.parsed = self.lines.len();
+                        self.offset = text.len();
+                        break;
+                    }
                     while self.lines.get(self.parsed).is_some_and(|l| l.done) {
                         self.offset += self.lines[self.parsed].len;
                         self.parsed += 1;

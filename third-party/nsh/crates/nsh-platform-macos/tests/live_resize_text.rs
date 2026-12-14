@@ -4,9 +4,15 @@
 //! responsive layout crossing its breakpoint) gets its content while its box
 //! is still empty. In an app `<Window>`, nothing above its root clips it, so
 //! the empty text counts as shown and is drawn at once, which draws nothing
-//! (an empty box has no layer): it must draw when its frame is placed. AppKit
-//! views live on the main thread, so this test runs without libtest's
-//! harness, on the process's own.
+//! (an empty box has no layer): it must draw when its frame is placed.
+//!
+//! A view made during the drag whose frame is out of sight is placed at
+//! once all the same: held back, it would sit at its parent's origin, and
+//! what it holds would show there, over the view in that place (a virtual
+//! list's new cell over its first row), until the drag ends.
+//!
+//! AppKit views live on the main thread, so this test runs without
+//! libtest's harness, on the process's own.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -37,6 +43,9 @@ mod macos {
     /// The width the layout switches at.
     const BREAKPOINT: f32 = 350.0;
 
+    /// Where the view made out of sight goes, below the window's bottom.
+    const BELOW: f32 = 1000.0;
+
     /// A window whose layout adds a text below [`BREAKPOINT`], as a
     /// responsive app does: it is made when the window's width crosses it.
     /// Nothing is removed at the same time, so the text gets a new native
@@ -50,12 +59,29 @@ mod macos {
             .default_size(size(px(400.0), px(300.0)))
             .content(|| {
                 let narrow = computed(|| window().width.0 < BREAKPOINT);
+                // Clipped, as a scroll view clips its rows: out of sight in
+                // it is out of sight, where nothing clips a window's root.
                 view()
                     .flex_1()
+                    .overflow_hidden()
                     .child(view().test_id("wide").child(text("Wide")))
                     .child(when(
                         move || narrow.get(),
                         || view().test_id("narrow").child(text("Narrow")),
+                    ))
+                    // Below the window's bottom edge: out of sight.
+                    .child(when(
+                        move || narrow.get(),
+                        || {
+                            view()
+                                .test_id("below")
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(BELOW))
+                                .w(px(120.0))
+                                .h(px(40.0))
+                                .child(text("Below"))
+                        },
                     ))
             })
     }
@@ -144,6 +170,13 @@ mod macos {
             find(&content, "narrow").is_some()
         });
         let narrow = find(&content, "narrow").expect("the narrow text");
+        let below = find(&content, "below").expect("the view out of sight");
+        // Placed during the drag, not left empty at its parent's origin.
+        let frame = below.frame();
+        assert!(
+            frame.size.width == 120.0 && frame.size.height == 40.0,
+            "the view out of sight is placed during the drag: {frame:?}"
+        );
         live_resize(&content, false);
         until("the narrow text's drawing", || drawn(&narrow));
 

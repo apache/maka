@@ -17,15 +17,26 @@
  * under the License.
  */
 
-import { cleanup, createAnimatedValue, Image, inputAction, keymap, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  effect,
+  Image,
+  inputAction,
+  keymap,
+  signal,
+  Text,
+  View,
+} from 'nsh';
+import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
-import { Button } from 'nsh/base';
-import { controlsLeft, controlsRight, ownTitleBar, TITLE_BAR_HEIGHT } from './chrome';
+import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
 import { WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
 import {
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -35,6 +46,7 @@ import {
   isDark,
   radius,
   textTooltip,
+  PILL,
 } from './ui';
 
 export type ViewerImage = { uri: string; width: number; height: number; title: string };
@@ -54,10 +66,11 @@ const darkControlStyle = () =>
   ({
     ...controlStyle(),
     height: 36,
-    borderRadius: 18,
+    borderRadius: radius(PILL),
     alignItems: 'center',
   }) as const;
 const darkHoverStyle = { backgroundColor: DARK.line };
+const darkActiveStyle = { backgroundColor: DARK.pressed };
 const darkFocusStyle = { backgroundColor: DARK.line, borderColor: DARK.accent };
 
 // The mounted resource owns this URI and its original selector. This viewer
@@ -87,7 +100,6 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
       tooltip={textTooltip(() => tr('Open full screen'))}
       onPress={inputAction(show, image)}
       style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-      hoverStyle={controlHoverStyle()}
       focusStyle={controlFocusStyle()}
     >
       <Icon name="expand" color={C.secondary} />
@@ -101,7 +113,7 @@ function createImageCanvas(
   image: () => GalleryImage,
   options: {
     inline?: boolean;
-    loaded?(size: ImageSize): void;
+    loaded?(size: ImageSize, resolvedUri?: string): void;
     failed(message: string): void;
   },
 ) {
@@ -257,34 +269,63 @@ function createImageCanvas(
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
           <Each of={[image()]} key={(item) => item.uri}>
-            {(item) => (
-              <Image
-                src={item().uri}
-                role="image"
-                accessibilityLabel={item().title}
-                onLoad={({ size: dimensions }) => {
-                  if (!alive || image().uri !== item().uri) return;
-                  const unknown = !size();
-                  measured.set({ uri: item().uri, ...dimensions });
-                  if (unknown) reset(initialScale());
-                  options.loaded?.(dimensions);
-                }}
-                onError={(reason) => {
-                  if (alive && image().uri === item().uri) options.failed(reason.message);
-                }}
-                style={[
-                  {
-                    // An unmeasured image loads unseen at one point, then takes its own size.
-                    width: size()?.width ?? 1,
-                    height: size()?.height ?? 1,
-                    opacity: size() ? 1 : 0,
-                    flexShrink: 0,
-                    transform: [{ translateX: x }, { translateY: y }, { scale }],
-                  },
-                  { pointerEvents: 'none', objectFit: 'contain' },
-                ]}
-              />
-            )}
+            {(item) => {
+              const originalUri = item().uri;
+              const isHostAsset =
+                originalUri.startsWith('asset:/tool-image/') ||
+                originalUri.startsWith('asset:/attachment-image/') ||
+                originalUri.startsWith('asset:/remote-image/');
+              const host = isHostAsset ? useHost() : null;
+              const needsResolve = host !== null && typeof host.resolveImageUri === 'function';
+              const resolved = signal<string | null>(needsResolve ? null : originalUri);
+              let itemAlive = true;
+              cleanup(() => {
+                itemAlive = false;
+              });
+              if (needsResolve) {
+                effect(() => {
+                  void host.resolveImageUri!(originalUri)
+                    .then((next) => {
+                      if (itemAlive && alive && image().uri === originalUri) resolved.set(next);
+                    })
+                    .catch((reason) => {
+                      if (itemAlive && alive && image().uri === originalUri) {
+                        options.failed(reason instanceof Error ? reason.message : String(reason));
+                      }
+                    });
+                });
+              }
+              return (
+                <If when={resolved() !== null}>
+                  <Image
+                    src={resolved()!}
+                    role="image"
+                    accessibilityLabel={item().title}
+                    onLoad={({ size: dimensions }) => {
+                      if (!alive || image().uri !== originalUri) return;
+                      const unknown = !size();
+                      measured.set({ uri: originalUri, ...dimensions });
+                      if (unknown) reset(initialScale());
+                      options.loaded?.(dimensions, resolved() ?? originalUri);
+                    }}
+                    onError={(reason) => {
+                      if (alive && image().uri === originalUri) options.failed(reason.message);
+                    }}
+                    style={[
+                      {
+                        // An unmeasured image loads unseen at one point, then takes its own size.
+                        width: size()?.width ?? 1,
+                        height: size()?.height ?? 1,
+                        opacity: size() ? 1 : 0,
+                        flexShrink: 0,
+                        transform: [{ translateX: x }, { translateY: y }, { scale }],
+                      },
+                      { pointerEvents: 'none', objectFit: 'contain' },
+                    ]}
+                  />
+                </If>
+              );
+            }}
           </Each>
         </If>
       </View>
@@ -296,7 +337,7 @@ function createImageCanvas(
 export function PreviewImageCanvas(props: {
   uri: string;
   title: string;
-  onLoad(size: ImageSize): void;
+  onLoad(size: ImageSize, resolvedUri?: string): void;
   onError(message: string): void;
 }) {
   const { Canvas } = createImageCanvas(() => ({ uri: props.uri, title: props.title }), {
@@ -366,25 +407,26 @@ export function ImageViewer(props: {
     alive = false;
     unbind();
   });
-  const headerStyle = {
-    position: 'absolute',
-    flexDirection: 'row',
-    gap: 16,
-    alignItems: 'center',
-    pointerEvents: 'box-none',
-    ...(ownTitleBar
-      ? {
-          top: 0,
-          left: 0,
-          right: 0,
-          minHeight: TITLE_BAR_HEIGHT,
-          paddingTop: 6,
-          paddingBottom: 6,
-          paddingLeft: 16 + controlsLeft(true),
-          paddingRight: 16 + controlsRight(true),
-        }
-      : { top: 16, left: 16, right: 16 }),
-  } as const;
+  const headerStyle = () =>
+    ({
+      position: 'absolute',
+      flexDirection: 'row',
+      gap: 16,
+      alignItems: 'center',
+      pointerEvents: 'box-none',
+      ...(ownTitleBar
+        ? {
+            top: 0,
+            left: 0,
+            right: 0,
+            minHeight: windowTitleBarHeight,
+            paddingTop: 6,
+            paddingBottom: 6,
+            paddingLeft: 16 + controlsLeft(true),
+            paddingRight: 16 + controlsRight(true),
+          }
+        : { top: 16, left: 16, right: 16 }),
+    }) as const;
   return (
     <WindowDialog
       animation="none"
@@ -408,7 +450,7 @@ export function ImageViewer(props: {
                 top: 0,
                 right: 0,
                 width: controlsRight(true),
-                height: TITLE_BAR_HEIGHT,
+                height: windowTitleBarHeight,
                 backgroundColor: C.chrome,
                 borderBottomLeftRadius: radius(8),
               },
@@ -416,7 +458,7 @@ export function ImageViewer(props: {
             ]}
           />
         </If>
-        <View style={headerStyle}>
+        <View style={headerStyle()}>
           <View style={[{ flex: 1, gap: 4 }, { pointerEvents: 'none' }]}>
             <Text style={[{ ...captionTextStyle, color: DARK.text }, { numberOfLines: 1 }]}>
               {image().title}
@@ -449,6 +491,7 @@ export function ImageViewer(props: {
               backgroundColor: DARK.raised,
             }}
             hoverStyle={darkHoverStyle}
+            activeStyle={darkActiveStyle}
             focusStyle={darkFocusStyle}
           >
             <Icon name="close" color={DARK.text} />
@@ -488,6 +531,7 @@ export function ImageViewer(props: {
                     backgroundColor: DARK.raised,
                   }}
                   hoverStyle={darkHoverStyle}
+                  activeStyle={darkActiveStyle}
                   focusStyle={darkFocusStyle}
                 >
                   <Icon name={item().icon} color={DARK.text} />
@@ -510,7 +554,7 @@ export function ImageViewer(props: {
               justifyContent: 'center',
               gap: 4,
               padding: 4,
-              borderRadius: 24,
+              borderRadius: radius(24),
               backgroundColor: DARK.raised,
             }}
           >
@@ -546,6 +590,7 @@ export function ImageViewer(props: {
                   onPress={inputAction(control, { uri: image().uri, kind: item().kind })}
                   style={{ ...darkControlStyle(), minWidth: 36, paddingHorizontal: 12 }}
                   hoverStyle={darkHoverStyle}
+                  activeStyle={darkActiveStyle}
                   focusStyle={darkFocusStyle}
                 >
                   <Text style={{ ...captionTextStyle, color: DARK.text }}>{item().caption()}</Text>

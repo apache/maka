@@ -41,4 +41,23 @@ mod tests {
             }
         );
     }
+
+    /// A development build (tests are one) keeps where each file of
+    /// `assets!()` was built, which `nsh` serves and copies the files from.
+    #[test]
+    fn a_development_build_keeps_where_its_files_are() {
+        let registry = crate::registry();
+        let files: Vec<_> = registry.asset_files().collect();
+        assert!(files.iter().any(|file| file.uri == LOGO.url));
+        for file in files {
+            let source = file
+                .source
+                .unwrap_or_else(|| panic!("{}: no path", file.uri));
+            assert!(
+                std::path::Path::new(source).is_file(),
+                "{}: {source}",
+                file.uri
+            );
+        }
+    }
 }

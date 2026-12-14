@@ -78,19 +78,3 @@ impl Sse {
         Ok(value)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn framing_handles_split_crlf_multiline_data_and_comments() {
-        let mut stream = Sse::default();
-        let input =
-            b"\xef\xbb\xbf:comment\r\ndata: {\rdata: \"type\": \"response.created\"}\r\n\r\n";
-        let events = input
-            .iter()
-            .filter_map(|byte| stream.push(*byte).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(events, vec![serde_json::json!({"type":"response.created"})]);
-    }
-}

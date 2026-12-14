@@ -283,14 +283,19 @@ pub struct EditorDecoration {
     /// edge that maps the whole text to its height (Monaco's).
     #[prop(skip_none)]
     pub overview_ruler: Option<EditorOverviewRulerMark>,
-    /// Text shown in place of the range's own (a replacing decoration, as
-    /// CodeMirror's `replace`): a date's source as "Tomorrow 09:00", a
-    /// link's source as its title. The range's text comes back while the
-    /// editor has the focus and a caret or a selection touches the range
-    /// (inside it or at either end), so the caret moves and edits through
-    /// the text as it is; copying, undo, search and screen readers keep
-    /// the text. A range on one line that is not empty shows it; one
-    /// overlapping an earlier replacing decoration does not.
+    /// Text shown in place of a non-empty range's own (a replacing
+    /// decoration, as CodeMirror's `replace`: a date's source as
+    /// "Tomorrow 09:00", a link's source as its title), or inserted inline
+    /// at an empty range without hiding any text (parameter hints,
+    /// end-of-line diagnostics). A non-empty range's text comes back while
+    /// the editor has the focus and a caret or a selection touches the
+    /// range (inside it or at either end), so the caret moves and edits
+    /// through the text as it is; an empty-range label hides nothing and
+    /// stays shown under the caret. Copying, undo, search and screen
+    /// readers keep the buffer text. A non-empty range must lie on one
+    /// line, and one overlapping an earlier replacing decoration does not
+    /// show; an empty-range label inside an active replacing label is
+    /// skipped while that label hides its text.
     #[prop(skip_none)]
     pub label: Option<SharedString>,
     /// Tailwind classes of the label's box (`bg-*`, `rounded-*`, `px-*`,
@@ -406,6 +411,78 @@ impl EditorToken {
             Self::Deletion => Token::Deletion,
         }
     }
+}
+
+/// Room between two lines of an editor holding the app's content (what
+/// `renderBlock` renders for it): above or below its line, as tall as
+/// `height`, as wide as the text area. An image under its Markdown source,
+/// a review's comment under a line of a diff, a diagnostic shown under its
+/// line.
+///
+/// A block is not text: carets move past it, selections and copies leave
+/// it out, and the gutter beside it is empty. With `renderBlock`, presses,
+/// drags and the pointer over it are its content's and never move the
+/// caret; without it (blank room, as GPUI Kit's spacers), a press or a
+/// drag over it lands on the row of text beside it, at the pointer's x:
+/// above a line, on the line's first row; below it, on its last. A wheel
+/// or a finger over it scrolls the text. It moves with its line as the text is edited (and stays with
+/// the line's text when a line break is typed at either end of it); when
+/// its line is deleted, it stays where the deleted text was, beside the
+/// line that takes its place. A fold hides the blocks of the lines it
+/// hides and those below its first line.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct EditorBlock {
+    /// Names the block among the editor's: what `renderBlock` rendered for
+    /// it stays while a block of this id is in view (the first of two
+    /// blocks with one id is shown).
+    pub id: SharedString,
+    /// The line it stands beside, from 0 (past the last line: the last).
+    pub line: u32,
+    /// Above or below its line (default `below`).
+    #[prop(default)]
+    pub placement: EditorBlockPlacement,
+    /// How tall it is, in points (0: no room). In a terminal it takes
+    /// whole rows.
+    pub height: Points,
+}
+
+impl EditorBlock {
+    /// Block `id`, `height` tall, below line `line` (as [`Self::below`]).
+    pub fn new(id: impl Into<SharedString>, line: u32, height: Points) -> EditorBlock {
+        EditorBlock {
+            id: id.into(),
+            line,
+            placement: EditorBlockPlacement::default(),
+            height,
+        }
+    }
+
+    /// Block `id`, `height` tall, above line `line`'s first row.
+    pub fn above(id: impl Into<SharedString>, line: u32, height: Points) -> EditorBlock {
+        EditorBlock::new(id, line, height).placement(EditorBlockPlacement::Above)
+    }
+
+    /// Block `id`, `height` tall, below line `line`'s last row.
+    pub fn below(id: impl Into<SharedString>, line: u32, height: Points) -> EditorBlock {
+        EditorBlock::new(id, line, height)
+    }
+
+    /// Above or below its line.
+    pub fn placement(mut self, placement: EditorBlockPlacement) -> EditorBlock {
+        self.placement = placement;
+        self
+    }
+}
+
+/// Where a block stands beside its line ([`EditorBlock::placement`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
+pub enum EditorBlockPlacement {
+    /// Above the line's first row.
+    Above,
+    /// Below the line's last row (a soft-wrapped line's too).
+    #[default]
+    Below,
 }
 
 /// Lines of an editor that fold: line `startLine` stays visible and shows

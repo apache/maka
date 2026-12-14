@@ -33,6 +33,7 @@ on:
       - "examples/gallery/**"
       - "examples/bench/**"
       - "tests/compat/cases/layout/fonts/**"
+      - "tests/compat/rust/app-dirs/native/**"
       - "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -62,7 +63,7 @@ env:
   # whole pipeline), so its tests all run.
   PACKAGES: >-
     -p nsh-core -p nsh-macros -p nsh-js -p nsh-base -p nsh-engine
-    -p nsh-bundler -p nsh-package -p nsh-testing
+    -p nsh-bundler -p nsh-package -p nsh-testing -p compat-app-dirs
     --features nsh-bundler/bundle,nsh-testing/bundle,nsh-testing/agent
 
 jobs:

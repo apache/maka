@@ -17,8 +17,9 @@
  * under the License.
  */
 
-use super::RegisteredRootId;
+use super::{MirrorSyncPolicy, RegisteredRootId};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(in crate::maka_server) const MIRROR_PUSH_BYTES: usize = 4 * 1024 * 1024;
@@ -94,6 +95,8 @@ pub struct MirrorHistory {
     pub session_id: String,
     pub messages: Vec<MirrorMessagePart>,
     pub truncate_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -151,6 +154,11 @@ pub struct MirrorSync {
     pub mirror_enabled: bool,
     /// Returned when the caller's cursor differs, so it can reconcile deletions.
     pub inventory: Option<MirrorInventory>,
+    /// Server-side mirror storage policy effective for this Host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<MirrorSyncPolicy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_history_digests: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -158,6 +166,8 @@ pub struct MirrorSync {
 pub struct MirrorInventory {
     pub project_ids: Vec<String>,
     pub session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_digests: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

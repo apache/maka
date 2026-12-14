@@ -34,6 +34,7 @@ pub mod agent;
 mod drag;
 #[cfg(feature = "js")]
 mod driver;
+mod duration;
 mod failure;
 // An engine on a thread of its own: not in WebAssembly, where only the
 // agent's model runs (the web's page).
@@ -52,6 +53,9 @@ mod runner;
 mod screen;
 mod selector;
 mod storage;
+#[cfg(any(feature = "agent", feature = "js"))]
+mod style_protocol;
+mod touch;
 mod trace;
 #[cfg(feature = "js")]
 mod values;
@@ -76,22 +80,21 @@ pub use self::headless::{
     StubHandler, StubNetwork, StubReply, StubResponse, StubRoute, WAIT, default_answer,
     print_batch, start,
 };
-#[cfg(feature = "js")]
-#[allow(deprecated)]
-pub use self::module::MobilePlatform;
 pub use self::{
     drag::DragOptions,
     failure::{SCREEN_TEXT_LIMIT, screen_texts},
     root::{RootProps, WindowedRoot, WindowedRootWith, windowed_root, windowed_root_with},
     screen::{LayoutNode, LayoutScroll, LayoutText, Pick, Screen},
     storage::MemoryStorage,
+    touch::{TouchAction, TouchPointer},
 };
 #[cfg(feature = "js")]
 pub use self::{
     driver::Host,
     module::{
         App, ClockOptions, ColorScheme, Entries, Expectation, NetworkOption, OpenOptions, Platform,
-        RouteOption, SPECIFIER, SafeArea, SpanStyle, StubRequest, Testing, ViewStyle, registry,
+        ResolvedBoxShadow, RouteOption, SPECIFIER, SafeArea, SpanStyle, StubRequest, Testing,
+        ViewStyle, registry,
     },
     run::{
         Built, Compile, Entry, Failure, HostOptions, HostTarget, Output, StartHost, TestResult,

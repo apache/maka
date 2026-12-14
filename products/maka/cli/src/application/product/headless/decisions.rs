@@ -81,7 +81,6 @@ pub(super) fn publication(
 ) -> Result<Vec<String>, HostError> {
     let Selection::PublicHost {
         endpoints,
-        native,
         product_methods,
     } = selection;
     let migrated_gateway = |id: &InstanceId| {
@@ -115,21 +114,6 @@ pub(super) fn publication(
         endpoints.insert("decisions_api".into(), endpoint);
         if product_methods.remove("jev") {
             product_methods.insert("decisions_api".into());
-        }
-    }
-    for grant in native {
-        if grant.export == "jev"
-            && previous
-                .instances()
-                .get(&grant.provider)
-                .is_some_and(|node| node.package.id == OLD)
-            && target
-                .instances()
-                .get(&grant.provider)
-                .is_some_and(|node| node.package.id == NEW)
-        {
-            grant.export = "decisions_api".into();
-            changes.push("/publication/native: migrate JEV export".into());
         }
     }
     Ok(changes)

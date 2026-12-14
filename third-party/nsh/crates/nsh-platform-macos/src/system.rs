@@ -27,22 +27,28 @@
 //!   settings, as on `NSCurrentLocaleDidChangeNotification`: the preferred
 //!   languages, `NSLocale.preferredLanguages` (System Settings' list, the
 //!   app's own language first when the user chose one for it); the regional
-//!   preferences, System Settings' time format (the hours of
-//!   `NSDateFormatter`'s format for the `j` template, which 24-hour time
-//!   changes), `NSCalendar`'s first weekday, `NSLocale`'s measurement system
-//!   and the `AppleTemperatureUnit` default, over the region's; the time
-//!   zone, `NSTimeZone.systemTimeZone`'s name, live
-//!   (`NSSystemTimeZoneDidChangeNotification`, after which Foundation's
-//!   cached zone is reset);
+//!   preferences, System Settings' time format (`AppleICUForce24HourTime` /
+//!   `AppleICUForce12HourTime` over the region's default), `NSCalendar`'s first
+//!   weekday, `NSLocale`'s measurement system and the `AppleTemperatureUnit`
+//!   default, over the region's; the time zone, `NSTimeZone.systemTimeZone`'s
+//!   name, live (`NSSystemTimeZoneDidChangeNotification`, after which
+//!   Foundation's cached zone is reset);
 //! - right to left: the user's first preferred language;
 //! - reduce motion and VoiceOver: `NSWorkspace`'s accessibility settings,
 //!   live;
+//! - the accent color (`accentColor()`): `NSColor.controlAccentColor` drawn
+//!   in the light and the dark appearance, live
+//!   (`NSSystemColorsDidChangeNotification`);
 //! - whether the app is in use (`lifecycle()`): `background` while none of
 //!   it shows (hidden, or `NSApplication.occlusionState` without
 //!   `visible`: its windows minimized or covered), `active` while it is the
 //!   active app, `inactive` otherwise; live, from `NSApplication`'s
 //!   activation, hiding and occlusion notifications. An embedded surface
-//!   follows the embedding app's, which is the application;
+//!   follows the embedding app's, which is the application. Entering
+//!   `background` trims unleased decoded image caches and marks idle
+//!   text-raster surfaces volatile once per stay there; OS memory pressure
+//!   (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) also drops encoded image bytes
+//!   and remembered load failures;
 //! - the wake count (`wakeCount()`): one more on every
 //!   `NSWorkspaceDidWakeNotification`, for every surface;
 //! - the network (`network()`): the system's path monitor
@@ -55,8 +61,12 @@
 //! The font scale is 1 (macOS has no text size setting apps follow), the
 //! safe area and keyboard height are zero: desktop windows have neither.
 //!
-//! The app's appearance is set on the root view too, so the AppKit views
-//! it hosts (text fields, scroll bars) match the app. The surface's
+//! The app's appearance is set on the root view too, from launch, so the
+//! AppKit views it hosts (text fields, scroll bars) match the app, and on
+//! the app's own windows. The standalone runner also sets it on the
+//! application, which the UI AppKit draws itself follows (the dimming
+//! behind a sheet); an embedded `AppView` leaves its host app's
+//! appearance alone. The surface's
 //! background, under the root view (which has none of its own), is the
 //! app's: the opaque background of its top view when that fills the root,
 //! else, in the standalone runner's window, white / neutral-950 by the
@@ -76,10 +86,15 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use block2::{RcBlock, StackBlock};
+use dispatch2::{
+    _dispatch_source_type_memorypressure, DispatchObject, DispatchQoS, DispatchQueue,
+    DispatchRetained, DispatchSource, GlobalQueueIdentifier, dispatch_function_t,
+    dispatch_source_memorypressure_flags_t,
+};
 use nsh_core::{
-    Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
+    AlertDialogRequest, Command, DialogButtonStyle, EventKind, EventPayload, Haptic,
+    HapticNotification, Hsla, NodeId, PayloadValue, ROOT_ID, Rgba, element::AdaptiveColor,
     geometry::px, platform::clipboard,
 };
 use nsh_engine::{
@@ -93,21 +108,24 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibilityPriorityLevel, NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance,
-    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationDidBecomeActiveNotification, NSApplicationDidChangeOcclusionStateNotification,
+    NSAppearanceCustomization, NSAppearanceName, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidChangeOcclusionStateNotification,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationDidHideNotification,
     NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
     NSApplicationOcclusionState, NSAttributedStringAppKitDocumentFormats,
-    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep,
-    NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
-    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
-    NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSWorkspace,
+    NSAttributedStringDocumentFormats, NSBitmapImageFileType, NSBitmapImageRep, NSColor,
+    NSColorSpace, NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
+    NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSHapticFeedbackManager,
+    NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
+    NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
+    NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
+    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSCalendar, NSCurrentLocaleDidChangeNotification, NSData,
-    NSDateFormatter, NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
+    NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
     NSLocaleLanguageDirection, NSLocaleMeasurementSystem, NSNotification, NSNotificationCenter,
     NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint,
     NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRunLoop,
@@ -125,6 +143,19 @@ struct Shown {
     order: Vec<usize>,
     /// Where it shows.
     shows: Shows,
+    /// Where the keyboard focus was in the surface's window when it
+    /// showed: the view (an input or another key stop), or `None` for no
+    /// view (the root or the window). It goes back there when the alert
+    /// closes, as on Linux and in AppKit's own panels; else AppKit's key
+    /// window change can hand it to the window's first key view (the
+    /// first text field, a settings page's search).
+    focus_before: Option<FocusBefore>,
+}
+
+/// The focus to restore when an alert closes ([`Shown::focus_before`]).
+struct FocusBefore {
+    window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
+    view: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
@@ -138,6 +169,43 @@ enum Shows {
     Alone,
 }
 
+/// Keeps a `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` monitor alive and cancels it
+/// cleanly on drop.
+struct MemoryPressureWatcher(DispatchRetained<DispatchSource>);
+
+impl MemoryPressureWatcher {
+    fn start(handler: dispatch_function_t) -> Self {
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::Utility,
+        ));
+        let mask = (dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_WARN.0
+            | dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_CRITICAL.0)
+            as usize;
+        // SAFETY: `_dispatch_source_type_memorypressure` is an immutable
+        // libdispatch descriptor constant; `handle` is 0 for memory pressure
+        // sources per `dispatch_source_create`; `mask` selects the documented
+        // warn/critical flags; `queue` is a valid global queue. The source is
+        // activated below before it can ever be dropped.
+        let source = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_memorypressure).cast_mut(),
+                0,
+                mask,
+                Some(&queue),
+            )
+        };
+        source.set_event_handler_f(handler);
+        source.activate();
+        Self(source)
+    }
+}
+
+impl Drop for MemoryPressureWatcher {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Default)]
 struct System {
     installed: bool,
@@ -146,12 +214,24 @@ struct System {
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     /// Observes `NSWorkspace.voiceOverEnabled`.
     voice_over: Option<Retained<Observer>>,
+    /// Monitors OS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
+    memory_pressure: Option<MemoryPressureWatcher>,
     /// The dialogs shown or waiting to show, oldest first.
     dialogs: Vec<Shown>,
+    /// Cached locale, locale settings, and RTL direction; cleared on
+    /// `NSCurrentLocaleDidChangeNotification` or
+    /// `NSSystemTimeZoneDidChangeNotification` so appearance, window, and
+    /// lifecycle updates do not re-query Foundation/ICU.
+    locale_cache: Option<(Locale, LocaleSettings, bool)>,
+    /// The accent color's shades, read once until
+    /// `NSSystemColorsDidChangeNotification` clears them.
+    accent_cache: Option<Option<AdaptiveColor>>,
 }
 
 thread_local! {
     static SYSTEM: RefCell<System> = RefCell::default();
+    /// Whether idle caches were let go since the app last showed.
+    static TRIMMED: Cell<bool> = const { Cell::new(false) };
 }
 
 define_class!(
@@ -187,7 +267,20 @@ pub(crate) fn window_changed(surface: &Rc<Surface>) {
 /// The root view's effective appearance changed (the system's, the
 /// window's).
 pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
-    update(surface);
+    // Skip callbacks fired while attaching the root view before
+    // `watch_environment` registers the surface and reads its initial state.
+    let watched = SYSTEM.with(|s| {
+        s.borrow()
+            .surfaces
+            .iter()
+            .any(|w| w.as_ptr() == Rc::as_ptr(surface))
+    });
+    if watched {
+        if surface.appearance.get() == nsh_core::platform::Appearance::System {
+            crate::popup::set_appearance(surface, None);
+        }
+        update(surface);
+    }
 }
 
 /// The color scheme: the app's appearance, else the root view's.
@@ -228,6 +321,14 @@ fn install(mtm: MainThreadMarker) {
     let block = RcBlock::new(|_: NonNull<NSNotification>| system_changed());
     let wake = RcBlock::new(|_: NonNull<NSNotification>| woke());
     let queue = NSOperationQueue::mainQueue();
+    let locale_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
+        system_changed();
+    });
+    let colors_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+        SYSTEM.with(|s| s.borrow_mut().accent_cache = None);
+        system_changed();
+    });
     // SAFETY: immutable constants; the block is called on the main queue,
     // and the observers are kept (and never removed) while the thread runs.
     let observers = unsafe {
@@ -250,11 +351,18 @@ fn install(mtm: MainThreadMarker) {
                     Some(&queue),
                     &block,
                 ),
+            // The user chose another accent color (`accentColor()`).
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSSystemColorsDidChangeNotification),
+                None,
+                Some(&queue),
+                &colors_changed,
+            ),
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(NSCurrentLocaleDidChangeNotification),
                 None,
                 Some(&queue),
-                &block,
+                &locale_changed,
             ),
             // The route to the network changed (`network()`): posted by
             // the shared path monitor on the main thread.
@@ -269,6 +377,7 @@ fn install(mtm: MainThreadMarker) {
     // The time zone: Foundation caches the system's until it is reset.
     let zone_changed = RcBlock::new(|_: NonNull<NSNotification>| {
         NSTimeZone::resetSystemTimeZone();
+        SYSTEM.with(|s| s.borrow_mut().locale_cache = None);
         system_changed();
     });
     // SAFETY: as above.
@@ -281,6 +390,7 @@ fn install(mtm: MainThreadMarker) {
         )
     };
     // Whether the app is in use (`lifecycle`).
+    let lifecycle_block = RcBlock::new(|_: NonNull<NSNotification>| lifecycle_changed());
     // SAFETY: as above.
     let observers = observers.into_iter().chain([zone_observer]).chain(
         unsafe {
@@ -300,7 +410,7 @@ fn install(mtm: MainThreadMarker) {
                     Some(name),
                     None,
                     Some(&queue),
-                    &block,
+                    &lifecycle_block,
                 )
             }
         }),
@@ -311,7 +421,12 @@ fn install(mtm: MainThreadMarker) {
     // longer held, and their releases may never come. No release is made
     // up for them.
     let resigned = RcBlock::new(|_: NonNull<NSNotification>| {
+        let far = nsh_core::geometry::point(
+            nsh_core::geometry::Points(-1.0e6),
+            nsh_core::geometry::Points(-1.0e6),
+        );
         for surface in surfaces() {
+            surface.control(|c| c.press_beyond_root(far));
             crate::keyboard::deactivated(&surface);
         }
     });
@@ -350,10 +465,12 @@ fn install(mtm: MainThreadMarker) {
             std::ptr::null_mut(),
         );
     }
+    let memory_pressure = MemoryPressureWatcher::start(on_memory_pressure);
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.observers = observers;
         s.voice_over = Some(observer);
+        s.memory_pressure = Some(memory_pressure);
     });
 }
 
@@ -370,6 +487,85 @@ fn surfaces() -> Vec<Rc<Surface>> {
 fn system_changed() {
     for surface in surfaces() {
         update(&surface);
+    }
+}
+
+/// The application activated, resigned, hid, unhid, or changed occlusion
+/// state: tells every surface, and trims idle caches once every live surface
+/// is in the background.
+fn lifecycle_changed() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        crate::window::activity_changed(mtm);
+    }
+    let surfaces = surfaces();
+    let mut background = !surfaces.is_empty();
+    for surface in &surfaces {
+        background &= update(surface) == Lifecycle::Background;
+    }
+    trim_background(background);
+}
+
+/// Refreshes every surface's [`Lifecycle`] after a window visibility change
+/// and trims idle caches once every live surface is in the background,
+/// without re-reading locale or system settings.
+pub(crate) fn sync_lifecycle() {
+    let surfaces = surfaces();
+    let mut background = !surfaces.is_empty();
+    for surface in &surfaces {
+        let mut env = surface.environment.get();
+        env.lifecycle = lifecycle(surface.mtm, surface.testing());
+        background &= env.lifecycle == Lifecycle::Background;
+        surface.set_environment(env);
+    }
+    trim_background(background);
+}
+
+/// Transitions the background-trim latch for `background`, invoking `trim`
+/// once upon entering the background until a visible state resets it.
+fn sync_background_trim(trimmed: &Cell<bool>, background: bool, trim: impl FnOnce()) -> bool {
+    if trimmed.replace(background) || !background {
+        return false;
+    }
+    trim();
+    true
+}
+
+/// Lets go of what is only kept to draw faster (decoded images no view holds,
+/// idle text-raster surfaces) once the app is in the background, once per
+/// stay there.
+fn trim_background(background: bool) {
+    TRIMMED.with(|trimmed| {
+        sync_background_trim(trimmed, background, trim_background_caches);
+    });
+}
+
+/// Releases caches kept only to draw faster when the app is hidden or fully
+/// occluded: unleased decoded images (L4), idle text-raster surfaces and
+/// cached canvas shadows.
+fn trim_background_caches() {
+    crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    // Last, so the memory it hands back (`Budget::clear`) includes what the
+    // trims above freed (as on iOS, #5117).
+    nsh_core::image::budget().clear();
+}
+
+/// Releases rebuildable caches under OS memory pressure
+/// (`DISPATCH_MEMORYPRESSURE_WARN` / `CRITICAL`): unleased decoded images
+/// (L4), encoded image bytes and cached failures (L3), idle text-raster
+/// surfaces and cached canvas shadows.
+fn trim_on_memory_pressure() {
+    nsh_core::image::loader::loader().clear();
+    crate::text::trim_raster_pool();
+    nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
+}
+
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).
+extern "C" fn on_memory_pressure(_context: *mut std::ffi::c_void) {
+    // A panic must not unwind across libdispatch's C ABI boundary.
+    if std::panic::catch_unwind(trim_on_memory_pressure).is_err() {
+        log::error!("macos: memory pressure cache clear panicked");
     }
 }
 
@@ -407,18 +603,67 @@ pub(crate) fn testing_started(surface: &Surface) {
     update(surface);
 }
 
+fn cached_locale() -> (Locale, LocaleSettings, bool) {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().locale_cache) {
+        return cached;
+    }
+    let locale = current_locale();
+    let settings = locale_settings(locale);
+    let rtl = preferred_language_rtl();
+    let cached = (locale, settings, rtl);
+    SYSTEM.with(|s| s.borrow_mut().locale_cache = Some(cached));
+    cached
+}
+
+/// The user's accent color, in the shade AppKit draws it in the light and
+/// in the dark appearance (cached until the system's colors change).
+fn accent_color() -> Option<AdaptiveColor> {
+    if let Some(cached) = SYSTEM.with(|s| s.borrow().accent_cache) {
+        return cached;
+    }
+    let accent = NSColor::controlAccentColor();
+    let shade = |name: &NSAppearanceName| -> Option<Hsla> {
+        let appearance = NSAppearance::appearanceNamed(name)?;
+        let shade = Cell::new(None);
+        // A dynamic color resolves in the current drawing appearance.
+        appearance.performAsCurrentDrawingAppearance(&StackBlock::new(|| {
+            shade.set(
+                accent
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                    .map(|c| Rgba {
+                        r: c.redComponent() as f32,
+                        g: c.greenComponent() as f32,
+                        b: c.blueComponent() as f32,
+                        a: 1.0,
+                    }),
+            );
+        }));
+        shade.get().map(Hsla::from)
+    };
+    // SAFETY: immutable AppKit constants.
+    let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let accent = shade(light)
+        .zip(shade(dark))
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
+    SYSTEM.with(|s| s.borrow_mut().accent_cache = Some(accent));
+    accent
+}
+
 /// Writes the system's settings and the surface's own values into its
-/// environment.
-fn update(surface: &Surface) {
+/// environment, returning the resulting [`Lifecycle`].
+fn update(surface: &Surface) -> Lifecycle {
     let workspace = NSWorkspace::sharedWorkspace();
     let mut env: Environment = surface.environment.get();
+    let (locale, settings, rtl) = cached_locale();
     env.color_scheme = color_scheme(surface);
-    env.locale = current_locale();
-    env.locale_settings = locale_settings(env.locale);
+    env.accent_color = accent_color();
+    env.locale = locale;
+    env.locale_settings = settings;
     env.font_scale = 1.0;
+    env.font_weight_offset = 0;
     env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
     env.screen_reader = workspace.isVoiceOverEnabled();
-    env.rtl = preferred_language_rtl();
+    env.rtl = rtl;
     env.pixel_ratio =
         crate::window::primary(surface).map_or_else(|| pixel_ratio(surface), |(_, scale)| scale);
     env.os = Os::MacOs;
@@ -432,6 +677,10 @@ fn update(surface: &Surface) {
     }
     env.network = nsh_platform_apple::network::network(surface.mtm);
     surface.set_environment(env);
+    if env.lifecycle != Lifecycle::Background {
+        TRIMMED.with(|t| t.set(false));
+    }
+    env.lifecycle
 }
 
 /// The system's time zone: its IANA name.
@@ -563,6 +812,12 @@ fn pixel_ratio(surface: &Surface) -> f32 {
     scale as f32
 }
 
+/// The host's current locale and regional preferences.
+pub fn system_locale_settings() -> (Locale, LocaleSettings) {
+    let locale = current_locale();
+    (locale, locale_settings(locale))
+}
+
 /// The user's region format (`NSLocale.currentLocale`), `Intl`'s default.
 fn current_locale() -> Locale {
     let identifier = NSLocale::currentLocale().localeIdentifier().to_string();
@@ -588,11 +843,18 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
     let mut preferences = LocaleSettings::parse(&locale.localeIdentifier().to_string());
     preferences.languages = preferred_languages(user_locale);
     preferences.time_zone = time_zone();
-    // The hours of the user's time format, which 24-hour time changes.
-    let hours =
-        NSDateFormatter::dateFormatFromTemplate_options_locale(ns_string!("j"), 0, Some(&locale));
-    if let Some(cycle) = hours.and_then(|format| HourCycle::of_pattern(&format.to_string())) {
-        preferences.hour_cycle = cycle;
+    let defaults = NSUserDefaults::standardUserDefaults();
+    // System Settings' 24-hour / 12-hour time override, over the region's
+    // CLDR default and locale `@hours` keyword already parsed above, without
+    // instantiating ICU's `DateTimePatternGenerator` (~1 MiB at launch).
+    if defaults.boolForKey(ns_string!("AppleICUForce24HourTime")) {
+        if preferences.hour_cycle.twelve_hour() {
+            preferences.hour_cycle = HourCycle::H23;
+        }
+    } else if defaults.boolForKey(ns_string!("AppleICUForce12HourTime"))
+        && !preferences.hour_cycle.twelve_hour()
+    {
+        preferences.hour_cycle = HourCycle::H12;
     }
     // From 1 for Sunday to 7 for Saturday.
     let first = match NSCalendar::currentCalendar().firstWeekday() {
@@ -617,8 +879,7 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
         _ => {}
     }
     // Set once the user picks one.
-    let unit =
-        NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("AppleTemperatureUnit"));
+    let unit = defaults.stringForKey(ns_string!("AppleTemperatureUnit"));
     match unit.map(|u| u.to_string()).as_deref() {
         Some("Celsius") => preferences.temperature_unit = TemperatureUnit::Celsius,
         Some("Fahrenheit") => preferences.temperature_unit = TemperatureUnit::Fahrenheit,
@@ -749,6 +1010,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 ]),
             );
         }
+        Command::Haptic(haptic) => perform_haptic(*haptic),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp if surface.terminal.get() => surface.terminal_quit.set(true),
         Command::ExitApp => {
@@ -770,8 +1032,26 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress => {}
+        // The app's design tokens, for the platform's own controls: here
+        // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
+        // look, and the app's views already have the tokens resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
+}
+
+/// Plays `haptic` on the trackpad. A selection is the alignment tick, a
+/// level change marks a success, and every other haptic is the generic
+/// tap. The system plays nothing without a Force Touch trackpad under the
+/// user's finger, nor when "Force Click and haptic feedback" is off.
+fn perform_haptic(haptic: Haptic) {
+    let pattern = match haptic {
+        Haptic::Selection => NSHapticFeedbackPattern::Alignment,
+        Haptic::Notification(HapticNotification::Success) => NSHapticFeedbackPattern::LevelChange,
+        _ => NSHapticFeedbackPattern::Generic,
+    };
+    NSHapticFeedbackManager::defaultPerformer()
+        .performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
 }
 
 /// A batch was applied.
@@ -847,12 +1127,25 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
     if surface.appearance.replace(appearance) == appearance {
         return;
     }
-    surface
-        .root
-        .ns()
-        .setAppearance(ns_appearance(appearance).as_deref());
-    crate::window::set_appearance(surface, ns_appearance(appearance).as_deref());
+    apply_appearance(surface);
     update(surface);
+}
+
+/// Gives AppKit the surface's appearance: its root view (the AppKit views
+/// it hosts, the dialogs, which take the root's), the app's own windows,
+/// open popup panels and, in the standalone runner, the application. The
+/// application's is what AppKit draws the UI it owns in (the dimming behind
+/// a sheet, a window it opens itself); an embedded `AppView` leaves its host
+/// app's alone. `System` clears them all: they follow the host window's or
+/// the system's again.
+pub(crate) fn apply_appearance(surface: &Surface) {
+    let appearance = ns_appearance(surface.appearance.get());
+    surface.root.ns().setAppearance(appearance.as_deref());
+    crate::window::set_appearance(surface, appearance.as_deref());
+    crate::popup::set_appearance(surface, appearance.as_deref());
+    if surface.standalone.get() {
+        NSApplication::sharedApplication(surface.mtm).setAppearance(appearance.as_deref());
+    }
 }
 
 /// The AppKit appearance of `appearance` (`None`: the system's).
@@ -867,17 +1160,6 @@ pub(crate) fn ns_appearance(
         Appearance::System => return None,
     };
     NSAppearance::appearanceNamed(name)
-}
-
-/// Gives a new window the app's appearance (`nsh.json`), so it opens in
-/// it rather than flashing the system's.
-pub(crate) fn open_window(
-    window: &objc2_app_kit::NSWindow,
-    appearance: nsh_core::platform::Appearance,
-) {
-    if let Some(appearance) = ns_appearance(appearance) {
-        window.setAppearance(Some(&appearance));
-    }
 }
 
 /// Reports one dialog's answer, once.
@@ -923,7 +1205,7 @@ impl DialogAnswer {
 
 /// The text field of `dialog`'s input, made to be `alert`'s accessory view
 /// (an alert's only), focused as it shows.
-fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>> {
+fn text_field(alert: &NSAlert, dialog: &AlertDialogRequest) -> Option<Retained<NSTextField>> {
     let input = dialog.input.as_ref().filter(|_| !dialog.sheet)?;
     let mtm = MainThreadMarker::from(alert);
     let field = NSTextField::textFieldWithString(&NSString::from_str(&input.text), mtm);
@@ -944,7 +1226,12 @@ fn text_field(alert: &NSAlert, dialog: &Dialog) -> Option<Retained<NSTextField>>
 /// text as it takes the focus, so without `select_all` the caret goes
 /// after it once the alert shows; while a required field is empty only
 /// the cancel buttons are enabled (`order` as in [`Shown::order`]).
-fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: &DialogAnswer) {
+fn follow_text_field(
+    alert: &NSAlert,
+    dialog: &AlertDialogRequest,
+    order: &[usize],
+    answer: &DialogAnswer,
+) {
     let (Some(field), Some(input)) = (&answer.field, &dialog.input) else {
         return;
     };
@@ -1013,7 +1300,7 @@ fn follow_text_field(alert: &NSAlert, dialog: &Dialog, order: &[usize], answer: 
 /// its window) shows its alert on its own too, app-modal in the app that
 /// embeds it, as the open and save panels do. Answers the button's index;
 /// -1 when it closes without one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let mtm = surface.mtm;
     let alert = NSAlert::new(mtm);
     let answer = Rc::new(DialogAnswer {
@@ -1087,6 +1374,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
             alert: alert.clone(),
             answer,
             order,
+            focus_before: focus_before(surface),
             shows: if window.is_some() {
                 Shows::Sheet
             } else {
@@ -1119,7 +1407,76 @@ fn closed(alert: &NSAlert, response: NSModalResponse) {
         Some(s.dialogs.remove(at))
     });
     if let Some(shown) = shown {
+        // Before the answer: a focus the app moves in answer to it wins.
+        if let (Some(surface), Some(before)) = (shown.surface.upgrade(), &shown.focus_before) {
+            restore_focus(&surface, before);
+        }
         shown.answer.answer(answered_index(&shown.order, response));
+    }
+}
+
+/// The NSH view holding the keyboard focus in `window`: the first
+/// responder's view or, for a field's field editor, its nearest NSH
+/// ancestor (the input). `None` when the window or no view holds it.
+fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
+    let responder = crate::popup::focus_window(window).firstResponder()?;
+    let mut view = responder.downcast::<NSView>().ok()?;
+    loop {
+        if crate::view::NshView::from_ns(&view).is_some() {
+            return Some(view);
+        }
+        view = crate::view::superview(&view)?;
+    }
+}
+
+/// Where the focus is in `surface`'s window as an alert shows
+/// ([`Shown::focus_before`]); `None` for a surface in no window.
+fn focus_before(surface: &Surface) -> Option<FocusBefore> {
+    let window = surface.root.ns().window()?;
+    let root = crate::input::root_in(surface, &window);
+    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    Some(FocusBefore {
+        window: objc2::rc::Weak::from_retained(&window),
+        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+    })
+}
+
+/// Puts the focus back where it was when the alert showed: in the view
+/// that had it, the caret of an input at the end (as `focus()` puts it,
+/// AppKit would select its whole text), or on the root when no view had it
+/// or that view is gone, hidden or no longer focusable.
+fn restore_focus(surface: &Surface, before: &FocusBefore) {
+    let Some(window) = before.window.load() else {
+        return;
+    };
+    let root = crate::input::root_in(surface, &window);
+    let previous = before
+        .view
+        .as_ref()
+        .and_then(|w| w.load())
+        .filter(|v| {
+            v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
+                && !v.isHiddenOrHasHiddenAncestor()
+        })
+        .and_then(|v| crate::view::NshView::from_ns(&v));
+    let now = focused_view(&window);
+    if let Some(view) = previous {
+        if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
+            return;
+        }
+        if view.kind() == nsh_core::ViewKind::Input {
+            if view.seen_by_keys() {
+                crate::text_input::focus(&view);
+                return;
+            }
+        } else if crate::input::is_key_stop(&view)
+            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        {
+            return;
+        }
+    }
+    if now.is_some_and(|v| !std::ptr::eq(&*v, root.ns())) {
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
 }
 
@@ -1663,6 +2020,8 @@ fn read_clipboard(surface: &Rc<Surface>, id: u32, has_only: bool) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting};
     use objc2_foundation::{
@@ -1671,7 +2030,9 @@ mod tests {
     };
 
     use super::{
-        Shows, answered_index, has_pasted_types, next_alone, paste_item, pasted, pasted_html,
+        MemoryPressureWatcher, Shows, answered_index, has_pasted_types, next_alone,
+        on_memory_pressure, paste_item, pasted, pasted_html, sync_background_trim,
+        trim_background_caches,
     };
 
     #[test]
@@ -1909,5 +2270,97 @@ mod tests {
             // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
             let _: () = unsafe { objc2::msg_send![pb, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn background_trim_runs_once_per_background_stay() {
+        let trimmed = Cell::new(false);
+        let mut clears = 0usize;
+
+        // Visible states never trim.
+        assert!(!sync_background_trim(&trimmed, false, || clears += 1));
+        assert_eq!(clears, 0);
+
+        // Entering background trims once; repeated notifications while hidden are no-ops.
+        assert!(sync_background_trim(&trimmed, true, || clears += 1));
+        assert!(!sync_background_trim(&trimmed, true, || clears += 1));
+        assert_eq!(clears, 1);
+
+        // Returning to foreground re-arms the latch for the next background stay.
+        assert!(!sync_background_trim(&trimmed, false, || clears += 1));
+        assert!(sync_background_trim(&trimmed, true, || clears += 1));
+        assert_eq!(clears, 2);
+    }
+
+    #[test]
+    fn background_and_pressure_reclaim_unleased_images_and_keep_leased_ones() {
+        use std::sync::mpsc;
+
+        use nsh_core::image::loader::{Context, Location, Priority, loader};
+
+        let cache = nsh_core::image::MemoryCache::new(nsh_core::image::budget());
+        let visible = cache.insert("macos-system-visible", 1_u8, 4096);
+        drop(cache.insert("macos-system-offscreen-bg", 2_u8, 4096));
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(cache.contains(&"macos-system-offscreen-bg"));
+
+        let path =
+            std::env::temp_dir().join(format!("nsh-macos-pressure-l3-{}.bin", std::process::id()));
+        std::fs::write(&path, b"encoded-image-bytes").unwrap();
+        let location = Location::File(path.clone());
+        let key = location.key();
+        let (tx, rx) = mpsc::channel();
+        let ticket = loader().read(
+            location,
+            &Context::default(),
+            Priority::Visible,
+            None,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        );
+        let bytes = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loader read completed")
+            .expect("file read succeeded");
+        drop(ticket);
+        assert_eq!(bytes.bytes(), b"encoded-image-bytes");
+        assert!(loader().encoded(&key).is_some());
+
+        // Background evicts unleased L4 entries while keeping leased L4 entries
+        // and keeping L3 encoded bytes warm.
+        trim_background_caches();
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(!cache.contains(&"macos-system-offscreen-bg"));
+        assert!(loader().encoded(&key).is_some());
+
+        // Memory pressure evicts unleased L4 entries and L3 encoded bytes while
+        // preserving leased L4 entries.
+        drop(cache.insert("macos-system-offscreen-pressure", 3_u8, 4096));
+        assert!(cache.contains(&"macos-system-offscreen-pressure"));
+        on_memory_pressure(std::ptr::null_mut());
+        assert!(cache.contains(&"macos-system-visible"));
+        assert!(!cache.contains(&"macos-system-offscreen-pressure"));
+        assert!(loader().encoded(&key).is_none());
+
+        // Repeated calls with no unleased entries are idempotent and preserve leases.
+        trim_background_caches();
+        on_memory_pressure(std::ptr::null_mut());
+        assert!(cache.contains(&"macos-system-visible"));
+
+        drop(visible);
+        cache.clear();
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn memory_pressure_watcher_activates_and_cancels_cleanly() {
+        extern "C" fn noop(_: *mut std::ffi::c_void) {}
+
+        let watcher = MemoryPressureWatcher::start(noop);
+        let source = watcher.0.clone();
+        assert_eq!(source.testcancel(), 0);
+        drop(watcher);
+        assert_ne!(source.testcancel(), 0);
     }
 }

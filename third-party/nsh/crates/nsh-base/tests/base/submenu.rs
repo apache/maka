@@ -16,8 +16,25 @@ use nsh_testing::Headless;
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn start(os: Os, idiom: Idiom) -> Headless {
+    start_on(os, idiom, nsh_engine::Clock::system())
+}
+
+/// A Mac's File menu open on a manual clock, paused: the submenus' opening
+/// and closing delays run only as the test moves the clock (`run_for`), not
+/// while a busy machine takes its time between two steps.
+fn start_paused() -> Headless {
+    let clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = start_on(Os::MacOs, Idiom::Desktop, clock);
+    app.press("id:file").unwrap();
+    app.wait_for("Share").unwrap();
+    app.pause_clock().unwrap();
+    app
+}
+
+fn start_on(os: Os, idiom: Idiom, clock: nsh_engine::Clock) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
+        clock,
         ..EngineConfig::new(nsh_testing::windowed_root::<Menus>())
     };
     config.environment.os = os;
@@ -392,12 +409,13 @@ fn a_controlled_submenu_asks_and_shows_what_the_app_keeps() {
     // The app opens it itself: shown, no request reported.
     app.press("id:show").unwrap();
     app.wait_for("Mail").unwrap();
-    // The pointer over another item asks it to close, and the keyboard
-    // focus it gives that item asks again; the app keeps it open.
+    // The pointer over another item asks it to close, once: the keyboard
+    // focus the pointer gives that item is the hover's; the app keeps it
+    // open.
     app.hover("id:new").unwrap();
     shows_log(
         &mut app,
-        "share open Hover, share open TriggerPress, share close Hover, share close Focus",
+        "share open Hover, share open TriggerPress, share close Hover",
     );
     assert!(app.shows("Mail"), "open, as the app keeps it");
 }
@@ -446,4 +464,164 @@ fn a_controlled_submenu_stays_open_with_the_focus_as_the_app_makes_its_row_again
         &mut app,
         "share open TriggerPress, chose print, share close Select",
     );
+}
+
+/// The pointer heading from a submenu's trigger to the submenu crosses
+/// another item of the level: the submenu stays while the pointer goes on
+/// to it (#3987). Resting on the other item closes it after a moment.
+#[test]
+fn a_desktop_submenu_stays_while_the_pointer_heads_for_it() {
+    let mut app = start_paused();
+    app.hover("id:share").unwrap();
+    app.run_for(ms(200)).unwrap();
+    assert!(app.shows("Mail"), "open past the opening delay");
+    // On the way, over `Export`, then into the submenu.
+    app.hover("id:export").unwrap();
+    app.hover("id:mail").unwrap();
+    app.run_for(ms(600)).unwrap();
+    assert!(app.shows("Mail"), "still open past the closing delay");
+    shows_log(&mut app, "share open Hover");
+    // Resting on a plain item closes it.
+    app.hover("id:new").unwrap();
+    app.run_for(ms(600)).unwrap();
+    assert!(!app.shows("Mail"), "closed past the closing delay");
+    shows_log(&mut app, "share open Hover, share close Hover");
+}
+
+/// Sweeping over a submenu's trigger without resting on it opens nothing.
+#[test]
+fn sweeping_over_a_submenu_trigger_does_not_open_it() {
+    let mut app = start_paused();
+    // No time passes between the two: the pointer only crosses `Share`.
+    app.hover("id:share").unwrap();
+    app.hover("id:new").unwrap();
+    // Past the opening delay, within the closing one: an opened submenu
+    // would still show.
+    app.run_for(ms(200)).unwrap();
+    assert!(app.shows("New"));
+    assert!(!app.shows("Mail"));
+    assert!(!app.shows("Log: share open Hover"), "never opened");
+}
+
+fn ms(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(ms)
+}
+
+/// Tab and Shift+Tab in an open menu close it, every level, and move the
+/// focus on from its trigger in the same press (#3989).
+#[component]
+fn Between() -> impl IntoElement {
+    let focused = signal("none");
+    let stop = |id: &'static str| {
+        view()
+            .test_id(id)
+            .h(px(30.0))
+            .focusable(true)
+            .on_focus(move || focused.set(id))
+            .child(text(id))
+    };
+    view()
+        .pt(px(40.0))
+        .pl(px(40.0))
+        .child(stop("before"))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .h(px(30.0))
+                        .on_focus(move || focused.set("file"))
+                        .child(text("File")),
+                )
+                .child(menu_item().child(text("One")))
+                .child(
+                    submenu()
+                        .trigger(text("More"))
+                        .child(menu_item().child(text("Deep"))),
+                ),
+        )
+        .child(stop("after"))
+        .child(text(move || format!("Focus: {}", focused.get())))
+}
+
+#[test]
+fn tab_closes_a_menu_and_moves_on_from_its_trigger() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        for (key, lands) in [("tab", "after"), ("shift+tab", "before")] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
+            };
+            config.environment.os = os;
+            config.environment.idiom = Idiom::Desktop;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("down").unwrap();
+            app.wait_for("One").unwrap();
+            // Into the submenu: Tab closes it with the menu.
+            app.press_key("down").unwrap();
+            app.press_key("right").unwrap();
+            app.wait_for("Deep").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for_gone("Deep", WAIT).unwrap();
+            app.wait_for_gone("One", WAIT).unwrap();
+            // On past the trigger in the same press.
+            app.wait_for(&format!("Focus: {lands}"))
+                .unwrap_or_else(|e| panic!("{os:?} {key}: {e}"));
+        }
+    }
+}
+
+/// A Tab that closes a menu opened by a pointer moves on from its trigger
+/// as well, and Escape still gives the focus back to the trigger.
+#[test]
+fn tab_moves_on_from_a_menu_a_pointer_opened() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("One").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("One", WAIT).unwrap();
+    app.wait_for("Focus: file").unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("One").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for_gone("One", WAIT).unwrap();
+    app.wait_for("Focus: after").unwrap();
+}
+
+/// A menu a pointer opened whose items never took the focus: Tab and
+/// Shift+Tab close it and move the focus on from its trigger as well,
+/// though the focus was not in it.
+#[test]
+fn tab_moves_on_from_a_pointer_opened_menu_the_focus_never_entered() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        for (key, lands) in [("tab", "after"), ("shift+tab", "before")] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
+            };
+            config.environment.os = os;
+            config.environment.idiom = Idiom::Desktop;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press("id:file").unwrap();
+            app.wait_for("One").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for_gone("One", WAIT).unwrap();
+            app.wait_for(&format!("Focus: {lands}"))
+                .unwrap_or_else(|e| panic!("{os:?} {key}: {e}"));
+        }
+    }
 }

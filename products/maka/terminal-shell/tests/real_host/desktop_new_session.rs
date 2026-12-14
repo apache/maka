@@ -86,7 +86,9 @@ impl Desktop {
         dimensions: nsh_terminal::Size<nsh_terminal::DevicePixels>,
         appearance: nsh_core::platform::Appearance,
     ) -> Self {
-        Self::open_config(fixture, address, dimensions, appearance, None).await
+        let desktop = Self::open_config(fixture, address, dimensions, appearance, None).await;
+        desktop.target_after(None).await;
+        desktop
     }
 
     async fn open_config(
@@ -167,7 +169,6 @@ impl Desktop {
         } else {
             // The native input sink can focus before the saved draft is editable.
             desktop.control("Focus message composer").await;
-            desktop.target_after(None).await;
         }
         desktop
     }
@@ -356,19 +357,23 @@ impl Desktop {
     }
 
     async fn copy_input(&self) -> String {
-        self.target_after(None).await;
         let _ = self.platform.take_clipboard_write();
+        let mut focused = None::<std::time::Instant>;
         let mut acted = None::<std::time::Instant>;
         self.until("the selected draft was not copied", || {
             if let Some(copied) = self.platform.take_clipboard_write() {
                 return Some(copied);
             }
-            if acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                if self.platform.text_input_target().is_none()
+            if self.platform.text_input_target().is_none() {
+                if focused.is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
                     && let [composer] = self.controls("Focus message composer").as_slice()
                 {
                     self.press_at(composer.center());
+                    focused = Some(std::time::Instant::now());
                 }
+                return None;
+            }
+            if acted.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                 self.key("a", true);
                 self.key("c", true);
                 acted = Some(std::time::Instant::now());
@@ -415,15 +420,15 @@ impl Desktop {
     /// Enter does nothing until the typed draft can be sent.
     async fn submit(&self) {
         self.control("Send message").await;
-        self.target_after(None).await;
         self.retry(
             "the typed draft was not submitted",
             || self.controls("Send message").is_empty(),
             || {
-                if self.platform.text_input_target().is_none()
-                    && let [composer] = self.controls("Focus message composer").as_slice()
-                {
-                    self.press_at(composer.center());
+                if self.platform.text_input_target().is_none() {
+                    if let [composer] = self.controls("Focus message composer").as_slice() {
+                        self.press_at(composer.center());
+                    }
+                    return;
                 }
                 self.key("enter", false);
             },
@@ -703,7 +708,16 @@ async fn desktop_remembers_folders_without_restoring_unsent_drafts() {
     desktop.type_text("UNSENT_LOCAL_ONLY").await;
     desktop.press("Choose composer workspace").await;
     desktop.press("Choose another folder…").await;
-    desktop.press("Browse folder Workspace").await;
+    desktop.press("Browse folder ~").await;
+    let folder = fixture
+        .directory
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    desktop.press(&format!("Browse folder {folder}")).await;
+    desktop.press("Browse folder workspace").await;
     desktop.press("Browse folder other-project").await;
     desktop.press("Browse folder workspace").await;
     desktop
@@ -1477,7 +1491,10 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
     fixture.idle(&desktop.client, &session).await;
 
     // Editing stays in this conversation until the user sends the fork.
+    let composer = desktop.platform.text_input_target();
     desktop.press("Edit and resend in a fork").await;
+    // Don't let copy_input refocus the composer while the inline editor loads.
+    desktop.target_after(composer).await;
     desktop.expect_text("ORIGINAL_EDIT_MESSAGE").await;
     desktop.artifact("message-editor");
     assert_eq!(desktop.sessions().await.len(), 2);
@@ -1644,6 +1661,205 @@ async fn desktop_asks_a_side_question_beside_a_reply() {
     fixture.finish().await;
 }
 
+async fn desktop_asks_a_side_question_beside_a_bot_reply() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let bot = mutate(&client, "openBot", json!({})).await;
+    fixture.session = bot["sessionId"].as_str().unwrap().to_owned();
+    let backend = json!({
+        "kind": "model",
+        "connectionId": fixture.selection["connectionId"],
+        "modelId": fixture.selection["modelId"],
+    });
+    mutate(
+        &client,
+        "send",
+        json!({
+            "sessionId": fixture.session,
+            "backend": backend,
+            "message": "Explain how the Bot delegates work.",
+        }),
+    )
+    .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call(
+            "SendUser",
+            json!({
+                "messageId": "bot-side-reply",
+                "messages": [{
+                    "text": "The Bot coordinator delegates file edits and shell commands to workers, then reports back with concise summaries. BOT_SIDE_CONTEXT"
+                }]
+            }),
+        )
+        .await;
+    fixture
+        .next_request()
+        .await
+        .tool_call("sleep", json!({}))
+        .await;
+    fixture.idle(&client, &fixture.session).await;
+
+    let (_, appearance, _, _, _) = visual_case();
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(820),
+        ),
+        appearance,
+    )
+    .await;
+    let listed = desktop.sessions().await.len();
+
+    // Hover the Bot reply to reveal its bottom action bar, then open a side question.
+    let original = desktop.platform.text_input_target();
+    let ask = desktop.control("Ask beside").await;
+    desktop.hover_at(point(ask.center().x, ask.top() - px(12.)));
+    let ask = desktop
+        .until("Ask beside did not appear on the Bot reply", || {
+            let [ask] = desktop.controls("Ask beside")[..] else {
+                return None;
+            };
+            desktop.draws_in(ask).then_some(ask)
+        })
+        .await;
+    desktop.press_at(ask.center());
+    desktop.control("Close side question").await;
+    desktop.target_after(original).await;
+    desktop.artifact("bot-side-1-ask");
+    assert_eq!(desktop.sessions().await.len(), listed);
+
+    desktop
+        .type_text("How does worker delegation keep context separate?")
+        .await;
+    desktop.submit().await;
+    let mut side = desktop.request(&mut fixture).await;
+    let body = side.body.to_string();
+    assert!(
+        body.contains("BOT_SIDE_CONTEXT"),
+        "Bot side question must inherit the Bot's SendUser history: {body}"
+    );
+    assert!(
+        body.contains("How does worker delegation keep context separate?"),
+        "{body}"
+    );
+    assert!(
+        body.contains("do not call SendUser or sleep"),
+        "Bot side question must carry direct-reply guidance: {body}"
+    );
+    let tool_names: Vec<&str> = side.body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            tool.pointer("/function/name")
+                .or_else(|| tool.get("name"))
+                .and_then(|value| value.as_str())
+        })
+        .collect();
+    assert!(
+        !tool_names.contains(&"SendUser") && !tool_names.contains(&"sleep"),
+        "Bot side question must not declare SendUser or sleep tools: {tool_names:?}"
+    );
+    side.delta(
+        "Each worker runs in its own isolated session and reports its final outcome back to the Bot. BOT_SIDE_ANSWER",
+    )
+    .await;
+    desktop
+        .wait("the Bot side answer did not finish", side.finish())
+        .await;
+    desktop.control("Simpler").await;
+    desktop
+        .control("Side question: How does worker delegation keep context separate?")
+        .await;
+    desktop.artifact("bot-side-2-answered");
+    assert_eq!(desktop.sessions().await.len(), listed);
+
+    // Multi-turn follow-up inside the Bot side question card.
+    desktop.press("Simpler").await;
+    let mut simpler = desktop.request(&mut fixture).await;
+    let simpler_body = simpler.body.to_string();
+    assert!(
+        simpler_body.contains("Explain that more simply."),
+        "{simpler_body}"
+    );
+    simpler
+        .delta("Workers have separate histories so heavy tool output stays out of the Bot chat.")
+        .await;
+    desktop
+        .wait("the Bot side follow-up did not finish", simpler.finish())
+        .await;
+    desktop.control("Simpler").await;
+    desktop.artifact("bot-side-3-followup");
+
+    // Bringing the side question back puts its session reference into MakaBot's main draft.
+    desktop.press("Bring to the main conversation").await;
+    desktop
+        .wait("the reference did not reach MakaBot's main draft", async {
+            loop {
+                let draft = desktop.copy_input().await;
+                if draft.starts_with(
+                    "[@How does worker delegation keep context separate?](maka://session/",
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+    desktop.artifact("bot-side-4-brought-back");
+
+    // Closing and reopening via SideNotes under the Bot reply.
+    desktop.press("Got it, close").await;
+    desktop
+        .until("the Bot side card did not close", || {
+            desktop
+                .controls("Close side question")
+                .is_empty()
+                .then_some(())
+        })
+        .await;
+    desktop
+        .press("Side question: How does worker delegation keep context separate?")
+        .await;
+    desktop.control("Close side question").await;
+    desktop.control("Simpler").await;
+    desktop.artifact("bot-side-5-reopened");
+
+    // Wait for the reopened card's layout to settle before clicking Discard.
+    let mut previous = None;
+    let discard = desktop
+        .until("Discard this side question did not settle", || {
+            let [current] = desktop.controls("Discard this side question")[..] else {
+                previous = None;
+                return None;
+            };
+            let settled = previous == Some(current) && current.top() > px(300.);
+            previous = Some(current);
+            settled.then_some(current)
+        })
+        .await;
+    desktop.press_at(discard.center());
+    desktop
+        .until(
+            "the discarded Bot side question stayed on the reply",
+            || {
+                (desktop.controls("Close side question").is_empty()
+                    && desktop
+                        .controls(
+                            "Side question: How does worker delegation keep context separate?",
+                        )
+                        .is_empty())
+                .then_some(())
+            },
+        )
+        .await;
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_quotes_a_message_into_the_current_session() {
     let mut fixture = Fixture::open().await;
     let (_, appearance, _, _, _) = visual_case();
@@ -1782,25 +1998,29 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     let mut token_reply = desktop.request(&mut fixture).await;
     token_reply.delta("Checked.").await;
     desktop.finish_turn(token_reply).await;
-    // Wait until the third reply's actions are laid out and scrolled into place before
-    // sampling the token user message's screen position.
+    // Native traversal order need not match transcript order. Re-locate the
+    // token row between the last two replies after the draft changes height.
+    let token_action = |label: &str| {
+        let mut replies = desktop.controls("Copy message");
+        replies.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        let [.., _, previous, last] = replies.as_slice() else {
+            return None;
+        };
+        desktop
+            .controls(label)
+            .into_iter()
+            .find(|bounds| bounds.top() > previous.bottom() && bounds.bottom() < last.top())
+    };
     desktop
-        .until("the token reply actions did not settle", || {
-            (desktop.controls("Copy message").len() >= 3).then_some(())
-        })
-        .await;
-    let copy_token_user = desktop
         .until("the token user message action row did not appear", || {
-            let controls = desktop.controls("Copy user message");
-            (controls.len() >= 3).then(|| *controls.last().unwrap())
+            token_action("Copy user message")
         })
         .await;
-    let _ = copy_token_user;
     // Double-click TARGET_TOKEN_WORD on the right half of the token bubble (vertical center
     // of the text line is 4pt gap + 16pt bubble padding + 12pt half line = 32pt above actions).
     // Re-sample the action row each time because adding a draft quote shifts the transcript.
     let select_token_word = || {
-        let copy = *desktop.controls("Copy user message").last().unwrap();
+        let copy = token_action("Copy user message").expect("token message copy action");
         let token_word = point(copy.right() + px(24.), copy.top() - px(32.));
         for click_count in [1, 2] {
             for input in [
@@ -1838,7 +2058,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             || desktop.controls("Quote selection").is_empty().then_some(()),
         )
         .await;
-    let quote_token_full = *desktop.controls("Quote user message").last().unwrap();
+    let quote_token_full = token_action("Quote user message").expect("token message quote action");
     desktop.press_at(quote_token_full.center());
     desktop.control("Remove quote").await;
 
@@ -2472,15 +2692,6 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
             let linked_wt = directory.join("feature-worktree");
             let wt_parent = directory.join("worktrees");
             std::fs::create_dir_all(&wt_parent).unwrap();
-            let roots = config["agent"]["workspaceRoots"].as_array_mut().unwrap();
-            roots.push(json!({
-                "label": "Feature Worktree",
-                "path": linked_wt,
-            }));
-            roots.push(json!({
-                "label": "Worktrees",
-                "path": wt_parent,
-            }));
             config["agent"]["skillLibrary"] = Value::Null;
         let workspace = directory.join("workspace");
         std::fs::create_dir_all(workspace.join("src")).unwrap();
@@ -3177,17 +3388,32 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
     desktop.new_draft().await;
     desktop.control("Add a model connection").await;
 
+    // Disabled external agents are offered as a connection method of their
+    // vendor: Antigravity under Google Gemini.
     desktop.press("Add a model connection").await;
+    desktop.press("Connect Google Gemini").await;
     desktop.press("Antigravity").await;
+    let toggle_antigravity = async || {
+        // The connection method tab and the switch below it share a label.
+        let switch = desktop
+            .until("no Antigravity switch below its tab", || {
+                let [tab, switch] = desktop.controls("Antigravity")[..] else {
+                    return None;
+                };
+                (switch.origin.y > tab.origin.y).then_some(switch)
+            })
+            .await;
+        desktop.press_at(switch.center());
+    };
+    toggle_antigravity().await;
     desktop
         .press("I understand and accept the external agent permissions")
         .await;
     desktop.press("Confirm permissions and enable").await;
-    // The switch keeps its name in both states. Refresh appears for enabled agents.
-    desktop.control("Refresh").await;
 
-    desktop.press("Back to app").await;
-    desktop.control("Focus message composer").await;
+    desktop
+        .press_until("Back to app", "Focus message composer")
+        .await;
     desktop
         .until(
             "enabled external agent did not clear the missing-connection prompt",
@@ -3200,17 +3426,12 @@ async fn desktop_external_agent_satisfies_new_session_connection_prompt() {
         )
         .await;
 
+    // Reopening Settings restores the selected method across the deployment reload.
     desktop.press("Open settings").await;
-    desktop.control("Refresh").await;
-    desktop.press("Antigravity").await;
+    toggle_antigravity().await;
     desktop
-        .until("the last enabled external agent did not turn off", || {
-            (desktop.controls("Antigravity").len() == 1 && desktop.controls("Refresh").is_empty())
-                .then_some(())
-        })
+        .press_until("Back to app", "Focus message composer")
         .await;
-
-    desktop.press("Back to app").await;
     desktop.control("Add a model connection").await;
 
     // Enabling an external agent from another client on the same Host updates
@@ -3500,7 +3721,8 @@ async fn desktop_spaces_adjacent_folded_bot_turns() {
     }}})).await;
     assert_eq!(scheduled["kind"], "committed", "{scheduled}");
     for turn in 1..=3 {
-        if turn == 2 {
+        // The first timed reply gets a day divider. Keep it before the compact pair.
+        if turn == 1 {
             fixture.next_request().await.tool_call("SendUser", json!({"messageId":"release-status","messages":[{"text":"<details><summary>Release notes</summary>The review is complete.</details>"}]})).await;
         }
         fixture
@@ -3516,36 +3738,52 @@ async fn desktop_spaces_adjacent_folded_bot_turns() {
         rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
         <[_; 3]>::try_from(rows).ok()
     };
-    let reply = desktop.control("▸ Release notes").await;
-    let [first, second, third] = desktop.until("three completed Bot turns", summaries).await;
-    let gap = second.top() - first.bottom();
+    // Read together once the reply sits between its turn and the next: rows
+    // above it may still be mounting when the reply first shows.
+    let ([first, second, third], reply, copy) = desktop
+        .until("three completed Bot turns around the reply", || {
+            let rows = summaries()?;
+            let [reply] = desktop.controls("▸ Release notes")[..] else {
+                return None;
+            };
+            let [copy] = desktop.controls("Copy message")[..] else {
+                return None;
+            };
+            (rows[0].bottom() <= reply.top()
+                && reply.bottom() <= copy.top()
+                && copy.bottom() <= rows[1].top())
+            .then_some((rows, reply, copy))
+        })
+        .await;
+    let gap = third.top() - second.bottom();
     desktop.artifact("adjacent-folded-bot-turns");
-    assert_eq!(reply.top() - second.bottom(), px(8.));
-    assert_eq!(third.top() - reply.bottom(), px(8.));
-    assert_eq!(first.size.height, second.size.height);
+    assert_eq!(reply.top() - first.bottom(), px(8.));
+    assert_eq!(copy.top() - reply.bottom(), px(8.));
+    assert_eq!(second.top() - copy.bottom(), px(8.));
+    assert_eq!(second.size.height, third.size.height);
     assert_eq!(gap, px(0.), "adjacent folded summaries");
-    for index in [0, 1] {
+    for index in [1, 2] {
         desktop.press_at(summaries().unwrap()[index].center());
         desktop
             .until("opened turn should reveal its work", || {
                 (!desktop.controls("Process group").is_empty()).then_some(())
             })
             .await;
-        if index == 1 {
+        if index == 2 {
             desktop
                 .until("expanded neighbor should regain normal spacing", || {
-                    let [first, second, _] = summaries()?;
-                    (second.top() - first.bottom() == px(8.)).then_some(())
+                    let [_, second, third] = summaries()?;
+                    (third.top() - second.bottom() == px(8.)).then_some(())
                 })
                 .await;
-            desktop.artifact("second-bot-turn-expanded");
+            desktop.artifact("third-bot-turn-expanded");
         }
         desktop.press_at(summaries().unwrap()[index].center());
         desktop
             .until("refolding should restore the compact pair", || {
-                let [first, second, _] = summaries()?;
+                let [_, second, third] = summaries()?;
                 (desktop.controls("Process group").is_empty()
-                    && second.top() - first.bottom() == gap)
+                    && third.top() - second.bottom() == gap)
                     .then_some(())
             })
             .await;
@@ -3960,7 +4198,7 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
 
     // Re-sync Turn 2 back to Section 48 so the native TOC List sits at the bottom offset,
     // pause follow while viewing Section 48, add a second 48-section turn, then scroll into
-    // Second 01: the reused TOC List must scroll back to Second 01 instead of staying at 34..48.
+    // Second 01: the new turn's TOC must show Second 01 instead of inheriting the bottom offset.
     desktop.press("Jump to section: Section 01").await;
     desktop.control("▸ Section 01 Start").await;
     desktop.hover_at(point(px(900.), px(260.)));
@@ -4085,6 +4323,68 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
                 && desktop.controls("Jump to section: Second 48").is_empty())
             .then_some(())
         })
+        .await;
+
+    // Wide viewport with >= 4 turns shows both the left turn rail and the docked TOC.
+    // Jumping to Turn 3 displays Turn 3 in the docked TOC; hovering Turn 1 on the left rail
+    // must still expose Turn 1's chapters above the docked TOC and jump cleanly on click.
+    let turn3_mark = desktop
+        .control("Jump to turn: Second forty eight sections")
+        .await;
+    desktop.press_at(turn3_mark.center());
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop.wait_for_toc_landing("▸ Second 01 Start").await;
+    let docked_second01 = desktop.control("Jump to section: Second 01").await;
+    assert!(
+        docked_second01.origin.x < px(520.),
+        "docked TOC should remain visible in the left margin on wide viewports: {docked_second01:?}"
+    );
+    let turn1_mark = desktop
+        .control("Jump to turn: Multi-row seven chapters")
+        .await;
+    desktop.hover_at(turn1_mark.center());
+    let rail_chapter01 = desktop.control("Jump to section: Chapter 01").await;
+    desktop.control("Jump to section: Chapter 07").await;
+    assert!(
+        !desktop.controls("Jump to section: Second 01").is_empty(),
+        "docked TOC for the current turn should stay mounted while hovering a historical turn on the rail"
+    );
+    desktop.hover_at(rail_chapter01.center());
+    desktop.press_at(rail_chapter01.center());
+    desktop.wait_for_toc_landing("▸ Start 01").await;
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop
+        .until(
+            "docked TOC should switch to Turn 1 with Chapter 01 active after rail chapter jump",
+            || {
+                if !desktop.controls("Jump to section: Second 01").is_empty() {
+                    return None;
+                }
+                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
+                    return None;
+                };
+                let [ch2] = desktop.controls("Jump to section: Chapter 02")[..] else {
+                    return None;
+                };
+                (toc_bar_peak_luma(ch1) > toc_bar_peak_luma(ch2).saturating_add(40)).then_some(())
+            },
+        )
+        .await;
+    desktop.press("Jump to section: Chapter 02").await;
+    desktop.wait_for_toc_landing("▸ Start 02").await;
+    desktop
+        .until(
+            "docked TOC should still jump to Chapter 02 after wide turn-rail chapter navigation",
+            || {
+                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
+                    return None;
+                };
+                let [ch2] = desktop.controls("Jump to section: Chapter 02")[..] else {
+                    return None;
+                };
+                (toc_bar_peak_luma(ch2) > toc_bar_peak_luma(ch1).saturating_add(40)).then_some(())
+            },
+        )
         .await;
 
     desktop.close().await;
@@ -4254,6 +4554,7 @@ async fn desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()
 /// Native cases run on the process main thread, required by AppKit.
 pub(crate) const CASES: &[&str] = &[
     "desktop_external_agent_satisfies_new_session_connection_prompt",
+    "desktop_room_mention_keys_preserve_editor_focus",
     "desktop_room_reply_wakes_an_agent_without_mixing_drafts",
     "desktop_settings_page_shell_preserves_state_and_overlays",
     "desktop_remembers_folders_without_restoring_unsent_drafts",
@@ -4269,6 +4570,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
     "desktop_edits_a_message_in_place_and_forks_only_when_sent",
     "desktop_asks_a_side_question_beside_a_reply",
+    "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
@@ -4284,6 +4586,25 @@ pub(crate) const CASES: &[&str] = &[
 ];
 
 pub(crate) fn run(name: &str) {
+    // The picker starts at the OS home. Set it before AppKit or Tokio starts
+    // rather than mutating process-wide environment on a running runtime.
+    if name == "desktop_remembers_folders_without_restoring_unsent_drafts"
+        && std::env::var_os("MAKA_FOLDER_TEST_CHILD").is_none()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!("terminal::desktop_new_session::{name}"))
+            .env("MAKA_FOLDER_TEST_CHILD", "1")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("TMPDIR", home.path())
+            .env("TMP", home.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "folder test exited with {status}");
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -4292,6 +4613,9 @@ pub(crate) fn run(name: &str) {
     match name {
         "desktop_external_agent_satisfies_new_session_connection_prompt" => {
             runtime.block_on(desktop_external_agent_satisfies_new_session_connection_prompt())
+        }
+        "desktop_room_mention_keys_preserve_editor_focus" => {
+            runtime.block_on(rooms::desktop_room_mention_keys_preserve_editor_focus())
         }
         "desktop_room_reply_wakes_an_agent_without_mixing_drafts" => {
             runtime.block_on(rooms::desktop_room_reply_wakes_an_agent_without_mixing_drafts())
@@ -4333,6 +4657,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())
+        }
+        "desktop_asks_a_side_question_beside_a_bot_reply" => {
+            runtime.block_on(desktop_asks_a_side_question_beside_a_bot_reply())
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())

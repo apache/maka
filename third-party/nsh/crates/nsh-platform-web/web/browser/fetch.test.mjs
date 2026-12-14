@@ -46,6 +46,22 @@ test("a relative URL is the site's where the page names its base", async () => {
   assert.deepEqual(asked, ["https://a.test/apps/notes/api/items?x=1", "https://a.test/api/items", "https://b.test/x", request]);
 });
 
+test("a test session's relative URLs resolve against the page and go through the engine", async () => {
+  const target = Object.assign(realm(), { document: { baseURI: "http://127.0.0.1:8790/" } }), host = engine();
+  installFetch(target, host.call, { network: true });
+  target.fetch("/api/whoami");
+  target.fetch("items?x=1");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(host.state.ops.map(op => op[2]), ["http://127.0.0.1:8790/api/whoami", "http://127.0.0.1:8790/items?x=1"]);
+  // Outside tests the browser resolves them itself.
+  const native = realm(), asked = [];
+  native.document = { baseURI: "http://127.0.0.1:8790/" };
+  native.fetch = async input => { asked.push(input); return "native"; };
+  installFetch(native, engine().call);
+  await native.fetch("/api/whoami");
+  assert.deepEqual(asked, ["/api/whoami"]);
+});
+
 test("fetch reads the app's files through the engine in every session", async () => {
   const target = realm(), host = engine();
   installFetch(target, host.call);

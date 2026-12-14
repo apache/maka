@@ -140,6 +140,8 @@ pub struct ServerDeviceEntry {
     pub joined_at_ms: u64,
     pub revoked_at_ms: Option<u64>,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_root_id: Option<RegisteredRootId>,
 }
 
 /// The directory and heartbeat report revoked device IDs as JSON strings.

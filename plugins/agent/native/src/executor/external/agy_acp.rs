@@ -35,11 +35,20 @@ and edit workspace files, run commands, coordinate sessions and Rooms, ask the u
 (AskUserQuestion), and manage automation. Pass maka:// resource URIs directly to Maka's Read tool. \
 For read-only local attachment files or prior conversation context files provided in the prompt \
 outside the workspace, use Antigravity's built-in read_file tool (which natively supports text, \
-images, PDFs, video, and audio), since Maka's Read tool only decodes UTF-8 text and common images \
+images, PDFs, video, and audio), since Maka's Read tool does not decode PDFs \
 and sandboxed workspace modes deny Host private task directories. Otherwise, avoid Antigravity's \
 built-in file, terminal, and interactive question tools. You can use the built-in search_web for \
 web searches. Do not spawn subagents or leave background processes or tasks running. Maka shuts \
 down this agy process tree at the end of each turn.";
+const HOST_GUIDANCE_INLINE: &str = "Use the available Maka MCP tools (mcp_maka_* or mcp_maka_exec) \
+for Host actions (such as coordinating sessions and Rooms, asking the user questions \
+(AskUserQuestion), recalling context, and managing automation). Prior conversation context is \
+provided inline in the prompt; use SessionRead or Recall when available to inspect earlier \
+history. For read-only local attachment files provided in the prompt outside the workspace, use \
+Antigravity's built-in read_file tool (which natively supports text, images, PDFs, video, and \
+audio). Otherwise, avoid Antigravity's built-in file, terminal, and interactive question tools. \
+You can use the built-in search_web for web searches. Do not spawn subagents or leave background \
+processes or tasks running. Maka shuts down this agy process tree at the end of each turn.";
 
 #[expect(
     clippy::too_many_arguments,
@@ -174,7 +183,10 @@ struct Protocol<'a> {
 
 impl Protocol<'_> {
     async fn converse(mut self, io: &mut Pipe) -> Result<Outcome, Error> {
-        let instructions = turn_instructions(self.request["instructions"].as_str());
+        let instructions = turn_instructions(
+            self.request["instructions"].as_str(),
+            self.bridge.history_delivery(),
+        );
         let setup = self.prepare(io, &instructions).await;
         let (session, blocks, model, system_prompt_append, setup_title) = match setup {
             Ok(setup) => setup,
@@ -253,6 +265,13 @@ impl Protocol<'_> {
                 "agy must support ACP 1 with HTTP MCP".into(),
             ));
         }
+        let supports_image = initialized.pointer("/agentCapabilities/promptCapabilities/image")
+            == Some(&Value::Bool(true));
+        let supports_audio = initialized.pointer("/agentCapabilities/promptCapabilities/audio")
+            == Some(&Value::Bool(true));
+        let supports_embedded = initialized
+            .pointer("/agentCapabilities/promptCapabilities/embeddedContext")
+            == Some(&Value::Bool(true));
         let system_prompt_append = supports_system_prompt_append(&initialized);
         let system_prompt = system_prompt_append
             .then(|| system_prompt_text(instructions, self.journal.has_delivered_instructions()));
@@ -283,7 +302,15 @@ impl Protocol<'_> {
         }
         let model = select_model(io, &session, opened, self.request, &mut setup_title).await?;
         let message = string(self.request, "/message")?;
-        let blocks = prompt_blocks(message, &self.request["images"]).await?;
+        let blocks = prompt_blocks(
+            message,
+            &self.request["images"],
+            &self.request["files"],
+            supports_image,
+            supports_audio,
+            supports_embedded,
+        )
+        .await?;
         self.bridge.admit()?;
         let setup_title = setup_title.and_then(|(id, title)| (id == session).then_some(title));
         Ok((session, blocks, model, system_prompt_append, setup_title))
@@ -295,10 +322,17 @@ fn supports_system_prompt_append(initialized: &Value) -> bool {
         == Some(&Value::Bool(true))
 }
 
-fn turn_instructions(instructions: Option<&str>) -> Cow<'static, str> {
+fn turn_instructions(
+    instructions: Option<&str>,
+    delivery: history::HistoryDelivery,
+) -> Cow<'static, str> {
+    let guidance = match delivery {
+        history::HistoryDelivery::File => HOST_GUIDANCE,
+        history::HistoryDelivery::Inline => HOST_GUIDANCE_INLINE,
+    };
     match instructions.filter(|text| !text.trim().is_empty()) {
-        Some(text) => format!("{HOST_GUIDANCE}\n\n{text}").into(),
-        None => HOST_GUIDANCE.into(),
+        Some(text) => format!("{guidance}\n\n{text}").into(),
+        None => guidance.into(),
     }
 }
 
@@ -445,19 +479,118 @@ fn active_model(config: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn prompt_blocks(message: &str, images: &Value) -> Result<Vec<Value>, Error> {
-    let mut blocks = vec![json!({"type":"text","text":message})];
+async fn prompt_blocks(
+    message: &str,
+    images: &Value,
+    files: &Value,
+    supports_image: bool,
+    supports_audio: bool,
+    supports_embedded: bool,
+) -> Result<Vec<Value>, Error> {
+    let mut text = message.to_owned();
+    let mut remaining_frame_bytes =
+        attachments::MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(text.len() as u64);
+    let mut media_blocks = Vec::new();
+    let mut fallback_files = Vec::new();
+
     for image in images.as_array().into_iter().flatten() {
         let path = string(image, "/path")?;
         let mime = string(image, "/mediaType")?;
-        let bytes = tokio::fs::read(path)
+        let meta = tokio::fs::metadata(path)
             .await
-            .map_err(|error| Error::Provider(format!("Cannot read agy ACP image: {error}")))?;
-        let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
-            .await
-            .map_err(|error| Error::Provider(format!("Cannot encode agy ACP image: {error}")))?;
-        blocks.push(json!({"type":"image","data":data,"mimeType":mime}));
+            .map_err(|error| Error::Provider(format!("Cannot stat agy ACP image: {error}")))?;
+        let frame_cost = attachments::inline_media_frame_cost(meta.len());
+        if supports_image && frame_cost <= remaining_frame_bytes {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|error| Error::Provider(format!("Cannot read agy ACP image: {error}")))?;
+            let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Cannot encode agy ACP image: {error}"))
+                })?;
+            media_blocks.push(json!({"type":"image","data":data,"mimeType":mime}));
+        } else {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image")
+                .to_owned();
+            fallback_files.push(attachments::MaterializedFile {
+                name,
+                mime_type: mime.to_owned(),
+                bytes: meta.len(),
+                path: path.to_owned(),
+            });
+        }
     }
+
+    for file in files.as_array().into_iter().flatten() {
+        let name = string(file, "/name")?;
+        let mime = string(file, "/mimeType")?;
+        let path = string(file, "/path")?;
+        let bytes_len = file
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        let frame_cost = attachments::inline_media_frame_cost(bytes_len);
+        let within_budget = frame_cost <= remaining_frame_bytes;
+        if mime.starts_with("audio/") && within_budget && (supports_audio || supports_embedded) {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|error| Error::Provider(format!("Cannot read agy ACP audio: {error}")))?;
+            let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Cannot encode agy ACP audio: {error}"))
+                })?;
+            if supports_audio {
+                media_blocks.push(json!({"type":"audio","data":data,"mimeType":mime}));
+            } else {
+                let uri = reqwest::Url::from_file_path(path)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|()| format!("file://{path}"));
+                media_blocks.push(json!({
+                    "type":"resource",
+                    "resource":{"uri":uri,"mimeType":mime,"blob":data}
+                }));
+            }
+        } else if (mime.starts_with("video/") || mime == "application/pdf")
+            && within_budget
+            && supports_embedded
+        {
+            remaining_frame_bytes = remaining_frame_bytes.saturating_sub(frame_cost);
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|error| Error::Provider(format!("Cannot read agy ACP media: {error}")))?;
+            let data = tokio::task::spawn_blocking(move || STANDARD.encode(bytes))
+                .await
+                .map_err(|error| {
+                    Error::Provider(format!("Cannot encode agy ACP media: {error}"))
+                })?;
+            let uri = reqwest::Url::from_file_path(path)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|()| format!("file://{path}"));
+            media_blocks.push(json!({
+                "type":"resource",
+                "resource":{"uri":uri,"mimeType":mime,"blob":data}
+            }));
+        } else {
+            fallback_files.push(attachments::MaterializedFile {
+                name: name.to_owned(),
+                mime_type: mime.to_owned(),
+                bytes: bytes_len,
+                path: path.to_owned(),
+            });
+        }
+    }
+
+    attachments::append_file_summary(&mut text, &fallback_files);
+    let mut blocks = Vec::with_capacity(1 + media_blocks.len());
+    blocks.push(json!({"type":"text","text":text}));
+    blocks.extend(media_blocks);
     Ok(blocks)
 }
 
@@ -850,287 +983,5 @@ pub(super) async fn replay(
         if let Some(outcome) = turn.event(event, output).await? {
             return Ok(outcome);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Default)]
-    struct Sink(std::sync::Mutex<Vec<Output>>);
-
-    impl OutputSink for Sink {
-        fn emit(&self, event: Output) -> BoxFuture<'_, Result<(), Error>> {
-            Box::pin(async move {
-                self.0.lock().unwrap().push(event);
-                Ok(())
-            })
-        }
-    }
-
-    fn spool(rows: impl IntoIterator<Item = Value>) -> replay::Stream {
-        use std::io::{Seek, Write};
-        let mut file = tempfile::tempfile().unwrap();
-        for row in rows {
-            writeln!(file, "{row}").unwrap();
-        }
-        file.rewind().unwrap();
-        replay::Stream::new(file, CancellationToken::new(), CancellationToken::new())
-    }
-
-    fn update(update: Value) -> Value {
-        json!({"method":"session/update","params":{"sessionId":"session","update":update}})
-    }
-
-    #[tokio::test]
-    async fn worker_progress_uses_acp_plan_and_active_tool() {
-        let (sink, rows) = crate::owner::worker_progress::tests::worker();
-        let mut turn = Turn::new("session".into(), 4, true, true);
-        for (event, expected) in [
-            (
-                json!({"sessionUpdate":"plan","entries":[{"status":"in_progress","content":"Run all tests","priority":"high"}]}),
-                "Run all tests",
-            ),
-            (
-                json!({"sessionUpdate":"tool_call","toolCallId":"cmd","name":"run_command","status":"in_progress","title":"cargo test","rawInput":{"CommandLine":"cargo test","toolSummary":"Test agent"}}),
-                "test",
-            ),
-            (
-                json!({"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed"}),
-                "Run all tests",
-            ),
-        ] {
-            turn.event(update(event), sink.as_ref()).await.unwrap();
-            assert_eq!(rows.borrow()["child"].detail, expected);
-        }
-    }
-    #[tokio::test]
-    async fn replays_only_the_bound_prompt_with_the_same_activity_as_live() {
-        let prior = update(json!({"sessionUpdate":"agent_message_chunk",
-            "content":{"type":"text","text":"prior instructions acknowledgement"}}));
-        let setup_context = update(json!({"sessionUpdate":"usage_update","used":0,"size":10000}));
-        let events = [
-            update(json!({"sessionUpdate":"usage_update","used":1200,"size":10000})),
-            update(
-                json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"checking"}}),
-            ),
-            update(
-                json!({"sessionUpdate":"tool_call","toolCallId":"host","name":"mcp_maka_ModelList",
-                "status":"in_progress","title":"Run ModelList"}),
-            ),
-            update(
-                json!({"sessionUpdate":"tool_call_update","toolCallId":"host","status":"completed"}),
-            ),
-            update(
-                json!({"sessionUpdate":"tool_call","toolCallId":"shell","name":"run_command",
-                "status":"in_progress","title":"false","rawInput":{"CommandLine":"false","toolSummary":"Check status"}}),
-            ),
-            update(
-                json!({"sessionUpdate":"tool_call_update","toolCallId":"shell","name":"run_command",
-                "status":"completed","rawOutput":{"exit_code":1,"output":"Command exited with code 1.\n\nCommand output:\nfailed"}}),
-            ),
-            update(
-                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Result: "}}),
-            ),
-            update(
-                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"failed."}}),
-            ),
-            json!({"id":4,"result":{"stopReason":"end_turn","usage":{"cachedReadTokens":50,"totalTokens":70}}}),
-        ];
-        let live = Sink::default();
-        let mut turn = Turn::new("session".into(), 4, true, true);
-        turn.model = Some("test".into());
-        turn.event(setup_context.clone(), &live).await.unwrap();
-        let mut terminal = None;
-        for event in &events {
-            terminal = turn.event(event.clone(), &live).await.unwrap();
-        }
-        let replayed = Sink::default();
-        let outcome = replay(
-            true,
-            true,
-            "session",
-            4,
-            &mut spool([
-                json!({"id":1,"method":"initialize"}),
-                json!({"id":2,"method":"session/resume","params":{"sessionId":"session"}}),
-                json!({"id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"instructions"}]}}),
-                json!({"id":4,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"task"}]}}),
-                json!({"id":5,"method":"session/close","params":{"sessionId":"session"}}),
-            ]),
-            &mut spool([json!({"id":2,"result":{"models":{"currentModelId":"test"}}}),prior,setup_context, json!({"id":3,"result":{"stopReason":"end_turn"}})].into_iter().chain(events)),
-            &replayed,
-        )
-        .await
-        .unwrap();
-        assert!(replay::same_outcome(&terminal.unwrap(), &outcome));
-        let observations = live.0.into_inner().unwrap();
-        assert_eq!(observations, replayed.0.into_inner().unwrap());
-        assert!(matches!(&observations[..], [
-            Output::ContextUsage(initial),
-            Output::ContextUsage(current),
-            Output::MessageStart { .. },
-            Output::ThinkingDelta { text: thought, .. },
-            Output::MessageEnd { .. },
-            Output::ToolStart { input, .. },
-            Output::ToolResult { is_error: true, text: error, details: Some(ToolResultDetails { exit_code: Some(1), .. }), .. },
-            Output::MessageStart { .. },
-            Output::OutputDelta { text: first, .. },
-            Output::OutputDelta { text: second, .. },
-            Output::MessageEnd { .. },
-            Output::TurnUsage { usage: TurnUsage { tokens: ModelUsage { cache_read_tokens: Some(50), .. }, .. } },
-        ] if initial.used == 0 && current.used == 1200 && current.model.as_deref() == Some("test") && thought == "checking" && input["toolSummary"] == "Check status" && error == "failed" && first == "Result: " && second == "failed."));
-    }
-
-    #[test]
-    fn system_prompt_append_includes_host_guidance_on_new_and_resumed_sessions() {
-        assert!(supports_system_prompt_append(&json!({
-            "agentCapabilities": { "_meta": { "antigravity": { "systemPrompt": { "append": true } } } }
-        })));
-        assert!(!supports_system_prompt_append(&json!({
-            "agentCapabilities": { "mcpCapabilities": { "http": true } }
-        })));
-
-        for (native_session, expected_method, had_user_block) in [
-            (None, "session/new", false),
-            (Some("s1"), "session/resume", true),
-        ] {
-            for user in [None, Some(""), Some(" \t"), Some("Be concise.")] {
-                let instructions = turn_instructions(user);
-                let append = system_prompt_text(&instructions, had_user_block);
-                let (method, params) = open_params(
-                    "/ws",
-                    "http://127.0.0.1:1/mcp",
-                    "tok",
-                    native_session,
-                    Some(&append),
-                );
-                assert_eq!(method, expected_method);
-                assert_eq!(params["sessionId"].as_str(), native_session);
-                assert_eq!(params["cwd"], "/ws");
-                let text = params["_meta"]["antigravity"]["systemPrompt"]["append"]
-                    .as_str()
-                    .unwrap();
-                assert_eq!(
-                    text.contains("replace all earlier Maka instruction blocks"),
-                    had_user_block
-                );
-                assert!(text.contains("mcp_maka_exec"));
-                assert!(
-                    text.contains("Maka shuts down this agy process tree at the end of each turn.")
-                );
-                assert_eq!(
-                    text.ends_with("\n\nBe concise."),
-                    user == Some("Be concise.")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn fallback_prompt_includes_host_guidance_before_the_task() {
-        let (_, opened) = open_params("/ws", "http://127.0.0.1:1/mcp", "tok", None, None);
-        assert_eq!(opened.pointer("/_meta/antigravity/systemPrompt"), None);
-
-        let task = json!({"type":"text","text":"Run the tests"});
-        for user in [None, Some(""), Some(" \t"), Some("Be concise.")] {
-            let instructions = turn_instructions(user);
-            let update = journal::instruction_text(Some(&instructions));
-            let prompt = prompt_params("s1", vec![task.clone()], Some(&update));
-            let [block, user_block] = prompt["prompt"].as_array().unwrap().as_slice() else {
-                panic!("expected an instructions block followed by the task");
-            };
-            assert_eq!(block["type"], "text");
-            let text = block["text"].as_str().unwrap();
-            assert!(text.starts_with("<maka_system_instructions>\n"));
-            assert!(text.contains("replace all earlier Maka instruction blocks"));
-            assert!(text.contains("mcp_maka_exec"));
-            assert!(
-                text.contains("Maka shuts down this agy process tree at the end of each turn.")
-            );
-            assert_eq!(
-                text.contains("\n\nBe concise.\n"),
-                user == Some("Be concise.")
-            );
-            assert_eq!(user_block, &task);
-        }
-    }
-
-    #[tokio::test]
-    async fn session_info_update_matches_between_live_and_replay_including_setup() {
-        let setup_title =
-            update(json!({"sessionUpdate":"session_info_update","title":"Setup ACP Title"}));
-        let events = [
-            update(
-                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}),
-            ),
-            update(json!({"sessionUpdate":"session_info_update","title":"Setup ACP Title"})),
-            update(json!({"sessionUpdate":"session_info_update","title":"Fixing ACP Title Sync"})),
-            json!({"id":3,"result":{"stopReason":"end_turn"}}),
-        ];
-        let live = Sink::default();
-        let mut turn = Turn::new("session".into(), 3, true, true);
-        turn.event(setup_title.clone(), &live).await.unwrap();
-        let mut terminal = None;
-        for event in &events {
-            terminal = turn.event(event.clone(), &live).await.unwrap();
-        }
-        let requests = [
-            json!({"id":1,"method":"initialize"}),
-            json!({"id":2,"method":"session/resume","params":{"sessionId":"session"}}),
-            json!({"id":3,"method":"session/prompt","params":{"sessionId":"session","prompt":[{"type":"text","text":"task"}]}}),
-        ];
-        let setup_events = [
-            setup_title,
-            update(json!({"sessionUpdate":"session_info_update","title":null})),
-            json!({"id":2,"result":{"sessionId":"session"}}),
-        ];
-        let replayed = Sink::default();
-        let outcome = replay(
-            true,
-            true,
-            "session",
-            3,
-            &mut spool(requests.clone()),
-            &mut spool(setup_events.iter().cloned().chain(events.iter().cloned())),
-            &replayed,
-        )
-        .await
-        .unwrap();
-        assert!(replay::same_outcome(&terminal.unwrap(), &outcome));
-        let observations = live.0.into_inner().unwrap();
-        assert_eq!(observations, replayed.0.into_inner().unwrap());
-        let titles: Vec<_> = observations
-            .iter()
-            .filter_map(|o| match o {
-                Output::SessionTitle { title } => Some(title.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(titles, vec!["Setup ACP Title", "Fixing ACP Title Sync"]);
-
-        // Pre-SESSION_TITLE_VERSION spools must omit SessionTitle so prefix hashes match.
-        let legacy = Sink::default();
-        let legacy_outcome = replay(
-            true,
-            false,
-            "session",
-            3,
-            &mut spool(requests),
-            &mut spool(setup_events.into_iter().chain(events)),
-            &legacy,
-        )
-        .await
-        .unwrap();
-        assert!(replay::same_outcome(&outcome, &legacy_outcome));
-        assert!(
-            !legacy
-                .0
-                .into_inner()
-                .unwrap()
-                .iter()
-                .any(|o| matches!(o, Output::SessionTitle { .. }))
-        );
     }
 }

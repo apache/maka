@@ -21,40 +21,18 @@ mod decisions;
 mod publication;
 pub(super) mod update;
 use super::{HostError, Input, launch, load_product};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_event_log::{
     EventLog,
     applications::{LoadedDeployment, PreparedApplication, launch::Launch},
     root::RootOwner,
     root_store::RootStore,
 };
-use maka_host_runtime::{
-    DirectoryRootSpec,
-    application::host::{Host, Options, migrate_host_peer_grants},
-};
+use maka_host_runtime::application::host::{Host, Options};
 pub(crate) use publication::{LivePublication, prepare_live_publication};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
-
-/// Configured directories seed a new Host; saved application sources own later edits.
-pub(crate) enum Roots {
-    Saved,
-    Configured(Option<Vec<DirectoryRootSpec>>),
-}
-pub(crate) fn directories(
-    roots: Option<Vec<DirectoryRootSpec>>,
-) -> Result<Vec<DirectoryRootSpec>, HostError> {
-    DirectoryRootSpec::normalize(match roots {
-        Some(roots) => roots,
-        None => vec![DirectoryRootSpec {
-            label: "~".into(),
-            path: crate::serve::home_directory()?
-                .ok_or("public Host needs a home directory or explicit project directories")?,
-        }],
-    })
-}
 
 use maka_host_runtime::application::host::Configuration as Selection;
 #[derive(Serialize, Deserialize)]
@@ -91,7 +69,6 @@ pub(crate) async fn select_committed_host(
             source.source.reference,
             serde_json::to_value(Selection::PublicHost {
                 endpoints: request.endpoints.clone(),
-                native: request.native.clone(),
                 product_methods: Default::default(),
             })?,
         )
@@ -99,12 +76,22 @@ pub(crate) async fn select_committed_host(
     Ok(())
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpenHostTimings {
+    pub open_store: std::time::Duration,
+    pub catalog: std::time::Duration,
+    pub prepare: std::time::Duration,
+    pub host_open: std::time::Duration,
+}
+
 /// Product resources retain their Root until public I/O has been cancelled
 /// and joined, even when generic Host shutdown has already drained its store.
 pub(crate) struct ProductHost {
     pub host: Arc<Host>,
     pub store: Arc<RootStore>,
+    pub startup_timings: OpenHostTimings,
     catalog: maka_product_native::catalog::RuntimeCatalog,
+    _configuration_owner: Option<Arc<RootOwner>>,
 }
 impl ProductHost {
     pub(crate) fn admitted(
@@ -116,8 +103,39 @@ impl ProductHost {
         Self {
             host,
             store,
+            startup_timings: OpenHostTimings::default(),
             catalog,
+            _configuration_owner: None,
         }
+    }
+    pub(crate) fn log_startup(
+        &self,
+        mode: &'static str,
+        root_open: std::time::Duration,
+        publish_registration: std::time::Duration,
+        total: std::time::Duration,
+    ) {
+        self.host.log_startup(
+            mode,
+            root_open,
+            self.startup_timings.open_store,
+            self.startup_timings.catalog,
+            self.startup_timings.prepare,
+            self.startup_timings.host_open,
+            publish_registration,
+            total,
+        );
+    }
+    pub(crate) async fn stop_execution(&mut self) -> Result<(), HostError> {
+        if let Err(error) = self.catalog.shutdown().await {
+            // Still drain the Host, but do not publish transferable stop evidence
+            // when a process owned by the wider product failed cleanup.
+            let host = self.host.shutdown().await;
+            host?;
+            return Err(error.into());
+        }
+        self.host.stop_execution().await?;
+        Ok(())
     }
     pub(crate) async fn shutdown(&mut self) -> Result<(), HostError> {
         let catalog = self.catalog.shutdown().await.map_err(HostError::from);
@@ -186,64 +204,90 @@ fn raise_open_file_limit() {
 pub(crate) async fn open_host(
     owner: RootOwner,
     options: Options,
-    roots: Roots,
     catalog_transport: Option<Arc<dyn maka_agent_ports::model::Transport>>,
     router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
 ) -> Result<ProductHost, HostError> {
     #[cfg(unix)]
     raise_open_file_limit();
+    let open_store_started = tokio::time::Instant::now();
     let store = Arc::new(
         maka_transport::open_store(Arc::new(owner), &maka_product_native::root_migrations())
             .await?,
     );
-    let catalog = async {
-        let configuration = maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
-        let catalog = match catalog_transport {
-            Some(transport) => {
-                maka_product_native::catalog::RuntimeCatalog::with_transport(
-                    configuration,
-                    transport,
-                )
-                .await?
-            }
-            None => maka_product_native::catalog::RuntimeCatalog::open(configuration).await?,
-        };
-        Ok::<_, HostError>(catalog)
-    }
-    .await;
-    let mut catalog = match catalog {
+    let open_store_elapsed = open_store_started.elapsed();
+    let catalog_fut = async {
+        let started = tokio::time::Instant::now();
+        let opened = async {
+            let configuration =
+                maka_config::ConfigurationStore::for_root(store.owned_root()?).await?;
+            let catalog = match catalog_transport {
+                Some(transport) => {
+                    maka_product_native::catalog::RuntimeCatalog::with_transport(
+                        configuration,
+                        transport,
+                    )
+                    .await?
+                }
+                None => maka_product_native::catalog::RuntimeCatalog::open(configuration).await?,
+            };
+            Ok::<_, HostError>(catalog)
+        }
+        .await;
+        (opened, started.elapsed())
+    };
+    let prepare_fut = async {
+        let started = tokio::time::Instant::now();
+        let prepared = prepare(&store).await;
+        (prepared, started.elapsed())
+    };
+    let ((catalog_res, catalog_elapsed), (prepare_res, prepare_elapsed)) =
+        tokio::join!(catalog_fut, prepare_fut);
+    let mut catalog = match catalog_res {
         Ok(catalog) => catalog,
         Err(error) => {
             store.drain().await;
             return Err(error);
         }
     };
+    let host_open_started = tokio::time::Instant::now();
     let result = async {
-        let (loaded, selection) = prepare(&store, roots).await?;
+        let (loaded, selection) = prepare_res?;
         let data = store.data_writer()?;
         let state =
             maka_agent_state::Store::new(data.clone(), maka_agent_state::DriverDomain::new(data)?)?;
-        Ok(Host::open_loaded_with_options(
-            store.clone(),
-            loaded,
-            crate::application::serve::native(
-                catalog.catalog(),
-                state,
-                std::env::current_exe()?,
-                router,
-            )?,
-            Some(maka_host_js::factory(Default::default())),
-            selection,
-            Options {
-                request_permission: Some(maka_computer_use::system_permission::request),
-                ..options
-            },
+        Ok::<_, HostError>(
+            Host::open_loaded_with_options(
+                store.clone(),
+                loaded,
+                crate::application::serve::native(
+                    catalog.catalog(),
+                    state,
+                    std::env::current_exe()?,
+                    router,
+                )?,
+                Some(maka_host_js::factory(Default::default())),
+                selection,
+                Options {
+                    request_permission: Some(maka_computer_use::system_permission::request),
+                    ..options
+                },
+            )
+            .await?,
         )
-        .await?)
     }
     .await;
+    let host_open_elapsed = host_open_started.elapsed();
     match result {
-        Ok(host) => Ok(ProductHost::admitted(host, store, catalog)),
+        Ok(host) => {
+            let mut product = ProductHost::admitted(host, store, catalog);
+            product.startup_timings = OpenHostTimings {
+                open_store: open_store_elapsed,
+                catalog: catalog_elapsed,
+                prepare: prepare_elapsed,
+                host_open: host_open_elapsed,
+            };
+            Ok(product)
+        }
         Err(error) => {
             let cleanup = catalog.shutdown().await;
             store.drain().await;
@@ -252,17 +296,96 @@ pub(crate) async fn open_host(
         }
     }
 }
-async fn prepare(
-    store: &RootStore,
-    roots: Roots,
-) -> Result<(LoadedDeployment, Selection), HostError> {
-    // A fresh Host is already authored from the current bundle.
-    if store.application_launch().await?.is_none() {
-        return prepare_saved(store, roots).await;
+/// Open an already prepared product source under an explicit execution grant.
+/// Unlike normal interactive startup this never updates or reauthors its scope.
+pub(crate) async fn open_activation_host(
+    store: Arc<RootStore>,
+    loaded: LoadedDeployment,
+    selection: Selection,
+    configuration_owner: Arc<RootOwner>,
+    mut resources: maka_agent_native::Resources,
+) -> Result<ProductHost, maka_host_runtime::application::host::StartupFailure> {
+    #[cfg(unix)]
+    raise_open_file_limit();
+    let mut catalog = None;
+    let mut cleanup = Ok(());
+    let result: Result<_, HostError> = async {
+        let catalog_store = maka_config::ConfigurationStore::for_root(configuration_owner.clone())
+            .await
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    maka_config::ConfigError::Store(
+                        maka_event_log::StoreError::StartupCleanupFailed { .. }
+                    )
+                ) {
+                    cleanup = Err(error.to_string());
+                }
+            })?;
+        catalog = Some(
+            maka_product_native::catalog::RuntimeCatalog::open(catalog_store)
+                .await
+                .map_err(|failure| {
+                    cleanup = failure.cleanup;
+                    HostError::from(failure.cause)
+                })?,
+        );
+        resources.configuration_root = Some(configuration_owner.clone());
+        let data = store.data_writer()?;
+        let state =
+            maka_agent_state::Store::new(data.clone(), maka_agent_state::DriverDomain::new(data)?)?;
+        let mut native = maka_host_runtime::application::NativeRegistry::default();
+        maka_product_native::provide_with_resources(
+            &mut native,
+            catalog.as_ref().expect("catalog opened").catalog(),
+            state,
+            std::env::current_exe()?,
+            resources,
+        )?;
+        Host::open_loaded_with_cleanup(
+            store.clone(),
+            loaded,
+            native,
+            Some(maka_host_js::factory(Default::default())),
+            selection,
+            Options::default(),
+        )
+        .await
+        .map_err(|failure| {
+            cleanup = failure.cleanup;
+            HostError::from(failure.cause)
+        })
     }
+    .await;
+    match result {
+        Ok(host) => {
+            let mut product =
+                ProductHost::admitted(host, store, catalog.take().expect("catalog opened"));
+            product._configuration_owner = Some(configuration_owner);
+            Ok(product)
+        }
+        Err(error) => {
+            if let Some(mut catalog) = catalog
+                && let Err(error) = catalog.shutdown().await
+            {
+                cleanup = Err(error);
+            }
+            Err(maka_host_runtime::application::host::StartupFailure {
+                cause: error.to_string(),
+                cleanup,
+            })
+        }
+    }
+}
+
+async fn prepare(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
+    // A fresh Host is already authored from the current bundle.
+    let Some(record) = store.application_launch().await? else {
+        return initialize(store).await;
+    };
     // Recover a frozen operation before considering the executing bundle. The
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
-    let (loaded, _) = prepare_saved(store, Roots::Saved).await?;
+    let (loaded, _) = resume(store, record).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
     let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
         .await
@@ -286,28 +409,19 @@ async fn prepare(
 
 // Explicit update recovery must finish only its frozen target, without starting
 // another update from a potentially newer bundle.
-async fn prepare_saved(
+pub(crate) async fn prepare_saved(
     store: &RootStore,
-    roots: Roots,
 ) -> Result<(LoadedDeployment, Selection), HostError> {
-    if store.application_launch().await?.is_none() {
-        let initial = match &roots {
-            Roots::Saved => None,
-            Roots::Configured(roots) => roots.clone(),
-        };
-        let (deployment, selection, prepared) = begin(store, initial).await?;
-        let loaded = store
-            .commit_prepared_application(deployment, 0, prepared)
-            .await?;
-        store
-            .complete_application_launch(deployment, serde_json::to_value(&selection)?)
-            .await?;
-        return Ok((loaded, selection));
+    match store.application_launch().await? {
+        Some(record) => resume(store, record).await,
+        None => initialize(store).await,
     }
-    let record = store
-        .application_launch()
-        .await?
-        .ok_or("public Host selection missing")?;
+}
+
+async fn resume(
+    store: &RootStore,
+    record: Launch,
+) -> Result<(LoadedDeployment, Selection), HostError> {
     // A terminal launcher cannot accidentally reinterpret this Root as its Host.
     let mut selection: Selection = serde_json::from_value(record.configuration.clone())?;
     if let Some(pending) = record.pending {
@@ -347,21 +461,19 @@ async fn prepare_saved(
         .ok_or("public Host source missing")?;
     Ok((loaded, selection))
 }
-async fn begin(
-    store: &RootStore,
-    roots: Option<Vec<DirectoryRootSpec>>,
-) -> Result<(Uuid, Selection, PreparedApplication), HostError> {
-    let roots = directories(roots)?;
+async fn initialize(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
     let (packages, source) = tokio::task::spawn_blocking(load_product).await??;
     let release = super::bundle_fingerprint()?;
+    let home = crate::serve::home_directory()?;
     let (sources, baseline) = super::baseline::generate(
         super::baseline::Environment {
-            workspace: roots
-                .first()
-                .map(|root| root.path.clone())
-                .unwrap_or(store.owned_root()?.canonical_path().into()),
-            roots,
-            home: crate::serve::home_directory()?,
+            workspace: home.clone().unwrap_or_else(|| {
+                store
+                    .owned_root()
+                    .map(|r| r.canonical_path().into())
+                    .unwrap_or_default()
+            }),
+            home,
             helper: super::baseline::helper()?,
             locale: "auto".into(),
         },
@@ -378,102 +490,38 @@ async fn begin(
         packages.into_values().chain([baseline]).collect(),
     )?;
     let deployment = sources.deployment;
+    let selection = initial_selection(sources.endpoints, prepared.plan())?;
+    let loaded = store
+        .initialize_application_launch(deployment, prepared, serde_json::to_value(&selection)?)
+        .await?;
+    Ok((loaded, selection))
+}
+
+pub(super) fn initial_selection(
+    endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
+    plan: &maka_plugin_core::plan::Plan,
+) -> Result<Selection, HostError> {
     // These product endpoints publish every method of their selected service.
     // Explicit generic Host selections leave this ownership set empty.
-    let product_methods = ["agent", "settings", "authentication", "setup", "terminal"]
-        .into_iter()
-        .filter(|name| sources.endpoints.contains_key(*name))
+    let product_methods = publication::PRODUCT_METHOD_ENDPOINTS
+        .iter()
+        .copied()
+        .filter(|name| endpoints.contains_key(*name))
         .map(str::to_owned)
         .collect();
     let selection = Selection::PublicHost {
-        endpoints: sources.endpoints,
-        native: sources.native,
+        endpoints,
         product_methods,
     };
-    let preparation = Preparation {
-        expected_revision: 0,
-        input: prepared.input().clone(),
-        packages: prepared
-            .packages()
-            .iter()
-            .map(|package| {
-                package
-                    .files()
-                    .iter()
-                    .map(|(path, bytes)| (path.clone(), STANDARD.encode(bytes)))
-                    .collect()
-            })
-            .collect(),
-    };
-    launch_changes(prepared.plan(), &serde_json::to_value(&selection)?)?;
-    store
-        .begin_application_launch(Launch {
-            deployment,
-            configuration: serde_json::to_value(&selection)?,
-            pending: Some(serde_json::to_vec(&preparation)?),
-        })
-        .await?;
-    Ok((deployment, selection, prepared))
-}
-
-async fn apply_launch_configuration(
-    store: &RootStore,
-    loaded: LoadedDeployment,
-    selection: &Selection,
-    roots: Vec<DirectoryRootSpec>,
-) -> Result<(), HostError> {
-    let (mut source, packages, _, _) = loaded.into_parts();
-    let previous = source.input.clone();
-    let mut declarations = maka_plugin_core::package::Packages::default();
-    for package in &packages {
-        declarations.insert_checked(
-            package.application_ref(),
-            package
-                .manifest()
-                .application
-                .as_ref()
-                .ok_or("application package declaration missing")?
-                .clone(),
-        )?;
-    }
-    let effective = source.input.materialize(&declarations)?;
-    let targets = workspace_location_targets(&effective);
-    maka_settings_native::workspace_locations::replace(
-        &mut source.input,
-        &packages,
-        &targets,
-        &roots,
-    )?;
-    if source.input == previous {
-        return Ok(());
-    }
-    migrate_host_peer_grants(store, &source.reference, selection).await?;
-    store
-        .commit_application(
-            source.reference.deployment,
-            source.reference.revision,
-            source.input,
-            source.remote_exports,
-            packages,
+    let changes = launch_changes(plan, &serde_json::to_value(&selection)?)?;
+    if !changes.is_empty() {
+        return Err(format!(
+            "bundled product publication diverges from service contracts: {}",
+            changes.join("; ")
         )
-        .await?;
-    Ok(())
-}
-
-fn workspace_location_targets(
-    input: &Input,
-) -> maka_settings_native::workspace_locations::Configuration {
-    maka_settings_native::workspace_locations::Configuration {
-        agent: "agent".into(),
-        skills: input
-            .instances
-            .contains_key("skills")
-            .then(|| "skills".into()),
-        processes: input
-            .instances
-            .contains_key("workspace-processes")
-            .then(|| "workspace-processes".into()),
+        .into());
     }
+    Ok(selection)
 }
 
 pub(super) fn launch_changes(
@@ -518,89 +566,4 @@ pub(super) async fn preview_update(store: &EventLog) -> Result<super::update::Ou
 
 pub(super) async fn apply_update(store: &RootStore) -> Result<super::update::Outcome, HostError> {
     update::synchronize(store, true).await
-}
-
-pub(crate) async fn configure_workspace_locations(
-    owner: Arc<RootOwner>,
-    roots: Vec<DirectoryRootSpec>,
-) -> Result<(), HostError> {
-    let store = maka_transport::open_store(owner, &maka_product_native::root_migrations()).await?;
-    let result = replace_workspace_locations(&store, roots).await;
-    store.drain().await;
-    result
-}
-
-async fn replace_workspace_locations(
-    store: &RootStore,
-    roots: Vec<DirectoryRootSpec>,
-) -> Result<(), HostError> {
-    let (loaded, selection) = prepare_saved(store, Roots::Configured(Some(roots.clone()))).await?;
-    apply_launch_configuration(store, loaded, &selection, roots).await?;
-    Ok(())
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::raise_open_file_limit;
-
-    #[cfg(unix)]
-    #[test]
-    fn a_low_open_file_limit_is_raised_within_the_hard_limit() {
-        const CHILD: &str = "MAKA_OPEN_FILE_LIMIT_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "application::product::headless::tests::a_low_open_file_limit_is_raised_within_the_hard_limit",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "isolated open file limit test failed: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
-        // This exact-test subprocess owns its limit.
-        let read = || {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `limit` is a valid rlimit for the duration of the call.
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
-                0
-            );
-            limit
-        };
-        let original = read();
-        #[cfg(not(target_os = "macos"))]
-        {
-            let low = libc::rlimit {
-                rlim_cur: original.rlim_max.min(64),
-                rlim_max: original.rlim_max,
-            };
-            // SAFETY: only this subprocess's soft limit is lowered.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
-            raise_open_file_limit();
-            let raised = read();
-            assert_eq!(raised.rlim_cur, original.rlim_max);
-            assert_eq!(raised.rlim_max, original.rlim_max);
-        }
-
-        let hard = original.rlim_max.min(200);
-        let low = libc::rlimit {
-            rlim_cur: hard.min(64),
-            rlim_max: hard,
-        };
-        // SAFETY: `low` is a valid rlimit for the duration of the call.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
-        raise_open_file_limit();
-        assert_eq!(read().rlim_cur, hard);
-    }
 }

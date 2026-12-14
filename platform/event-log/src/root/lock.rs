@@ -83,29 +83,93 @@ pub(super) fn identity(metadata: &Metadata) -> io::Result<(u64, u64)> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-pub(super) fn open_regular(path: &Path, create: bool) -> io::Result<File> {
-    open_regular_with(path, create, create)
-}
-
-fn open_regular_with(path: &Path, create: bool, write: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(write).create(create);
+/// Compare two paths by underlying OS directory object identity rather than path strings,
+/// so symlinks, bind mounts, and macOS firmlinks pointing to the same directory return true.
+pub(super) fn same_directory(a: &Path, b: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let meta_a = std::fs::metadata(a)?;
+        let meta_b = std::fs::metadata(b)?;
+        if !meta_a.is_dir() || !meta_b.is_dir() {
+            return Err(io::Error::other("path is not a directory"));
+        }
+        Ok(identity(&meta_a)? == identity(&meta_b)?)
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        };
+        let open_dir = |path: &Path| -> io::Result<File> {
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?;
+            if !file.metadata()?.is_dir() {
+                return Err(io::Error::other("path is not a directory"));
+            }
+            Ok(file)
+        };
+        let fa = open_dir(a)?;
+        let fb = open_dir(b)?;
+        let id_a = super::windows::file_identity(&fa)?;
+        let id_b = super::windows::file_identity(&fb)?;
+        Ok((id_a.volume, id_a.index) == (id_b.volume, id_b.index))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "directory identity comparison is unsupported on this platform",
+        ))
+    }
+}
+
+pub(super) fn open_regular(path: &Path, create: bool) -> io::Result<File> {
+    open_regular_with(path, create, create)
+}
+
+fn open_regular_with(path: &Path, create: bool, write: bool) -> io::Result<File> {
+    #[cfg(windows)]
+    let file = if !create {
+        super::windows::open_nofollow(path, write)?
+    } else {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-    }
-    let file = options.open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .create(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let kind = super::windows::reject_reparse(&file)?;
+        if matches!(
+            kind,
+            maka_sandbox::windows::ReparsePointKind::Transparent(_)
+        ) && !file.metadata()?.is_dir()
+        {
+            super::windows::reopen_regular_without_reparse_flag(path, write, &file)?
+        } else {
+            file
+        }
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true).write(write).create(create);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        options.open(path)?
+    };
     stable(&file, path)?;
     Ok(file)
 }
@@ -248,5 +312,33 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         super::windows::private_directory(path)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn open_regular_reads_wof_compressed_marker_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(".maka-storage-root.json");
+        let payload = format!(r#"{{"padding":"{}"}}"#, "x".repeat(8192));
+        std::fs::write(&marker, &payload).unwrap();
+
+        let compact = std::process::Command::new("compact.exe")
+            .args(["/c", "/f", "/exe:xpress4k"])
+            .arg(&marker)
+            .output()
+            .unwrap();
+        assert!(compact.status.success(), "{compact:?}");
+
+        for create in [false, true] {
+            let mut file = open_regular(&marker, create).unwrap();
+            let mut actual = String::new();
+            file.read_to_string(&mut actual).unwrap();
+            assert_eq!(actual, payload);
+        }
     }
 }

@@ -43,6 +43,9 @@ const RETENTION: f64 = 20.0;
 pub(crate) struct PressIvars {
     target: Retained<EventTarget>,
     start: Cell<CGPoint>,
+    /// Where the touch began in window coordinates (transform-independent),
+    /// shared with `selectable_view` for `PRESS_SLOP` pointer drag checks.
+    start_in_window: Cell<CGPoint>,
     /// `onPressDown` was reported.
     pressed: Cell<bool>,
     /// `onLongPress` fired: the release is not a press.
@@ -130,6 +133,7 @@ define_class!(
                 };
             ivars.deeper_long.replace(deeper_long);
             ivars.start.set(touch.locationInView(Some(&view)));
+            ivars.start_in_window.set(touch.locationInView(None));
             // SAFETY: UIEvent's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![event, modifierFlags] };
@@ -177,11 +181,21 @@ define_class!(
                 && p.y >= -RETENTION
                 && p.x <= b.size.width + RETENTION
                 && p.y <= b.size.height + RETENTION;
-            // A drag on the text moves the caret or the selection: no
-            // press, as on the other platforms.
-            let start = self.ivars().start.get();
-            let dragged = self.ivars().editor.get()
-                && (p.x - start.x).hypot(p.y - start.y) > CGFloat::from(PRESS_SLOP.0);
+            // A drag on an editor or an indirect pointer (e.g. iPad
+            // mouse/trackpad dragging selectable text) past PRESS_SLOP moves
+            // the caret or selection: no press, matching desktop platforms and
+            // selectable_view's pointer drag threshold. Indirect-pointer
+            // displacement is measured in window coordinates so transforms on a
+            // row cannot make PressRecognizer and selectable_view disagree.
+            let dragged = if touch.r#type() == objc2_ui_kit::UITouchType::IndirectPointer {
+                let start = self.ivars().start_in_window.get();
+                let wp = touch.locationInView(None);
+                (wp.x - start.x).hypot(wp.y - start.y) > CGFloat::from(PRESS_SLOP.0)
+            } else {
+                let start = self.ivars().start.get();
+                self.ivars().editor.get()
+                    && (p.x - start.x).hypot(p.y - start.y) > CGFloat::from(PRESS_SLOP.0)
+            };
             if !inside || dragged {
                 self.set_state(UIGestureRecognizerState::Failed);
             }
@@ -277,6 +291,7 @@ impl PressRecognizer {
         let this = Self::alloc(mtm).set_ivars(PressIvars {
             target: target.clone(),
             start: Cell::new(CGPoint::ZERO),
+            start_in_window: Cell::new(CGPoint::ZERO),
             pressed: Cell::new(false),
             long_pressed: Cell::new(false),
             tap_only: Cell::new(false),
@@ -299,6 +314,13 @@ impl PressRecognizer {
         this.setCancelsTouchesInView(false);
         this.setDelaysTouchesEnded(false);
         this
+    }
+
+    /// Whether this recognizer can commit a tap/press on release (for
+    /// coordinating `PRESS_SLOP` with `selectable_view`'s pointer drag).
+    pub(crate) fn handles_tap(&self) -> bool {
+        let ivars = self.ivars();
+        self.isEnabled() && ivars.own.get() && ivars.handles_press.get() && ivars.taps.get()
     }
 
     /// Whether long presses are reported.

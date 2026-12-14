@@ -17,12 +17,12 @@
  * under the License.
  */
 
-#![cfg(unix)]
-
 // Lost delivery after a known commit, not an injected transaction gap or an
 // assertion that an unobserved provider receipt must have been Unknown.
-#[path = "support/host.rs"]
-mod host;
+use crate::host_support as host;
+
+#[path = "notes_move_folder.rs"]
+mod notes_move_folder;
 
 use futures_util::FutureExt;
 use host::{Host, Result, Sandbox};

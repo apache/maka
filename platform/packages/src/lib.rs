@@ -70,23 +70,29 @@ impl Package {
             .map_err(|error| Error::Invalid(format!("manifest: {error}")))?;
         maka_plugin_core::with_validation_cache(|| manifest.validate())?;
         for application in manifest.application.iter() {
-            let host_module =
-                application
-                    .host
-                    .as_ref()
-                    .and_then(|entry| match &entry.implementation {
-                        maka_plugin_core::package::Implementation::JavaScript {
-                            module, ..
-                        } => Some(module),
-                        maka_plugin_core::package::Implementation::Native { .. } => None,
-                    });
+            let host_modules = application
+                .all_host_entries()
+                .filter_map(|(_, entry)| match &entry.implementation {
+                    maka_plugin_core::package::Implementation::JavaScript { module, .. } => {
+                        Some(module)
+                    }
+                    maka_plugin_core::package::Implementation::Native { .. } => None,
+                });
             let ui_module = application.ui.as_ref().map(|entry| &entry.module);
-            for module in host_module.into_iter().chain(ui_module) {
+            for module in host_modules.chain(ui_module) {
                 if !files.contains_key(module) {
                     return Err(Error::Invalid(format!(
                         "package entry is missing: {module}"
                     )));
                 }
+            }
+        }
+        for dir in &manifest.skills {
+            let entry = format!("{dir}/SKILL.md");
+            if !files.contains_key(&entry) {
+                return Err(Error::Invalid(format!(
+                    "package skill entry is missing: {entry}"
+                )));
             }
         }
         let digest = content_digest(
@@ -189,18 +195,92 @@ mod tests {
 
     #[test]
     fn author_descriptions_round_trip_with_localized_copy() {
-        let manifest = json!({"schemaVersion":1,"id":"example.notes", "displayName":"Notes", "description":"Write and find your notes.", "localizations":{"zh-CN":{"displayName":"笔记","description":"记录和查找笔记。"}}, "application":{"host":{"implementation":{"kind":"native","implementation":"example.notes"},"configuration":{"type":"object"}}}});
-        let package = Package::new(BTreeMap::from([(
-            MANIFEST_FILE.into(),
-            serde_json::to_vec(&manifest).unwrap(),
-        )]))
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": "example.notes",
+            "displayName": "Notes",
+            "description": "Write and find your notes.",
+            "icon": "note",
+            "localizations": {"zh-CN": {"displayName": "笔记", "description": "记录和查找笔记。"}},
+            "application": {
+                "host": {"implementation": {"kind": "native", "implementation": "example.notes"}, "configuration": {"type": "object"}},
+                "ui": {
+                    "module": "ui.js",
+                    "configuration": {"type": "object"},
+                    "contributions": {
+                        "note-read": {
+                            "kind": "tool_renderer",
+                            "presentation": "example.notes@1/Read",
+                            "title": {"fallback": "Read note"},
+                            "icon": "note"
+                        }
+                    }
+                }
+            }
+        });
+        let package = Package::new(BTreeMap::from([
+            (MANIFEST_FILE.into(), serde_json::to_vec(&manifest).unwrap()),
+            ("ui.js".into(), b"export function activate(){}".to_vec()),
+        ]))
         .unwrap();
         let restored = Package::from_bundle(&package.to_bundle()).unwrap();
         let presentation = restored.manifest().presentation();
         assert_eq!(presentation.display_name.as_str(), "Notes");
+        assert_eq!(presentation.icon.as_deref(), Some("note"));
         assert_eq!(
             presentation.localizations["zh-CN"].description.as_str(),
             "记录和查找笔记。"
+        );
+
+        let mut bad_icon = manifest.clone();
+        bad_icon["icon"] = json!("bad icon!");
+        assert!(
+            Package::new(BTreeMap::from([
+                (MANIFEST_FILE.into(), serde_json::to_vec(&bad_icon).unwrap()),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
+        let mut bad_renderer_icon = manifest.clone();
+        bad_renderer_icon["application"]["ui"]["contributions"]["note-read"]["icon"] = json!(" ");
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&bad_renderer_icon).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
+        let mut bad_renderer_presentation = manifest.clone();
+        bad_renderer_presentation["application"]["ui"]["contributions"]["note-read"]["presentation"] =
+            json!("invalid presentation key");
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&bad_renderer_presentation).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
+        );
+
+        let mut empty_renderer_title = manifest;
+        empty_renderer_title["application"]["ui"]["contributions"]["note-read"]["title"] =
+            json!({"fallback": ""});
+        assert!(
+            Package::new(BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&empty_renderer_title).unwrap()
+                ),
+                ("ui.js".into(), b"export function activate(){}".to_vec()),
+            ]))
+            .is_err()
         );
     }
 
@@ -235,7 +315,7 @@ mod tests {
             "ui": {
                 "module":"desktop.mjs",
                 "configuration": {"type":"object"},
-                "contributions": {"main":{"kind":"panel","title":{"fallback":"Example"}}}
+                "contributions": {"main":{"kind":"stage","title":{"fallback":"Example"}}}
             }
         });
         let files = BTreeMap::from([
@@ -344,6 +424,171 @@ mod tests {
             invalid.insert(path.into(), vec![]);
             assert!(Package::new(invalid).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn ui_desktop_capabilities_validate_and_round_trip() {
+        use maka_plugin_core::package::DesktopCapability;
+        let build = |ui_extra: serde_json::Value| {
+            let mut ui = json!({
+                "module": "desktop.mjs",
+                "configuration": { "type": "object" },
+                "contributions": { "main": { "kind": "stage", "title": { "fallback": "Demo" } } }
+            });
+            if let Some(obj) = ui_extra.as_object() {
+                for (k, v) in obj {
+                    ui[k] = v.clone();
+                }
+            }
+            BTreeMap::from([
+                (
+                    MANIFEST_FILE.into(),
+                    serde_json::to_vec(&json!({
+                        "schemaVersion": 1,
+                        "id": "example.desktop-cap",
+                        "application": { "ui": ui }
+                    }))
+                    .unwrap(),
+                ),
+                ("desktop.mjs".into(), b"export default {}".to_vec()),
+            ])
+        };
+
+        let valid = Package::new(build(json!({
+            "desktopCapabilities": ["keyMapping", "menuBarItems"]
+        })))
+        .unwrap();
+        let restored = Package::from_bundle(&valid.to_bundle()).unwrap();
+        assert_eq!(
+            restored
+                .manifest()
+                .application
+                .as_ref()
+                .unwrap()
+                .ui
+                .as_ref()
+                .unwrap()
+                .desktop_capabilities,
+            vec![
+                DesktopCapability::KeyMapping,
+                DesktopCapability::MenuBarItems
+            ]
+        );
+
+        let omitted = Package::new(build(json!({}))).unwrap();
+        let ui_json = serde_json::to_value(
+            omitted
+                .manifest()
+                .application
+                .as_ref()
+                .unwrap()
+                .ui
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(ui_json.get("desktopCapabilities").is_none());
+        assert_ne!(valid.digest(), omitted.digest());
+
+        let duplicate = Package::new(build(json!({
+            "desktopCapabilities": ["keyMapping", "keyMapping"]
+        })))
+        .unwrap_err();
+        assert!(
+            duplicate
+                .to_string()
+                .contains("duplicate desktop capability")
+        );
+
+        let unknown = Package::new(build(json!({
+            "desktopCapabilities": ["rootAccess"]
+        })))
+        .unwrap_err();
+        assert!(unknown.to_string().contains("manifest:"));
+    }
+
+    #[test]
+    fn manifest_skills_validate_entries_uniqueness_and_non_overlap() {
+        let base_app = json!({
+            "host": {
+                "implementation": { "kind": "native", "implementation": "example.host" },
+                "configuration": { "type": "object" }
+            }
+        });
+        let make_files = |skills: serde_json::Value, extra: Vec<(&str, &[u8])>| {
+            let mut files = BTreeMap::from([(
+                MANIFEST_FILE.into(),
+                serde_json::to_vec(&json!({
+                    "schemaVersion": 1,
+                    "id": "community.skills-demo",
+                    "displayName": "Skills Demo",
+                    "skills": skills,
+                    "application": base_app
+                }))
+                .unwrap(),
+            )]);
+            for (path, bytes) in extra {
+                files.insert(path.into(), bytes.to_vec());
+            }
+            files
+        };
+
+        let valid = Package::new(make_files(
+            json!(["skills/alpha", "skills/beta"]),
+            vec![
+                (
+                    "skills/alpha/SKILL.md",
+                    b"---
+name: alpha
+description: a
+---
+body",
+                ),
+                (
+                    "skills/beta/SKILL.md",
+                    b"---
+name: beta
+description: b
+---
+body",
+                ),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(valid.manifest().skills, vec!["skills/alpha", "skills/beta"]);
+
+        let missing = Package::new(make_files(json!(["skills/alpha"]), vec![])).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("package skill entry is missing")
+        );
+
+        let duplicate_id = Package::new(make_files(
+            json!(["skills/Alpha", "more/alpha"]),
+            vec![
+                ("skills/Alpha/SKILL.md", b"body"),
+                ("more/alpha/SKILL.md", b"body"),
+            ],
+        ))
+        .unwrap_err();
+        assert!(
+            duplicate_id
+                .to_string()
+                .contains("duplicate package skill id")
+        );
+
+        // Include an intervening sibling ("alpha-2" sorts between "alpha" and "alpha/nested" in ASCII).
+        let overlapping = Package::new(make_files(
+            json!(["skills/alpha", "skills/alpha-2", "skills/alpha/nested"]),
+            vec![
+                ("skills/alpha/SKILL.md", b"body"),
+                ("skills/alpha-2/SKILL.md", b"body"),
+                ("skills/alpha/nested/SKILL.md", b"body"),
+            ],
+        ))
+        .unwrap_err();
+        assert!(overlapping.to_string().contains("must not overlap"));
     }
 }
 

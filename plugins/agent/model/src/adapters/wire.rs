@@ -29,7 +29,7 @@ use std::sync::Arc;
 mod anthropic;
 mod chat_source;
 mod frozen;
-mod responses;
+pub(super) mod responses;
 pub(super) mod source;
 pub use frozen::{
     ChatWirePrefix, EncodedWire, FrozenWire, SummaryWireBound, WirePlan, WireSink, WireWrite,
@@ -102,6 +102,7 @@ enum WireOptions {
     Responses {
         plaintext: Option<PlaintextResponses>,
         options: Value,
+        media_transport: maka_agent_facts::configuration::MediaTransportCapabilities,
     },
     Anthropic(Arc<maka_provider_protocol::anthropic::prompt::streaming::StreamOptions>),
 }
@@ -119,10 +120,16 @@ impl WireEncoding {
                 (chat_codec(language, &options), WireOptions::Chat(options))
             }
             ProviderKind::OpenaiResponses => (
-                crate::adapters::responses::request::wire_codec(language, None, &options),
+                crate::adapters::responses::request::wire_codec(
+                    language,
+                    None,
+                    &options,
+                    provider.media_transport,
+                ),
                 WireOptions::Responses {
                     plaintext: None,
                     options,
+                    media_transport: provider.media_transport,
                 },
             ),
             ProviderKind::OpenResponses(contract) => (
@@ -130,10 +137,12 @@ impl WireEncoding {
                     language,
                     Some(*contract),
                     &options,
+                    provider.media_transport,
                 ),
                 WireOptions::Responses {
                     plaintext: Some(*contract),
                     options,
+                    media_transport: provider.media_transport,
                 },
             ),
             ProviderKind::Anthropic => {

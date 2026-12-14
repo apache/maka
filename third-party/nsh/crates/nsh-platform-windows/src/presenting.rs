@@ -107,11 +107,20 @@ pub fn element_bounds(node: NodeId) -> Option<ElementBounds> {
 /// re-parents, restyles or destroys a window NSH owns.
 pub fn presenting_window() -> Option<HWND> {
     let surface = current()?;
-    let visible = |hwnd: &HWND| {
+    window_for(&surface)
+}
+
+/// The visible top-level window that should own system UI (dialogs, menus)
+/// for `surface`: the focused visible app window, else the visible top-level
+/// window hosting `surface` (for embedded views), else another visible app
+/// window. `None` when `surface` has no visible window, so callers open
+/// system UI ownerless rather than targeting a hidden host window.
+pub(crate) fn window_for(surface: &Surface) -> Option<HWND> {
+    let visible = |hwnd: HWND| {
         // SAFETY: a plain query; a stale handle is not visible.
-        !hwnd.is_invalid() && unsafe { IsWindowVisible(*hwnd) }.as_bool()
+        !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd) }.as_bool()
     };
-    if let Some(focused) = crate::app_window::focused_hwnd(&surface).filter(visible) {
+    if let Some(focused) = crate::app_window::focused_hwnd(surface).filter(|&h| visible(h)) {
         return Some(focused);
     }
     let own = surface.hwnd();
@@ -119,11 +128,13 @@ pub fn presenting_window() -> Option<HWND> {
         // SAFETY: a plain query on a window of this thread.
         let top = unsafe { GetAncestor(own, GA_ROOT) };
         let top = if top.is_invalid() { own } else { top };
-        if visible(&top) {
+        if visible(top) {
             return Some(top);
         }
     }
-    crate::app_window::hwnds(&surface).into_iter().find(visible)
+    crate::app_window::hwnds(surface)
+        .into_iter()
+        .find(|&h| visible(h))
 }
 
 /// The surface whose main-thread function runs now, while it lives.

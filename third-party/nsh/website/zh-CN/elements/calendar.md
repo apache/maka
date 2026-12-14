@@ -231,6 +231,7 @@ function TripDates() {
 |---|---|---|---|---|
 | `value` | `.value(..)` | `CalendarValue` | 无 | 值，由应用持有。 |
 | `defaultValue` | `.default_value(..)` | `CalendarValue` | `null` | 没有 `value` 时的初始值。 |
+| `defaultMonth` | `.default_month(..)` | `string` | 今天所在的月 | 没有值时最初显示的月份，用该月内的一个 ISO 日期表示（`"2026-12-01"`）。有值时显示值所在的月。 |
 | `range` | `.range(..)` | `boolean` | `false` | 选择范围：第一次按压开始，第二次结束。 |
 | `numberOfMonths` | `.number_of_months(..)` | `number` | `1` | 并排显示几个月。 |
 | `firstDayOfWeek` | `.first_day_of_week(..)` | `number` | `0` | 每周的第一天，`0` 为星期日到 `6` 为星期六。 |
@@ -284,6 +285,18 @@ function TripDates() {
 | Return、Space | 选中这一天。 |
 
 在从右到左的布局里，每周从右边开始，Left 是后一天，Right 是前一天；Up 和 Down 仍按周移动。按键到达禁用的日期时，会沿移动方向继续到下一个未禁用的日期（Home 和 End 朝离开的那一天方向回退）。移出显示的月份时会翻月。"上一个"、切换按钮、"下一个"、月份和年份接受按压。`gpui-base` 的日期只接受按压；这些按键是 NSH 的，参照 WAI-ARIA 的日期选择对话框。
+
+月份视图和年份视图也各是 Tab 的一站：落在显示的月份或年份上；当前这页年份里没有它时，落在这页的第一年。然后：
+
+| 按键 | 操作 |
+|---|---|
+| Left / Right | 前一个或后一个月份、年份。 |
+| Up / Down | 上一行或下一行同一位置的月份、年份。 |
+| Home / End | 本行的第一个或最后一个。 |
+| Page Up / Page Down | 仅年份视图：前一页或后一页（二十年）的同一位置，不超出 `yearRange`。 |
+| Return、Space | 选中它：回到日期视图，键盘落在日期的那一站上。 |
+
+在从右到左的布局里，Left 和 Right 与日期一样对调。移出当前这页年份时会翻页。
 
 <a id="accessibility"></a>
 

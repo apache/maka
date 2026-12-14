@@ -36,7 +36,7 @@ const engine = (changes = {}) => ({
   horizontalSizeClass: "compact", verticalSizeClass: "regular",
   window: { width: 390, height: 844 }, safeArea: { top: 0, right: 0, bottom: 0, left: 0 }, reservedRegions: [],
   titleBar: { height: 0, left: 0, right: 0 }, keyboard: { height: 0, duration: 250 },
-  colorScheme: "light", fontScale: 1, rtl: false, reduceMotion: false, pixelRatio: 2, screenReader: false,
+  colorScheme: "light", accentColor: null, fontScale: 1, rtl: false, reduceMotion: false, pixelRatio: 2, screenReader: false,
   locale: "de-AT", host: false, lifecycle: "active", shaders: true, wakeCount: 0, localeSettings: settings(),
   network: { online: true, kind: "wifi", expensive: false, constrained: false, cellularData: "unknown" },
   platform: { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, appleKeyboard: false },
@@ -71,6 +71,21 @@ test("the environment serves every export of nsh/device and nsh/accessibility", 
   }
 });
 
+test("the input modality is the engine's, none before any input", () => {
+  const { env, writes } = environment();
+  assert.equal(env.api.inputModality(), null);
+  env.setInputModality("pointer");
+  assert.equal(env.modules["nsh/device"].inputModality(), "pointer");
+  env.setInputModality("keyboard");
+  assert.equal(env.api.inputModality(), "keyboard");
+  // A report of the same input writes nothing; the environment leaves it.
+  env.setInputModality("keyboard");
+  env.update(engine());
+  assert.equal(env.api.inputModality(), "keyboard");
+  assert.deepEqual(writes.slice(0, 2), ["pointer", "keyboard"]);
+  assert.equal(writes.filter(value => value === "keyboard").length, 1);
+});
+
 test("the browser reports no system wakes", () => {
   const { env } = environment();
   assert.equal(env.api.wakeCount(), 0);
@@ -96,6 +111,34 @@ test("setTheme hands the theme to the engine and reads the tokens again once it 
   assert.deepEqual(writes, [1, 2]);
 });
 
+test("setFontScale shows the app's text size at once and hands it to the engine", () => {
+  const calls = [];
+  const { env, writes } = environment((op, args) => calls.push([op, args]));
+  env.update(engine({ fontScale: 1 }));
+  writes.length = 0;
+  env.api.setFontScale(1.3);
+  assert.equal(env.api.fontScale(), 1.3);
+  // The engine widens its f32 back to a JS number. Neither that echo
+  // nor another report should retrigger an effect watching the preset.
+  env.update(engine({ fontScale: Math.fround(1.3) }));
+  env.update(engine({ fontScale: Math.fround(1.3) }));
+  assert.equal(env.api.fontScale(), 1.3);
+  assert.deepEqual(writes, [1.3]);
+  // `"system"` reaches the engine as `null`; its next report carries the
+  // system's text size.
+  env.modules["nsh/device"].setFontScale("system");
+  // Even the same f32 now belongs to the system.
+  env.update(engine({ fontScale: Math.fround(1.3) }));
+  assert.equal(env.api.fontScale(), Math.fround(1.3));
+  env.update(engine({ fontScale: 2 }));
+  assert.equal(env.api.fontScale(), 2);
+  assert.deepEqual(calls, [[410, [1.3]], [410, [null]]]);
+  for (const scale of [0, -1, NaN, Infinity, 1e300, "1.3", null, undefined]) {
+    assert.throws(() => env.api.setFontScale(scale), TypeError, String(scale));
+  }
+  assert.equal(calls.length, 2);
+});
+
 test("the lifecycle is the engine's", () => {
   const { env } = environment();
   // Before the engine reports, the native environment's default.
@@ -104,6 +147,21 @@ test("the lifecycle is the engine's", () => {
   assert.equal(env.api.lifecycle(), "background");
   env.update(engine({ lifecycle: "inactive" }));
   assert.equal(env.api.lifecycle(), "inactive");
+});
+
+test("the accent color is the engine's, in the shade of the appearance shown", () => {
+  const { env } = environment();
+  assert.equal(env.api.accentColor(), null);
+  const accentColor = { light: "#005FB8", dark: "#60CDFF" };
+  env.update(engine({ accentColor }));
+  assert.equal(env.modules["nsh/device"].accentColor(), "#005FB8");
+  env.update(engine({ accentColor, colorScheme: "dark" }));
+  assert.equal(env.api.accentColor(), "#60CDFF");
+  env.api.setColorScheme("light");
+  assert.equal(env.api.accentColor(), "#005FB8");
+  env.api.setColorScheme("system");
+  env.update(engine({ colorScheme: "dark" }));
+  assert.equal(env.api.accentColor(), null);
 });
 
 test("the network is the engine's", () => {
@@ -216,6 +274,19 @@ test("platform.select checks platform.name before platform.os and reads a built-
   assert.equal(env.api.platform.select({ web: "w", native: "n", default: "d" }), "n");
 });
 
+test("select taken out of platform picks the same value as platform.select before and after an update", () => {
+  const { env } = environment();
+  const { platform } = env.api;
+  const { select } = platform;
+  const web = { web: "w", desktop: "d", default: "-" };
+  assert.equal(select(web), platform.select(web));
+
+  env.update(engine({
+    platform: { name: "miniprogram", os: "ios", version: "18.0", idiom: "phone", desktop: false, appleKeyboard: true },
+  }));
+  const miniprogram = { miniprogram: "mp", ios: "i", mobile: "m", native: "n", default: "d" };
+  assert.equal(select(miniprogram), platform.select(miniprogram));
+});
 
 test("size classes follow the engine, with no write for a resize inside one class", () => {
   const { env, writes } = environment();

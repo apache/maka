@@ -7,7 +7,7 @@
 
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     future::Future,
     path::PathBuf,
@@ -24,6 +24,41 @@ use crate::{
     access::{Access, TrustedPaths},
 };
 
+/// The start of a task `CallCx::start` runs.
+pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::TaskStart {
+    Box::new(move || {
+        Box::pin(async move {
+            work.await;
+            Ok(Box::new(()) as Box<dyn super::ToJs>)
+        })
+    })
+}
+
+thread_local! {
+    /// The task start that just ran is a listener's ([`listener_task`]):
+    /// set as it returns, read and cleared right after by the core that
+    /// ran it ([`take_listens`]), on the same thread in the same call. The
+    /// core clears it before each start too, so a mark a start run
+    /// elsewhere left is never another task's.
+    static LISTENS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The start of a listener's task (`CallCx::listen`): as
+/// [`started_task`]'s, and it says so once it started.
+pub(crate) fn listener_task(work: impl Future<Output = ()> + 'static) -> super::TaskStart {
+    let start = started_task(work);
+    Box::new(move || {
+        let future = start();
+        LISTENS.with(|listens| listens.set(true));
+        future
+    })
+}
+
+/// Whether the task start that just ran was a listener's, clearing it.
+pub(crate) fn take_listens() -> bool {
+    LISTENS.with(|listens| listens.replace(false))
+}
+
 /// The VM a call comes from, as the host configured it: what the app may
 /// do and where its files are. A parameter `sys: System` of a module
 /// function or a class's member is not one JS passes: the call fills it
@@ -36,7 +71,14 @@ pub struct System {
     pub access: Arc<Access>,
     /// The app's own data directory (`${dataDir}`), when the host has one.
     pub data_dir: Option<PathBuf>,
-    /// The host's anchors of `${pluginDir}` and `${homeDir}`.
+    /// Where the app's bundled (`asset:/…`) files are on disk, when the
+    /// host has them in directories it can name: a packaged desktop app's
+    /// own, beside the running runner. `process.run` of an `asset:/…`
+    /// program resolves it through this; `None` on the web (the dev server
+    /// serves the files over HTTP) and on iOS and Android, where a bundled
+    /// file cannot run.
+    pub asset_base: Option<crate::image::AssetBase>,
+    /// The host's anchors of `${pluginDir}`, `${homeDir}` and `${cacheDir}`.
     pub paths: TrustedPaths,
     /// The VM's counts of limited resources.
     pub quotas: Quotas,
@@ -88,6 +130,7 @@ impl System {
         Self {
             access,
             data_dir,
+            asset_base: None,
             paths,
             quotas,
             locals: Locals::default(),
@@ -149,7 +192,14 @@ impl System {
         self
     }
 
-    /// Uses the host virtual filesystem.
+    /// Sets where the app's bundled (`asset:/…`) files are on disk, when
+    /// the host has them in directories it can name (`process.run` of an
+    /// `asset:/…` program resolves through this).
+    pub fn with_asset_base(mut self, base: Option<crate::image::AssetBase>) -> Self {
+        self.asset_base = base;
+        self
+    }
+
     /// Sets what `nsh/updater` runs on.
     pub fn with_updater(mut self, updater: Option<Arc<dyn crate::runtime::UpdaterHost>>) -> Self {
         self.updater = updater;
@@ -266,14 +316,18 @@ impl<'a> CallCx<'a> {
     }
 
     /// Runs `work` as a task of the core, started in order with what JS
-    /// sent before this call (nothing waits for it).
+    /// sent before this call (nothing waits for it). Until it ends the app
+    /// is busy with it, as with an `async` call it has not answered.
     pub fn start(&self, work: impl Future<Output = ()> + 'static) {
-        self.host.start_task(Box::new(move || {
-            Box::pin(async move {
-                work.await;
-                Ok(Box::new(()) as Box<dyn super::ToJs>)
-            })
-        }));
+        self.host.start_task(started_task(work));
+    }
+
+    /// Runs `work` as [`CallCx::start`] does, for a listener's loop: work
+    /// that waits for events for the VM's life (`Storage.on`'s,
+    /// `UrlScheme.on`'s). The app is not busy with it: it can be idle
+    /// while it waits (`Core::async_calls_pending`).
+    pub(crate) fn listen(&self, work: impl Future<Output = ()> + 'static) {
+        self.host.start_task(listener_task(work));
     }
 
     /// Runs `f` when what owns the call in JS goes: the reactive owner it
@@ -313,7 +367,8 @@ impl fmt::Debug for Cleanup {
 /// component adds goes with the component. Returned from a synchronous
 /// call: a task's or an op's result reaches JS when nothing owns the call.
 /// What `f` holds stays alive as long as the JS function does, so it holds
-/// instances weakly.
+/// instances weakly. Dropped on the Rust side without ever reaching JS, it
+/// stops when it goes ([`Drop`]), so a Rust owner needs no wrapper.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Stop {
@@ -340,6 +395,17 @@ impl Stop {
     }
 }
 
+impl Drop for Stop {
+    fn drop(&mut self) {
+        // Only as the last handle: once converted to JS, the stop function
+        // and the cleanup closure hold clones and own running it, so dropping
+        // this handle (including at the end of `into_js`) must not.
+        if Rc::strong_count(&self.run) == 1 {
+            Self::run(&self.run);
+        }
+    }
+}
+
 impl fmt::Debug for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Stop")
@@ -352,7 +418,10 @@ impl Ret for Stop {
     }
 
     fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<super::JsOwned<'a>, super::PropError> {
-        let run = self.run;
+        // Cloned, not moved: `Stop` implements `Drop`, and the clone the stop
+        // function and the cleanup closure take keeps this handle's drop (at
+        // the end of this call) from running the cleanup itself.
+        let run = self.run.clone();
         let release = host.on_cleanup(Box::new({
             let run = run.clone();
             move || Self::run(&run)
@@ -463,7 +532,7 @@ impl<T: Ret + 'static> Later<T> {
     pub(crate) fn into_future(self) -> ModuleFuture {
         Box::pin(async move {
             let result: JsResult = match self.0.await {
-                Ok(v) => Ok(Box::new(v)),
+                Ok(v) => Ok(v.boxed()),
                 Err(e) => Err(e),
             };
             result
@@ -869,6 +938,24 @@ mod tests {
         host.call(f);
         host.call(f);
         assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn dropping_a_stop_runs_it_once_on_the_rust_side() {
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let stop = Stop::new({
+            let runs = runs.clone();
+            move || runs.set(runs.get() + 1)
+        });
+        assert_eq!(runs.get(), 0);
+        drop(stop);
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_default_stop_drops_without_running() {
+        let stop = Stop::default();
+        drop(stop);
     }
 
     #[derive(Debug, JsObject)]

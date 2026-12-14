@@ -474,6 +474,76 @@ mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"} ${perfStats()?.memory 
 }
 
 #[test]
+fn js_reads_the_input_that_caused_an_event() {
+    use nsh_core::platform::InputModality;
+    let dir = std::env::temp_dir().join(format!("nsh-input-modality-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { inputModality, mount, signal, Text, View } from "nsh";
+const pressed = signal("none");
+mount(() => (
+  <View>
+    <Text>{`last ${inputModality() ?? "none"}`}</Text>
+    <Text>{`pressed ${pressed()}`}</Text>
+    <Text onPress={() => pressed.set(inputModality() ?? "none")}>Choose</Text>
+  </View>
+));
+"#,
+    )
+    .unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ui_sets: vec![nsh_base::registry().into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    // `Choose`'s node, and the texts shown until all of `wanted` were.
+    let choose = std::cell::Cell::new(None);
+    let read = |wanted: &[&str]| {
+        let mut shown = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(batch) = rx.recv_deadline(deadline) {
+            for item in batch.items {
+                if let MountItem::Text { id, text, .. } = item {
+                    if text.text == "Choose" {
+                        choose.set(Some(id));
+                    }
+                    shown.push(text.text.to_string());
+                }
+            }
+            if wanted.iter().all(|w| shown.iter().any(|s| s == w)) {
+                return;
+            }
+        }
+        panic!("never showed {wanted:?}: {shown:?}");
+    };
+    // No input yet.
+    read(&["last none", "pressed none", "Choose"]);
+    let choose = choose.get().unwrap();
+    // A pointer presses it: the platform reports the pointer before the
+    // press, so the handler reads it.
+    engine.control().set_input_modality(InputModality::Pointer);
+    engine
+        .control()
+        .dispatch_event(choose, EventKind::Press, EventPayload::None);
+    read(&["last pointer", "pressed pointer"]);
+    // A key presses it: the keyboard's.
+    engine.control().set_input_modality(InputModality::Keyboard);
+    engine
+        .control()
+        .dispatch_event(choose, EventKind::Press, EventPayload::None);
+    read(&["last keyboard", "pressed keyboard"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_performance_monitor_reads_what_the_app_holds_when_idle() {
     let dir = std::env::temp_dir().join(format!("nsh-fps-memory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1018,7 +1088,11 @@ mount(
     <Window id="main">
     <View
       macos={{ backdrop: { material: "sidebar", blending: "behindWindow", state: "inactive" } }}
-      style={{ backdropFilter: "blur(20px)", glassEffect: "regular", glassTintColor: "#ff0000" }}
+      style={{
+        backdropFilter: "blur(20px)",
+        glassEffect: "regular interactive",
+        glassTintColor: "#ff0000",
+      }}
     >
       <View macos={{ backdrop: { material: "popover" } }} />
     </View>
@@ -1094,12 +1168,44 @@ fn macos_props_apply_on_macos_through_the_mount() {
         macos.iter().find_map(|style| style.glass_tint_color),
         Some(Color(0xff00_00ff))
     );
+    assert!(macos.iter().any(|style| style.glass_interactive));
     // Another platform ignores `macos={{…}}`; the style itself is the same.
     let linux = styles(Os::Linux);
     assert!(linux.iter().all(|style| style.macos_backdrop.is_none()));
     assert_eq!(
         linux.iter().find_map(|style| style.glass_tint_color),
         Some(Color(0xff00_00ff))
+    );
+    assert!(linux.iter().any(|style| style.glass_interactive));
+}
+
+const GLASS_APP: &str = r#"import { mount, View } from "nsh";
+
+mount(() => (
+  <View>
+    <View style={{ backdropFilter: "blur(20px)", glassEffect: "clear interactive" }} />
+    <View style={{ backdropFilter: "blur(20px)", glassEffect: "regular" }} />
+  </View>
+));
+"#;
+
+/// The iOS backend gets each glass's material and whether it reacts to
+/// presses (it then holds the view's children inside the glass).
+#[test]
+fn interactive_glass_reaches_ios_through_the_mount() {
+    use nsh_core::GlassEffect;
+    let glass = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
+        .into_iter()
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } => Some(*style),
+            _ => None,
+        })
+        .filter(|style| style.glass_effect != GlassEffect::None)
+        .map(|style| (style.glass_effect, style.glass_interactive))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        glass,
+        [(GlassEffect::Clear, true), (GlassEffect::Regular, false)]
     );
 }
 

@@ -26,7 +26,7 @@ use nsh_core::{
 
 use super::{
     Block, Document, Inline, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser,
-    markdown::{Projection, ProjectionKind},
+    markdown::{Incremental, Projection, ProjectionKind},
     view::{TextViewEvent, TextViewProps},
 };
 
@@ -65,15 +65,18 @@ impl Request {
             .extensions(self.extensions.clone())
             .plugins(&self.plugins)
     }
-    fn parse(&self) -> Projection {
+    fn parse(&self, reader: Option<&mut Incremental>) -> Projection {
         let parser = self.parser();
         match &self.input {
-            Input::Markdown(source) if self.source_id.is_none() => Projection {
+            Input::Markdown(source) if self.source_id.is_some() => match reader {
+                Some(reader) => reader.project(&parser, source),
+                None => parser.markdown_projection(source),
+            },
+            Input::Markdown(source) => Projection {
                 document: parser.markdown(source),
                 raw_len: source.len() as u64,
                 ..Projection::default()
             },
-            Input::Markdown(source) => parser.markdown_projection(source),
             Input::Html(source) => Projection {
                 document: parser.html(source),
                 ..Projection::default()
@@ -115,6 +118,8 @@ struct Work {
     latest: Option<Request>,
     pending: bool,
     running: bool,
+    reader: Incremental,
+    last_read: Option<Request>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,7 +189,18 @@ pub(super) fn document(
             let replacement = work.with(|work| {
                 let previous = work.latest.replace(request.clone());
                 work.pending = false;
-                previous.as_ref().is_none_or(|old| !request.admits(old))
+                previous.as_ref().is_none_or(|old| {
+                    !(request.admits(old)
+                        || (request.options.streaming
+                            && request.source_id == old.source_id
+                            && request.options == old.options
+                            && request.extensions == old.extensions
+                            && request.plugins == old.plugins
+                            && matches!(
+                                (&request.input, &old.input),
+                                (Input::Markdown(_), Input::Markdown(_))
+                            )))
+                })
             });
             let projection = incremental.with(|reader| match &request.input {
                 Input::Markdown(text) => Projection {
@@ -194,7 +210,7 @@ pub(super) fn document(
                 },
                 _ => {
                     reader.clear();
-                    request.parse()
+                    request.parse(None)
                 }
             });
             document.set(projection);
@@ -253,10 +269,11 @@ async fn worker(
     pending: Signal<bool>,
     failure: Signal<Option<SharedString>>,
 ) {
+    let (mut reader, mut previous) =
+        work.with(|work| (std::mem::take(&mut work.reader), work.last_read.take()));
     loop {
         let request = work.with(|work| {
             if !work.pending {
-                work.running = false;
                 None
             } else {
                 work.pending = false;
@@ -264,16 +281,40 @@ async fn worker(
             }
         });
         let Some(request) = request else {
+            work.with(|work| {
+                work.running = false;
+                work.reader = reader;
+                work.last_read = previous;
+            });
             pending.set(false);
             return;
         };
+        let append = previous.as_ref().is_some_and(|old| request.admits(old));
+        if !append {
+            reader.clear();
+        }
+        previous = Some(request.clone());
         let captured = request.clone();
+        let parse = move || {
+            let parsed = captured.parse(append.then_some(&mut reader));
+            (parsed, reader)
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        let parsed = blocking(move || captured.parse()).await;
+        let result = blocking(parse).await;
         #[cfg(target_arch = "wasm32")]
-        let parsed = {
+        let result = {
             next_frame().await;
-            Ok::<_, String>(captured.parse())
+            Ok::<_, String>(parse())
+        };
+        let parsed = match result {
+            Ok((parsed, next)) => {
+                reader = next;
+                Ok(parsed)
+            }
+            Err(error) => {
+                reader = Incremental::default();
+                Err(error)
+            }
         };
         if !owner.is_live() {
             return;

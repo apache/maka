@@ -32,12 +32,14 @@ Start an emulator or connect a device first (`adb devices` lists them). NSH uses
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
 forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as
-you save, with logs in the terminal.
+you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
+`name` and Android `icon` in the launcher; a new name or icon rebuilds it
+([Development hosts](./dev-server-and-debugging.md#nsh-run)).
 
 These development builds carry `libnsh.so` without its debug info, which keeps their APKs small enough to update on an
 emulator; the complete library is in `symbols/<abi>/` next to it, for `ndk-stack` and debuggers. When the device has no
-room to update the development host, NSH uninstalls it and installs it again: it holds only what the apps it runs
-wrote. An app's own APK is never uninstalled for you: the error says how to make room.
+room to update the shared development host (an app without an `id`), NSH uninstalls it and installs it again: it holds
+only what the apps it runs wrote. An app's own APK is never uninstalled for you: the error says how to make room.
 
 ## Packaging
 
@@ -51,7 +53,8 @@ A Rust app's APK holds its own `libnsh.so`, built with your crate, whose activit
 The APK is built with the SDK's build tools, without Gradle, and signed with the debug key unless you pass a release
 keystore. Signing for release and icons: [Packaging](./packaging.md#android).
 
-NSH builds `libnsh.so` with 16 KB ELF alignment and packages the uncompressed native libraries on 16 KB ZIP boundaries.
+NSH builds `libnsh.so` with 16 KB ELF alignment. A release APK compresses its native libraries, which Android extracts
+when it installs the app; development APKs and App Bundles keep them uncompressed on 16 KB ZIP boundaries.
 A release APK carries `libnsh.so` without its symbol tables and debug info. The complete library sits next to the
 runtime in `symbols/<abi>/libnsh.so` (a Rust app's in `.nsh/rust/android-rust-release/symbols/<abi>/`): give it to
 `ndk-stack` or upload it to Play Console as native debug symbols to read native crash stacks.
@@ -196,6 +199,33 @@ The view's size is the app's window: NSH lays the app out at the view's size and
 again replaces the running app. The complete sample is
 `examples/embed-android/src/com/longbridge/nsh/embeddemo/MainActivity.java`.
 
+### Safe area in a host app
+
+`NshView` takes its safe area from the window insets it receives: the system bars and the display cutout, less
+whatever part of them the view does not sit under. The app reads the result with `safeAreaInsets()`, plus what the
+host adds with `setAdditionalSafeAreaInsets`.
+
+- **The window must draw under the system bars.** Apps that target Android 15 (API 35) are edge-to-edge by default.
+  Before that, the host turns it on itself, for example with `EdgeToEdge.enable(activity)` from androidx, or
+  `WindowCompat.setDecorFitsSystemWindows(getWindow(), false)`. Otherwise the bars sit outside the window and the safe
+  area is 0.
+- **Let the insets reach the view.** A listener on a parent that consumes the insets (returns
+  `WindowInsetsCompat.CONSUMED`, or pads the parent and passes on smaller insets) leaves `NshView` a safe area of 0.
+  Return the insets unchanged.
+- **Align the host's own views with the same insets.** A host view next to the app (a `WebView` showing the same
+  page) reads them with `ViewCompat.setOnApplyWindowInsetsListener`, returning the insets unchanged. Insets are in
+  pixels; divide by `getResources().getDisplayMetrics().density` for dp, which is also the CSS pixel of a `WebView` at
+  its default zoom:
+
+```java
+ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+    float density = v.getResources().getDisplayMetrics().density;
+    // Hand bars.top / density and bars.bottom / density to the page as CSS variables.
+    return insets;
+});
+```
+
 ## `NshView`
 
 | Method | Description |
@@ -329,8 +359,10 @@ so they have no such API.
 
 One app embedded in several branded host apps takes each host's brand: the host gives the tokens its brand changes,
 as a theme file in the format of `nsh.json`'s `"theme"` (shadcn/ui's `cssVars`, values as CSS writes them). They win
-over the app's tokens of the same names; the app's other tokens stay. Give a token its dark-mode value under `dark`
-(one set only under `light` or `theme` is that color in both modes):
+over the app's tokens of the same names; the app's other tokens stay. Colors the app's theme derives from the
+tokens you override (`"ring": "var(--primary)"`) follow them, and a `var()` in your overrides may name the app's own
+tokens. Give a token its dark-mode value under `dark` (one set only under `light` or `theme` is that color in both
+modes; one set only under `dark` keeps the app's light-mode value):
 
 ```java
 nsh.setThemeOverrides("{ \"cssVars\": {"

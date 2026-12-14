@@ -460,6 +460,23 @@ impl TextEngine for TerminalText {
 
 /// Where each text is in the window in a terminal, its size with it.
 fn text_bounds<C: Component<Props = ()>>() -> std::collections::HashMap<String, Bounds<Points>> {
+    // A text shown twice (a day of two months) is where it shows.
+    let mut origins = std::collections::HashMap::new();
+    let mut shown = std::collections::HashSet::new();
+    for (t, origin, shows) in every_text_bounds::<C>() {
+        if shows || !shown.contains(&t) {
+            if shows {
+                shown.insert(t.clone());
+            }
+            origins.insert(t, origin);
+        }
+    }
+    origins
+}
+
+/// Every text in the window in a terminal (an image view as `<image>`),
+/// where it is and whether it shows.
+fn every_text_bounds<C: Component<Props = ()>>() -> Vec<(String, Bounds<Points>, bool)> {
     let viewport = Size::new(px(390.0), px(844.0));
     let config = EngineConfig {
         viewport,
@@ -537,23 +554,12 @@ fn text_bounds<C: Component<Props = ()>>() -> std::collections::HashMap<String, 
             }
         }
     };
-    // A text shown twice (a day of two months) is where it shows.
-    let mut origins = std::collections::HashMap::new();
-    // An image view as `<image>`.
-    for id in &seen.3 {
-        origins.insert("<image>".to_string(), at(*id).0);
-    }
-    let mut shown = std::collections::HashSet::new();
-    for (id, t) in &seen.0 {
-        let (origin, shows) = at(*id);
-        if shows || !shown.contains(t) {
-            origins.insert(t.clone(), origin);
-            if shows {
-                shown.insert(t.clone());
-            }
-        }
-    }
-    origins
+    let images = seen.3.iter().map(|id| ("<image>".to_string(), at(*id)));
+    let texts = seen.0.iter().map(|(id, t)| (t.clone(), at(*id)));
+    images
+        .chain(texts)
+        .map(|(t, (origin, shows))| (t, origin, shows))
+        .collect()
 }
 
 #[test]
@@ -926,6 +932,33 @@ fn a_terminals_code_block_is_a_band_as_wide_as_its_longest_line_under_its_langua
         long.origin.x.0 + long.size.width.0 <= view - COLUMN,
         "{at:?}"
     );
+}
+
+/// A code block whose language the app names itself, in a header of its
+/// own around the view (the view shows only the code, highlighted by its
+/// language).
+#[component]
+fn OwnHeader() -> impl IntoElement {
+    view().child(text("Python · 2 lines")).child(
+        text_view()
+            .code_block_language_label(false)
+            .markdown("```python\nprint(1)\nprint(2)\n```"),
+    )
+}
+
+#[test]
+fn a_code_block_shows_no_language_label_where_the_app_names_it() {
+    let at = text_bounds::<OwnHeader>();
+    assert!(!at.iter().any(|(t, _)| t == " python "), "{at:?}");
+    // The code right under the app's header, still its band.
+    let header = at["Python · 2 lines"];
+    let code = at
+        .iter()
+        .find(|(t, _)| t.starts_with("print(1)"))
+        .unwrap_or_else(|| panic!("{at:?}"))
+        .1;
+    assert_eq!(code.origin.y.0 - header.origin.y.0, CELL, "{at:?}");
+    assert_eq!(code.origin.x.0 - header.origin.x.0, COLUMN, "{at:?}");
 }
 
 /// A table too wide for the view: a short column and a long one.
@@ -1614,4 +1647,75 @@ fn a_terminals_masked_code_shows_a_dot_a_digit_and_a_slot_an_empty_cell() {
         2,
         "{shown:?}"
     );
+}
+
+/// Three selects 18 Cells wide: two the app makes the trigger of (a band
+/// with a Cell of padding each side), of values of different lengths, and
+/// one showing its own content, a title too long for it.
+#[component]
+fn SizedSelects() -> impl IntoElement {
+    let items = || {
+        vec![
+            SelectItem::new("en", "English"),
+            SelectItem::new("auto", "Auto"),
+            SelectItem::new("long", "English (United Kingdom)"),
+        ]
+    };
+    let band = |word: &'static str| view().px(px(8.0)).child(text(word));
+    view()
+        .child(
+            select()
+                .items(items())
+                .value("en")
+                .trigger(band("English"))
+                .w(px(18.0 * COLUMN)),
+        )
+        .child(
+            select()
+                .items(items())
+                .value("auto")
+                .trigger(band("Auto"))
+                .w(px(18.0 * COLUMN)),
+        )
+        .child(select().items(items()).value("long").w(px(18.0 * COLUMN)))
+}
+
+#[test]
+fn a_terminals_select_trigger_is_as_wide_as_the_select() {
+    let every = every_text_bounds::<SizedSelects>();
+    let get = |label: &str| {
+        every
+            .iter()
+            .find(|(t, _, shows)| t == label && *shows)
+            .map(|(_, b, _)| *b)
+            .unwrap_or_else(|| panic!("no {label} in {every:?}"))
+    };
+    let (english, auto, long) = (get("English"), get("Auto"), get("English (United Kingdom)"));
+    // The selects' left edge: the apps' texts a Cell of padding in, base's
+    // own from it.
+    let start = long.origin.x.0;
+    assert_eq!(english.origin.x.0 - COLUMN, start, "{every:?}");
+    assert_eq!(auto.origin.x.0 - COLUMN, start, "{every:?}");
+    // Every arrow on the Cell before its select's last, a row each: the
+    // trigger is as wide as the select, not as its value, so the arrows
+    // of a column of selects line up.
+    let mut arrows = every
+        .iter()
+        .filter(|(t, _, shows)| t == terminal::SELECT_ARROW.trim_start() && *shows)
+        .map(|(_, b, _)| (b.origin.y.0, b.origin.x.0))
+        .collect::<Vec<_>>();
+    arrows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = start + 16.0 * COLUMN;
+    assert_eq!(
+        arrows,
+        vec![
+            (english.origin.y.0, at),
+            (auto.origin.y.0, at),
+            (long.origin.y.0, at)
+        ],
+        "{every:?}"
+    );
+    // Base's own content stops before the arrow's slot.
+    let end = long.origin.x.0 + long.size.width.0;
+    assert!(end <= start + 15.0 * COLUMN, "{end} {every:?}");
 }

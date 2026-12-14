@@ -211,6 +211,10 @@ impl Mounter {
         // The scroll views whose viewport or content changed: their offset
         // is pulled back within the content once the batch is applied.
         let mut resized: Vec<NodeId> = Vec::new();
+        // The inputs whose value from JS this batch dropped as stale: a
+        // selection JS set with it in the batch is stale too (its offsets
+        // are for the text JS had, not for what the user typed since).
+        let mut stale_values: Vec<NodeId> = Vec::new();
         for item in batch.items {
             self.animator.apply(&item);
             match item {
@@ -362,8 +366,10 @@ impl Mounter {
                     }
                 }
                 MountItem::InputValue { id, text, count } => {
-                    if let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut()) {
-                        field.set_value(&text, count);
+                    if let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut())
+                        && field.set_value(&text, count)
+                    {
+                        stale_values.push(id);
                     }
                 }
                 MountItem::InputContent { id, content } => {
@@ -375,7 +381,9 @@ impl Mounter {
                     id,
                     command: Command::SetSelection { start, end },
                 } => {
-                    if let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut()) {
+                    if !stale_values.contains(&id)
+                        && let Some(field) = self.get_mut(id).and_then(|v| v.field.as_mut())
+                    {
                         field.select(start, end);
                     }
                 }
@@ -604,6 +612,7 @@ impl Mounter {
                 } if matches!(
                     **desktop,
                     nsh_core::desktop::DesktopCommand::PopupMenu { .. }
+                        | nsh_core::desktop::DesktopCommand::ClosePopupMenu
                         | nsh_core::desktop::DesktopCommand::SetMenu(_)
                         | nsh_core::desktop::DesktopCommand::SetMenuBar(_)
                 ) =>
@@ -611,6 +620,9 @@ impl Mounter {
                     match &**desktop {
                         nsh_core::desktop::DesktopCommand::PopupMenu { items, at } => {
                             self.menus.popup(items, *at);
+                        }
+                        nsh_core::desktop::DesktopCommand::ClosePopupMenu => {
+                            self.menus.close_popup();
                         }
                         nsh_core::desktop::DesktopCommand::SetMenu(items) => {
                             self.menus.set_application_menu(items.as_deref());

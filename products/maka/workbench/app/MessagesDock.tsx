@@ -17,15 +17,15 @@
  * under the License.
  */
 
-import { textTooltip } from './ui';
+import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';
+import { hasOpenModalSurface } from './ModalDialog';
 import type {
   AgentQueueAction,
   AgentQueueMessageResult,
@@ -35,7 +35,16 @@ import type {
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { PendingMessage } from './PendingMessage';
-import { C, bodyTextStyle, captionTextStyle, controlStyle } from './ui';
+import {
+  C,
+  bodyTextStyle,
+  captionTextStyle,
+  controlStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  PILL,
+} from './ui';
 import { Icon } from './Icon';
 
 type RowAction = {
@@ -73,7 +82,7 @@ const actionStyle = () =>
     paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: 16,
+    borderRadius: radius(PILL),
   }) as const;
 
 // Queue content belongs to the existing Host watch. Only an uncommitted inline
@@ -209,15 +218,13 @@ export function createMessagesDock(
   const act = async (request: RowAction) => {
     if (!alive || !connected() || request.sessionId !== queue.sessionId || busy()) return;
     const row = entry(request.messageId);
-    if (!row || request.revision !== revision()) {
-      setError(
-        uiMessage('The queue changed before this action. Select the current row again.'),
-        request.kind === 'promote' ? request.messageId : undefined,
-      );
+    if (!row) {
+      setError(missingMessage(), request.kind === 'promote' ? request.messageId : undefined);
       return;
     }
+    const currentRevision = revision();
     if (request.kind === 'edit') {
-      const result = await read(row.messageId, request.revision);
+      const result = await read(row.messageId, currentRevision);
       if (result && alive) {
         review.set(null);
         composing.set(false);
@@ -230,7 +237,7 @@ export function createMessagesDock(
         });
       }
     } else {
-      await change(request.revision, { kind: request.kind, messageId: row.messageId });
+      await change(currentRevision, { kind: request.kind, messageId: row.messageId });
     }
   };
   const save = async () => {
@@ -326,8 +333,7 @@ export function createMessagesDock(
               tooltip={textTooltip(() => tr('Dismiss error'))}
               onPress={inputAction(clearError, null)}
               style={actionStyle()}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
-              focusStyle={{ backgroundColor: C.pressed }}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="close" color={C.muted} />
             </Button>
@@ -388,7 +394,7 @@ export function createMessagesDock(
                         gap: 8,
                       }}
                     >
-                      <Icon name="queue" color={C.muted} />
+                      <Icon name="queue" color={C.secondary} />
                       <Text
                         style={[
                           { ...captionTextStyle, color: C.secondary, flex: 1 },
@@ -405,8 +411,7 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('edit'))}
                         style={actionStyle()}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.pressed }}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="edit" color={C.muted} />
                       </Button>
@@ -418,8 +423,7 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('retract'))}
                         style={actionStyle()}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.pressed }}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="close" color={C.muted} />
                       </Button>
@@ -431,8 +435,7 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('promote'))}
                         style={actionStyle()}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.pressed }}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="send" color={C.muted} />
                       </Button>
@@ -446,20 +449,21 @@ export function createMessagesDock(
         </If>
         <Each of={editing() ? [editing()!] : []} key={(edit) => edit.messageId}>
           {(edit) => {
-            let unbind = () => {};
-            cleanup(() => unbind());
+            const focused = signal(false);
+            effect(() => {
+              if (!focused() || hasOpenModalSurface()) return;
+              return keymap.bind(
+                'escape',
+                () => {
+                  if (!composing()) cancel();
+                },
+                { when: 'always' },
+              );
+            });
             return (
               <Scroll
-                ref={(node) => {
-                  unbind();
-                  unbind = keymap.bind(
-                    'escape',
-                    () => {
-                      if (!composing()) cancel();
-                    },
-                    { when: 'always', within: node },
-                  );
-                }}
+                onFocusIn={() => focused.set(true)}
+                onFocusOut={() => focused.set(false)}
                 style={{ maxHeight: height(), minHeight: 0, flexShrink: 1, flexGrow: 0 }}
               >
                 <View style={{ padding: 12, gap: 8 }}>
@@ -539,8 +543,7 @@ export function createMessagesDock(
                       }
                       onPress={inputAction(save, null)}
                       style={controlStyle()}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      focusStyle={{ backgroundColor: C.pressed }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
                     </Button>

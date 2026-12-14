@@ -119,7 +119,7 @@ fn mail() -> impl IntoElement {
 - **`content`**：三栏中间的一栏，侧边栏所选内容中的条目（例如一个邮箱里的邮件）。没有它时视图只有两栏。
 - **`detail`**：最后一栏，显示其他栏选中的内容。
 
-每一栏都是一个 `NavStack`：它的页面、标题栏、返回按钮和状态都属于这个栈，在一栏中推入或弹出页面不会影响其他栏。各栏的宽度由平台决定：在 iOS 上由 UIKit 决定，并随窗口变化；其他平台上初始采用 iPadOS 的默认值，侧边栏和内容栏宽 320 点，详情栏占据其余空间，用户可拖动栏边调整。外观属于应用：各栏的内容和背景（包括栏之间的分隔线）都由页面绘制。
+每一栏都是一个 `NavStack`：它的页面、标题栏、返回按钮和状态都属于这个栈，在一栏中推入或弹出页面不会影响其他栏。各栏的宽度由平台决定：在 iOS 上由 UIKit 决定，并随窗口变化；其他平台上初始侧边栏宽 200 点、内容栏宽 320 点，详情栏占据其余空间，用户可拖动栏边调整。外观属于应用：各栏的内容和背景（包括栏之间的分隔线）都由页面绘制。
 
 ## 显示哪些栏
 
@@ -149,7 +149,11 @@ fn mail() -> impl IntoElement {
 | `content` | `.content(..)` | `JSX.Element` | 无 | 三栏中间的一栏：一个 `NavStack`。没有它时视图只有两栏。 |
 | `detail` | `.detail(..)` | `JSX.Element` | 无 | 最后一栏：一个 `NavStack`。 |
 | `columnVisibility` | `.column_visibility(..)` | `ColumnVisibility` | 无 | 显示哪些栏（受控）：`"automatic"`、`"all"`、`"doubleColumn"` 或 `"detailOnly"`。不设置时视图自己保存，初始为 `"automatic"`。 |
+| `sidebarWidth` | `.sidebar_width(..)` | `SplitColumnWidth`（`number \| { min?: number; ideal?: number; max?: number }`） | 无 | 侧边栏的目标宽度及可选最小/最大宽度限制，单位为点（传数字即设置 `ideal`；非 iOS 默认 200，iOS 保持系统默认）。紧凑模式下忽略。 |
+| `contentWidth` | `.content_width(..)` | `SplitColumnWidth`（`number \| { min?: number; ideal?: number; max?: number }`） | 无 | 内容栏的目标宽度及可选最小/最大宽度限制，单位为点（传数字即设置 `ideal`；非 iOS 默认 320，iOS 保持系统默认）。两栏或紧凑模式下忽略。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 视图自身：它在父元素中的尺寸（如 `flex-1`）。它不会超出自己的边界，也不从各栏取得最小尺寸。 |
+
+越界或无效宽度值会在各平台统一归一化：非正数或非有限数按未设置忽略；当 `min > max` 时 `min` 收敛到 `max`（以 `max` 为准）；`ideal` 会被限制在 `[min, max]` 区间内。
 
 ## 事件
 
@@ -166,5 +170,5 @@ fn mail() -> impl IntoElement {
 
 ## 平台说明
 
-- **iOS、iPadOS 和 Mac Catalyst**：两栏或三栏的 `UISplitViewController`，每一栏是对应 `NavStack` 的 `UINavigationController`。iPadOS 26 以 Liquid Glass 让侧边栏浮在内容之上。从边缘轻扫和侧边栏按钮都由系统提供。
-- **Android、桌面平台和 Web**：各栏并排显示，用户拖动侧边栏边缘和栏之间的分界即可调整宽度。还能重新排列各栏的工作区是 [`DockArea`](./dock.md)。
+- **iOS、iPadOS 和 Mac Catalyst**：两栏或三栏的 `UISplitViewController`，每一栏是对应 `NavStack` 的 `UINavigationController`。iPadOS 26 以 Liquid Glass 让侧边栏浮在内容之上。从边缘轻扫和侧边栏按钮都由系统提供。`sidebarWidth` 映射到 `preferred/minimum/maximumPrimaryColumnWidth`，`contentWidth` 映射到 `Supplementary` 对应属性（未设置项保持 `UISplitViewControllerAutomaticDimension`）。
+- **Android、桌面平台和 Web**：各栏并排显示，用户拖动侧边栏边缘和栏之间的分界即可在 `min` / `max` 范围内调整宽度（初始宽度为 `ideal`，未设置时默认 200 / 320）。还能重新排列各栏的工作区是 [`DockArea`](./dock.md)。

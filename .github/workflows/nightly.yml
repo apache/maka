@@ -53,6 +53,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       build_date: ${{ steps.meta.outputs.build_date }}
       commit: ${{ github.sha }}
+      update_public_key: ${{ steps.updater-key.outputs.public_key }}
       v8_linux_arm64_key: ${{ steps.v8.outputs.key }}
       v8_linux_arm64_pinned: ${{ steps.v8.outputs.pinned }}
     steps:
@@ -67,12 +68,14 @@ jobs:
       - name: Update Rust
         run: rustup update stable --no-self-update
 
-      - name: Verify updater signing keypair before building or publishing
+      - id: updater-key
+        name: Verify updater signing keypair before building or publishing
         env:
           MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
           MAKA_UPDATE_PUBLIC_KEY: ${{ vars.MAKA_UPDATE_PUBLIC_KEY }}
         run: |
           node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
             import { derivePublicKey } from "./scripts/rust/nightly-manifest.mjs";
             const secret = (process.env.MAKA_UPDATE_SIGNING_KEY ?? "").trim();
             const pub = (process.env.MAKA_UPDATE_PUBLIC_KEY ?? "").trim();
@@ -82,6 +85,7 @@ jobs:
             if (derivePublicKey(secret) !== pub) {
               throw new Error("MAKA_UPDATE_SIGNING_KEY does not match MAKA_UPDATE_PUBLIC_KEY");
             }
+            appendFileSync(process.env.GITHUB_OUTPUT, `public_key=${pub}\n`);
           '
 
       - id: meta
@@ -108,10 +112,9 @@ jobs:
       pack_npm: ${{ inputs.publish_npm }}
       version: ${{ needs.prepare.outputs.version }}
       commit: ${{ needs.prepare.outputs.commit }}
-      environment: nightly
+      update_public_key: ${{ needs.prepare.outputs.update_public_key }}
       v8_linux_arm64_key: ${{ needs.prepare.outputs.v8_linux_arm64_key }}
       v8_linux_arm64_pinned: ${{ needs.prepare.outputs.v8_linux_arm64_pinned }}
-    secrets: inherit
 
   build-ios:
     needs: [prepare]
@@ -252,8 +255,9 @@ jobs:
 
       - name: Include installer script and ASF DISCLAIMER
         run: |
-          cp scripts/install-nightly.sh dist/install.sh
-          chmod +x dist/install.sh
+          node scripts/rust/package-nightly.mjs render-install-script \
+            --channel nightly \
+            --output dist/install.sh
           cp DISCLAIMER dist/DISCLAIMER
 
       - name: Roll previous nightly into nightly-previous
@@ -331,6 +335,25 @@ jobs:
           # exact PREV_COMMIT and PREV_VERSION live in prev-meta.json and prev-notes.md.
           gh release create nightly-previous "${prev_files[@]}"             --repo "$GITHUB_REPOSITORY"             --target main             --prerelease             --latest=false             --title "Maka Nightly (Previous: ${PREV_VERSION})"             --notes-file prev-notes.md
 
+      - name: Generate automated nightly release notes
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          NIGHTLY_NOTES: ${{ inputs.notes }}
+        run: |
+          notes_args=(
+            --channel nightly
+            --repo "$GITHUB_REPOSITORY"
+            --head-commit "$COMMIT"
+            --notes-env NIGHTLY_NOTES
+            --output auto-notes.md
+          )
+          if [[ -f prev-meta.json ]]; then
+            notes_args+=(--previous-meta prev-meta.json)
+          fi
+          node scripts/rust/release-notes.mjs "${notes_args[@]}"
+
       - name: Generate checksums, signed updater manifest, and release notes
         env:
           MAKA_UPDATE_SIGNING_KEY: ${{ secrets.MAKA_UPDATE_SIGNING_KEY }}
@@ -353,7 +376,10 @@ jobs:
             --expected-public-key "$MAKA_UPDATE_PUBLIC_KEY"
           )
           if [[ -n "$NIGHTLY_NOTES" ]]; then
-            args+=(--notes "$NIGHTLY_NOTES")
+            args+=(--notes-env NIGHTLY_NOTES)
+          fi
+          if [[ -s auto-notes.md ]]; then
+            args+=(--notes-file auto-notes.md)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)

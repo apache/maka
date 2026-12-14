@@ -20,8 +20,8 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSTextField, NSTextView, NSView,
-        NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSTextField, NSTextInputClient,
+        NSTextView, NSView, NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRange, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -38,11 +38,17 @@ fn note(event: String) {
 #[component]
 fn Page() -> impl IntoElement {
     let step = signal(STEP.load(Ordering::SeqCst));
+    let val = signal(String::new());
     let log = signal(String::new());
     set_interval(Duration::from_millis(5), move || {
         let now = STEP.load(Ordering::SeqCst);
         if step.get_untracked() != now {
             step.set(now);
+            if now == 3 {
+                nsh_core::i18n::set_locale(nsh_core::platform::Locale::parse("ja"));
+            } else if now == 4 {
+                val.set(String::new());
+            }
         }
         let now = EVENTS.lock().unwrap().join(", ");
         if log.get_untracked() != now {
@@ -64,6 +70,8 @@ fn Page() -> impl IntoElement {
         .gap(px(12.0))
         .child(
             field("a")
+                .value(move || val.get())
+                .on_change(move |text: &str| val.set(text.to_owned()))
                 .placeholder(move || {
                     if step.get() == 0 {
                         "first hint".to_owned()
@@ -242,11 +250,132 @@ pub(super) fn run() {
     settle();
     assert_eq!(a.stringValue().to_string(), "x");
 
-    // The focus really leaves: `a` reports its blur, then `b` its focus.
+    // Start an active IME composition on `a` (which has a non-empty
+    // placeholder) and switch app locale mid-composition. The placeholder
+    // update must defer so AppKit does not end/restart editing and commit
+    // the marked text prematurely.
+    {
+        let ed = editing(&a);
+        let marked = NSString::from_str("zh");
+        // SAFETY: NSTextInputClient on the active field editor on the main thread.
+        let _: () = unsafe {
+            msg_send![
+                &*ed,
+                setMarkedText: &*marked,
+                selectedRange: NSRange::new(marked.length(), 0),
+                replacementRange: NSRange::new(isize::MAX as usize, 0)
+            ]
+        };
+        assert!(ed.hasMarkedText(), "marked text did not start");
+        let marked_before = ed.markedRange();
+        let sel_before = ed.selectedRange();
+        assert_eq!(marked_before, NSRange::new(1, 2));
+
+        STEP.store(3, Ordering::SeqCst);
+        for _ in 0..8 {
+            settle();
+        }
+        assert_eq!(
+            events(),
+            ["focus a"],
+            "locale switch during composition reported focus change"
+        );
+        let ed_after = editing(&a);
+        assert!(
+            ed_after.hasMarkedText(),
+            "locale switch prematurely committed IME marked text"
+        );
+        assert_eq!(ed_after.markedRange(), marked_before);
+        assert_eq!(ed_after.selectedRange(), sel_before);
+
+        // Committing the composition as an IME does must flush the deferred
+        // locale onto both pre-existing and newly committed text.
+        let committed = NSString::from_str("直");
+        // SAFETY: NSTextInputClient commit on the active field editor.
+        let _: () = unsafe {
+            msg_send![
+                &*ed_after,
+                insertText: &*committed,
+                replacementRange: marked_before
+            ]
+        };
+        let key = NSString::from_str("NSLanguage");
+        let ja = NSString::from_str("ja");
+        until(
+            "deferred locale did not apply to storage after IME commit",
+            || {
+                let ed_now = editing(&a);
+                // SAFETY: the field editor owns its storage during this check.
+                let Some(storage) = (unsafe { ed_now.textStorage() }) else {
+                    return false;
+                };
+                let all = NSRange::new(0, storage.length());
+                if all.length == 0 {
+                    return false;
+                }
+                let mut effective = NSRange::new(0, 0);
+                // SAFETY: `all` covers `storage`.
+                let got = unsafe {
+                    storage.attribute_atIndex_longestEffectiveRange_inRange(
+                        &key,
+                        0,
+                        &mut effective,
+                        all,
+                    )
+                };
+                effective == all
+                    && got.as_deref().and_then(|v| v.downcast_ref::<NSString>()) == Some(&*ja)
+            },
+        );
+    }
+
+    // Controlled programmatic clear while `a` is still focused must flush the
+    // deferred placeholder immediately (before blur) without reporting a blur.
+    STEP.store(4, Ordering::SeqCst);
+    let key = NSString::from_str("NSLanguage");
+    let ja = NSString::from_str("ja");
+    until(
+        "programmatic clear did not flush deferred placeholder before blur",
+        || {
+            if !a.stringValue().to_string().is_empty() {
+                return false;
+            }
+            let Some(hint) = a.placeholderAttributedString() else {
+                return false;
+            };
+            // SAFETY: index 0 is within the non-empty placeholder string.
+            let got =
+                unsafe { hint.attribute_atIndex_effectiveRange(&key, 0, std::ptr::null_mut()) };
+            got.as_deref().and_then(|v| v.downcast_ref::<NSString>()) == Some(&*ja)
+        },
+    );
+    assert_eq!(
+        events(),
+        ["focus a"],
+        "programmatic clear with deferred placeholder flush reported focus change"
+    );
+    let _ = editing(&a);
+
+    // The focus really leaves: `a` reports its blur, then `b` its focus,
+    // and the placeholder still carries the new locale.
     assert!(window.makeFirstResponder(Some(&b)));
     until("no blur a after the focus left", || {
         events() == ["focus a", "blur a", "focus b"]
     });
+    {
+        let key = NSString::from_str("NSLanguage");
+        let ja = NSString::from_str("ja");
+        let hint = a
+            .placeholderAttributedString()
+            .expect("placeholder attributed string");
+        // SAFETY: index 0 is within the non-empty placeholder string.
+        let got = unsafe { hint.attribute_atIndex_effectiveRange(&key, 0, std::ptr::null_mut()) };
+        assert_eq!(
+            got.as_deref().and_then(|v| v.downcast_ref::<NSString>()),
+            Some(&*ja),
+            "deferred placeholder did not pick up ja after blur"
+        );
+    }
     for _ in 0..4 {
         settle();
     }

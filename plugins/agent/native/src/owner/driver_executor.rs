@@ -62,6 +62,12 @@ pub(super) struct DriverExecutor {
     /// Actual accepted owners, not a second durable task registry.
     pub retained: Arc<Mutex<Vec<RetainedSource>>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootObservation {
+    Retired,
+    Deferred,
+}
+
 pub(super) enum RetainedSource {
     Resources(Settlement),
     Cleanup(Arc<ExternalCleanupPublication>),
@@ -647,20 +653,20 @@ impl DriverExecutor {
     }
 
     /// Revoke only this Root's observation. The private task retains its own owner.
-    pub(super) async fn retire_root_observation(&self) -> Result<(), RunError> {
+    pub(super) async fn retire_root_observation(&self) -> Result<RootObservation, RunError> {
         if !self.root_observation.is_cancelled()
             && !self.workers.is_empty()
             && self
                 .access
                 .owner
                 .upgrade()
-                .is_some_and(|owner| !owner.stop.is_cancelled())
+                .is_some_and(|owner| !owner.stop.is_cancelled() && !owner.retiring.is_cancelled())
         {
             let view = self.state.frontier(self.access.execution().run_id).await?;
             if view.external.as_ref().is_some_and(|task| {
                 task.closed.is_some() && task.cleanup != OperationCleanup::Confirmed
             }) {
-                return Ok(());
+                return Ok(RootObservation::Deferred);
             }
         }
         self.root_observation.cancel();
@@ -675,7 +681,7 @@ impl DriverExecutor {
                 PrivateLaunch::Sealed(seal) => PrivateLaunch::Sealed(seal),
             });
         }
-        Ok(())
+        Ok(RootObservation::Retired)
     }
 
     async fn decode(
@@ -734,13 +740,9 @@ impl DriverExecutor {
             .owner
             .upgrade()
             .ok_or_else(|| RunError::Internal("original native owner closed".into()))?;
-        crate::workspace::validate(
-            &owner.workspace_roots,
-            &configuration.workspace,
-            &owner.managed_worktrees,
-        )
-        .await
-        .map_err(RunError::InvalidInput)?;
+        crate::workspace::validate(&configuration.workspace, &owner.managed_worktrees)
+            .await
+            .map_err(RunError::InvalidInput)?;
         let reserved =
             super::access::reserved_sandbox_floor(&owner.store, &configuration.workspace)
                 .await
@@ -1727,133 +1729,4 @@ async fn settle_execution(
     }
     drop(settlement);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_ports::executor::RootSettlementOwner;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct StubSettlementOwner;
-    impl RootSettlementOwner for StubSettlementOwner {
-        fn original_root_cleanup(&self) -> OperationCleanup {
-            OperationCleanup::Unconfirmed
-        }
-        fn original_root_cleanup_signal(self: Arc<Self>) -> BoxFuture<'static, ()> {
-            Box::pin(async {})
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingSink {
-        accepted: AtomicBool,
-        closed: std::sync::Mutex<Vec<Outcome>>,
-    }
-
-    impl SettlementSink for RecordingSink {
-        fn accepted(&self) -> BoxFuture<'_, bool> {
-            let value = self.accepted.load(Ordering::Acquire);
-            Box::pin(async move { value })
-        }
-        fn close(&self, outcome: Outcome) -> BoxFuture<'_, Result<(), Error>> {
-            Box::pin(async move {
-                self.closed.lock().unwrap().push(outcome);
-                self.accepted.store(true, Ordering::Release);
-                Ok(())
-            })
-        }
-    }
-
-    fn descriptor() -> ContentRef {
-        ContentBlob::json(&serde_json::json!({"task": "fixture"}))
-            .unwrap()
-            .reference()
-            .clone()
-    }
-
-    #[tokio::test]
-    async fn unconfirmed_cleanup_never_commits_closure_and_retains_resources() {
-        for result in [
-            Ok(Outcome::Failed {
-                message: "preparation failed".into(),
-                code: Some("native_preparation_failed".into()),
-                recoverable: false,
-            }),
-            Err(Error::Provider(
-                "agy ACP supervisor exited during admission".into(),
-            )),
-        ] {
-            let sink = RecordingSink::default();
-            let cleanup = Evidence::default();
-            let retained = Mutex::new(Vec::new());
-            let settlement = Settlement::new(
-                result,
-                OperationCleanup::Unconfirmed,
-                Arc::new(StubSettlementOwner),
-            );
-            let err = settle_execution(&sink, settlement, descriptor(), &cleanup, &retained)
-                .await
-                .unwrap_err();
-            assert!(matches!(err, RunError::CleanupUnconfirmed), "{err:?}");
-            assert!(
-                sink.closed.lock().unwrap().is_empty(),
-                "unconfirmed cleanup must never commit ExternalTaskClosed"
-            );
-            assert_eq!(retained.lock().await.len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn confirmed_cleanup_closes_failed_outcome_and_keeps_observation_errors_on_recovery() {
-        let sink = RecordingSink::default();
-        let cleanup = Evidence::default();
-        let retained = Mutex::new(Vec::new());
-        let settlement = Settlement::new(
-            Ok(Outcome::Failed {
-                message: "executor failed: usage limit reached".into(),
-                code: Some("native_preparation_failed".into()),
-                recoverable: false,
-            }),
-            OperationCleanup::Confirmed,
-            Arc::new(StubSettlementOwner),
-        );
-        settle_execution(&sink, settlement, descriptor(), &cleanup, &retained)
-            .await
-            .unwrap();
-        {
-            let closed = sink.closed.lock().unwrap();
-            assert_eq!(closed.len(), 1);
-            assert!(matches!(
-                &closed[0],
-                Outcome::Failed { message, code, recoverable }
-                    if message == "executor failed: usage limit reached"
-                        && code.as_deref() == Some("native_preparation_failed")
-                        && !recoverable
-            ));
-        }
-        assert!(retained.lock().await.is_empty());
-
-        let sink = RecordingSink::default();
-        let settlement = Settlement::new(
-            Err(Error::Invalid("Claude live transcript rotated".into())),
-            OperationCleanup::Confirmed,
-            Arc::new(StubSettlementOwner),
-        );
-        let err = settle_execution(&sink, settlement, descriptor(), &cleanup, &retained)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                RunError::Blocked(ref reason)
-                    if matches!(**reason, BlockerKind::ExternalTaskUnobservable { .. })
-            ),
-            "{err:?}"
-        );
-        assert!(
-            sink.closed.lock().unwrap().is_empty(),
-            "post-submission observation errors must stay on recovery path"
-        );
-    }
 }

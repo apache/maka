@@ -41,6 +41,8 @@ export interface RoomDirectory {
   searchAgents(rootId: string, query: string): Promise<AgentSession[]>;
   observeSession(rootId: string, sessionId: string): Promise<AgentSession>;
   openAgent(rootId: string, sessionId: string): Promise<boolean>;
+  botSessionId?(rootId: string): string | null;
+  openBot?(rootId: string): Promise<string | null>;
 }
 
 /** Routing and presentation operations owned by the selected workbench root. */
@@ -55,7 +57,8 @@ export interface ConversationShell {
   openSession(sessionId: string | null): Promise<boolean>;
   openSettings(model?: ModelSelection, page?: string): void;
   sidebarShown(): boolean;
-  sidebarHover?(inside: boolean): void;
+  /** Drives the collapsed sidebar's hover-peek, where the shell floats one on the desktop. */
+  sidebarHover?(entered: boolean, unmounted?: boolean): void;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -82,6 +85,8 @@ export interface ConversationShell {
   sessionRemoved?(sessionId: string): Promise<boolean>;
   /** Refreshes whichever pane currently holds `sessionId` after a committed metadata change. */
   sessionChanged?(sessionId: string): Promise<void>;
+  /** Unified multi-computer fleet controller shared with docked and overlay sidebars. */
+  fleet?: unknown;
 }
 
 /** A side question that is not asked yet. Its conversation is created when it is. */
@@ -94,12 +99,30 @@ export interface SideQuestionRequest {
   discard(sessionId: string): Promise<void>;
 }
 
+/** Active workspace's sidebar visibility, toggle, and hover-peek controls for the global chrome bar. */
+export interface SidebarControl {
+  /** True when the sidebar is currently shown (docked or as a floating drawer). */
+  shown(): boolean;
+  /** Toggles the sidebar (docks/collapses when room allows, else toggles the floating drawer). */
+  toggle(): void;
+  /** Drives the collapsed sidebar's hover-peek, where the workspace floats one on the desktop. */
+  hover?(entered: boolean, unmounted?: boolean): void;
+}
+
 export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   leave(): Promise<boolean>;
   /** Finds or creates the Maka Bot conversation and returns its id. */
   openBot(): Promise<string>;
+  /** Opens Automations inside this Root's surface, optionally filtered to one conversation. */
+  openAutomations?(sessionFilter?: string | null): void;
+  /** Closes Automations inside this Root's surface without changing the selected session. */
+  closeAutomations?(): void;
+  /** True while Automations is currently open inside this Root's surface. */
+  automationsOpen?(): boolean;
+  /** Sidebar controls for the global top chrome bar. */
+  sidebar?: SidebarControl;
   /** Floating mini-conversation and composer overlaid when the workspace stage is fullscreen. */
   floatingComposer?(): unknown;
   /** Adds text to the end of the selected conversation's draft and focuses it. */
@@ -129,39 +152,57 @@ export interface QuickAction {
     | QuickIcon
     | 'folder'
     | 'copy'
+    | 'edit'
     | 'minus'
     | 'refresh'
     | 'close'
     | 'stop'
+    | 'trash'
     | 'settings'
-    | 'command';
+    | 'command'
+    | 'pin'
+    | 'bot';
   startsGroup?: boolean;
+  /** Styles the action with a destructive tone without requiring a confirmation prompt. */
+  destructive?: boolean | undefined;
+  /** Optional keymap binding shown in the actions menu and active when provided synchronously. */
+  shortcut?: string | undefined;
   title: string;
   confirm?: string;
   run(): void;
 }
 /** A result the launcher ranks among every tool's results and draws itself. */
 export interface QuickItem {
-  /** Additional actions are resolved for the selected instance when the menu opens. */
-  actions?(): Promise<readonly QuickAction[]>;
+  /**
+   * Additional actions for the selected item: either a static array (available immediately
+   * for shortcuts and the menu) or an async resolver called when the menu opens.
+   */
+  readonly actions?: readonly QuickAction[] | (() => Promise<readonly QuickAction[]>) | undefined;
   /** Stable across runs when `remembered`, and unique within the tool. */
   readonly id: string;
   readonly title: string;
   readonly detail?: string | undefined;
+  readonly badge?: string | undefined;
+  /** Optional section header when rendered inside an entered tool scope. */
+  readonly section?: string | undefined;
+  /** Draws a native pin indicator on the row. */
+  readonly pinned?: boolean | undefined;
   readonly icon: QuickIcon | 'maka';
   /** Replaces `icon` once it returns a picture. Read only for rows on screen, so it may load. */
   readonly image?: (() => string | undefined) | undefined;
   /** The kind of result, shown beside it. */
   readonly source: string;
-  /** What Return does, named in the launcher's footer. */
-  readonly action: string;
+  /** What Return does, named in the launcher's footer. Omit for non-actionable status rows. */
+  readonly action?: string | undefined;
   /** How well it matches the query, lower being better. */
   readonly match: number;
   /** A fresh result to put ahead of usage-based recommendations, newest first. */
   readonly recommendedAt?: number | undefined;
   /** Counts its uses for ranking and recommendations; private results leave it unset. */
   readonly remembered?: boolean | undefined;
-  run(): void;
+  /** Omit the submitted query from launcher input history. */
+  readonly privateQuery?: boolean | undefined;
+  run?(): void;
 }
 
 /** A tool's own line on the launcher's home page. */
@@ -177,8 +218,49 @@ export interface QuickEntry {
   readonly trailing?: string | undefined;
   /** Searched; the first is shown beside the entry. */
   readonly keywords: readonly string[];
+  /** Maximum ranked results shown while entered into this entry; defaults to the launcher limit. */
+  readonly maxItems?: number | 'unlimited' | undefined;
+  /** Optional placeholder shown while entered into this entry's scope. */
+  readonly placeholder?: string | undefined;
+  /** Allows `<alias|keyword> <query>` to enter this entry's scope even when `run` is set. */
+  readonly scopeable?: boolean | undefined;
   /** Runs at once; without it, choosing the entry types the first keyword. */
   run?(): void;
+}
+
+/** An inline scope entered via `<trigger> <query>` without adding a home command row. */
+export interface QuickInlineScope {
+  /** Unique within the tool, passed back through `activeEntry()` and `enter()`. */
+  readonly id: string;
+  readonly title: string;
+  readonly icon: QuickIcon | 'maka';
+  /**
+   * Explicit user-configured alias for this item. When set, it replaces `triggers` as
+   * the sole scope trigger and outranks built-in plugin keywords.
+   */
+  readonly alias?: string | undefined;
+  /**
+   * Default trigger words used when `alias` is unset (such as preset aliases or un-aliased
+   * single-word names). Ignored when `alias` is set.
+   */
+  readonly triggers?: readonly string[] | undefined;
+}
+
+/** A free-text fallback offered while a query is typed on the home screen. */
+export interface QuickFallback {
+  readonly id: string;
+  readonly title: string;
+  readonly icon?: QuickIcon | 'maka' | undefined;
+  readonly detail?: string | undefined;
+  /**
+   * Where the fallback appears while a query is typed on the home screen.
+   * Defaults to `'bar'`. Multiple `'row'` fallbacks appear together in registration order
+   * under a dedicated fallback section after ranked search results.
+   */
+  readonly placement?: 'bar' | 'row' | undefined;
+  /** Shortcut bound while a query is typed on the home screen; the first matching fallback wins. */
+  readonly shortcut?: 'mod+enter' | undefined;
+  run(query: string): void;
 }
 
 export interface QuickPreview {
@@ -188,27 +270,82 @@ export interface QuickPreview {
 }
 
 export interface QuickToolHandle {
-  /** A direct question from the launcher's query, when offered by its conversation tool. */
-  askQuestion?(text: string): void;
+  /** Opts the launcher input bar into voice dictation while this tool is active. */
+  readonly dictation?: boolean | undefined;
+  /** Free-text fallback actions offered while a query is typed on the home screen. */
+  fallbacks?(query: string): readonly QuickFallback[];
   emptyMessage?(): string;
   /** Opts the entered tool into a two-column list and detail view. */
   preview?(itemId: string): QuickPreview | undefined;
+  /** Optional inline scopes entered via `<trigger> <query>` (such as `{query}` Quicklinks). */
+  scopes?(): readonly QuickInlineScope[];
   /** Results for the query; for a blank query, whatever could be recommended. */
   items(): readonly QuickItem[];
   entries(): readonly QuickEntry[];
 }
 
-/** A tool living in the quick launcher, which draws what it attaches. */
-export interface QuickTextEditor {
-  title: string;
-  value(): string;
-  change(value: string): void;
-  error(): string | undefined;
+export interface QuickPanelOptions {
+  readonly params?: unknown;
+}
+
+export interface QuickOpenSessionOptions {
+  /** Where to open the session. Defaults to `'launcher'`. */
+  readonly target?: 'main' | 'launcher' | undefined;
+  /** Optional message to send immediately once opened in the launcher. */
+  readonly initialMessage?: string | undefined;
+  /**
+   * When `true` and `initialMessage` is provided, preserve any saved draft or slash command
+   * by appending to the draft instead of sending immediately.
+   */
+  readonly preserveDraft?: boolean | undefined;
+}
+
+export type QuickBotDraftInput =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'files'; readonly paths: readonly string[] }
+  | {
+      readonly kind: 'binary';
+      readonly name: string;
+      readonly mime: string;
+      readonly data: Uint8Array;
+    };
+
+export interface QuickPanelInput {
+  readonly params?: unknown;
+  back(): void;
+  close?(): void;
+  enter(entryId: string, query?: string): void;
+  openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
 }
 
 export interface QuickToolInput {
+  /** Opens launcher dictation, or this tool's settings if dictation is turned off. */
+  startDictation(): Promise<void>;
+  /**
+   * Open the quick launcher window if it is currently closed, or clear any open
+   * tool sub-surface back to the launcher home screen.
+   */
+  open(): void;
+  /** Open this tool's contributed settings inside the launcher. */
+  openSettings(): void;
+  /** Open a panel contributed by the same instance. */
+  openPanel(viewId: string, options?: QuickPanelOptions): boolean | Promise<boolean> | void;
+  /** Open a conversation session in the launcher or the main window. */
+  openSession(sessionId: string, options?: QuickOpenSessionOptions): Promise<boolean>;
+  /**
+   * Stage text, files, or binary attachments into Maka Bot's composer draft and open
+   * Maka Bot in the launcher without auto-sending.
+   */
+  stageBotDraft?(draft: QuickBotDraftInput): Promise<boolean>;
+  /** Dismiss the launcher and open a Stage URI (for example `note://...`) in the main window. */
+  openStageUri(uri: string): Promise<boolean>;
+  /** The conversation session currently active in the main window, if any. */
+  currentSession(): string | null;
+  /** Whether the quick launcher window is currently open. */
+  visible(): boolean;
+  /** The entry id currently entered within this tool, or null when not entered. */
+  activeEntry(): string | null;
   openSystemPermissions(): void;
-  editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
   query(): string;
   /** Dismisses the launcher once a result has done its work. */
@@ -221,6 +358,8 @@ export interface ConversationPreviewHandle {
   shown(): boolean;
   fullscreen?(): boolean;
   setFullscreen?(value: boolean): void;
+  leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;
+  workspaceState?(): 'loading' | 'ready' | 'unavailable';
   modalSuppressed(): boolean;
   close(): void;
   focused(): boolean;
@@ -229,10 +368,12 @@ export interface ConversationPreviewHandle {
 export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
   openRooms?: (() => void) | undefined;
-  openComputers?: (() => void) | undefined;
+  /** The Conversations/Rooms switch, drawn where the Rooms sidebar draws it. */
+  modeSwitch?: (() => Element) | undefined;
+  /** Multi-computer fleet source owned by the workbench shell. */
+  fleet?: unknown;
+  /** Present while the navigation floats on hover over a collapsed sidebar: docks the sidebar. */
   pinSidebar?: (() => void) | undefined;
-  suppressSidebarHover?: (() => void) | undefined;
-  holdSidebarHover?: ((active: boolean) => void) | undefined;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
   readonly _element?: Element;
 }
@@ -287,6 +428,9 @@ export interface RoomWorkspaceHandle {
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
+  leave?(): Promise<boolean>;
+  /** Sidebar controls for the global top chrome bar. */
+  sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */
   agentPane?(): {
     sessionId(): string | null;
@@ -305,8 +449,10 @@ export interface RoomWorkspaceInput<Element = unknown> {
   blocked(): boolean;
   sidebarExpanded(): boolean;
   setSidebarExpanded(expanded: boolean): void;
+  sidebarWidth(): number;
+  setSidebarWidth(width: number): void;
   openSession(sessionId: string): void;
-  openSettings(): void;
+  openSettings(model?: ModelSelection, page?: string): void;
   modeSwitch(): Element;
   attach(handle: RoomWorkspaceHandle): void;
   flushSessionDraft?(sessionId: string): Promise<boolean>;
@@ -318,6 +464,7 @@ export const roomWorkspaceView = defineUiViewContract<RoomWorkspaceInput>(
   'maka.conversations.rooms',
 );
 
+export const quickPanelView = defineUiViewContract<QuickPanelInput>('maka.quick-launcher.panel');
 export const quickToolView = defineUiViewContract<QuickToolInput>('maka.quick-launcher.tool');
 /** The workbench's settings page of every quick tool, which holds the tools' own pages. */
 export const quickToolsSettings = 'quickTools';
@@ -327,16 +474,40 @@ export interface SettingsRoute {
   readonly id: string;
 }
 
+export interface SettingsViewHandle {
+  leave(next: () => void): void;
+  busy(): boolean;
+}
+
 export interface SettingsViewInput {
   readonly page?: string;
   opened(): boolean;
   /** Increments on explicit openSettings() requests so an already-open Settings dialog can navigate. */
   navigation?(): number;
   close(): void;
+  /** Close Settings if needed and open a Stage URI (for example `note://...`) in the main window. */
+  openStageUri?(uri: string): boolean;
+  /** True when the host renders its own top bar above Settings, so inline title bars are omitted. */
+  topChrome?(): boolean;
+  /** False when configuring a remote/WSL computer rather than the local desktop host. */
+  isLocalTarget?(): boolean;
+  /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */
+  attach?(handle: SettingsViewHandle): () => void;
   readonly model?: ModelSelection;
 }
 
 export const settingsViewContract = defineUiViewContract<SettingsViewInput>('maka.settings');
+
+export interface StoragePluginViewInput {
+  readonly packageId: string;
+  /** Refresh Storage Settings totals after plugin-side cleanup. */
+  refreshOverview(): Promise<void>;
+  /** Open a Stage URI (for example `note://...`) from the plugin storage manager. */
+  openStageUri?(uri: string): boolean;
+}
+
+export const storagePluginView =
+  defineUiViewContract<StoragePluginViewInput>('maka.storage.plugin');
 
 export interface SettingsPageAction {
   label: string;

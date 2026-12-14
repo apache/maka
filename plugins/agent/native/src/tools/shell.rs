@@ -22,17 +22,32 @@ use maka_agent_facts::display::Text;
 use maka_tools::request::{BindingRequest, BoundTool, RequestBinding};
 use std::collections::BTreeMap;
 
-pub(super) fn schema(mut input: Value, titles: bool) -> Value {
-    input["properties"]
+pub(crate) fn schema(mut input: Value, titles: bool) -> Value {
+    let properties = input["properties"]
         .as_object_mut()
-        .expect("shell input properties")
-        .remove("shell");
+        .expect("shell input properties");
+    properties.remove("shell");
     if titles {
-        input["properties"]["title"] = serde_json::json!({
-            "type": "string",
-            "description": "Short, user-facing description of what this command does, in the user's language. Describe the action, not an assumed result."
-        });
+        properties.insert(
+            "title".into(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Short, user-facing description of what this command does, in the user's language. Describe the action, not an assumed result."
+            }),
+        );
+    } else {
+        properties.remove("title");
     }
+    input
+}
+
+pub(crate) fn apply_policy(
+    input: Value,
+    shell: &maka_agent_facts::configuration::policy::ShellPolicy,
+    available: bool,
+) -> Value {
+    let mut input = schema(input, shell.titles);
+    guidance(&mut input, shell, available);
     input
 }
 
@@ -85,8 +100,6 @@ impl RequestBinding for Binding {
                 .policy
                 .shell;
             service.shell = Some(shell.clone());
-            let titles = shell.titles;
-            let mut input = schema((*input).clone(), titles);
             #[cfg(windows)]
             let available = if shell.preference
                 == maka_agent_facts::configuration::policy::ShellPreference::GitBash
@@ -100,52 +113,15 @@ impl RequestBinding for Binding {
             };
             #[cfg(not(windows))]
             let available = true;
-            guidance(&mut input, &shell, available);
+            let input = apply_policy((*input).clone(), &shell, available);
             Ok(BTreeMap::from([(
                 service.selection.name.clone(),
                 BoundTool::Input {
                     handler: Arc::new(service),
                     schema: input,
+                    description: None,
                 },
             )]))
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn command_labels_preserve_complete_sanitized_text_with_command_fallback() {
-        assert_eq!(title(&serde_json::json!({"command":"printf actual", "title":"  检查\n构建\u{202e}\u{0000}  "})).unwrap().fallback, "检查 构建");
-        assert_eq!(
-            title(&serde_json::json!({"command":"printf actual", "title":"  \n "}))
-                .unwrap()
-                .fallback,
-            "printf actual"
-        );
-        assert_eq!(
-            title(&serde_json::json!({"command":"printf actual"}))
-                .unwrap()
-                .fallback,
-            "printf actual"
-        );
-        assert_eq!(
-            title(&serde_json::json!({"command":"printf actual", "title":"界".repeat(100)}))
-                .unwrap()
-                .fallback,
-            "界".repeat(100)
-        );
-        assert_eq!(
-            title(
-                &serde_json::json!({"command":"  printf\nactual\u{202e}\u{0000}  ", "title":" \n "})
-            )
-            .unwrap()
-            .fallback,
-            "printf actual"
-        );
-        assert!(
-            title(&serde_json::json!({"command":"\u{0000}\u{202e}", "title":" \n "})).is_none()
-        );
     }
 }

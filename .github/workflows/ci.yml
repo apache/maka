@@ -104,7 +104,6 @@ jobs:
       has_tests: ${{ steps.archive.outputs.has_tests }}
       nextest: ${{ steps.archive.outputs.nextest }}
       filter: ${{ steps.archive.outputs.filter }}
-      native: ${{ steps.upload-native.outputs.artifact-id }}
       cli: ${{ steps.upload-cli.outputs.artifact-id }}
       rest: ${{ steps.upload-rest.outputs.artifact-id }}
     steps:
@@ -125,14 +124,8 @@ jobs:
       - name: Build and archive selected tests
         id: archive
         run: node scripts/ci.mjs archive
-      - uses: actions/upload-artifact@v7
-        id: upload-native
-        if: steps.archive.outputs.has_tests == 'true'
-        with:
-          name: root-tests-native-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/root-tests-native.tar.zst
-          compression-level: 0
-          if-no-files-found: ignore
+      - name: Run Layer-1 core invariant proptests
+        run: node scripts/ci.mjs check invariants
       - uses: actions/upload-artifact@v7
         id: upload-cli
         if: steps.archive.outputs.has_tests == 'true'
@@ -189,7 +182,14 @@ jobs:
         env:
           MAKA_CI_FILTER: ${{ needs.root-build.outputs.filter }}
           MAKA_CI_HELPERS: ${{ toJSON(matrix.helpers) }}
+          MAKA_DIAGNOSTIC_DIR: ${{ runner.temp }}/maka-diagnostics
         run: node scripts/ci.mjs replay '${{ matrix.group }}' '${{ matrix.partition }}' "$MAKA_CI_HELPERS" -E "$MAKA_CI_FILTER"
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: diagnostics-${{ matrix.group }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/maka-diagnostics
+          if-no-files-found: ignore
 
   suites:
     needs: plan
@@ -228,6 +228,7 @@ jobs:
         shell: bash
         env:
           MAKA_UI_ARTIFACT_DIR: ${{ runner.temp }}/maka-ui-artifacts
+          MAKA_DIAGNOSTIC_DIR: ${{ runner.temp }}/maka-diagnostics
         run: |
           set -o pipefail
           node scripts/ci.mjs verify '${{ matrix.id }}' 2>&1 | tee "$RUNNER_TEMP/maka-suite-verify.log"
@@ -238,6 +239,7 @@ jobs:
           path: |
             ${{ runner.temp }}/maka-suite-verify.log
             ${{ runner.temp }}/maka-ui-artifacts
+            ${{ runner.temp }}/maka-diagnostics
           if-no-files-found: error
       - uses: ./.github/actions/ci-cache
         if: ${{ github.event_name == 'push' && !cancelled() && matrix.compile && matrix.saveCache && steps.compile.outcome == 'success' }}

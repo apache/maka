@@ -236,7 +236,13 @@ impl DriverModel {
             }
             return Ok(None);
         }
-        let frozen = self.frozen_input(&reader, run, &request).await?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct FrozenAccepted {
+            continuing: Option<super::AcceptedModel>,
+            accepted: super::AcceptedModel,
+        }
+        let frozen: FrozenAccepted = reader.decode(run, &request.request).await?;
         let accepted = if continuation.is_some() {
             frozen.continuing.unwrap_or(frozen.accepted)
         } else {

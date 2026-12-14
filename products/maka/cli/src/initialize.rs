@@ -22,8 +22,8 @@ use clap::Args;
 use maka_agent_facts::{
     configuration::{
         CatalogMutationResult, ConnectionCatalogEntryDraft, ConnectionCatalogEntryUpdate,
-        ConnectionCredentialKind, ConnectionCredentialTarget, ConnectionTarget,
-        ConnectionVersionBasis, CreateCatalogConnectionInput, CredentialLocator,
+        ConnectionCredentialKind, ConnectionCredentialTarget, ConnectionModelFetchResult,
+        ConnectionTarget, ConnectionVersionBasis, CreateCatalogConnectionInput, CredentialLocator,
         CredentialMutationResult, ModelInfo, ModelOverride, SetCredentialInput,
         SetDefaultConnectionTargetInput, UpdateCatalogConnectionInput,
         policy::{
@@ -38,17 +38,17 @@ use maka_agent_facts::{
 use maka_agent_ports::provider::{self, authentication::Authenticate};
 use maka_config::{
     ConfigurationStore,
+    model_fetch::ModelFetchPreparation,
     oauth::enrollment::{LoginCompletion, LoginPreparation},
 };
 use maka_event_log::root::{RootNamespaces, RootOwner, initialize};
-use maka_host_runtime::{DirectoryRootSpec, HostError};
+use maka_host_runtime::HostError;
 use maka_plugin_core::scope::Scope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    path::{Component, Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -72,7 +72,6 @@ struct Settings {
     connections: Option<Vec<ConnectionSettings>>,
     default_target: Option<DefaultTargetSettings>,
     chat_defaults: Option<ChatDefaults>,
-    project_directory_roots: Option<Vec<DirectoryRootSpec>>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +86,9 @@ struct ConnectionSettings {
     enabled: Option<bool>,
     #[serde(default)]
     enabled_model_ids: Vec<String>,
+    #[serde(default)]
+    models: Vec<ModelInfo>,
+    models_fetched_at: Option<u64>,
     model_overrides: Option<BTreeMap<String, ModelOverride>>,
     request_body_overlay: Option<Value>,
 }
@@ -103,11 +105,12 @@ struct PreparedSettings {
     connections: Vec<PreparedConnection>,
     default_target: Option<DefaultTargetSettings>,
     chat_defaults: Option<ChatDefaults>,
-    project_directory_roots: Option<Vec<DirectoryRootSpec>>,
 }
 
 struct PreparedConnection {
     draft: ConnectionCatalogEntryDraft,
+    models: Vec<ModelInfo>,
+    models_fetched_at: Option<u64>,
     definition: provider::Definition,
     authentication: Option<AuthenticationInput>,
     request_headers: Option<String>,
@@ -119,19 +122,6 @@ impl Init {
         let id = if self.settings_stdin {
             let settings = Settings::parse(&settings_input().await?)?;
             let prepared = settings.prepare().await?;
-            if let Some(roots) = &prepared.project_directory_roots {
-                let target_root = resolve_root_path(&self.root.root)
-                    .map_err(|_| "invalid initial settings: invalid project directory roots")?;
-                let control_root = resolve_root_path(&namespaces.control)?;
-                let ownership_root = resolve_root_path(&namespaces.ownership)?;
-                if roots.iter().any(|r| {
-                    r.path.starts_with(&target_root)
-                        || r.path.starts_with(&control_root)
-                        || r.path.starts_with(&ownership_root)
-                }) {
-                    return Err("invalid initial settings: invalid project directory roots".into());
-                }
-            }
             // Never reconfigure an existing root or race its running Host or updater.
             let _launch = crate::deployment::acquire_launch_lock(&self.root.root, &namespaces)?;
             let owner = Arc::new(RootOwner::create(&self.root.root, &namespaces)?);
@@ -157,11 +147,17 @@ impl Init {
             }
             let mut catalog_revision = 0;
             let mut connection_ids = BTreeMap::new();
-            for (index, connection) in prepared.connections.into_iter().enumerate() {
+            for (index, mut connection) in prepared.connections.into_iter().enumerate() {
                 let enabled = connection.draft.enabled;
+                let originally_empty_enabled_models = connection.draft.enabled_model_ids.is_empty();
                 let slug = connection.draft.slug.clone();
                 let provider = connection.draft.provider.clone();
                 let configuration = connection.draft.configuration.clone();
+                let needs_standalone_model_fetch =
+                    connection.authentication.is_none() && !connection.models.is_empty();
+                if needs_standalone_model_fetch && !enabled {
+                    connection.draft.enabled = true;
+                }
                 let created = store
                     .create_connection(CreateCatalogConnectionInput {
                         expected_catalog_revision: catalog_revision,
@@ -183,6 +179,7 @@ impl Init {
                     provider,
                     configuration,
                 };
+                let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 if let Some(authentication) = connection.authentication {
                     let prepared_login = store
                         .prepare_oauth_login(LoginStart {
@@ -195,7 +192,7 @@ impl Init {
                             authentication: authentication.clone(),
                         })
                         .await?;
-                    let LoginPreparation::Ready(ticket) = prepared_login else {
+                    let LoginPreparation::Ready(mut ticket) = prepared_login else {
                         return Err("initial connection credential was not prepared".into());
                     };
                     if !ticket.claim().await? {
@@ -220,7 +217,10 @@ impl Init {
                         .map_err(|_| {
                             HostError::from("initial connection credential was rejected")
                         })?;
-                    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                    if !connection.models.is_empty() {
+                        let fetched_at = connection.models_fetched_at.unwrap_or(now_secs);
+                        ticket.discovered_models(connection.models, fetched_at)?;
+                    }
                     let LoginCompletion::Committed(_) =
                         ticket.complete(credential, now_secs).await?
                     else {
@@ -247,6 +247,50 @@ impl Init {
                                 },
                                 changes: ConnectionCatalogEntryUpdate {
                                     enabled: Some(false),
+                                    ..Default::default()
+                                },
+                            })
+                            .await?;
+                        let CatalogMutationResult::Committed {
+                            catalog_revision: next_revision,
+                            connection: Some(updated_basis),
+                        } = updated
+                        else {
+                            return Err("initial connection state was not committed".into());
+                        };
+                        catalog_revision = next_revision;
+                        target.revision = updated_basis.revision;
+                    }
+                } else if !connection.models.is_empty() {
+                    let ModelFetchPreparation::Ready(prepared_fetch) =
+                        store.prepare_model_fetch(&target.connection_id).await?
+                    else {
+                        return Err("initial connection models were not prepared".into());
+                    };
+                    let fetched_at = connection.models_fetched_at.unwrap_or(now_secs);
+                    let ConnectionModelFetchResult::Committed {
+                        catalog_revision: next_revision,
+                        connection: updated_basis,
+                        ..
+                    } = prepared_fetch
+                        .complete(connection.models, fetched_at)
+                        .await?
+                    else {
+                        return Err("initial connection models were not committed".into());
+                    };
+                    catalog_revision = next_revision;
+                    target.revision = updated_basis.revision;
+                    if !enabled || originally_empty_enabled_models {
+                        let updated = store
+                            .update_connection(UpdateCatalogConnectionInput {
+                                expected: ConnectionVersionBasis {
+                                    connection_id: target.connection_id.clone(),
+                                    revision: target.revision,
+                                },
+                                changes: ConnectionCatalogEntryUpdate {
+                                    enabled: (!enabled).then_some(false),
+                                    enabled_model_ids: originally_empty_enabled_models
+                                        .then_some(Vec::new()),
                                     ..Default::default()
                                 },
                             })
@@ -307,9 +351,6 @@ impl Init {
                 }
             }
             store.shutdown().await?;
-            if let Some(roots) = prepared.project_directory_roots {
-                crate::application::configure_workspace_locations(owner, roots).await?;
-            }
             id
         } else {
             let _launch = crate::deployment::acquire_launch_lock(&self.root.root, &namespaces)?;
@@ -338,34 +379,6 @@ pub(crate) async fn validate_settings_input(bytes: &[u8]) -> std::io::Result<()>
         .await
         .map(|_| ())
         .map_err(|error| std::io::Error::other(error.to_string()))
-}
-
-fn resolve_root_path(path: &Path) -> std::io::Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                resolved.push(prefix.as_os_str());
-                continue;
-            }
-            Component::CurDir => continue,
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            other => resolved.push(other.as_os_str()),
-        }
-        match resolved.canonicalize() {
-            Ok(canonical) => resolved = canonical,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(resolved)
 }
 
 fn provider_identity(name: String) -> Identity {
@@ -486,8 +499,31 @@ impl Settings {
                         }
                         None => None,
                     };
+                    let mut model_ids = BTreeSet::new();
+                    for model in &connection.models {
+                        model.validate().map_err(|_| {
+                            HostError::from("invalid initial settings: invalid connection models")
+                        })?;
+                        if !model_ids.insert(model.id.as_str()) {
+                            return Err(
+                                "invalid initial settings: duplicate connection model".into()
+                            );
+                        }
+                    }
+                    if let Some(fetched_at) = connection.models_fetched_at {
+                        if connection.models.is_empty() {
+                            return Err(
+                                "invalid initial settings: modelsFetchedAt requires models".into(),
+                            );
+                        }
+                        validation::revision(fetched_at, false).map_err(|_| {
+                            HostError::from("invalid initial settings: invalid modelsFetchedAt")
+                        })?;
+                    }
                     prepared.push(PreparedConnection {
                         draft,
+                        models: connection.models.clone(),
+                        models_fetched_at: connection.models_fetched_at,
                         definition,
                         authentication,
                         request_headers,
@@ -518,44 +554,7 @@ impl Settings {
                 {
                     return Err("invalid initial settings: default target must reference an enabled model on an enabled connection".into());
                 }
-                connection
-                    .definition
-                    .prepare(provider::Resolve {
-                        service_tier: None,
-                        connection: provider::Connection {
-                            id: connection.draft.slug.clone(),
-                            revision: 0,
-                            configuration: connection.draft.configuration.clone(),
-                        },
-                        model: ModelInfo::new(&target.model_id),
-                        overrides: connection
-                            .draft
-                            .model_overrides
-                            .as_ref()
-                            .and_then(|overrides| overrides.get(&target.model_id))
-                            .cloned(),
-                        thinking_level: None,
-                    })
-                    .await
-                    .map_err(|_| {
-                        HostError::from(
-                            "invalid initial settings: invalid default model configuration",
-                        )
-                    })?;
                 Some(target.clone())
-            }
-            None => None,
-        };
-        let project_directory_roots = match self.project_directory_roots {
-            Some(roots) => {
-                if roots.is_empty() {
-                    return Err("invalid initial settings: invalid project directory roots".into());
-                }
-                Some(
-                    tokio::task::spawn_blocking(move || DirectoryRootSpec::normalize(roots))
-                        .await?
-                        .map_err(|_| "invalid initial settings: invalid project directory roots")?,
-                )
             }
             None => None,
         };
@@ -564,7 +563,6 @@ impl Settings {
             connections,
             default_target,
             chat_defaults: self.chat_defaults,
-            project_directory_roots,
         })
     }
 

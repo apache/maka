@@ -78,12 +78,18 @@ impl CacheOptions {
     /// directory.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dir(&self, app_id: Option<&str>, kind: &str) -> Option<PathBuf> {
+        Some(self.app_dir(app_id)?.join(kind))
+    }
+
+    /// The app's directory under the cache root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn app_dir(&self, app_id: Option<&str>) -> Option<PathBuf> {
         let root = match &self.location {
             CacheLocation::System => crate::storage::cache_dir()?,
             CacheLocation::Dir(dir) => dir.clone(),
             CacheLocation::Off => return None,
         };
-        Some(root.join(crate::app_dir_name(app_id)).join(kind))
+        Some(root.join(crate::app_dir_name(app_id)))
     }
 
     /// The disk cache of the images app `app_id` downloads, if it keeps one.

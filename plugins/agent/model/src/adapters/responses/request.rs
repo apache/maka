@@ -17,8 +17,12 @@
  * under the License.
  */
 
-use super::{Error, Result};
+use super::{
+    Error, Result,
+    files::{self, StagedFiles},
+};
 use maka_agent_facts::{
+    configuration::MediaTransportCapabilities,
     language::Language,
     model::{
         PlaintextReasoningReplay, PlaintextResponses, ToolInput,
@@ -98,14 +102,72 @@ fn item_metadata(options: &Option<Value>, namespace: &str) -> Result<Option<Item
         }),
     )
 }
-fn content(part: &ContentPart) -> Result<Content> {
+fn content_parts(
+    parts: &[ContentPart],
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
+    message_index: usize,
+    sub_index: usize,
+) -> Result<Vec<Content>> {
+    let mut out = Vec::with_capacity(parts.len());
+    let mut media_ord = 0usize;
+    for part in parts {
+        let staged_id = if matches!(part, ContentPart::File { .. }) {
+            let ord = media_ord;
+            media_ord += 1;
+            staged.and_then(|s| s.lookup(message_index, sub_index, ord))
+        } else {
+            None
+        };
+        out.push(content(part, media_transport, staged_id)?);
+    }
+    Ok(out)
+}
+fn content(
+    part: &ContentPart,
+    media_transport: MediaTransportCapabilities,
+    staged_file_id: Option<&str>,
+) -> Result<Content> {
     Ok(match part {
         ContentPart::Text { text, .. } => Content::Text(text.clone()),
         ContentPart::File {
-            data: FileData::Data(data),
+            data,
             media_type,
             provider_options,
         } => {
+            if media_type.starts_with("audio/")
+                && let Some(file_id) = staged_file_id
+            {
+                return Ok(Content::AudioFile {
+                    file_id: file_id.to_owned(),
+                });
+            }
+            if media_type.starts_with("video/") {
+                if let Some(file_id) = staged_file_id {
+                    return Ok(Content::VideoReference {
+                        file_id: file_id.to_owned(),
+                    });
+                }
+                if media_transport.inline_video_file {
+                    let FileData::Data(data) = data else {
+                        return Err(Error::Invalid(
+                            "streaming media source requires prepared wire encoding".into(),
+                        ));
+                    };
+                    return Ok(Content::File {
+                        data: format!("data:{media_type};base64,{data}"),
+                        filename: files::filename_for_mime(media_type).into(),
+                    });
+                }
+                return Err(Error::Invalid(
+                    "Responses route does not support video input".into(),
+                ));
+            }
+            let FileData::Data(data) = data else {
+                return Err(Error::Invalid(
+                    "streaming media source requires prepared wire encoding".into(),
+                ));
+            };
             let url = format!("data:{media_type};base64,{data}");
             if media_type.starts_with("image/") {
                 Content::Image {
@@ -131,7 +193,13 @@ fn content(part: &ContentPart) -> Result<Content> {
         }
     })
 }
-fn output(value: &ToolOutput) -> Result<wire::request::ToolOutput> {
+fn output(
+    value: &ToolOutput,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
+    message_index: usize,
+    sub_index: usize,
+) -> Result<wire::request::ToolOutput> {
     Ok(match value {
         ToolOutput::Text(text) | ToolOutput::ErrorText(text) => {
             wire::request::ToolOutput::Text(text.clone())
@@ -139,24 +207,59 @@ fn output(value: &ToolOutput) -> Result<wire::request::ToolOutput> {
         ToolOutput::Json(value) | ToolOutput::ErrorJson(value) => {
             wire::request::ToolOutput::Text(value.to_string())
         }
-        ToolOutput::Content(parts) => {
-            wire::request::ToolOutput::Content(parts.iter().map(content).collect::<Result<_>>()?)
-        }
+        ToolOutput::Content(parts) => wire::request::ToolOutput::Content(content_parts(
+            parts,
+            media_transport,
+            staged,
+            message_index,
+            sub_index,
+        )?),
     })
 }
+#[allow(clippy::too_many_arguments)]
 fn project(
     message: &Message,
+    message_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
+) -> Result<Vec<Input>> {
+    project_at(
+        message,
+        message_index,
+        0,
+        language,
+        plaintext,
+        options,
+        media_transport,
+        staged,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_at(
+    message: &Message,
+    message_index: usize,
+    user_sub_index: usize,
+    language: Language,
+    plaintext: Option<PlaintextResponses>,
+    options: &Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
 ) -> Result<Vec<Input>> {
     let mut input = Vec::new();
     let namespace = namespace(plaintext);
     match message {
         Message::System { content, .. } => input.push(Input::System(content.clone())),
-        Message::User { content: parts, .. } => input.push(Input::User(
-            parts.iter().map(content).collect::<Result<_>>()?,
-        )),
+        Message::User { content: parts, .. } => input.push(Input::User(content_parts(
+            parts,
+            media_transport,
+            staged,
+            message_index,
+            user_sub_index,
+        )?)),
         Message::Assistant { content, .. } => {
             for part in content {
                 match part {
@@ -278,7 +381,7 @@ fn project(
             }
         }
         Message::Tool { content, .. } => {
-            for result in content {
+            for (sub_index, result) in content.iter().enumerate() {
                 let custom = result.is_custom();
                 if result.is_notification() {
                     for message in crate::prompt::notification_fallback(
@@ -288,14 +391,29 @@ fn project(
                         }],
                         language,
                     ) {
-                        input.extend(project(&message, language, plaintext, options)?);
+                        input.extend(project_at(
+                            &message,
+                            message_index,
+                            sub_index,
+                            language,
+                            plaintext,
+                            options,
+                            media_transport,
+                            staged,
+                        )?);
                     }
                     continue;
                 }
                 input.push(Input::ToolOutput {
                     id: result.tool_call_id.clone(),
                     custom,
-                    output: output(&result.output)?,
+                    output: output(
+                        &result.output,
+                        media_transport,
+                        staged,
+                        message_index,
+                        sub_index,
+                    )?,
                 });
             }
         }
@@ -344,7 +462,18 @@ impl Request<'_> {
         let input = self
             .prompt
             .iter()
-            .map(|message| project(message, self.language, self.plaintext, self.options))
+            .enumerate()
+            .map(|(index, message)| {
+                project(
+                    message,
+                    index,
+                    self.language,
+                    self.plaintext,
+                    self.options,
+                    MediaTransportCapabilities::default(),
+                    None,
+                )
+            })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
@@ -379,25 +508,47 @@ impl Request<'_> {
 }
 
 /// Encode exactly one captured semantic message without retaining the envelope.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_message(
     message: &Message,
+    message_index: usize,
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &Value,
+    media_transport: MediaTransportCapabilities,
+    staged: Option<&StagedFiles>,
 ) -> Result<Vec<Value>> {
     wire::request::encode_input(
-        &project(message, language, plaintext, options)?,
+        &project(
+            message,
+            message_index,
+            language,
+            plaintext,
+            options,
+            media_transport,
+            staged,
+        )?,
         reasoning_mode(plaintext),
         options,
     )
     .map_err(Error::from)
 }
 
-/// Fingerprint frozen language, reasoning and effective reference policy.
+/// Fingerprint frozen language, reasoning, media transport and effective reference policy.
 pub fn wire_codec(
     language: Language,
     plaintext: Option<PlaintextResponses>,
     options: &Value,
+    media_transport: MediaTransportCapabilities,
 ) -> String {
-    json!({"responses":1,"language":language,"plaintext":plaintext,"store":options[namespace(plaintext)]["store"] != false}).to_string()
+    let mut payload = json!({
+        "responses": 1,
+        "language": language,
+        "plaintext": plaintext,
+        "store": options[namespace(plaintext)]["store"] != false,
+    });
+    if media_transport != MediaTransportCapabilities::default() {
+        payload["mediaTransport"] = json!(media_transport);
+    }
+    payload.to_string()
 }

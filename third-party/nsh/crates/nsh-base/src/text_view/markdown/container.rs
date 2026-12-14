@@ -287,14 +287,27 @@ pub(super) fn fence_opens(line: &str) -> Option<(u8, usize)> {
     (len >= 3 && !(ch == b'`' && rest[len..].contains('`'))).then_some((ch, len))
 }
 
-/// Whether `line` closes a fence of `len` characters `ch`.
+/// Whether `line` closes a fence of `len` characters `ch`: up to three
+/// spaces, the same character at least `len` times, then spaces or tabs only.
+/// CommonMark allows no other whitespace there: after a no-break space
+/// (U+00A0) or an ideographic space (U+3000) the line is content, as
+/// `markdown-rs` reads it. A tab before the sequence expands past three
+/// spaces, so the line is content.
 pub(super) fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
-    let Some(rest) = strip_indent(line) else {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 || bytes.get(indent) != Some(&ch) {
         return false;
-    };
-    let rest = rest.trim_end();
-    let n = rest.bytes().take_while(|&b| b == ch).count();
-    n >= len && n == rest.len()
+    }
+    let rest = &bytes[indent..];
+    let run = rest.iter().take_while(|&&b| b == ch).count();
+    run >= len && is_blank_line(&line[indent + run..])
+}
+
+/// Whether `line` is blank in Markdown: spaces and tabs at most. Other
+/// whitespace (a no-break or an ideographic space) is text.
+pub(super) fn is_blank_line(line: &str) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 /// `line` without the quote markers and list markers before its content,

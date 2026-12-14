@@ -20,7 +20,6 @@
 //! JSON values keep JSON Number semantics instead of serde_v8's automatic BigInt conversion.
 use deno_core::{FromV8, ToV8, v8};
 use deno_error::JsErrorBox;
-pub(super) use maka_plugin_core::json::encoded_size;
 use maka_plugin_core::json::{exact_numbers, inexact_integer};
 use serde_json::Value;
 

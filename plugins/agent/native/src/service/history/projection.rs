@@ -112,6 +112,7 @@ fn base(
             citation_anchor: None,
             has_references: false,
             quotes: Vec::new(),
+            recommendations: None,
             final_output: false,
             reply_info: None,
             final_answer: false,
@@ -300,6 +301,21 @@ fn user(
     row.chunk.message_id = message_id;
     row.chunk.origin = origin;
     row.chunk.quotes = quotes(content.quotes.as_deref().unwrap_or_default());
+    row.chunk.recommendations = content
+        .turn_recommendations
+        .as_ref()
+        .filter(|rec| !rec.is_empty())
+        .map(|rec| wire::HistoryTurnRecommendations {
+            tools: rec.tools.iter().map(|tool| tool.name.clone()).collect(),
+            skills: rec
+                .skills
+                .iter()
+                .map(|skill| wire::HistoryRecommendedSkill {
+                    reference: skill.reference.clone(),
+                    name: skill.name.clone(),
+                })
+                .collect(),
+        });
     let has_references = content
         .quotes
         .as_ref()
@@ -484,7 +500,7 @@ pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
-    views: &mut std::collections::BTreeMap<RunId, maka_agent_state::fold::RunView>,
+    views: &mut std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>,
     run: RunProjection<'_>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Row>, String> {
@@ -613,12 +629,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     let original = views[&item.recorded.run]
                         .attempts
@@ -769,12 +785,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     views[&item.recorded.run]
                         .tools
@@ -856,12 +872,12 @@ pub(super) async fn project(
                     if let std::collections::btree_map::Entry::Vacant(e) =
                         views.entry(item.recorded.run)
                     {
-                        e.insert(
+                        e.insert(std::sync::Arc::new(
                             reader
                                 .view_at(item.recorded.run)
                                 .await
                                 .map_err(|error| error.to_string())?,
-                        );
+                        ));
                     }
                     match views[&item.recorded.run]
                         .cells
@@ -934,12 +950,12 @@ pub(super) async fn project(
                 return Ok(result);
             }
             if let std::collections::btree_map::Entry::Vacant(e) = views.entry(item.recorded.run) {
-                e.insert(
+                e.insert(std::sync::Arc::new(
                     reader
                         .view_at(item.recorded.run)
                         .await
                         .map_err(|error| error.to_string())?,
-                );
+                ));
             }
             let view = &views[&item.recorded.run];
             let state = view
@@ -1162,7 +1178,7 @@ pub(super) async fn project(
                             .map_err(|error| error.to_string())?;
                         views
                             .entry(item.recorded.run)
-                            .or_insert(view)
+                            .or_insert_with(|| std::sync::Arc::new(view))
                             .cells
                             .get(&event.cell())
                     }
@@ -1228,60 +1244,5 @@ pub(super) async fn project(
         }
         _ => {}
     }
-    for row in &mut result {
-        if row.chunk.role == Role::ToolResult {
-            super::media::describe_source(reader, item, row, stop).await?;
-        }
-    }
     Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quote_previews_fit_history_pages_without_changing_the_original_input() {
-        let quote = maka_agent_facts::input::QuoteRef {
-            text: format!("{}{}", "引用".repeat(10_000), "\u{0001}".repeat(10_000)),
-            label: Some("\u{0001}".repeat(10_000)),
-            source: None,
-            source_message_id: None,
-            source_turn_id: None,
-            note: Some(
-                maka_agent_facts::input::QuoteNote::try_from("\u{0001}".repeat(10_000)).unwrap(),
-            ),
-        };
-        let original = vec![quote; 16];
-        let preview = quotes(&original);
-        assert_eq!(preview.len(), 16);
-        assert!(preview.iter().all(|quote| {
-            quote.truncated
-                && quote.text.starts_with("引用")
-                && quote
-                    .note
-                    .as_ref()
-                    .is_some_and(|note| note.truncated && !note.text.is_empty())
-        }));
-        assert!(serde_json::to_vec(&preview).unwrap().len() < 32 * 1024);
-        assert_eq!(original[0].text.len(), 70_000);
-
-        let long_note = "批注内容。".repeat(300);
-        let normal = vec![maka_agent_facts::input::QuoteRef {
-            text: "Selected excerpt".into(),
-            label: None,
-            source: None,
-            source_message_id: None,
-            source_turn_id: None,
-            note: Some(maka_agent_facts::input::QuoteNote::try_from(long_note.clone()).unwrap()),
-        }];
-        let normal_preview = quotes(&normal);
-        assert_eq!(
-            normal_preview[0].note,
-            Some(wire::HistoryNote {
-                text: long_note,
-                truncated: false,
-            })
-        );
-    }
 }

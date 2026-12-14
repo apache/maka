@@ -4,10 +4,14 @@
 //! pastes as blocks, a node view renders an atom, undo takes typing
 //! back, and lists' items show their markers.
 
+mod accessibility;
 mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod desktop_menu;
+mod details;
+mod edit_cost;
 mod extensions;
 mod layout_hits;
 mod marks_clipboard_history;
@@ -18,12 +22,15 @@ mod structure;
 mod tables;
 mod tiptap;
 mod touch;
+mod trackpad;
 mod typing;
+mod typing_cost;
 mod view_features;
 
 use std::{sync::Arc, time::Duration};
 
 use nsh_base::rich_editor::{
+    commands::{BoxCommand, registry::CommandRegistry},
     extensions::{markdown::markdown, starter, suggestion::mention_node},
     model::{Node, NodeSpec, Schema},
     state::{EditorState, EditorStateConfig, NodeSelection},
@@ -94,12 +101,34 @@ fn schema() -> Schema {
     tag.atom = true;
     spec.nodes.push(("tag".into(), tag));
     spec.nodes.push(mention_node("mention", "@"));
+    let details = nsh_base::rich_editor::extensions::ExtensionManager::resolve(vec![
+        nsh_base::rich_editor::extensions::kit::details_kit(),
+    ])
+    .expect("the details extension resolves");
+    spec.nodes
+        .extend(nsh_base::rich_editor::extensions::ExtensionManager::schema_spec(&details).nodes);
     Schema::new(spec).unwrap()
+}
+
+/// The keys a `details` extension adds, ahead of the starter's: as an editor
+/// built with `[StarterKit, Details]` has them.
+fn details_keymap(schema: &Schema) -> Vec<(String, BoxCommand)> {
+    let details = nsh_base::rich_editor::extensions::kit::details_kit();
+    details
+        .children()
+        .into_iter()
+        .filter(|extension| extension.name == "detailsKeymap")
+        .flat_map(|extension| extension.keyboard_shortcuts(schema, &CommandRegistry::default()))
+        .collect()
 }
 
 fn session(doc: Value) -> EditorSession {
     let schema = schema();
     let mut plugins = markdown(Default::default());
+    // Before the starter's keymap: the fold's own Backspace runs first.
+    plugins.push(nsh_base::rich_editor::extensions::keymap(details_keymap(
+        &schema,
+    )));
     plugins.extend(starter::plugins(&schema));
     let doc = schema.node_from_json(&doc).unwrap();
     let state =
@@ -185,6 +214,21 @@ fn start_on(doc: Value, os: Os, apple_keyboard: bool) -> Headless {
     start_with(doc, os, apple_keyboard, Idiom::Desktop)
 }
 
+/// [`start`] with the editor read-only: it shows the document and folds a
+/// `details`, and takes no edit.
+fn start_read_only(doc: Value) -> Headless {
+    start_session(
+        move || {
+            let session = session(doc.clone());
+            session.set_editable(false);
+            session
+        },
+        Os::Linux,
+        false,
+        Idiom::Desktop,
+    )
+}
+
 /// [`start_on`] in `idiom` (a phone: touch selection).
 fn start_with(doc: Value, os: Os, apple_keyboard: bool, idiom: Idiom) -> Headless {
     start_session(move || session(doc.clone()), os, apple_keyboard, idiom)
@@ -199,6 +243,10 @@ fn start_session(
 ) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
+        // Time moves only as the test waits: the sink's caret waits for its
+        // text for a while (`SINK_TEXT_WAIT`), and on the real clock a busy
+        // machine can let that pass before the text's event arrives.
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
         // Made in the engine, so its keymaps are the platform's the engine
         // says, not the machine's.
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
@@ -240,23 +288,7 @@ fn keys(app: &mut Headless, list: &[&str]) {
     }
 }
 
-/// An input method's composition in the editor's sink: started or
-/// changed (`composing`) with `text`, or ended. The headless driver has
-/// no composition step and does not expose an input's node id, so the
-/// event goes to every node; only the sink listens to it.
-fn compose(app: &mut Headless, composing: bool, text: &str) {
-    for id in 1..4096 {
-        app.engine().control().dispatch_event(
-            id,
-            EventKind::CompositionChange,
-            EventPayload::Map(vec![
-                ("composing", PayloadValue::Bool(composing)),
-                ("text", PayloadValue::Str(text.to_owned())),
-            ]),
-        );
-    }
-    app.wait(Duration::from_millis(50)).unwrap();
-}
+use crate::{compose, composition_event};
 
 /// The sink's text changed to `text`, as platforms report it while an
 /// input method composes (the uncommitted text in it). Sent to every node,
@@ -292,9 +324,10 @@ fn sink_caret(app: &mut Headless, at: u32) {
     app.wait(Duration::from_millis(50)).unwrap();
 }
 
-/// What AppKit reports as an input method types `text` with its caret at
-/// UTF-16 offset `at`: the caret first, then the text, in one turn.
-fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
+/// What UIKit reports as the user types `text` into the sink: the edit's
+/// caret (UTF-16 offset `at`), then its text, which the engine can take
+/// after the caret's turn and the next (it can wake between the two).
+fn sink_caret_then_later_text(app: &mut Headless, at: u32, text: &str) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
             id,
@@ -305,7 +338,42 @@ fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
             ]),
         );
     }
+    // The turn that takes the caret, then the next: what it left to run at
+    // once runs there.
+    app.wait(Duration::from_millis(5)).unwrap();
+    app.wait(Duration::from_millis(5)).unwrap();
     for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.to_owned(),
+                count: 0,
+            },
+        );
+    }
+    app.wait(Duration::from_millis(50)).unwrap();
+}
+
+/// What AppKit reports as an input method types `text` with its caret at
+/// UTF-16 offset `at`: the caret first, then the text, in one turn.
+///
+/// Each node gets the caret and the text back to back. The engine reads
+/// events as they are sent, so a whole batch of carets sent before any
+/// text can let the sink take the caret alone, wait out its timer for the
+/// text and follow it against the old text, which AppKit never does.
+/// Back to back, only a stall of the test thread longer than that timer
+/// between two sends can still split them.
+fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(at))),
+                ("end", PayloadValue::Number(f64::from(at))),
+            ]),
+        );
         app.engine().control().dispatch_event(
             id,
             EventKind::ChangeText,
@@ -878,4 +946,255 @@ fn typed_node_and_mark_styles_reach_their_text_the_later_winning() {
     assert_eq!(color("id:editor >> text:Sub"), blue);
     assert_eq!(color("id:editor >> text:@Alice"), blue);
     assert_eq!(color("id:tag >> text:/^Tag/"), blue);
+}
+
+/// An editor whose one typed part style (`StyleRefinement`, as a Rust app
+/// types it), red, `set` puts on a part the editor adds to a block as its
+/// state changes. `Select` puts a node selection on the paragraph `first`,
+/// `Level 2` makes the heading level 2.
+fn typed_state_node(
+    props: HarnessProps,
+    set: impl FnOnce(&mut nsh_base::rich_editor::view::RichEditorStyles, nsh_core::element::Style),
+) -> impl IntoElement {
+    use nsh_core::element::StyleRefinement;
+
+    let mut styles = nsh_base::rich_editor::view::RichEditorStyles::default();
+    set(
+        &mut styles,
+        StyleRefinement::default().text_color(rgb(0xff0000)).into(),
+    );
+    let session = props.session.clone().expect("a session");
+    let (select, level) = (session.clone(), session.clone());
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(600.0))
+                .h(px(400.0))
+                .child(rich_editor().editor(session).styles(styles).size_full()),
+        )
+        .child(text("Select").on_press(move || {
+            let state = select.state();
+            let mut tr = state.tr();
+            tr.set_selection(NodeSelection::create(state.doc(), 6));
+            select.dispatch(tr).unwrap();
+        }))
+        .child(text("Level 2").on_press(move || {
+            let state = level.state();
+            let mut attrs = state.doc().child(0).attrs().clone();
+            attrs.insert("level".into(), json!(2));
+            let mut tr = state.tr();
+            tr.set_node_markup(0, None, Some(attrs), None).unwrap();
+            level.dispatch(tr).unwrap();
+        }))
+        .child(text("Ready"))
+}
+
+/// `focusedNode` typed.
+#[component]
+fn TypedFocusedNode(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.focused_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// `selectedNode` typed.
+#[component]
+fn TypedSelectedNode(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.selected_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// The node style `heading[level=2]` typed, over a heading made at level 1.
+#[component]
+fn TypedLevel2(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.nodes = Some(nsh_base::rich_editor::view::PartStyles(
+            [("heading[level=2]".to_owned(), red)].into(),
+        ))
+    })
+}
+
+/// A heading `Head` (0..6) and paragraphs `first` (6..13) and `second`.
+fn start_state_node<C: Component<Props = HarnessProps>>() -> Headless {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "heading", "attrs": {"level": 1}, "content": [{"type": "text", "text": "Head"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": "first"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": "second"}]},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || HarnessProps {
+            session: Some(session(doc.clone())),
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+const RED: nsh_core::Color = nsh_core::Color(0xff00_00ff);
+
+fn text_color(app: &Headless, selector: &str) -> nsh_core::Color {
+    app.screen().span_style(selector).unwrap().color
+}
+
+#[test]
+fn a_typed_focused_node_style_applies_when_the_block_is_focused() {
+    let mut app = start_state_node::<TypedFocusedNode>();
+    assert_ne!(text_color(&app, "id:editor >> text:second"), RED);
+    app.press_at("text:second", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_eq!(text_color(&app, "id:editor >> text:second"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:first"), RED);
+}
+
+#[test]
+fn a_typed_selected_node_style_applies_when_a_node_selection_holds_the_block() {
+    let mut app = start_state_node::<TypedSelectedNode>();
+    assert_ne!(text_color(&app, "id:editor >> text:first"), RED);
+    app.press("text:Select").unwrap();
+    assert_eq!(text_color(&app, "id:editor >> text:first"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:second"), RED);
+}
+
+#[test]
+fn a_typed_node_style_applies_when_a_block_takes_its_attribute() {
+    let mut app = start_state_node::<TypedLevel2>();
+    assert_ne!(text_color(&app, "id:editor >> text:Head"), RED);
+    app.press("text:Level 2").unwrap();
+    assert_eq!(text_color(&app, "id:editor >> text:Head"), RED);
+}
+
+/// An editor whose state part `set` puts red in, as a TSX app's style
+/// does (declarations), over a `stock` block that [`StockCard`] renders as
+/// a node view. `Select` puts a node selection on it.
+fn stock_state_node(
+    props: HarnessProps,
+    set: impl FnOnce(&mut nsh_base::rich_editor::view::RichEditorStyles, nsh_core::element::Style),
+) -> impl IntoElement {
+    let mut styles = nsh_base::rich_editor::view::RichEditorStyles::default();
+    set(
+        &mut styles,
+        nsh_core::element::Style::default().with(
+            nsh_core::StyleKey::Color,
+            nsh_core::PropertyValue::Color(Some(rgb(0xff0000).into())),
+        ),
+    );
+    let session = props.session.clone().expect("a session");
+    let select = session.clone();
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(600.0))
+                .h(px(400.0))
+                .child(rich_editor().editor(session).styles(styles).size_full()),
+        )
+        .child(text("Select").on_press(move || {
+            let state = select.state();
+            let mut tr = state.tr();
+            tr.set_selection(NodeSelection::create(state.doc(), 7));
+            select.dispatch(tr).unwrap();
+        }))
+        .child(text("Ready"))
+}
+
+/// `selectedNode` over the `stock` block.
+#[component]
+fn SelectedStockNode(props: HarnessProps) -> impl IntoElement {
+    stock_state_node(props, |s, red| {
+        s.selected_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// `focusedNode` over the `stock` block.
+#[component]
+fn FocusedStockNode(props: HarnessProps) -> impl IntoElement {
+    stock_state_node(props, |s, red| {
+        s.focused_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// A paragraph `first` (0..7) and a `stock` block (7..8).
+fn start_stock_node<C: Component<Props = HarnessProps>>() -> Headless {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "first"}]},
+        {"type": "stock", "attrs": {"symbol": "AAPL"}},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || HarnessProps {
+            session: Some(session(doc.clone())),
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+/// A block a node view renders takes `selectedNode` while a node selection
+/// holds it, as a block of text does, and leaves it with the selection.
+#[test]
+fn a_node_views_block_takes_the_selected_node_part() {
+    let mut app = start_stock_node::<SelectedStockNode>();
+    let stock = "id:editor >> text:Stock AAPL";
+    assert_ne!(text_color(&app, stock), RED);
+    app.press("text:Select").unwrap();
+    assert_eq!(text_color(&app, stock), RED);
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+}
+
+/// A block a node view renders takes `focusedNode` while a selection in
+/// the focused editor covers it, and leaves it with the selection.
+#[test]
+fn a_node_views_block_takes_the_focused_node_part() {
+    let mut app = start_stock_node::<FocusedStockNode>();
+    let stock = "id:editor >> text:Stock AAPL";
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+    app.press_key("ctrl+a").unwrap();
+    assert_eq!(text_color(&app, stock), RED);
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+}
+
+/// `bulletMarker` typed red, leaving `orderedMarker` unset.
+#[component]
+fn TypedBulletMarker(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.bullet_marker = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+#[test]
+fn bullet_and_ordered_markers_are_styled_apart() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "bulletList", "content": [item("one", None)]},
+        {"type": "orderedList", "content": [item("two", None)]},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<TypedBulletMarker>(
+            move || HarnessProps {
+                session: Some(session(doc.clone())),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    see(&mut app, "1.");
+    assert_eq!(text_color(&app, "id:editor >> text:•"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:1."), RED);
 }

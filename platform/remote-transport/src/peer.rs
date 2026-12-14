@@ -38,8 +38,30 @@ use maka_remote_pairing::{
 use rustls::pki_types::ServerName;
 use std::{
     collections::{BTreeMap, HashMap},
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
+
+/// Interval used by sleep-resume watchers to detect host suspension via clock jumps.
+pub const SLEEP_WATCH_TICK: Duration = Duration::from_secs(2);
+
+const SLEEP_JUMP_MARGIN: Duration = Duration::from_secs(4);
+
+/// Returns true when either wall-clock or monotonic time jumped significantly further than
+/// the expected sleep tick, indicating the OS suspended the process (e.g. laptop lid sleep).
+pub fn sleep_resume_detected(
+    prev_wall: SystemTime,
+    now_wall: SystemTime,
+    prev_mono: Instant,
+    now_mono: Instant,
+    tick: Duration,
+) -> bool {
+    let threshold = tick.saturating_add(SLEEP_JUMP_MARGIN);
+    let wall_jumped = now_wall
+        .duration_since(prev_wall)
+        .is_ok_and(|delta| delta > threshold);
+    let mono_jumped = now_mono.saturating_duration_since(prev_mono) > threshold;
+    wall_jumped || mono_jumped
+}
 use tokio::{
     io::{Join, join},
     task::JoinSet,
@@ -50,6 +72,7 @@ pub const HOST_ALPN: &[u8] = b"maka/host/v1";
 // A negotiated pre-redeem metadata query; the v1 ticket and redemption wire stay unchanged.
 pub(crate) const PAIRING_INFO_ALPN: &[u8] = b"maka/host/v1/pairing-info";
 pub(crate) const PEER_ACCESS_REVOKED_CODE: u32 = 1;
+pub(crate) const LOCAL_ACCESS_BLOCKED_CODE: u32 = 2;
 
 pub struct Relay {
     config: RelayConfig,
@@ -73,8 +96,18 @@ impl Relay {
             (Some(pin), None) => TlsTrust::LeafSha256(pin),
             (Some(_), Some(_)) => return Err("choose either a relay leaf pin or a relay CA".into()),
         };
-        if url.scheme() != "https" && (trust != TlsTrust::System || auth_token.is_some()) {
-            return Err("relay TLS trust and Bearer authentication require https://".into());
+        let loopback_http = url.scheme() == "http"
+            && match url.host() {
+                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+        if url.scheme() != "https" && trust != TlsTrust::System {
+            return Err("relay TLS trust requires https://".into());
+        }
+        if url.scheme() != "https" && auth_token.is_some() && !loopback_http {
+            return Err("relay Bearer authentication requires https://".into());
         }
         let mut config = RelayConfig::new(
             RelayUrl::from(url),
@@ -182,12 +215,40 @@ impl PeerEndpoint {
         self.endpoint.network_change().await;
     }
 
-    pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
-        let dial = self.connect_via(
+    async fn dial(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        self.connect_via(
             host_key,
             self.routes.keys().cloned().map(TransportAddr::Relay),
             ConnectOptions::default(),
-        );
+        )
+        .await
+    }
+
+    pub async fn connect_shared(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        let mut home = self.endpoint.home_relay_status();
+        let mut statuses = home.get();
+        let dial = self.dial(host_key);
+        tokio::pin!(dial);
+        loop {
+            // iroh only exposes home relay failures. Keep the configured routes and
+            // credentials intact: other links can already be using those routes.
+            if self.routes.keys().all(|url| {
+                statuses
+                    .iter()
+                    .any(|status| status.url() == url && relay_auth_denied(status))
+            }) {
+                return Err(Box::new(RelayAuthRejected));
+            }
+            tokio::select! {
+                biased;
+                result = &mut dial => return result,
+                update = home.updated() => statuses = update?,
+            }
+        }
+    }
+
+    pub async fn connect(&self, host_key: &DevicePublicKey) -> Result<PeerConnection> {
+        let dial = self.dial(host_key);
         let mut home = self.endpoint.home_relay_status();
         let mut rejected = BTreeMap::new();
         let no_home = self.check_relays_without_home();
@@ -306,6 +367,11 @@ impl PeerEndpoint {
                         source: ConnectingError::ConnectionError { source, .. },
                         ..
                     } if is_peer_access_revoked(source) => Box::new(PeerAccessRevoked),
+                    ConnectError::Connection { source, .. }
+                    | ConnectError::Connecting {
+                        source: ConnectingError::ConnectionError { source, .. },
+                        ..
+                    } if is_local_access_blocked(source) => Box::new(LocalAccessBlocked),
                     _ => Box::new(cause),
                 }
             })?;
@@ -526,6 +592,13 @@ impl PeerConnection {
             .is_some_and(is_peer_access_revoked)
     }
 
+    pub fn local_access_blocked(&self) -> bool {
+        self.conn
+            .close_reason()
+            .as_ref()
+            .is_some_and(is_local_access_blocked)
+    }
+
     pub async fn closed(&self) -> iroh::endpoint::ConnectionError {
         self.conn.closed().await
     }
@@ -541,6 +614,24 @@ impl std::fmt::Display for PeerAccessRevoked {
 }
 
 impl std::error::Error for PeerAccessRevoked {}
+
+#[derive(Debug)]
+pub struct LocalAccessBlocked;
+
+impl std::fmt::Display for LocalAccessBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Host disabled access for this device")
+    }
+}
+
+impl std::error::Error for LocalAccessBlocked {}
+
+fn is_local_access_blocked(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ApplicationClosed(close) if u64::from(close.error_code) == u64::from(LOCAL_ACCESS_BLOCKED_CODE)
+    )
+}
 
 fn is_peer_access_revoked(error: &ConnectionError) -> bool {
     let ConnectionError::ApplicationClosed(close) = error else {
@@ -721,5 +812,48 @@ mod tests {
         })
         .await
         .expect("pinned relay validity check timed out");
+    }
+
+    #[test]
+    fn sleep_resume_detected_triggers_only_on_clock_jumps_beyond_margin() {
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base_mono = Instant::now();
+        let tick = SLEEP_WATCH_TICK;
+
+        // Normal jitter within tick + margin does not trigger.
+        assert!(!sleep_resume_detected(
+            base_wall,
+            base_wall + tick + Duration::from_secs(1),
+            base_mono,
+            base_mono + tick + Duration::from_secs(1),
+            tick,
+        ));
+
+        // Wall-clock jump past threshold (macOS sleep where Instant pauses) triggers.
+        assert!(sleep_resume_detected(
+            base_wall,
+            base_wall + tick + Duration::from_secs(5),
+            base_mono,
+            base_mono + tick,
+            tick,
+        ));
+
+        // Monotonic jump past threshold (OSes where Instant includes suspend time) triggers.
+        assert!(sleep_resume_detected(
+            base_wall,
+            base_wall + tick,
+            base_mono,
+            base_mono + tick + Duration::from_secs(5),
+            tick,
+        ));
+
+        // Backward wall-clock adjustment (NTP step) does not spuriously trigger.
+        assert!(!sleep_resume_detected(
+            base_wall,
+            base_wall - Duration::from_secs(30),
+            base_mono,
+            base_mono + tick,
+            tick,
+        ));
     }
 }

@@ -97,6 +97,7 @@ pub async fn desktop(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .kill_on_drop(true)
         .spawn()?;
     let result = tokio::time::timeout(Duration::from_secs(15), async {

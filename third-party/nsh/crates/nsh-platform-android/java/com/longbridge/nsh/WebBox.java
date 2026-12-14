@@ -1,17 +1,24 @@
 package com.longbridge.nsh;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.ClipData;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.ValueCallback;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -39,6 +46,13 @@ import org.json.JSONTokener;
  * reclaimed its memory), the app stays: this WebView is dropped, the app
  * hears {@code onError} with {@code ERR_NSH_WEBVIEW_TERMINATED}, and the
  * next {@code reload()}, {@code load()} or new source makes a new one.
+ *
+ * <p>A page's own full-screen control ({@code element.requestFullscreen()},
+ * a video's full-screen button) takes the screen: WebView hands over a view
+ * showing the element ({@code onShowCustomView}), which covers the window
+ * the web view is in, with the system bars hidden. Back leaves it before
+ * anything else in the app ({@link Mounter#handleBack}), as the page's own
+ * exit does.
  */
 @SuppressLint({"ViewConstructor", "SetJavaScriptEnabled"})
 final class WebBox extends WidgetBox {
@@ -56,6 +70,11 @@ final class WebBox extends WidgetBox {
     // The last props, to set up a WebView made after a renderer ended.
     private boolean javaScriptEnabled, incognito, zoomable;
     private boolean disposed, processGone;
+    /** The page's full screen: what covers the window, and how the page hears it end. Null outside it. */
+    private android.widget.FrameLayout fullScreen;
+    private WebChromeClient.CustomViewCallback fullScreenExit;
+    /** The system bars before the full screen hid them ({@link SystemUi#hideBars}). */
+    private int[] barsBefore;
     private final Handler evaluationHandler = new Handler(Looper.getMainLooper());
     private final HashMap<Integer, Evaluation> evaluations = new HashMap<>();
     // The shared page wrapper enforces the result limit; leave room for its envelope.
@@ -96,6 +115,20 @@ final class WebBox extends WidgetBox {
             // scrolling ({@link #NO_SCROLL}): its own drag handlers still hear the moves.
             return false;
         });
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        // A screen sliding as a layer can't show a web view ({@link StackBox#slideLayer}).
+        for (android.view.ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof StackBox.ScreenBox && ((View) p).getLayerType() == View.LAYER_TYPE_HARDWARE) {
+                ((View) p).setLayerType(View.LAYER_TYPE_NONE, null);
+            }
+            // A box that clips to continuous corners draws differently over a web view
+            // ({@link Box#drawChildren}): it records its drawing anew.
+            if (p instanceof Box) ((View) p).invalidate();
+        }
     }
 
     /**
@@ -217,6 +250,7 @@ final class WebBox extends WidgetBox {
             // Android ends the app's process along with the renderer.
             if (disposed || processGone || view != web) return true;
             processGone = true;
+            endFullScreen();
             cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web content process terminated");
             // A WebView with a lost renderer cannot be reused: drop it and
             // make a new one when the app asks for a page again.
@@ -234,6 +268,38 @@ final class WebBox extends WidgetBox {
 
     /** Media capture ({@code getUserMedia}): what the app's {@code webview.media} grants. */
     private final class Chrome extends WebChromeClient {
+        /** The page asks for the screen: {@code view} shows its full-screen element. */
+        @Override
+        public void onShowCustomView(View view, CustomViewCallback callback) {
+            enterFullScreen(view, callback);
+        }
+
+        /** The page left full screen itself, or after {@link #leaveFullScreen}. */
+        @Override
+        public void onHideCustomView() {
+            endFullScreen();
+        }
+
+        /**
+         * {@code <input type="file">}: the system's document picker, offering the types the input accepts. The page
+         * reads only the files the user picks, so no capability is checked (as on macOS). {@code callback} is answered
+         * exactly once: {@code null} (cancelled, or no picker could show) is the page's {@code cancel}.
+         */
+        @Override
+        public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+            if (disposed || processGone) return false;
+            boolean multiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+            Intent intent = new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple);
+            String[] types = mimeTypes(params.getAcceptTypes());
+            if (types.length > 0) intent.putExtra(Intent.EXTRA_MIME_TYPES, types);
+            Activities.start(SystemUi.activity(getContext()), intent, (code, data, reason, message) -> {
+                if (reason != null) android.util.Log.w("nsh", "web view file input: " + message);
+                callback.onReceiveValue(code == Activity.RESULT_OK ? chosen(getContext(), data, multiple) : null);
+            });
+            return true;
+        }
+
         @Override
         public void onPermissionRequest(PermissionRequest request) {
             List<String> granted = new ArrayList<>();
@@ -284,6 +350,48 @@ final class WebBox extends WidgetBox {
         }
     }
 
+    /**
+     * The MIME types of a file input's {@code accept} ({@code image/*}, {@code .pdf}). None, offering any file, when
+     * one is unknown, as {@code Picker.pickFiles} does.
+     */
+    private static String[] mimeTypes(String[] accept) {
+        List<String> types = new ArrayList<>();
+        for (String entry : accept) {
+            String type = entry.trim().toLowerCase(java.util.Locale.ROOT);
+            if (type.isEmpty()) continue;
+            if (type.startsWith(".")) type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(type.substring(1));
+            if (type == null || type.indexOf('/') < 0) return new String[0];
+            if (!types.contains(type)) types.add(type);
+        }
+        return types.toArray(new String[0]);
+    }
+
+    /**
+     * The files a picker's result holds, at most one unless {@code multiple}; {@code null}: none. The picker is
+     * whichever app took the intent, and the web view reads what it returns with this app's access, so a URI the
+     * picker did not grant (a {@code file:} path, this app's own provider) is left out ({@link ShareReceiver#canRead}).
+     */
+    static Uri[] chosen(Context context, Intent data, boolean multiple) {
+        if (data == null) return null;
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip == null) {
+            if (data.getData() != null) uris.add(data.getData());
+        } else {
+            int count = multiple ? clip.getItemCount() : Math.min(1, clip.getItemCount());
+            for (int i = 0; i < count; i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        }
+        java.util.Set<String> own = ShareReceiver.ownAuthorities(context);
+        int picked = uris.size();
+        uris.removeIf(uri -> own == null || !ShareReceiver.canRead(context, uri, own));
+        if (uris.size() < picked) android.util.Log.w("nsh", "web view file input: left out " + (picked - uris.size())
+                + " file(s) the picker did not grant");
+        return uris.isEmpty() ? null : uris.toArray(new Uri[0]);
+    }
+
     private void state(int kind, String url, boolean loading) {
         String[] keys = {"url", "title", "loading", "canGoBack", "canGoForward"};
         Object[] values = {url, Objects.toString(web.getTitle(), ""), loading, web.canGoBack(), web.canGoForward()};
@@ -291,6 +399,57 @@ final class WebBox extends WidgetBox {
         if (mounter.wants(id, Native.NAVIGATION_STATE_CHANGE)) {
             mounter.eventMap(id, Native.NAVIGATION_STATE_CHANGE, keys, values);
         }
+    }
+
+    /**
+     * Puts the page's full-screen {@code view} over the whole window the web view is in (the activity's, or a modal's
+     * dialog), above the app, and hides the system bars. Refused (the page hears its full screen end) while another web
+     * view of the app has the screen, or when the web view is not in a window.
+     */
+    private void enterFullScreen(View view, WebChromeClient.CustomViewCallback callback) {
+        View root = getRootView();
+        if (disposed || processGone || mounter.hasFullScreenWeb() || !isAttachedToWindow()
+                || !(root instanceof ViewGroup)) {
+            callback.onCustomViewHidden();
+            return;
+        }
+        android.widget.FrameLayout cover = new android.widget.FrameLayout(getContext());
+        cover.setBackgroundColor(android.graphics.Color.BLACK);
+        // Touches the page's view leaves stop here, not on the app under it.
+        cover.setClickable(true);
+        cover.addView(view, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ((ViewGroup) root).addView(cover, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        fullScreen = cover;
+        fullScreenExit = callback;
+        barsBefore = SystemUi.hideBars(root);
+        view.requestFocus();
+        mounter.webFullScreen(this, true);
+    }
+
+    /** Ends the page's full screen from the app's side (Back, the activity or the view going): the page hears it. */
+    void leaveFullScreen() {
+        WebChromeClient.CustomViewCallback exit = fullScreenExit;
+        endFullScreen();
+        // WebView then calls onHideCustomView, which finds nothing left to do.
+        if (exit != null) exit.onCustomViewHidden();
+    }
+
+    /** Takes the full-screen view off the window and gives the system bars back. */
+    private void endFullScreen() {
+        android.widget.FrameLayout cover = fullScreen;
+        if (cover == null) return;
+        fullScreen = null;
+        fullScreenExit = null;
+        int[] bars = barsBefore;
+        barsBefore = null;
+        if (cover.getParent() instanceof ViewGroup) {
+            ViewGroup root = (ViewGroup) cover.getParent();
+            root.removeView(cover);
+            SystemUi.restoreBars(root, bars);
+        }
+        mounter.webFullScreen(this, false);
     }
 
     @SuppressWarnings("deprecation") // setSaveFormData: still honored before Android 8.
@@ -536,6 +695,7 @@ final class WebBox extends WidgetBox {
 
     void destroy() {
         if (disposed) return;
+        leaveFullScreen();
         cancelEvaluations("ERR_NSH_WEBVIEW_ABORTED", "The web view was disposed");
         disposed = true;
         evaluationHandler.removeCallbacksAndMessages(null);

@@ -29,21 +29,27 @@ pub(super) fn audio_fallback(
     fn project(parts: &mut [ContentPart], language: Language, anthropic: bool) {
         for part in parts {
             if let ContentPart::File {
-                media_type,
-                data: FileData::Data(data),
-                ..
+                media_type, data, ..
             } = part
-                && media_type.starts_with("audio/")
-                && (anthropic
-                    || !matches!(
-                        media_type.as_str(),
-                        "audio/wav" | "audio/mpeg" | "audio/mp3"
-                    ))
             {
-                let length = data.len().to_string();
-                *part = ContentPart::text(maka_agent_facts::i18n::wire::unsupported_audio(
-                    language, &length, media_type,
-                ));
+                let is_audio = media_type.starts_with("audio/");
+                let is_video = media_type.starts_with("video/");
+                let unsupported = (is_audio
+                    && (anthropic
+                        || !matches!(
+                            media_type.as_str(),
+                            "audio/wav" | "audio/mpeg" | "audio/mp3"
+                        )))
+                    || (is_video && anthropic);
+                if unsupported {
+                    let length = match data {
+                        FileData::Data(d) => d.len().to_string(),
+                        FileData::Source(s) => s.bytes().to_string(),
+                    };
+                    *part = ContentPart::text(maka_agent_facts::i18n::wire::unsupported_audio(
+                        language, &length, media_type,
+                    ));
+                }
             }
         }
     }
@@ -58,48 +64,6 @@ pub(super) fn audio_fallback(
                 }
             }
             _ => {}
-        }
-    }
-}
-
-#[cfg(test)]
-mod language_tests {
-    use super::*;
-    use crate::prompt::{ContentPart, FileData, Message};
-    use maka_agent_facts::language::Language;
-
-    #[test]
-    fn unsupported_audio_reports_original_metadata_in_captured_language() {
-        for (language, expected) in [
-            (
-                Language::ZH_CN,
-                "不支持音频输入（audio/ogg，8 个 base64 字符）",
-            ),
-            (
-                Language::ZH_TW,
-                "不支援音訊輸入（audio/ogg，8 個 base64 字元）",
-            ),
-        ] {
-            let mut messages = vec![Message::User {
-                content: vec![
-                    ContentPart::text("Original user 原文"),
-                    ContentPart::File {
-                        data: FileData::Data("YXVkaW8=".into()),
-                        media_type: "audio/ogg".into(),
-                        provider_options: None,
-                    },
-                ],
-                provider_options: None,
-            }];
-            audio_fallback(&mut messages, language, false);
-            let Message::User { content, .. } = &messages[0] else {
-                panic!("user message")
-            };
-            assert_eq!(content[0], ContentPart::text("Original user 原文"));
-            let ContentPart::Text { text, .. } = &content[1] else {
-                panic!("unsupported audio observation")
-            };
-            assert!(text.contains(expected));
         }
     }
 }

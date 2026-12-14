@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
-use nsh_base::{toggle, toggle_group};
-use nsh_core::{Checked, Size, platform::Os, prelude::*};
+use nsh_base::{toggle, toggle_group, toolbar};
+use nsh_core::{Checked, Size, geometry::Axis, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
@@ -226,6 +226,205 @@ fn a_disabled_group_disables_its_toggles() {
     app.press("text:Lock").unwrap();
     app.press("role:button[Bold]").unwrap();
     app.wait_for("text:marks:Bold,Italic").unwrap();
+}
+
+/// A group of four toggles (the third disabled, Italic pressed at first),
+/// with `axis` when the app gives one. The text says which toggles are
+/// pressed.
+fn axis_group(axis: Option<Axis>) -> impl IntoElement {
+    let marks = signal([false, true, false, false]);
+    let mark = move |i: usize| {
+        toggle()
+            .pressed(move || marks.get()[i])
+            .disabled(i == 2)
+            .accessibility_label(MARKS[i])
+            .on_change(move |next: &bool| marks.update(|m| m[i] = *next))
+            .child(text(&MARKS[i][..1]))
+    };
+    view()
+        .child(
+            toggle_group()
+                .when_some(axis, |group, axis| group.axis(axis))
+                .child(mark(0))
+                .child(mark(1))
+                .child(mark(2))
+                .child(mark(3)),
+        )
+        .child(text(move || {
+            let on: Vec<_> = (0..4)
+                .filter(|&i| marks.get()[i])
+                .map(|i| MARKS[i])
+                .collect();
+            format!(
+                "axis-marks:{}",
+                if on.is_empty() {
+                    "none".to_owned()
+                } else {
+                    on.join(",")
+                }
+            )
+        }))
+}
+
+#[component]
+fn NoAxisGroup() -> impl IntoElement {
+    axis_group(None)
+}
+
+#[component]
+fn VerticalGroup() -> impl IntoElement {
+    axis_group(Some(Axis::Vertical))
+}
+
+#[component]
+fn HorizontalGroup() -> impl IntoElement {
+    axis_group(Some(Axis::Horizontal))
+}
+
+/// A vertical toolbar whose only run is a `ToggleGroup` with the opposite
+/// (horizontal) axis, over which the toolbar's axis wins. The text says
+/// which toggles are pressed.
+#[component]
+fn VerticalToolbarMarks() -> impl IntoElement {
+    let marks = signal([false; 4]);
+    let mark = move |i: usize| {
+        toggle()
+            .pressed(move || marks.get()[i])
+            .disabled(i == 2)
+            .accessibility_label(MARKS[i])
+            .on_change(move |next: &bool| marks.update(|m| m[i] = *next))
+            .child(text(&MARKS[i][..1]))
+    };
+    view()
+        .child(
+            toolbar()
+                .axis(Axis::Vertical)
+                .accessibility_label("Tools")
+                .child(
+                    toggle_group()
+                        .axis(Axis::Horizontal)
+                        .child(mark(0))
+                        .child(mark(1))
+                        .child(mark(2))
+                        .child(mark(3)),
+                ),
+        )
+        .child(text(move || {
+            let on: Vec<_> = (0..4)
+                .filter(|&i| marks.get()[i])
+                .map(|i| MARKS[i])
+                .collect();
+            format!(
+                "toolbar-marks:{}",
+                if on.is_empty() {
+                    "none".to_owned()
+                } else {
+                    on.join(",")
+                }
+            )
+        }))
+}
+
+#[test]
+fn a_vertical_group_reports_its_axis_to_screen_readers() {
+    let app = start::<VerticalGroup>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:toolbar"),
+        Ok(Some(Axis::Vertical))
+    );
+}
+
+#[test]
+fn a_vertical_group_moves_on_up_and_down_and_not_on_left_and_right() {
+    let mut app = start::<VerticalGroup>();
+    app.press_key("tab").unwrap();
+    // Italic → Underline: Strikethrough is disabled.
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic,Underline").unwrap();
+    // A column's Left and Right are the page's: the focus stays on Underline.
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic,Underline").unwrap();
+    // Up goes back to Italic.
+    app.press_key("up").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Underline").unwrap();
+}
+
+#[test]
+fn a_horizontal_group_moves_on_left_and_right_and_not_on_up_and_down() {
+    let mut app = start::<HorizontalGroup>();
+    app.press_key("tab").unwrap();
+    // Italic → Underline: Strikethrough is disabled.
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic,Underline").unwrap();
+    // A row's Up and Down are the page's: the focus stays on Underline.
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic").unwrap();
+    app.press_key("up").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic,Underline").unwrap();
+    // Left goes back to Italic.
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Underline").unwrap();
+}
+
+#[test]
+fn a_group_without_an_axis_reports_none_and_keeps_both_pairs() {
+    let mut app = start::<NoAxisGroup>();
+    assert_eq!(
+        app.screen().accessibility_orientation("role:toolbar"),
+        Ok(None),
+        "a group with no axis reports none"
+    );
+    app.press_key("tab").unwrap();
+    // Down moves as Right does.
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Italic,Underline").unwrap();
+    // Right moves as Down does: from the end around to Bold.
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Bold,Italic,Underline")
+        .unwrap();
+    // Up moves as Left does, and Left as Up.
+    app.press_key("up").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Bold,Italic").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:axis-marks:Bold").unwrap();
+}
+
+#[test]
+fn a_group_inside_a_vertical_toolbar_keeps_the_toolbars_axis() {
+    let mut app = start::<VerticalToolbarMarks>();
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:toolbar[Tools]"),
+        Ok(Some(Axis::Vertical))
+    );
+    // The group is a part of the toolbar, with no orientation of its own.
+    assert_eq!(
+        app.screen().accessibility_orientation("role:group"),
+        Ok(None)
+    );
+    app.press_key("tab").unwrap();
+    // The toolbar goes down the column, past no disabled item.
+    app.press_key("down").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:toolbar-marks:Italic").unwrap();
+    // The group's own horizontal axis is ignored: Right moves nothing.
+    app.press_key("right").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("text:toolbar-marks:none").unwrap();
 }
 
 /// `hitSlop` widens where presses count past its bounds, as a view's

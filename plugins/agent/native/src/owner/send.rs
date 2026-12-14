@@ -95,8 +95,47 @@ impl QueuedSend {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct PreparedSendCopies {
+    pub copies: Vec<maka_agent_state::artifacts::CopyArtifact>,
+    pub artifacts: maka_agent_state::artifacts::ArtifactStore,
+    pub writer: maka_event_log::root_store::DataWriter,
+}
+
+impl PreparedSendCopies {
+    fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
+        let mut retained = Vec::new();
+        for copy in &self.copies {
+            retained.extend(
+                self.artifacts
+                    .copy_statement(copy.clone(), &self.writer)
+                    .retain(),
+            );
+        }
+        retained
+    }
+
+    fn execute(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<(bool, maka_event_log::writeback::Notification), StoreError> {
+        let mut changed = false;
+        let mut notification = maka_event_log::writeback::Notification::NONE;
+        for copy in &self.copies {
+            let copied = self
+                .artifacts
+                .copy_statement(copy.clone(), &self.writer)
+                .execute(connection)?;
+            changed |= copied.changed;
+            notification = notification.combine(copied.notification);
+        }
+        Ok((changed, notification))
+    }
+}
+
 pub(super) struct PreparedAgentSend {
     pub independent_append: bool,
+    pub copies: Option<Box<PreparedSendCopies>>,
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
     pub order: Option<Arc<runs::Ordered>>,
@@ -123,7 +162,13 @@ impl PreparedAgentSend {
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<maka_agent_state::queue::QueueCommit>, StoreError> {
         self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
         let mut queued = self.queue.execute_with_current_revision(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
@@ -137,7 +182,13 @@ impl PreparedAgentSend {
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<maka_agent_state::queue::QueueCommit>, StoreError> {
         self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
         let mut queued = self.queue.execute_for_room(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
@@ -152,7 +203,8 @@ impl Statement for PreparedAgentSend {
     type Output = maka_agent_state::queue::QueueCommit;
 
     fn allows_optimistic_batch(&self) -> bool {
-        self.queue.allows_optimistic_batch()
+        self.copies.is_none()
+            && self.queue.allows_optimistic_batch()
             && self
                 .completion
                 .as_ref()
@@ -161,6 +213,9 @@ impl Statement for PreparedAgentSend {
 
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.queue.retain();
+        if let Some(copies) = &self.copies {
+            retained.extend(copies.retain());
+        }
         if let Some(order) = &self.order {
             retained.push(order.clone());
         }
@@ -175,7 +230,13 @@ impl Statement for PreparedAgentSend {
             return self.execute_with_current_revision(connection);
         }
         self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
         let mut queued = self.queue.execute(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
         if let Some(completion) = &self.completion {
             let registered = completion.execute(connection)?;
             queued.changed |= registered.changed;
@@ -239,10 +300,12 @@ pub(super) fn finish_capture(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinCapture {
     Excluded,
     Queued,
     NewRun,
+    Continuation,
 }
 
 impl Owner {
@@ -258,12 +321,32 @@ impl Owner {
         if parent.cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err("agent_closed".into());
         }
-        if self
-            .rooms()?
-            .exists(id)
+        let (snapshot, master_epoch) = self
+            .configuration
+            .runtime_policy_with_memory_epoch()
             .await
-            .map_err(|error| error.to_string())?
-        {
+            .map_err(|_| "agent_preferences_unavailable")?;
+        let capture_automatic = matches!(pins, PinCapture::NewRun | PinCapture::Queued)
+            && snapshot.policy.memory.enabled
+            && snapshot.policy.memory.agent_read_enabled
+            && self.store.checkpoint_execution().is_none();
+        let (room, automatic_grant) = if capture_automatic {
+            self.store
+                .data_writer()
+                .map_err(|e| e.to_string())?
+                .query(maka_agent_state::memory::automatic::SendState {
+                    owner: self.run_owner(),
+                    session: id.to_owned(),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            (
+                self.rooms()?.exists(id).await.map_err(|e| e.to_string())?,
+                None,
+            )
+        };
+        if room {
             return Err("agent_room_has_no_backend".into());
         }
         if self.settings.bot {
@@ -273,18 +356,22 @@ impl Owner {
         if session.archived {
             return Err("agent_session_configuration_changed".into());
         }
-        workspace::validate(
-            &self.workspace_roots,
-            &session.configuration.workspace,
-            &self.managed_worktrees,
-        )
-        .await?;
+        workspace::validate(&session.configuration.workspace, &self.managed_worktrees).await?;
         let mut selection = selection.or_else(|| session.configuration.backend.clone());
-        if session.configuration.applied_preset.is_none() {
-            selection = self.use_bot_model(parent, selection).await?;
+        if selection.is_none() {
+            selection = self.remembered_backend(id).await?;
+        }
+        if selection.is_none()
+            && let Some(caller) = parent.identity.agent()
+        {
+            selection = self
+                .return_route(caller)
+                .await
+                .ok()
+                .map(|route| route.backend.preference());
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
-        let (model, executor) = match selection {
+        let (model, executor, input_modalities) = match selection {
             BackendPreference::Model {
                 connection_id,
                 model_id,
@@ -310,33 +397,38 @@ impl Owner {
                     RunError::AuthenticationRequired => CaptureError::AuthenticationRequired,
                     error => CaptureError::Other(public_error(error)),
                 })?;
-                (Some(source.accepted), None)
+                (Some(source.accepted), None, source.input_modalities)
             }
             BackendPreference::Executor { selection } => {
                 if self.store.checkpoint_execution().is_some() {
                     return Err("execution_grant_requires_native_model_backend".into());
                 }
                 let backend = self.executors.select(selection)?;
-                (None, Some(backend.accepted))
+                (None, Some(backend.accepted), None)
             }
         };
         let external = executor.is_some();
         let host_bridge = executor
             .as_ref()
             .is_some_and(|executor| executor.selection.executor == "external");
-        let snapshot = self
-            .configuration
-            .runtime_policy()
-            .await
-            .map_err(|_| "agent_preferences_unavailable")?;
         let language = self.resolve_language(&snapshot);
+        let mut mcp_configuration = session.configuration.clone();
+        let running_external_cli = executor
+            .as_ref()
+            .is_some_and(|executor| is_external_selection(&executor.selection));
+        if !running_external_cli
+            && let Some(native_access) = mcp_configuration.native_access_before_external
+        {
+            mcp_configuration.permissions.access = native_access;
+        }
         let mcp_floor = self
-            .capture_sandbox(&session.configuration, parent.sandbox_floor())
+            .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
             .await?;
+        let is_bot = self.settings.bot && self.bot.is(id);
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);
-        let selected_catalog = if read_only_discovery || (external && !host_bridge) {
-            self.mcp_projects.base.clone()
+        let selected_catalog = if read_only_discovery || is_bot || (external && !host_bridge) {
+            self.mcp_projects.base_ready().await
         } else {
             match self
                 .mcp_projects
@@ -349,7 +441,7 @@ impl Owner {
                 }
             }
         };
-        let selected_catalog = if read_only_discovery {
+        let selected_catalog = if read_only_discovery || is_bot {
             selected_catalog
         } else {
             self.mcp_projects.with_client(id, selected_catalog)?
@@ -358,19 +450,9 @@ impl Owner {
             return Err("agent_executor_cannot_use_session_mcp".into());
         }
         let allowed_tools = self.admitted_tools(id, &session.configuration.tools);
-        let behavior = self.bot_behavior(
-            id,
-            self.capture_behavior(
-                (!host_bridge).then_some(&session.configuration.workspace),
-                &snapshot,
-                language,
-                session.configuration.applied_preset.as_ref(),
-            )
-            .await?,
-            &snapshot,
-            language,
-            allowed_tools.as_deref(),
-        );
+        let advertise_roles = allowed_tools
+            .as_deref()
+            .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
         let user_run = !external
             && !matches!(pins, PinCapture::Excluded)
             && matches!(
@@ -378,17 +460,89 @@ impl Owner {
                 maka_capabilities::call::Identity::Native
                     | maka_capabilities::call::Identity::Remote { .. }
             );
-        let memory_admission =
-            self.memory_admission(id, &session.configuration, user_run, &snapshot);
-        let memory = if matches!(pins, PinCapture::NewRun)
+        let memory_admission = self.memory_admission(&session.configuration, user_run, &snapshot);
+        let pinned = if matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
             && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
         {
-            self.capture_pinned(id, &session.configuration, snapshot.revision)
-                .await?
+            Some(
+                self.pin_capture(id, &session.configuration, snapshot.revision)
+                    .await?,
+            )
         } else {
             None
         };
+        let automatic_memory_epoch = if capture_automatic
+            && (!is_bot
+                || automatic_grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.enabled && grant.master_epoch == master_epoch))
+            && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
+        {
+            match self
+                .capture_automatic_memory_epoch(
+                    id,
+                    &session.configuration,
+                    automatic_grant,
+                    master_epoch,
+                    pinned
+                        .as_ref()
+                        .map(|capture| capture.scopes.project.location.as_str()),
+                )
+                .await
+            {
+                Ok(epoch) => epoch,
+                Err(error) => {
+                    tracing::warn!(session=id, %error, "Automatic memory capture unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let prompt_tools: Option<Vec<String>> = allowed_tools.as_ref().map(|tools| {
+            if automatic_memory_epoch.is_some() {
+                tools.clone()
+            } else {
+                let excluded: Vec<&str> = self.memory_extraction_tool_names().collect();
+                tools
+                    .iter()
+                    .filter(|name| !excluded.contains(&name.as_str()))
+                    .cloned()
+                    .collect()
+            }
+        });
+        let behavior = self
+            .bot_behavior(
+                id,
+                self.capture_behavior(
+                    (!host_bridge).then_some(&session.configuration.workspace),
+                    Some(&session.configuration.workspace),
+                    &snapshot,
+                    language,
+                    session.configuration.applied_role.as_ref(),
+                    session.configuration.system_prompt.as_deref(),
+                    advertise_roles,
+                )
+                .await?,
+                &snapshot,
+                language,
+                prompt_tools.as_deref(),
+                input_modalities,
+            )
+            .await?;
+        let memory = match pinned {
+            Some(capture) => self
+                .store
+                .data_writer()
+                .map_err(|e| e.to_string())?
+                .query(capture)
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Arc::new),
+            None => None,
+        };
         let basis = CapturedRun {
+            automatic_memory_epoch,
             memory_admission,
             memory,
             mcp_revision: selected_catalog.revision.clone(),
@@ -432,6 +586,10 @@ impl Owner {
         if input.quotes.len() > 16 || input.quotes.iter().any(|q| q.text.trim().is_empty()) {
             return Err("agent_message_invalid".into());
         }
+        let mut input = input;
+        input.stage_context = input
+            .stage_context
+            .and_then(maka_agent_facts::input::StageContextRef::normalize);
         if self
             .rooms()?
             .exists(&input.session_id)
@@ -473,13 +631,29 @@ impl Owner {
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
-        message.attachments = self
-            .attachment_refs(
-                &input.session_id,
-                std::mem::take(&mut input.attachments),
-                parent,
-            )
-            .await?;
+        message.stage_context = input.stage_context.take();
+        let copy_prefix = format!("{}_send_att", self.operation_id(operation));
+        let artifacts = self.durable.artifacts();
+        let (attachments, _, copies) = Box::pin(self.prepare_message_attachments(
+            &input.session_id,
+            std::mem::take(&mut input.attachments),
+            parent,
+            &copy_prefix,
+            now(),
+            &artifacts,
+            false,
+        ))
+        .await?;
+        message.attachments = attachments;
+        let prepared_copies = if copies.is_empty() {
+            None
+        } else {
+            Some(Box::new(PreparedSendCopies {
+                copies,
+                artifacts,
+                writer: self.message_writer(parent)?,
+            }))
+        };
         let origin = match parent.identity.agent() {
             Some(execution) => Some(MessageOrigin::Session {
                 execution: execution.clone(),
@@ -487,8 +661,13 @@ impl Owner {
             }),
             None => None,
         };
-        self.prepare_agent_send(input, message, origin, key, operation, parent)
-            .await
+        let mut prepared =
+            Box::pin(self.prepare_agent_send(input, message, origin, key, operation, parent))
+                .await?;
+        if let PreparedSend::Ready { statement, .. } = &mut prepared {
+            statement.copies = prepared_copies;
+        }
+        Ok(prepared)
     }
 
     pub(super) fn send_key(
@@ -509,11 +688,6 @@ impl Owner {
         parent: &maka_capabilities::call::Scope,
     ) -> Result<PreparedSend, String> {
         self.require_execution(&input.session_id).await?;
-        if !self.may_control(parent, &input.session_id).await? {
-            return Ok(PreparedSend::Returned(SendResult::NotYourWorker {
-                session_id: input.session_id,
-            }));
-        }
         let completion_request = self
             .completion_request(parent, &input.session_id, input.on_complete)
             .await?;
@@ -521,6 +695,7 @@ impl Owner {
             session_id: id,
             message: _,
             quotes: _,
+            stage_context: _,
             backend,
             attachments: _,
             delivery,
@@ -533,12 +708,15 @@ impl Owner {
         if !unprepared.has_content() {
             return Err("agent_message_invalid".into());
         }
-        let admission = self.runs.session(&id).await;
-        if admission.state().await.closing || self.stop.is_cancelled() {
+        // Probe readiness outside the global lifecycle read guard; no user content leaves the Host.
+        let decisions_policy = self.decisions_enabled_and_ready(parent).await;
+        let mut admission = Some(self.runs.session(&id).await);
+        if admission.as_ref().expect("admission").state().await.closing || self.stop.is_cancelled()
+        {
             return Err("agent_closed".into());
         }
         let latest = self.latest_session_run(&id).await?;
-        let handoff = match (&latest, delivery) {
+        let mut handoff = match (&latest, delivery) {
             (Some(view), SendDelivery::Steer) => self
                 .durable
                 .queue()
@@ -569,25 +747,12 @@ impl Owner {
                 skills: None,
             }));
         }
-        let mut after_stop = None;
-        let active = if handoff.is_some() {
+        let mut active = if handoff.is_some() {
             latest
-        } else if latest.as_ref().is_some_and(|view| view.stopped) {
-            if admission.state().await.busy(&id) {
-                return Err("agent_admission_failed".into());
-            }
-            after_stop = Some(
-                self.store
-                    .try_session_work_fence(&id)
-                    .await
-                    .map_err(|_| "agent_admission_failed")?
-                    .ok_or("agent_admission_failed")?,
-            );
-            None
         } else {
-            latest.filter(|view| view.terminal.is_none())
+            latest.filter(|view| !view.stopped && view.terminal.is_none())
         };
-        let active_delivery = match (&active, delivery, &handoff) {
+        let mut active_delivery = match (&active, delivery, &handoff) {
             (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
             _ => ActiveDelivery::Queue,
         };
@@ -604,7 +769,7 @@ impl Owner {
             maka_agent_facts::memory::MemoryAdmission::Excluded
         };
         let mut backend = backend;
-        let followup = active.as_ref().map(|view| {
+        let mut followup = active.as_ref().map(|view| {
             if handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume) {
                 if let BackendSpec::Executor { selection, .. } = &view.spec.backend {
                     backend.get_or_insert_with(|| BackendPreference::Executor {
@@ -646,12 +811,164 @@ impl Owner {
             }
             Err(error) => return Err(error.into()),
         };
+        let from_channel = origin.is_none()
+            && self.settings.bot
+            && self.bot.is(&id)
+            && self
+                .configuration
+                .channel_inbox_contains_operation(operation.operation)
+                .await
+                .map_err(|error| error.to_string())?;
+        let initial_steering = active.is_some() && matches!(active_delivery, ActiveDelivery::Steer);
+        if !initial_steering {
+            self.check_pinned_model(&id, &basis)?;
+        }
+        let skill_tools = self.skill_tool_names(
+            &id,
+            &basis,
+            basis.model.as_ref().and_then(|m| m.editing_tools),
+        )?;
+        let decisions_policy = decisions_policy.filter(|_| basis.model.is_some());
+        let (mut message, required_tools, available_skills) = match self
+            .prepare_skills(
+                unprepared.clone(),
+                basis.language,
+                Some(basis.workspace.clone()),
+                parent,
+                skill_tools,
+                decisions_policy.is_some_and(|policy| policy.recommend_skills),
+            )
+            .await?
+        {
+            skills::Input::Ready {
+                message,
+                required_tools,
+                available_skills,
+            } => (*message, required_tools, available_skills),
+            skills::Input::Rejected { reason, skills } => {
+                return Ok(PreparedSend::Returned(SendResult::Rejected {
+                    session_id: id,
+                    reason,
+                    skills,
+                }));
+            }
+        };
+        if let (Some(model), Some(decisions_policy)) = (&basis.model, decisions_policy) {
+            let initial_interrupt_target = matches!(
+                followup,
+                Some(Followup::Interrupt { .. } | Followup::Resume(_))
+            )
+            .then(|| active.as_ref().map(|view| view.run))
+            .flatten();
+            let selected = self.selected_tools(&id, &basis, model.editing_tools).ok();
+            let catalog = selected
+                .as_ref()
+                .map(crate::tools::Declarations::as_catalog);
+            let nested = catalog.map(maka_tools::ToolCatalog::nested);
+            let deferred_tools = match (catalog, nested.as_ref()) {
+                (Some(catalog), Some(nested)) if basis.tool_discovery => nested
+                    .definitions()
+                    .filter(|def| !catalog.visible_before_search(&def.name))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            // Release global lifecycle read guard before external Decisions API HTTP I/O.
+            drop(admission.take());
+            self.prepare_turn_recommendations(
+                decisions_policy,
+                decisions::RecommendationContext {
+                    tool_mode: model.tool_mode,
+                    code_language: model.code_language,
+                    tool_discovery: basis.tool_discovery,
+                    deferred_tools,
+                    available_skills: available_skills.as_ref(),
+                },
+                &mut message,
+                parent,
+            )
+            .await;
+            admission = Some(self.runs.session(&id).await);
+            if admission.as_ref().expect("admission").state().await.closing
+                || self.stop.is_cancelled()
+            {
+                return Err("agent_closed".into());
+            }
+            let latest = self.latest_session_run(&id).await?;
+            handoff = match (&latest, delivery) {
+                (Some(view), SendDelivery::Steer) => self
+                    .durable
+                    .queue()
+                    .interrupt_handoff(view)
+                    .await
+                    .map_err(|error| error.to_string())?,
+                _ => None,
+            };
+            if let Some(expected) = expected_run_id
+                && handoff.is_none_or(|h| h.interrupted() != expected)
+            {
+                let view = self
+                    .session_run(&id, expected)
+                    .await?
+                    .ok_or("agent_execution_unavailable")?;
+                if view.stopped || view.terminal.is_some() {
+                    return Ok(PreparedSend::Returned(SendResult::Rejected {
+                        session_id: id,
+                        reason: SendRejection::TurnStopped,
+                        skills: None,
+                    }));
+                }
+            }
+            if latest.as_ref().is_some_and(|view| view.blocks_followup()) {
+                return Ok(PreparedSend::Returned(SendResult::Rejected {
+                    session_id: id,
+                    reason: SendRejection::OriginalOperationUnsettled,
+                    skills: None,
+                }));
+            }
+            active = if handoff.is_some() {
+                latest
+            } else {
+                latest.filter(|view| !view.stopped && view.terminal.is_none())
+            };
+            active_delivery = match (&active, delivery, &handoff) {
+                (Some(view), SendDelivery::Steer, None) => self.active_delivery(view).await?,
+                _ => ActiveDelivery::Queue,
+            };
+            let demoted_interrupt = active.as_ref().is_some_and(|view| {
+                (handoff.is_some() || matches!(active_delivery, ActiveDelivery::InterruptResume))
+                    && matches!(&view.spec.backend, BackendSpec::Executor { .. })
+                    && initial_interrupt_target != Some(view.run)
+            });
+            if demoted_interrupt && active.as_ref().is_some_and(|view| view.stopped) {
+                active = None;
+            }
+            followup = match active.as_ref() {
+                Some(view)
+                    if !demoted_interrupt
+                        && (handoff.is_some()
+                            || matches!(active_delivery, ActiveDelivery::InterruptResume)) =>
+                {
+                    if let Some(handoff) = handoff {
+                        Some(Followup::Resume(handoff))
+                    } else {
+                        Some(Followup::Interrupt {
+                            run: view.run,
+                            stop: self.control_id(operation, &format!("{key}:steering_interrupt")),
+                        })
+                    }
+                }
+                Some(view) => Some(Followup::Queued(view.run)),
+                None => None,
+            };
+        }
         if let (Some(view), ActiveDelivery::Steer) = (&active, &active_delivery) {
             basis.memory_admission = queued_eligibility;
             return self
                 .steer_message(
                     unprepared,
+                    Some((message, required_tools)),
                     origin,
+                    from_channel,
                     key,
                     view,
                     &basis,
@@ -663,35 +980,11 @@ impl Owner {
         }
         // Check known fixed inputs for immediate feedback. The queue carries only
         // eligibility; the scheduler freezes the projection for the actual Run.
-        self.check_pinned_model(&id, &basis)?;
+        if initial_steering {
+            self.check_pinned_model(&id, &basis)?;
+        }
         basis.memory = None;
         basis.memory_admission = queued_eligibility;
-        let (message, required_tools) = match self
-            .prepare_skills(
-                unprepared.clone(),
-                basis.language,
-                Some(basis.workspace.clone()),
-                parent,
-                self.skill_tool_names(
-                    &id,
-                    &basis,
-                    basis.model.as_ref().and_then(|m| m.editing_tools),
-                )?,
-            )
-            .await?
-        {
-            skills::Input::Ready {
-                message,
-                required_tools,
-            } => (message, required_tools),
-            skills::Input::Rejected { reason, skills } => {
-                return Ok(PreparedSend::Returned(SendResult::Rejected {
-                    session_id: id,
-                    reason,
-                    skills,
-                }));
-            }
-        };
         let independent_append = matches!(
             &origin,
             Some(MessageOrigin::Room {
@@ -718,6 +1011,7 @@ impl Owner {
                 MessageDisposition::TurnStarted
             },
             submitted_intent: None,
+            from_channel,
         };
         let message_id = source.message.message_id.clone();
         let (request, contents) = self
@@ -753,15 +1047,15 @@ impl Owner {
             followup,
             Some(Followup::Interrupt { .. } | Followup::Resume(_))
         )
-        .then(|| Arc::new(admission.into_ordered()));
+        .then(|| Arc::new(admission.expect("admission").into_ordered()));
         let statement = PreparedAgentSend {
             independent_append,
+            copies: None,
             queue: PreparedEnqueue {
                 session: id.clone(),
                 command,
                 contents,
                 followup,
-                work_fence: after_stop.map(Arc::new),
             },
             completion: completion_statement,
             order,

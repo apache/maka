@@ -8,7 +8,7 @@ demo: guide-lists
 
 # Lists
 
-For collections that can grow, including chat timelines, feeds and history, prefer a virtualized list from the start. Use a scroll view with ordinary children for small, bounded content. A list (`virtual_list(..)` in Rust, `List` from `nsh` in TSX) renders long data on a native scroll view while only creating the rows near the screen. Which rows exist, where they go, the columns, sticky headers and which items are visible are all computed natively; your code only fills cells with content when the native side asks for one. A list of a million items costs about as much as a list of thirty.
+For collections that can grow, including chat timelines, feeds and history, prefer a virtualized list from the start. Use a scroll view with ordinary children for small, bounded content. A list (`list(..)` in Rust, `List` from `nsh` in TSX) renders long data on a native scroll view while only creating the rows near the screen. Which rows exist, where they go, the columns, sticky headers and which items are visible are all computed natively; your code only fills cells with content when the native side asks for one. A list of a million items costs about as much as a list of thirty.
 
 ```tsx tabs
 import { List, mount, Text, View } from "nsh";
@@ -43,7 +43,7 @@ use nsh_core::prelude::*;
 #[component]
 pub fn App() -> impl IntoElement {
     let titles: Rc<Vec<String>> = Rc::new((1..=10_000).map(|i| format!("Item {i}")).collect());
-    virtual_list(titles.len(), move |at| {
+    list(titles.len(), move |at| {
         let titles = titles.clone();
         view()
             .p_4()
@@ -57,7 +57,7 @@ pub fn App() -> impl IntoElement {
 }
 ```
 
-In Rust, `virtual_list(count, row)` takes the number of rows (a value, a signal or a closure) and a function that builds a row from its position (`at.index()`); the rows read your data by that index. In TSX, `each` takes the items and the row function gets the item. Like a [scroll view](./scrolling.md), the list is the viewport and needs a size from its parent (`.flex_1()`, `flex: 1` or a height).
+In Rust, `list(count, row)` takes the number of rows (a value, a signal or a closure) and a function that builds a row from its position (`at.index()`); the rows read your data by that index. In TSX, `each` takes the items and the row function gets the item. Like a [scroll view](./scrolling.md), the list is the viewport and needs a size from its parent (`.flex_1()`, `flex: 1` or a height).
 
 ## How recycling works
 
@@ -80,13 +80,13 @@ Two rules follow from that:
 
 ```rust tabs
 // Wrong: `title` stays the first row's title when the cell is reused.
-virtual_list(count, move |at| {
+list(count, move |at| {
     let title = titles[at.index()].clone();
     text(title)
 })
 
 // Right: the text follows the cell's current row.
-virtual_list(count, move |at| {
+list(count, move |at| {
     let titles = titles.clone();
     text(move || titles[at.index()].clone())
 })
@@ -123,7 +123,7 @@ let toggle = move |id: u32| {
     })
 };
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()
@@ -137,6 +137,31 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 .estimated_item_size(px(64.0))
 .flex_1()
 ```
+
+**Branch on the kind of a row inside the row.** When rows come in kinds (a chat's messages, notes and cards), a cell reused for an item of another kind must change its view. Branch on a `computed` of the kind in TSX, or with `when` in Rust: the branch is made again only when the kind changes, and an item of the same kind updates in place, because the branch reads the item where it uses it.
+
+```tsx tabs
+// Wrong: the view is chosen once; after scrolling, a card can show as a message.
+{(line) => (line().kind === "card" ? <CardLine line={line} /> : <MessageLine line={line} />)}
+// (written as `const kind = line().kind` at the top of the row, it is the same bug)
+
+// Right: made again when the kind changes, kept for items of the same kind.
+{(line) => {
+  const kind = computed(() => line().kind);
+  return <View>{kind() === "card" ? <CardLine line={line} /> : <MessageLine line={line} />}</View>;
+}}
+```
+
+```rust tabs
+// `when` makes a branch again only when its condition flips: when the kind
+// changes, not for items of the same kind.
+list(move || lines.with(Vec::len), move |at| {
+    let is_card = move || lines.with(|l| l.get(at.index()).map(|l| l.kind)) == Some(Kind::Card);
+    when(is_card, move || card_line(lines, at)).otherwise(move || message_line(lines, at))
+})
+```
+
+In TSX, a ternary that reads `line().kind` without `computed` also shows the right view, but makes the branch again for every new item, even of the same kind, which costs while scrolling. Written any of these ways, the first screen looks right; the wrong view shows only once cells are reused, after a scroll.
 
 Rows can have different heights. Until a row has been measured, the list assumes the estimated item size (default 50 points); pass a value close to your typical row so the scroll indicator and jumps to far items are accurate from the start.
 
@@ -162,8 +187,8 @@ A list takes every scrolling prop of the scroll view that makes sense for a list
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `each` | `virtual_list(count, ..)` | `readonly T[]` | | The items; in Rust, the number of rows. |
-| `children` | `virtual_list(.., row)` | `(item: () => T, index: () => number) => JSX.Element` | | Renders a cell; called once per cell, see [recycling](#how-recycling-works). |
+| `each` | `list(count, ..)` | `readonly T[]` | | The items; in Rust, the number of rows. |
+| `children` | `list(.., row)` | `(item: () => T, index: () => number) => JSX.Element` | | Renders a cell; called once per cell, see [recycling](#how-recycling-works). |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | The size of rows not measured yet, in points. |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | Scrolls sideways. |
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`: the list scrolls in a scroll view of its own. `"parent"`: it lies at its full length in the scroll view around it, which scrolls it with the rest of the page (see [lists in a page](#lists-in-a-page-viewportparent)). Chosen when the list is made. |
@@ -182,6 +207,7 @@ A list takes every scrolling prop of the scroll view that makes sense for a list
 | `initialScrollIndex` | `.initial_scroll_index(i)` | `number` | | Scrolls to this item before the first frame. |
 | `initialScrollAtEnd` | `.initial_scroll_at_end()` | `boolean` | `false` | Opens at the end before the first frame and follows it while rows measure. Short content stays at the top. In TSX this takes precedence over `initialScrollIndex`; in Rust the last initial-scroll builder wins. |
 | `onLoadMore` | `.on_load_more(..)` | `() => void` | | The end is near (see below). |
+| `onContentSizeChange` | `.on_content_size_change(..)` | `(e: { size: Size }) => void` | | The laid-out content size changed (in points, after visible rows finish measuring; at most once per commit, without requiring a scroll). |
 | `loadMoreThreshold` | `.load_more_threshold(..)` | `number` | `1` | How close to the end, in viewports, `onLoadMore` fires. |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | The start is near, after a scroll (see below). |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(..)` | `number` | `1` | How close to the start, in viewports, `onLoadMoreAtStart` fires. |
@@ -213,7 +239,7 @@ The header, footer and empty slots take an element (in TSX also a component: `he
 
 ```rust tabs
 let count = photos.len();
-virtual_list(count, move |at| {
+list(count, move |at| {
     let photos = photos.clone();
     image(move || photos[at.index()].thumb.clone()).aspect_square().rounded(px(8.0))
 })
@@ -269,7 +295,7 @@ for (letter, names) in groups {
 let count = rows.len();
 let rows = Rc::new(rows);
 
-virtual_list(count, move |at| {
+list(count, move |at| {
     let rows = rows.clone();
     let row = computed(move || rows[at.index()].clone());
     let is_header = computed(move || matches!(row.get(), Row::Header(_)));
@@ -309,7 +335,7 @@ let hidden = offset.diff_clamp(0.0, 56.0);
 let shown = hidden.mul(-1.0).add(56.0);
 
 view().flex_1().overflow_hidden().child(
-    virtual_list(rows.len(), row)
+    list(rows.len(), row)
         .scroll_value(&offset)
         .sticky_header_indices(headers)
         .bind_sticky_header_offset(&shown),
@@ -318,7 +344,7 @@ view().flex_1().overflow_hidden().child(
 
 ## Chat: inverted lists
 
-`inverted` lays the list out from the end: item 0 is at the bottom, the list starts scrolled to the end, and it keeps its distance from the end as items change. Keep the newest message first; prepend to add one, append to load older ones with `onLoadMore` (the "end" of an inverted list is the top). A chat opened at an old message loads the newer ones with [`onLoadMoreAtStart`](#loading-at-the-start-onloadmoreatstart); with it, the list keeps its distance from the bottom while it is there and keeps the messages on screen in place when scrolled up.
+`inverted` lays the list out from the end: item 0 is at the bottom, the list starts scrolled to the end, and it keeps its distance from the end as items change. Keep the newest message first; prepend to add one, append to load older ones with `onLoadMore` (the "end" of an inverted list is the top). A chat opened at an old message loads the newer ones with [`onLoadMoreAtStart`](#loading-at-the-start-onloadmoreatstart); with it, the list keeps its distance from the bottom while it is there and keeps the messages on screen in place when scrolled up, also while a message below them grows (an answer streaming into the newest one).
 
 ```tsx tabs
 import { List, mount, signal, Text, View } from "nsh";
@@ -426,7 +452,7 @@ pub fn chat() -> impl IntoElement {
         let older: Vec<_> = (0..20).map(|i| message(format!("Older {i}"), false)).collect();
         messages.update(|m| m.extend(older));
     };
-    let list = virtual_list(
+    let list = list(
         move || messages.with(Vec::len),
         move |at| {
             let mine = computed(move || messages.with(|m| m[at.index()].mine));
@@ -493,7 +519,7 @@ Rows keep their positions in the content while the list grows, so an appended me
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
+list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .alignment(ListAlignment::Bottom)
     .flex_1()
@@ -503,7 +529,7 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 A list in reading order (oldest first) can follow its end too: with `.follow_end(px(40.0))` in Rust or `maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}` in TSX, while the user is at the end (or within 40 points of it), the list stays at the end as the content grows: a reply streaming into the last item, a new message appended, the keyboard shrinking the list. Scrolled further up, the visible content stays where it is and the new content grows below it. Items inserted above the visible ones never move them, with or without the option.
 
-With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, still follow at once. Dragging the list away stops the following as without it.
+With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, and the step a width or height change of the list itself makes (its rows reflow, as when a sidebar next to it opens), still follow at once. Dragging the list away stops the following as without it.
 
 ```tsx tabs
 <List each={messages()} keyExtractor={(m) => m.id} maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }} style={{ flex: 1 }}>
@@ -512,7 +538,7 @@ With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
+list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .follow_end(px(40.0))
     .flex_1()
@@ -539,7 +565,7 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 ```rust tabs
 let count = cards.len();
-virtual_list(count, move |at| {
+list(count, move |at| {
     let cards = cards.clone();
     view()
         .w(px(220.0))
@@ -578,7 +604,7 @@ scroll()
     .flex_1()
     .child(header())
     .child(
-        virtual_list(count, row)
+        list(count, row)
             .viewport(ListViewport::Parent)
             .estimated_item_size(px(56.0))
             .row_gap(px(6.0)),
@@ -650,7 +676,7 @@ let load_more = move || {
 };
 load_more();
 
-virtual_list(move || posts.with(Vec::len), move |at| post_row(posts, at))
+list(move || posts.with(Vec::len), move |at| post_row(posts, at))
     .estimated_item_size(px(72.0))
     .on_load_more(load_more)
     .load_more_threshold(0.5)
@@ -714,7 +740,7 @@ let load_newer = move |_: &()| {
     });
 };
 
-virtual_list(move || messages.with(Vec::len), move |at| message_row(messages, at))
+list(move || messages.with(Vec::len), move |at| message_row(messages, at))
     .inverted(true)
     .on_load_more(load_older)
     .on_load_more_at_start(load_newer)
@@ -752,7 +778,7 @@ Without a threshold, any visible pixel counts.
 ```rust tabs
 let playing = signal(None::<usize>);
 
-virtual_list(count, move |at| video_card(videos.clone(), at))
+list(count, move |at| video_card(videos.clone(), at))
     .estimated_item_size(px(300.0))
     .viewability(Viewability {
         item_visible_threshold: Some(Percentage(0.6)),
@@ -789,7 +815,7 @@ list.scrollToIndex({ index: 120, viewPosition: 0.5 });
 ```rust tabs
 let list = element_ref();
 
-virtual_list(count, row).estimated_item_size(px(48.0)).flex_1().element_ref(&list)
+list(count, row).estimated_item_size(px(48.0)).flex_1().element_ref(&list)
 
 list.scroll_to_index(120, percentage(0.5), px(0.0), true);
 ```
@@ -822,7 +848,7 @@ if (reading) list.scrollToIndex({ index: reading.index, viewOffset: -reading.off
 let list = element_ref();
 let reading = signal(None::<ListScrollPosition>);
 
-virtual_list(count, row)
+list(count, row)
     .estimated_item_size(px(48.0))
     .on_scroll(move |_| {
         spawn(async move { reading.set(list.measure_scroll_position().await) });
@@ -889,7 +915,7 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
     let on_select = Rc::new(on_select);
     let count = settings.len();
     view().flex_1().bg(AdaptiveColor::new(NEUTRAL.shade(100), NEUTRAL.shade(950))).child(
-        virtual_list(count, move |at| {
+        list(count, move |at| {
             let (pressed, shown, on_select) = (settings.clone(), settings.clone(), on_select.clone());
             view()
                 .on_press(move || on_select(&pressed[at.index()]))

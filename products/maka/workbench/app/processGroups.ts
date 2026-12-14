@@ -19,6 +19,7 @@
 
 import {
   activityMessage,
+  historyRowKey,
   historyTurnKey,
   compareHistoryOrder,
   stableRowId,
@@ -39,6 +40,7 @@ export type ProcessRow = Pick<
   | 'tool'
   | 'turnId'
   | 'importedTurn'
+  | 'timestamp'
   | 'timing'
   | 'foldedWork'
   | 'work'
@@ -54,6 +56,7 @@ export type ProcessRow = Pick<
   | 'startSequence'
   | 'preview'
   | 'modelPart'
+  | 'recommendations'
 >;
 export type ProcessActivity = Pick<
   ToolActivity,
@@ -71,6 +74,7 @@ export type ProcessGroup = {
   rowIds: string[];
   toolIds: string[];
   workRowId?: string;
+  recommendations?: NonNullable<Row['recommendations']>;
   /** A presentation boundary, never evidence that a tool effect settled. */
   closed: boolean;
 };
@@ -97,10 +101,23 @@ export type TurnPresentation = {
   /** Whether the turn did anything besides its final answer: steps or text between them. */
   worked: boolean;
 };
+export type ToolRowTiming = { startedAt?: number; finishedAt?: number };
+
+export function isSettledToolResultRow(
+  row: Pick<ProcessRow, 'role' | 'tool' | 'position'>,
+): boolean {
+  if (row.role !== 'tool_result' || !row.tool?.result) return false;
+  if (row.position && row.tool.result.position) {
+    return historyRowKey(row.position) === historyRowKey(row.tool.result.position);
+  }
+  return true;
+}
+
 export type ProcessProjection = {
   entries: ProcessEntry[];
   turns: Map<string, TurnPresentation>;
   rowsById: Map<string, ProcessRow>;
+  toolTiming: Map<string, ToolRowTiming>;
 };
 
 export function turnOutcome(turn: TurnPresentation): string | null {
@@ -170,6 +187,25 @@ export function groupLatestIsThought(
         : undefined;
   if (work) return work.last.kind === 'thought';
   return Boolean(lastRow && !lastRow.tool && lastRow.field === 'thinking');
+}
+
+/**
+ * Tool presentation key for a process group's icon, or `undefined` when the group has no tool
+ * (thoughts wear no icon). Returns `null` when a tool is present without a presentation key.
+ */
+export function groupLatestToolPresentation(
+  group: ProcessGroup,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): string | null | undefined {
+  for (let at = group.rowIds.length - 1; at >= 0; at -= 1) {
+    const item = row(group.rowIds[at]);
+    if (item?.tool) return item.tool.call?.presentation ?? null;
+  }
+  const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+  if (!work) return undefined;
+  if (work.last.kind === 'tool') return work.last.presentation ?? null;
+  if (work.tools > 0) return work.lastToolPresentation ?? null;
+  return undefined;
 }
 
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {
@@ -266,8 +302,13 @@ export function sameProcessRows(
         (row.order?.itemIndex ?? 0) === (next.order?.itemIndex ?? 0) &&
         Boolean(row.tool) === Boolean(next.tool) &&
         row.tool?.toolUseId === next.tool?.toolUseId &&
+        row.timestamp === next.timestamp &&
         Boolean(row.tool?.call) === Boolean(next.tool?.call) &&
+        row.tool?.call?.pending === next.tool?.call?.pending &&
         Boolean(row.tool?.result) === Boolean(next.tool?.result) &&
+        row.tool?.result?.isError === next.tool?.result?.isError &&
+        row.tool?.result?.settlement === next.tool?.result?.settlement &&
+        row.tool?.result?.details?.durationMs === next.tool?.result?.details?.durationMs &&
         row.finalOutput === next.finalOutput &&
         row.finalAnswer === next.finalAnswer &&
         row.sourceCitation === next.sourceCitation &&
@@ -275,6 +316,7 @@ export function sameProcessRows(
         row.citationAnchor === next.citationAnchor &&
         (!row.sourceCitation || row.citation || row.text === next.text) &&
         row.timing === next.timing &&
+        row.recommendations === next.recommendations &&
         row.metadataThrough === next.metadataThrough
       );
     })
@@ -350,11 +392,14 @@ export function projectProcessGroups(input: {
   const entries: ProcessEntry[] = [];
   const turns = new Map<string, TurnPresentation>();
   const rowsById = new Map<string, ProcessRow>();
+  const toolTiming = new Map<string, ToolRowTiming>();
   const positions: { rowId: string; order: HistoryOrder | undefined }[] = [];
   const canonicalTools = new Set<string>();
   const timingThrough = new Map<string, number | null>();
   const progressed = new Set<string>();
   const lastBoundary = new Map<string, HistoryRowAddress>();
+  const turnRecommendations = new Map<string, NonNullable<Row['recommendations']>>();
+  const attachedRecommendations = new Set<string>();
   const turn = (turnKey: string) => {
     let value = turns.get(turnKey);
     if (!value) {
@@ -382,6 +427,19 @@ export function projectProcessGroups(input: {
       });
     // A paired result refreshes the original call's seat, not a second row.
     if (!rowsById.has(rowId) || !row.tool?.call || row.tool.result) rowsById.set(rowId, row);
+    if (row.tool && row.timestamp != null) {
+      if (isSettledToolResultRow(row)) {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.finishedAt == null || row.timestamp > existing.finishedAt)
+          existing.finishedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      } else if (row.role !== 'tool_result') {
+        const existing = toolTiming.get(rowId) ?? {};
+        if (existing.startedAt == null || row.timestamp < existing.startedAt)
+          existing.startedAt = row.timestamp;
+        toolTiming.set(rowId, existing);
+      }
+    }
     if (row.tool && (row.position === undefined || row.position.kind === 'live'))
       canonicalTools.add(row.tool.toolUseId);
     const rowTurn = historyTurnKey(row);
@@ -391,6 +449,23 @@ export function projectProcessGroups(input: {
     if (row.foldedWork) {
       presentation.foldedWork = row.foldedWork;
       presentation.worked = true;
+    }
+    if (
+      row.role === 'user' &&
+      row.recommendations &&
+      ((row.recommendations.tools?.length ?? 0) > 0 ||
+        (row.recommendations.skills?.length ?? 0) > 0)
+    ) {
+      const existing = turnRecommendations.get(rowTurn);
+      const tools = [...(existing?.tools ?? [])];
+      for (const tool of row.recommendations.tools ?? []) {
+        if (!tools.includes(tool)) tools.push(tool);
+      }
+      const skills = [...(existing?.skills ?? [])];
+      for (const skill of row.recommendations.skills ?? []) {
+        if (!skills.some((item) => item.reference === skill.reference)) skills.push(skill);
+      }
+      turnRecommendations.set(rowTurn, { tools, skills });
     }
     const through = row.metadataThrough ?? null;
     const previousThrough = timingThrough.get(rowTurn);
@@ -409,11 +484,15 @@ export function projectProcessGroups(input: {
   if (input.activeTurnId) turn(input.activeTurnId);
 
   const previousMembership = new Map<string, ProcessGroup>();
+  const previousStandaloneRecommendations = new Map<string, string>();
   for (const entry of input.previous ?? []) {
     if (entry.kind !== 'process') continue;
+    if (entry.members.length === 0 && entry.recommendations) {
+      previousStandaloneRecommendations.set(entry.turnKey, entry.key);
+    }
     for (const member of entry.members) previousMembership.set(memberId(member), entry);
   }
-  const groupKey = (turnKey: string, members: MemberRef[]) => {
+  const groupKey = (turnKey: string, members: MemberRef[], takesRecommendations: boolean) => {
     const ids = members.map(memberId);
     const offset = ids.findIndex((id) => previousMembership.has(id));
     const previous = offset < 0 ? undefined : previousMembership.get(ids[offset]);
@@ -424,6 +503,10 @@ export function projectProcessGroups(input: {
         ids.slice(offset + oldIds.length).every((id) => !previousMembership.has(id))
       )
         return previous.key;
+    }
+    if (takesRecommendations) {
+      const standaloneKey = previousStandaloneRecommendations.get(turnKey);
+      if (standaloneKey) return standaloneKey;
     }
     // The first semantic source owns new groups, including a preview-only
     // group's canonical handoff after a temporary history catchup gap. A split
@@ -450,6 +533,10 @@ export function projectProcessGroups(input: {
         !callers.has(member.toolUseId) ||
         (member.kind === 'row' && rowsById.get(member.rowId)!.tool?.result?.isError),
     );
+    const recommendations = !attachedRecommendations.has(turnKey)
+      ? turnRecommendations.get(turnKey)
+      : undefined;
+    if (recommendations) attachedRecommendations.add(turnKey);
     entries.push({
       kind: 'process',
       key: groupKey(
@@ -460,10 +547,12 @@ export function projectProcessGroups(input: {
               ...members.filter((member) => memberId(member) !== first),
             ]
           : members,
+        Boolean(recommendations),
       ),
       turnKey,
       members,
       workRowId,
+      ...(recommendations ? { recommendations } : {}),
       rowIds: shown.flatMap((member) => (member.kind === 'row' ? [member.rowId] : [])),
       toolIds: [
         ...new Set(shown.flatMap((member) => (member.toolUseId ? [member.toolUseId] : []))),
@@ -633,5 +722,27 @@ export function projectProcessGroups(input: {
     append(activity.turnId, { kind: 'activity', toolUseId: activity.toolUseId });
   }
   flush(input.followed ?? false);
-  return { entries, turns, rowsById };
+  for (const [turnKey, recommendations] of turnRecommendations) {
+    if (attachedRecommendations.has(turnKey)) continue;
+    const insertAfter = entries.findLastIndex(
+      (entry) =>
+        entry.kind === 'message' &&
+        rowsById.get(entry.rowId)?.role === 'user' &&
+        historyTurnKey(rowsById.get(entry.rowId)) === turnKey,
+    );
+    if (insertAfter < 0) continue;
+    const presentation = turn(turnKey);
+    presentation.worked = true;
+    entries.splice(insertAfter + 1, 0, {
+      kind: 'process',
+      key: JSON.stringify(['process', turnKey, 'recommendations']),
+      turnKey,
+      members: [],
+      rowIds: [],
+      toolIds: [],
+      recommendations,
+      closed: true,
+    });
+  }
+  return { entries, turns, rowsById, toolTiming };
 }

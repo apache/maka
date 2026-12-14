@@ -34,7 +34,7 @@ import {
   windowSize,
   type ListRef,
 } from 'nsh';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import type { AgentModelsPage } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ConversationHandle } from '../../../../plugins/agent/conversations/ui/Conversation';
 import { delayed } from './delayed';
@@ -62,6 +62,7 @@ import { SettingsSegmented } from './SettingsPage';
 import { createText, errorText, UiError } from './text';
 import { useToolbarCompact } from './composerToolbar';
 import {
+  Button,
   C,
   captionTextStyle,
   composerToolbarChevronSize,
@@ -73,6 +74,7 @@ import {
   menuRowStyle,
   menuSeparatorStyle,
   shortcut,
+  stateLayer,
   textTooltip,
   fontSizes,
 } from './ui';
@@ -181,9 +183,8 @@ export function ModelSelect(props: {
             alignItems: 'center',
             gap: platform.idiom === 'terminal' ? 8 : 4,
           }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <Text
             style={[
@@ -264,12 +265,18 @@ function ModelMenu(props: {
   let restartQueued = false;
   let pageSearch = '';
   let subscription: { close(): Promise<void> } | null = null;
-  let removeSearchKeys = () => {};
+  const searchFocused = signal(false);
   let list: ListRef | undefined;
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('enter', activate, { when: 'always' }));
+    cleanup(keymap.bind('escape', cancel, { when: 'always' }));
+  });
   cleanup(() => {
     alive = false;
     generation += 1;
-    removeSearchKeys();
     void subscription?.close();
   });
 
@@ -504,17 +511,9 @@ function ModelMenu(props: {
       <View style={menuRowStyle()}>
         <Icon name="search" color={C.muted} />
         <Input
-          ref={(node) => {
-            removeSearchKeys();
-            const unbind = [
-              keymap.bind('up', () => move(-1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('down', () => move(1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('enter', activate, { when: 'always', within: node }),
-              keymap.bind('escape', cancel, { when: 'always', within: node }),
-            ];
-            removeSearchKeys = () => unbind.forEach((remove) => remove());
-          }}
-          autoFocus
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           accessibilityLabel={tr('Search models and sources')}
           value={query()}
           readonly={saving()}
@@ -529,6 +528,9 @@ function ModelMenu(props: {
           placeholder={tr('Search models and sources…')}
           style={{
             ...captionTextStyle,
+            ...(platform.idiom === 'phone' || platform.idiom === 'pad'
+              ? { fontSize: 16, lineHeight: 22 }
+              : {}),
             flex: 1,
             minWidth: 0,
             color: C.text,
@@ -574,11 +576,10 @@ function ModelMenu(props: {
                       height: ROW,
                       backgroundColor:
                         choices()[index()] && routeId(choices()[index()]) === key()
-                          ? C.floatingRaised
+                          ? stateLayer('hover')
                           : undefined,
                     }}
-                    hoverStyle={menuRowHoverStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
                     <ModelSourceIcon choice={choice()} />
@@ -657,10 +658,10 @@ function ModelMenu(props: {
             accessibilityLabel={tr('Choose reasoning effort')}
             style={{
               ...menuRowStyle(),
-              backgroundColor: effortOpen() && hasEffortControls() ? C.floatingRaised : undefined,
+              backgroundColor:
+                effortOpen() && hasEffortControls() ? stateLayer('hover') : undefined,
             }}
-            hoverStyle={menuRowHoverStyle()}
-            focusStyle={menuRowHoverStyle()}
+            focusVisibleStyle={menuRowHoverStyle()}
             disabledStyle={!hasEffortControls() || saving() ? controlDisabledStyle : undefined}
           >
             <Icon name="thinking" color={C.secondary} />
@@ -704,8 +705,7 @@ function ModelMenu(props: {
                           level: level(),
                         })}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
-                        focusStyle={menuRowHoverStyle()}
+                        focusVisibleStyle={menuRowHoverStyle()}
                         disabledStyle={saving() ? controlDisabledStyle : undefined}
                       >
                         <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
@@ -740,8 +740,7 @@ function ModelMenu(props: {
                       ),
                     )}
                     style={menuRowStyle()}
-                    hoverStyle={menuRowHoverStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
                     <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
@@ -778,8 +777,7 @@ function ModelMenu(props: {
         accessibilityLabel={tr('Manage models')}
         onPress={inputAction(props.manage, null)}
         style={menuRowStyle()}
-        hoverStyle={menuRowHoverStyle()}
-        focusStyle={menuRowHoverStyle()}
+        focusVisibleStyle={menuRowHoverStyle()}
         disabledStyle={saving() ? controlDisabledStyle : undefined}
       >
         <Icon name="settings" color={C.secondary} />
@@ -794,8 +792,7 @@ function ModelMenu(props: {
           onPress={retryPolicy}
           accessibilityLabel={tr('Retry model policy')}
           style={menuRowStyle()}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          focusVisibleStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
           <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
@@ -815,8 +812,7 @@ function ModelMenu(props: {
           onPress={retryCatalog}
           accessibilityLabel={tr('Retry model catalog')}
           style={menuRowStyle()}
-          hoverStyle={menuRowHoverStyle()}
-          focusStyle={menuRowHoverStyle()}
+          focusVisibleStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
           <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>

@@ -130,7 +130,7 @@ fn mail() -> impl IntoElement {
 
 Each column is a `NavStack`: its pages, its header, its back button and its state are the stack's, and pushing and
 popping one column leaves the others as they are. The columns' widths are the platform's: on iOS UIKit's, which
-follow the window; elsewhere iPadOS's defaults, the sidebar and the content column 320 points wide and the detail the
+follow the window; elsewhere the sidebar starts 200 points wide, the content column 320 points wide and the detail the
 rest to start, which the user resizes by dragging. The look is the app's: the pages draw the columns' content and backgrounds, the borders between them included.
 
 ## Which columns show
@@ -177,7 +177,11 @@ On every platform each column keeps its pages and their state across both presen
 | `content` | `.content(..)` | `JSX.Element` | none | The middle column of three: a `NavStack`. Without it the view has two columns. |
 | `detail` | `.detail(..)` | `JSX.Element` | none | The last column: a `NavStack`. |
 | `columnVisibility` | `.column_visibility(..)` | `ColumnVisibility` | none | Which columns show (controlled): `"automatic"`, `"all"`, `"doubleColumn"` or `"detailOnly"`. Without it the view keeps its own, from `"automatic"`. |
+| `sidebarWidth` | `.sidebar_width(..)` | `SplitColumnWidth` (`number \| { min?: number; ideal?: number; max?: number }`) | none | Preferred width and optional min/max bounds for the sidebar column, in points (a number sets `ideal`; defaults to 200 outside iOS and UIKit's automatic width on iOS). Ignored when compact. |
+| `contentWidth` | `.content_width(..)` | `SplitColumnWidth` (`number \| { min?: number; ideal?: number; max?: number }`) | none | Preferred width and optional min/max bounds for the content column, in points (a number sets `ideal`; defaults to 320 outside iOS and UIKit's automatic width on iOS). Ignored with two columns or when compact. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The view itself: its size in its parent (`flex-1`). It stays within its bounds and takes no minimum size from its columns. |
+
+Out-of-range width values are normalized consistently across platforms: non-positive or non-finite values are ignored as unset, `min > max` shrinks `min` to `max` (`max` wins), and `ideal` is clamped into `[min, max]`.
 
 ## Events
 
@@ -197,7 +201,9 @@ See [Accessibility](../docs/accessibility.md) for labels, roles and announcement
 
 - **iOS, iPadOS and Mac Catalyst**: `UISplitViewController` with two or three columns, each the
   `UINavigationController` of its `NavStack`. iPadOS 26 floats the sidebar over the content in Liquid Glass. The
-  swipe from the edge and the sidebar button are the system's.
+  swipe from the edge and the sidebar button are the system's. `sidebarWidth` maps to
+  `preferredPrimaryColumnWidth` / `minimumPrimaryColumnWidth` / `maximumPrimaryColumnWidth`, and `contentWidth` to
+  the `Supplementary` equivalents (unset fields keep `UISplitViewControllerAutomaticDimension`).
 - **Android, the desktops and the web**: the columns stand side by side; the user drags the sidebar's edge and the
-  boundary between the columns to resize them. A [`DockArea`](./dock.md) is the workspace whose columns the user also
-  rearranges.
+  boundary between the columns to resize them within their `min` / `max` bounds (starting from `ideal`, or 200 / 320
+  when unset). A [`DockArea`](./dock.md) is the workspace whose columns the user also rearranges.

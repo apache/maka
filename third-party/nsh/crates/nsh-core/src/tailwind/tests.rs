@@ -52,6 +52,50 @@ fn styled_with(
     (style, props)
 }
 
+#[test]
+fn arbitrary_font_feature_settings() {
+    let s = styled("tabular-nums [font-feature-settings:'tnum'_0,'ss01'_2]");
+    assert_eq!(
+        styled("tabular-nums font-features-[\"tnum\"_0,'ss01'_2]")
+            .text
+            .font_feature_settings,
+        s.text.font_feature_settings
+    );
+    assert_eq!(
+        styled("font-features-['a\\_b1'_2]")
+            .text
+            .font_feature_settings,
+        crate::FontFeatureSettings::new(&[(*b"a_b1", 2)])
+    );
+    assert_eq!(
+        s.text
+            .font_feature_settings
+            .unwrap()
+            .effective(s.text.font_variant.unwrap())
+            .collect::<Vec<_>>(),
+        [(*b"ss01", 2), (*b"tnum", 0)]
+    );
+    assert_eq!(
+        styled("[font-feature-settings:normal]")
+            .text
+            .font_feature_settings,
+        Some(Default::default())
+    );
+    assert_eq!(
+        styled("font-features-['liga'_0] font-features-[normal]")
+            .text
+            .font_feature_settings,
+        Some(Default::default())
+    );
+    for invalid in [
+        "[font-feature-settings:liga]",
+        "font-features-[liga]",
+        "-font-features-['liga']",
+    ] {
+        assert!(!parse(&themed(), invalid).unknown().is_empty(), "{invalid}");
+    }
+}
+
 fn styled(classes: &str) -> Style {
     let (env, states) = cx(0);
     styled_with(classes, env, (390.0, 844.0), states).0
@@ -212,7 +256,7 @@ fn widths_without_a_color_are_current_color() {
         let mut style = Style::default();
         list.apply_with(
             &cx,
-            &no_data,
+            &NO_TREE,
             &theme,
             current,
             DEFAULT_CH,
@@ -241,6 +285,15 @@ fn widths_without_a_color_are_current_color() {
     );
     assert_eq!(
         parse(&theme, "border-red-500 p-4").deps() & deps::CURRENT_COLOR,
+        0
+    );
+    // A template image's tint (#5077).
+    let s = resolve("tint-current", inherited);
+    assert_eq!(s.view.tint_color, Some(white));
+    let s = resolve("tint-current text-red-500", inherited);
+    assert_eq!(s.view.tint_color, Some(Color(0xfb2c_36ff)));
+    assert_ne!(
+        parse(&theme, "tint-current").deps() & deps::CURRENT_COLOR,
         0
     );
     // ...or the node's own, a class's or its inline style's...
@@ -556,6 +609,16 @@ fn typography() {
     );
     assert_eq!(s.text.decoration_color, Some(Color(0xfb2c_36ff)));
     assert_eq!(s.text.text_align, Some(crate::style::TextAlign::Center));
+    // Tailwind's CSS: `-webkit-font-smoothing: antialiased`, and `auto`
+    // for `subpixel-antialiased`.
+    assert_eq!(
+        styled("antialiased").text.font_smoothing,
+        Some(crate::FontSmoothing::Antialiased)
+    );
+    assert_eq!(
+        styled("subpixel-antialiased").text.font_smoothing,
+        Some(crate::FontSmoothing::Auto)
+    );
     assert!(
         s.text
             .font_variant
@@ -602,6 +665,15 @@ fn typography() {
     let (_, props) = styled_with("truncate", ClassEnvironment::default(), (390.0, 844.0), 0);
     assert_eq!(props.number_of_lines, Some(1));
     assert_eq!(props.no_wrap, Some(true));
+    // `text-indent`: Tailwind's spacing steps in points, `em` relative to
+    // the font size, and no negative class (the first line would hang).
+    assert_eq!(styled("indent-4").text.text_indent, Some(px(16.0)));
+    let negative = parse(&themed(), "-indent-2");
+    let unknown: Vec<&str> = negative.unknown().iter().map(|s| &**s).collect();
+    assert_eq!(unknown, ["-indent-2"]);
+    let s = styled("indent-[2em]");
+    assert_eq!(s.text.text_indent, None);
+    assert_eq!(s.text.text_indent_em, Some(2.0));
 }
 
 #[test]
@@ -847,6 +919,24 @@ fn corner_shapes() {
 }
 
 #[test]
+fn glass() {
+    use crate::GlassEffect;
+    assert_eq!(styled("glass").view.glass_effect, GlassEffect::Regular);
+    assert_eq!(styled("glass-clear").view.glass_effect, GlassEffect::Clear);
+    assert_eq!(
+        styled("glass glass-none").view.glass_effect,
+        GlassEffect::None
+    );
+    // A dialog's panel: the glass with its blur for other systems.
+    assert_eq!(
+        styled("rounded-2xl glass backdrop-blur-xl")
+            .view
+            .glass_effect,
+        GlassEffect::Regular
+    );
+}
+
+#[test]
 fn effects_and_interaction() {
     let s = styled(
         "blur-sm brightness-125 backdrop-blur-md mix-blend-multiply outline-2 outline-offset-2 outline-blue-500 invisible cursor-pointer",
@@ -934,18 +1024,24 @@ fn effects_and_interaction() {
 }
 
 #[test]
-fn diagonal_resize_cursors_keep_their_axes() {
+fn resize_cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
         ("nwse-resize", Cursor::NwseResize),
-        ("nw-resize", Cursor::NwseResize),
-        ("se-resize", Cursor::NwseResize),
+        ("nw-resize", Cursor::NwResize),
+        ("se-resize", Cursor::SeResize),
         ("nesw-resize", Cursor::NeswResize),
-        ("ne-resize", Cursor::NeswResize),
-        ("sw-resize", Cursor::NeswResize),
-        ("ew-resize", Cursor::ColResize),
-        ("ns-resize", Cursor::RowResize),
+        ("ne-resize", Cursor::NeResize),
+        ("sw-resize", Cursor::SwResize),
+        ("col-resize", Cursor::ColResize),
+        ("row-resize", Cursor::RowResize),
+        ("ew-resize", Cursor::EwResize),
+        ("ns-resize", Cursor::NsResize),
+        ("n-resize", Cursor::NResize),
+        ("e-resize", Cursor::EResize),
+        ("s-resize", Cursor::SResize),
+        ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
     ] {
         let mut inline = Style::default();
@@ -975,7 +1071,9 @@ fn transitions_and_animations() {
     assert!(t.properties.has(crate::effects::TransitionProps::COLORS));
     assert!(!t.properties.has(crate::effects::TransitionProps::TRANSFORM));
     let s = styled("transition");
-    assert_eq!(s.view.transition.unwrap().duration, 150.0);
+    let t = s.view.transition.unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(crate::effects::TransitionProps::FILTER));
     // NSH's spring: it times itself, so the duration is kept but not used.
     let t = styled("transition-transform ease-spring-[620,36]")
         .view
@@ -1013,8 +1111,107 @@ fn transitions_and_animations() {
         .transition
         .unwrap();
     assert_eq!((t.easing, t.spring), ([0.3, 1.25, 0.6, 1.0], None));
+    // An argument that is not a number is not skipped over: it makes the
+    // curve invalid, even with four numbers around it.
+    for unknown in [
+        "ease-[cubic-bezier(0.4,0,,0.2,1)]",
+        "ease-[cubic-bezier(0.4,0,0.2,1,)]",
+        "ease-[cubic-bezier(0.4,oops,0,0.2,1)]",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
     let s = styled("animate-spin");
     assert_eq!(s.view.animation.unwrap().keyframes, Keyframes::Spin);
+}
+
+#[test]
+fn arbitrary_transition_properties() {
+    use crate::effects::TransitionProps;
+
+    let t = styled("transition-[transform,box-shadow]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(TransitionProps::TRANSFORM));
+    assert!(t.properties.has(TransitionProps::SHADOW));
+    assert!(!t.properties.has(TransitionProps::COLORS));
+    assert!(!t.properties.has(TransitionProps::OPACITY));
+    assert!(!t.properties.has(TransitionProps::FILTER));
+
+    // Underscores decode to spaces inside arbitrary values and combine with duration/ease/delay.
+    let t = styled("transition-[transform,_box-shadow] duration-200 ease-out delay-50")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(t.duration, 200.0);
+    assert_eq!(t.delay, 50.0);
+    assert_eq!(t.easing, [0.0, 0.0, 0.2, 1.0]);
+    assert!(t.properties.has(TransitionProps::TRANSFORM));
+    assert!(t.properties.has(TransitionProps::SHADOW));
+    assert!(!t.properties.has(TransitionProps::COLORS));
+
+    // Properties previously only reachable via inline `transitionProperty`.
+    let t = styled("transition-[clip-path]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::CLIP_PATH));
+
+    let t = styled("transition-[mask-image]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::MASK));
+
+    let t = styled("transition-[filter]").view.transition.unwrap();
+    assert_eq!(t.properties, TransitionProps(TransitionProps::FILTER));
+
+    let t = styled("transition-[border-radius,opacity]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(
+        t.properties,
+        TransitionProps(TransitionProps::SHAPE | TransitionProps::OPACITY)
+    );
+
+    // Later arbitrary utility overrides earlier `transition-all`.
+    let t = styled("transition-all transition-[transform,box-shadow]")
+        .view
+        .transition
+        .unwrap();
+    assert_eq!(
+        t.properties,
+        TransitionProps(TransitionProps::TRANSFORM | TransitionProps::SHADOW)
+    );
+
+    // `none` or non-animatable properties clear the transition.
+    assert!(
+        styled("transition-all transition-[none]")
+            .view
+            .transition
+            .is_none()
+    );
+    assert!(
+        styled("transition-all transition-[pointer-events]")
+            .view
+            .transition
+            .is_none()
+    );
+    assert!(
+        styled("transition-[transform,box-shadow] transition-none")
+            .view
+            .transition
+            .is_none()
+    );
+
+    for unknown in [
+        "transition-[]",
+        "transition-[bogus]",
+        "transition-[transform,bogus]",
+        "transition-[transform,]",
+        "-transition-[transform]",
+        "transition-foo",
+    ] {
+        let list = parse(&themed(), unknown);
+        assert_eq!(list.unknown(), [Box::<str>::from(unknown)], "{unknown}");
+    }
 }
 
 #[test]
@@ -1275,6 +1472,17 @@ fn variants() {
     };
     let (s, _) = styled_with("pt-1 ios:pt-3 web:pt-5", web, (390.0, 844.0), 0);
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(20.0));
+    let other = ClassEnvironment {
+        platform: Platform::Other,
+        ..ClassEnvironment::default()
+    };
+    let (s, _) = styled_with(
+        "pt-1 ios:pt-3 android:pt-5 web:pt-6",
+        other,
+        (390.0, 844.0),
+        0,
+    );
+    assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(4.0));
     let (s, _) = styled_with(
         "w-screen h-screen",
         ClassEnvironment::default(),
@@ -1438,9 +1646,14 @@ fn styled_data(classes: &str, own: &[&str], group: &[&str], states: u16) -> Styl
         position: 0,
         group: &groups,
     };
+    let container = |_: &str| None;
+    let tree = Tree {
+        data: &data,
+        container: &container,
+    };
     list.apply_with(
         &context,
-        &data,
+        &tree,
         &theme,
         CurrentColor::default(),
         DEFAULT_CH,
@@ -1696,6 +1909,77 @@ fn groups() {
 }
 
 #[test]
+fn stacked_positional_variants_require_all_positions() {
+    let theme = themed();
+    let opacity_at = |classes: &str, position: u8| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        assert_ne!(list.deps() & deps::POSITION, 0, "{classes}");
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |_| {});
+        style.view.opacity
+    };
+
+    // Stacked positional variants nest selectors in Tailwind v4 (AND), so
+    // `first:last:` matches only when the node is both first and last.
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::ODD,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::LAST | position::EVEN,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::LAST | position::ONLY | position::ODD,
+        ),
+        0.25
+    );
+
+    // Mutually exclusive positional variants never match.
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::EVEN),
+        1.0
+    );
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::ODD),
+        1.0
+    );
+
+    // Single positional variants still match when their bit is set.
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::FIRST),
+        0.25
+    );
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::LAST),
+        1.0
+    );
+}
+
+#[test]
 fn unknown_classes_are_reported() {
     let theme = themed();
     let list = parse(&theme, "p-4 bg-nope-500 flexx hover:wat antialiased");
@@ -1737,7 +2021,8 @@ fn classes_without_a_native_meaning_are_unknown() {
         "p-1/2 p-full px-1/3 m-full m-1/2 -m-full mt-1/4 gap-1/2 gap-full gap-x-full space-y-1/2",
     );
     all_unknown("z-1.5 z-[1.5] -z-auto inset-shadow");
-    // What stays: rendering hints, negatives and fractions Tailwind has.
+    // What stays: rendering hints, `antialiased` / `subpixel-antialiased`
+    // (`fontSmoothing`), negatives and fractions Tailwind has.
     assert_eq!(
         unknown(
             "antialiased subpixel-antialiased box-border isolation-auto appearance-none appearance-auto will-change-transform will-change-[opacity] md:antialiased"
@@ -1757,6 +2042,72 @@ fn classes_without_a_native_meaning_are_unknown() {
     let theme =
         Theme::from_json(r#"{"insetShadow": {"": "inset 0 1px 2px rgb(0 0 0 / 0.1)"}}"#).unwrap();
     assert!(parse(&theme, "inset-shadow").unknown().is_empty());
+}
+
+#[test]
+fn negative_arbitrary_tracking() {
+    let s = styled("-tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(-0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(-1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    let s = styled("-tracking-[0.5rem]");
+    assert_eq!(s.text.letter_spacing, Some(px(-8.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Positive arbitrary tracking stays unchanged.
+    let s = styled("tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negating a negative arbitrary length matches Tailwind v4's `calc(<v> * -1)`.
+    let s = styled("-tracking-[-0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[-1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negated zero values normalize away `-0.0`.
+    let em = styled("-tracking-[0em]").text.letter_spacing_em.unwrap();
+    assert_eq!(em, 0.0);
+    assert!(!em.is_sign_negative());
+
+    let pts = styled("-tracking-[0px]").text.letter_spacing.unwrap();
+    assert_eq!(pts, px(0.0));
+    assert!(!pts.0.is_sign_negative());
+
+    let normal = styled("-tracking-normal").text.letter_spacing_em.unwrap();
+    assert_eq!(normal, 0.0);
+    assert!(!normal.is_sign_negative());
+
+    // Named negative tracking utilities keep working.
+    assert_eq!(
+        styled("-tracking-wide").text.letter_spacing_em,
+        Some(-0.025)
+    );
+    assert_eq!(
+        styled("-tracking-tight").text.letter_spacing_em,
+        Some(0.025)
+    );
+
+    // Non-length keywords and invalid arbitrary values are rejected.
+    let theme = themed();
+    for invalid in ["-tracking-[normal]", "-tracking-[invalid]", "-tracking-[]"] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -1844,6 +2195,243 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
         Some(FontFamily::new("Fira Code"))
     );
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+}
+
+/// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
+/// `text-<step>` when the tokens have them, as Tailwind 4's `--radius-*`
+/// and `--text-*`; without them they are the theme's steps, and do not
+/// depend on the tokens.
+#[test]
+fn named_steps_read_their_tokens() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("radius", 10.0);
+    theme.set_tokens(&tokens);
+    // `radius` alone (the default theme's) names no step.
+    for class in ["rounded-md", "rounded", "text-sm", "text-sm/6"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(6.0));
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(4.0));
+    assert_eq!(styled_in(&theme, "text-sm").text.font_size, Some(px(14.0)));
+
+    tokens.set_number("radius-sm", 6.0);
+    tokens.set_number("radius-md", 8.0);
+    tokens.set_number("text-sm", 13.0);
+    // A name that is no step of the scale makes no class.
+    tokens.set_number("radius-card", 20.0);
+    tokens.set_number("text-ui", 15.0);
+    theme.set_tokens(&tokens);
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(8.0));
+    // Bare `rounded` and `rounded-t` are `sm`.
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(6.0));
+    let corners = styled_in(&theme, "rounded-t").view.corner_radius;
+    assert_eq!(corners.top_left, Some(px(6.0)));
+    assert_eq!(corners.bottom_left, None);
+    let corners = styled_in(&theme, "rounded-tl-md rounded-b-md")
+        .view
+        .corner_radius;
+    assert_eq!(corners.top_left, Some(px(8.0)));
+    assert_eq!(corners.bottom_right, Some(px(8.0)));
+    // Steps without a token, and the keywords, stay Tailwind's.
+    assert_eq!(styled_in(&theme, "rounded-lg").view.border_radius, px(8.0));
+    assert_eq!(
+        styled_in(&theme, "rounded-none").view.border_radius,
+        px(0.0)
+    );
+    assert!(parse(&theme, "rounded-card").unknown().len() == 1);
+    for class in [
+        "rounded-md",
+        "rounded",
+        "rounded-t",
+        "rounded-tl-md",
+        "text-sm",
+        "text-sm/6",
+    ] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    for class in [
+        "rounded-lg",
+        "rounded-full",
+        "rounded-[3px]",
+        "text-base",
+        "text-red-500",
+    ] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // The size is the token's; the line height stays the step's multiple,
+    // which a modifier or any `leading-*` still replaces.
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height_multiple, Some(1.25 / 0.875));
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height, Some(px(24.0)));
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(s.text.line_height_multiple, Some(1.25));
+    assert_eq!(
+        styled_in(&theme, "text-base").text.font_size,
+        Some(px(16.0))
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step of the same name,
+    // which wins over Tailwind's.
+    let mut configured = Theme::from_json(r#"{ "radius": { "md": 20, "lg": 18 } }"#).unwrap();
+    configured.set_tokens(&tokens);
+    assert_eq!(
+        styled_in(&configured, "rounded-md").view.border_radius,
+        px(8.0)
+    );
+    assert_eq!(
+        styled_in(&configured, "rounded-lg").view.border_radius,
+        px(18.0)
+    );
+
+    // A changed value resolves them again, as other classes naming tokens.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(8.0), Some(px(13.0)))
+    );
+    tokens.set_number("radius-md", 12.0);
+    tokens.set_number("text-sm", 15.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(12.0), Some(px(15.0)))
+    );
+}
+
+/// `text-<step>` takes its line height from `text-<step>--line-height`, as
+/// Tailwind 4's `--text-*--line-height`: a length when written with a unit,
+/// a multiple of the size when written without. A modifier or `leading-*`
+/// still wins, and without the token the step is as before.
+#[test]
+fn text_steps_read_their_line_height_tokens() {
+    let ratio = 1.25 / 0.875;
+    // Other step tokens, none of them a line height: as before.
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("text-sm", 13.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(13.0)), None, Some(ratio))
+    );
+    let mut plain = Theme::default();
+    plain.set_tokens(&crate::element::Tokens::default());
+    for class in ["text-base", "text-lg/7", "leading-tight text-lg"] {
+        assert_eq!(
+            format!("{:?}", styled_in(&theme, class)),
+            format!("{:?}", styled_in(&plain, class)),
+            "{class}"
+        );
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // A length.
+    tokens.set_number("text-sm--line-height", 20.0);
+    // A unitless number: a multiple of the size.
+    tokens.set_number("text-lg--line-height", 1.5);
+    tokens.mark_unitless("text-lg--line-height");
+    // A negative one is none; a name that is no step makes no class.
+    tokens.set_number("text-xs--line-height", -4.0);
+    tokens.set_number("text-2xs--line-height", 12.0);
+    theme.set_tokens(&tokens);
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(13.0)), Some(px(20.0)), None)
+    );
+    // Without a size token, the step's size with the token's line height.
+    let s = styled_in(&theme, "text-lg");
+    assert_eq!(
+        (
+            s.text.font_size,
+            s.text.line_height,
+            s.text.line_height_multiple
+        ),
+        (Some(px(18.0)), None, Some(1.5))
+    );
+    let s = styled_in(&theme, "text-xs");
+    assert_eq!(s.text.line_height_multiple, Some(1.0 / 0.75));
+    assert!(parse(&theme, "text-2xs").unknown().len() == 1);
+    for class in ["text-sm", "text-lg", "text-sm/6"] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    // `text-lg/7`'s line height is its own, and `text-base` has no token.
+    for class in ["text-lg/7", "text-base"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // A modifier or any `leading-*` wins over the token.
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (Some(px(24.0)), None)
+    );
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (None, Some(1.25))
+    );
+    let s = styled_in(&theme, "text-lg leading-[22px]");
+    assert_eq!(
+        (s.text.line_height, s.text.line_height_multiple),
+        (Some(px(22.0)), None)
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step, with or without a
+    // line height of its own.
+    let mut configured =
+        Theme::from_json(r#"{ "fontSize": { "sm": [15, 1.6], "body": 15 } }"#).unwrap();
+    tokens.set_number("text-body--line-height", 22.0);
+    configured.set_tokens(&tokens);
+    let s = styled_in(&configured, "text-sm");
+    assert_eq!(
+        (s.text.font_size, s.text.line_height),
+        (Some(px(13.0)), Some(px(20.0)))
+    );
+    let s = styled_in(&configured, "text-body");
+    assert_eq!(
+        (s.text.font_size, s.text.line_height),
+        (Some(px(15.0)), Some(px(22.0)))
+    );
+
+    // A changed value, or the same value of another kind, resolves them
+    // again.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let line = |tailwind: &mut Tailwind| {
+        let list = tailwind.get("text-sm").0;
+        let s = applied(tailwind.theme(), &list, false);
+        (s.text.line_height, s.text.line_height_multiple)
+    };
+    assert_eq!(line(&mut tailwind), (Some(px(20.0)), None));
+    tokens.set_number("text-sm--line-height", 1.5);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (Some(px(1.5)), None));
+    tokens.mark_unitless("text-sm--line-height");
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (None, Some(1.5)));
+    tokens.set_number("text-sm--line-height", 24.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(line(&mut tailwind), (Some(px(24.0)), None));
 }
 
 /// `classes` applied with `theme`, in light appearance.
@@ -2274,6 +2862,197 @@ fn env_in_arbitrary_spacing() {
     assert_eq!(list.unknown().len(), 5, "{:?}", list.unknown());
 }
 
+/// `var()` of a design token inside an arbitrary value, which Tailwind CSS
+/// writes through to CSS and CSS resolves: the same as the `(--name)`
+/// shorthand Tailwind defines as `[var(--name)]`.
+#[test]
+fn var_of_a_token_in_an_arbitrary_value() {
+    let mut tokens = ui_theme();
+    tokens.set_number("press", 0.97);
+    tokens.set_number("ring-width", 3.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let same = |written: &str, shorthand: &str| {
+        let (a, b) = (styled_in(&theme, written), styled_in(&theme, shorthand));
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "{written} vs {shorthand}"
+        );
+    };
+    same("rounded-[var(--radius)]", "rounded-(--radius)");
+    same("bg-[var(--primary)]", "bg-(--primary)");
+    same("bg-[color:var(--primary)]", "bg-(color:--primary)");
+    same("scale-[var(--press)]", "scale-(--press)");
+    same("-scale-x-[var(--press)]", "-scale-x-(--press)");
+    same(
+        "ring-[length:var(--ring-width)]",
+        "ring-(length:--ring-width)",
+    );
+    same("scale-[number:var(--press)]", "scale-(number:--press)");
+    let radius = tokens.number("radius").unwrap();
+    assert_eq!(
+        styled_in(&theme, "rounded-[var(--radius)]")
+            .view
+            .border_radius,
+        px(radius)
+    );
+    // Two tokens in one value, inside a function that stays as written.
+    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap().light).0);
+    same(
+        "bg-[linear-gradient(90deg,var(--primary),var(--muted))]",
+        &format!(
+            "bg-[linear-gradient(90deg,{},{})]",
+            hex("primary"),
+            hex("muted")
+        ),
+    );
+    // It follows the tokens, as the shorthand does; a value naming none
+    // doesn't.
+    let list = parse(&theme, "rounded-[var(--radius)]");
+    assert_ne!(list.deps() & deps::THEME, 0);
+    let list = parse(&theme, "w-[nope(1px)] rounded-[myvar(--radius)]");
+    assert_eq!(list.deps() & deps::THEME, 0);
+    assert_eq!(list.unknown().len(), 2, "{:?}", list.unknown());
+    // A token there is not, a fallback, or a hint the token can't take
+    // stays unknown.
+    let list = parse(
+        &theme,
+        "rounded-[var(--nope)] rounded-[var(--radius,_4px)] bg-[image:var(--primary)]",
+    );
+    assert_eq!(list.unknown().len(), 3, "{:?}", list.unknown());
+}
+
+#[test]
+fn calc_in_arbitrary_length() {
+    let mut tokens = ui_theme();
+    tokens.set_number("radius-ui", 10.0);
+    tokens.set_number("text-ui", 13.0);
+    tokens.set_number("x", 20.0);
+    tokens.set_number("a", 10.0);
+    tokens.set_number("b", 4.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+
+    // Control group: plain var() and shorthand resolve to 10px.
+    for control in ["rounded-[var(--radius-ui)]", "rounded-(--radius-ui)"] {
+        let list = parse(&theme, control);
+        assert!(list.unknown().is_empty(), "{control}: {:?}", list.unknown());
+        assert_ne!(list.deps() & deps::THEME, 0, "{control}");
+        assert_eq!(styled_in(&theme, control).view.border_radius, px(10.0));
+    }
+
+    // Scaling by unitless factors and length addition / subtraction.
+    for (class, expected) in [
+        ("rounded-[calc(var(--radius-ui)*0.8)]", 8.0),
+        ("rounded-[calc(0.8*var(--radius-ui))]", 8.0),
+        ("rounded-[calc(10px*0.8)]", 8.0),
+        ("rounded-[calc(var(--radius-ui)+4px)]", 14.0),
+        ("rounded-[calc(var(--radius-ui)-2px)]", 8.0),
+        ("rounded-[calc(1rem+4px)]", 20.0),
+        ("rounded-[calc(var(--a)+var(--b))]", 14.0),
+        ("rounded-[calc(var(--radius-ui)_+_4px)]", 14.0),
+        ("rounded-[calc(var(--radius-ui)_-_2px)]", 8.0),
+        ("rounded-[calc(var(--radius-ui)_*_0.8)]", 8.0),
+    ] {
+        assert_eq!(
+            styled_in(&theme, class).view.border_radius,
+            px(expected),
+            "{class}"
+        );
+    }
+    assert_eq!(
+        styled_in(&theme, "h-[calc(var(--x)*2)]").layout.size.height,
+        taffy::Dimension::length(40.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "text-[length:calc(var(--text-ui)*14/13)]")
+            .text
+            .font_size,
+        Some(px(14.0))
+    );
+    let spaced_text = styled_in(&theme, "text-[length:calc(var(--text-ui)_*_14_/_13)]/6");
+    assert_eq!(spaced_text.text.font_size, Some(px(14.0)));
+    assert_eq!(spaced_text.text.line_height, Some(px(24.0)));
+
+    // Custom `theme.rem` and theme dependency tracking.
+    let mut custom_rem = theme.clone();
+    custom_rem.rem = 20.0;
+    assert_eq!(
+        styled_in(&custom_rem, "rounded-[calc(1rem+4px)]")
+            .view
+            .border_radius,
+        px(24.0)
+    );
+    assert_ne!(
+        parse(&theme, "rounded-[calc(var(--radius-ui)*0.8)]").deps() & deps::THEME,
+        0
+    );
+    assert_eq!(
+        parse(&theme, "rounded-[calc(10px*0.8)]").deps() & deps::THEME,
+        0
+    );
+
+    // Live token updates through `Tailwind::set_tokens`.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let before = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
+    assert!(before.unknown().is_empty(), "{:?}", before.unknown());
+    assert_eq!(
+        applied(tailwind.theme(), &before, false).view.border_radius,
+        px(8.0)
+    );
+    tokens.set_number("radius-ui", 15.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let after = tailwind.get("rounded-[calc(var(--radius-ui)*0.8)]").0;
+    assert!(after.unknown().is_empty(), "{:?}", after.unknown());
+    assert_eq!(
+        applied(tailwind.theme(), &after, false).view.border_radius,
+        px(12.0)
+    );
+
+    // Representative rejections: unknown token, division by zero, illegal dimensions,
+    // unsupported units, and forms outside the restricted grammar.
+    for bad in [
+        "rounded-[calc(var(--nope)*0.8)]",
+        "rounded-[calc(var(--radius-ui)/0)]",
+        "rounded-[calc(10px/0)]",
+        "rounded-[calc(10px*2px)]",
+        "rounded-[calc(10px/2px)]",
+        "rounded-[calc(10px+2)]",
+        "rounded-[calc(2+10px)]",
+        "rounded-[calc(2/10px)]",
+        "w-[calc(100%-20px)]",
+        "rounded-[calc(10em+2px)]",
+        "w-[calc((var(--a)+var(--b))*2)]",
+        "rounded-[calc(calc(10px+4px))]",
+        "rounded-[calc(2*4)]",
+        "w-[calc(10px+2px*3)]",
+        "w-[calc(10px*2+4px)]",
+        "rounded-[calc(10px_-4px)]",
+        "rounded-[calc(1e38px*10)]",
+        "rounded-[calc()]",
+        "rounded-[calc(10px+4px]",
+        "rounded-[calc(10px+4px))]",
+        "rounded-[calc(var(--primary)*2)]",
+        "rounded-[calc(2px-10px)]",
+    ] {
+        let list = parse(&theme, bad);
+        assert_eq!(list.unknown().len(), 1, "expected unknown: {bad}");
+    }
+
+    // Regression: `calc(env(...))` on spacing utilities stays intact.
+    let env_s = styled_in(&theme, "pt-[calc(env(safe-area-inset-top)+var(--a))]");
+    assert_eq!(
+        env_s.pending.env.padding[0],
+        Some(crate::style::EnvVar::SafeAreaInsetTop)
+    );
+    assert_eq!(
+        env_s.layout.padding.top,
+        taffy::LengthPercentage::length(10.0)
+    );
+}
+
 /// `bg-[image:…]`: Tailwind's type hint for an arbitrary background image.
 /// The gradient after it is drawn as the one written without the hint.
 mod bg_image_hint {
@@ -2413,4 +3192,262 @@ mod text_color_opacity {
         assert_eq!(s.text.font_size, Some(px(18.0)));
         assert_eq!(s.text.line_height, Some(px(28.0)));
     }
+}
+
+fn split(token: &str) -> (Vec<&str>, &str) {
+    let split = split_variants(token);
+    (split.variants.collect(), split.utility)
+}
+
+#[test]
+fn variants_split_at_colons_outside_brackets() {
+    assert_eq!(split("p-4"), (Vec::new(), "p-4"));
+    assert_eq!(split("hover:focus:p-4"), (vec!["hover", "focus"], "p-4"));
+    assert_eq!(
+        split("min-[600px]:max-[700px]:w-4"),
+        (vec!["min-[600px]", "max-[700px]"], "w-4")
+    );
+    assert_eq!(
+        split("data-[state:open]:bg-black"),
+        (vec!["data-[state:open]"], "bg-black")
+    );
+    assert_eq!(
+        split("bg-[url(http://example.test/x)]"),
+        (Vec::new(), "bg-[url(http://example.test/x)]")
+    );
+    assert_eq!(split(":p-4"), (vec![""], "p-4"));
+    assert_eq!(split("hover::p-4"), (vec!["hover", ""], "p-4"));
+    assert_eq!(split("hover[:p-4"), (Vec::new(), "hover[:p-4"));
+}
+
+fn applied(theme: &Theme, list: &ClassList, dark: bool) -> Style {
+    let group = |_: &str| 0;
+    let cx = Context {
+        env: ClassEnvironment {
+            dark,
+            ..ClassEnvironment::default()
+        },
+        window: crate::geometry::size_pt(390.0, 844.0),
+        rtl: false,
+        states: 0,
+        position: 0,
+        group: &group,
+    };
+    let mut style = Style::default();
+    list.apply(&cx, theme, &mut style, &mut ClassProps::default(), |_| {});
+    style
+}
+
+fn background(theme: &Theme, list: &ClassList, dark: bool) -> Color {
+    applied(theme, list, dark).view.background_color
+}
+
+#[test]
+fn cached_tokens_follow_theme_token_generations() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
+    );
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+
+    let list = tailwind.get("bg-brand").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+    let before = background(tailwind.theme(), &list, false);
+    assert_eq!(before, Color::from(tokens.color("brand").unwrap().light));
+
+    let missing = tailwind.get("bg-other").0;
+    assert_eq!(missing.unknown().len(), 1);
+
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
+    );
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("bg-brand").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+    let after = background(tailwind.theme(), &list, false);
+    assert_eq!(after, Color::from(tokens.color("brand").unwrap().light));
+    assert_ne!(before, after);
+
+    let mut renamed = crate::element::Tokens::default();
+    renamed.set_color(
+        "other",
+        crate::element::AdaptiveColor::rgb(0x0000ff, 0x0000ff),
+    );
+    assert_eq!(tailwind.set_tokens(&renamed), Some(u16::MAX));
+    let list = tailwind.get("bg-other").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+}
+
+#[test]
+fn token_values_reparse_previously_unknown_substitutions() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let list = tailwind.get("w-(--width)").0;
+    assert_eq!(list.unknown().len(), 1);
+    assert_ne!(list.deps() & deps::THEME, 0);
+
+    tokens.set_number("width", 4.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("w-(--width)").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+    let style = applied(tailwind.theme(), &list, false);
+    assert_eq!(style.layout.size.width, taffy::Dimension::length(4.0));
+}
+
+#[test]
+fn merged_class_lists_keep_their_union_of_dependencies() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let base = tailwind.get("p-4").0;
+    let over = tailwind.get("w-(--width)").0;
+    assert_eq!(over.unknown().len(), 1);
+    assert_ne!(over.deps() & deps::THEME, 0);
+
+    let merged = base.merged(&over);
+    assert_eq!(merged.deps(), base.deps() | over.deps());
+}
+
+#[test]
+fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
+    );
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    tailwind.get("p-4");
+    tailwind.get("bg-brand");
+    tailwind.get("nope-1");
+    tailwind.get("w-(--width)");
+    assert_eq!(tailwind.token_cache.entries.len(), 4);
+    assert!(matches!(
+        tailwind.token_cache.entries.get("w-(--width)"),
+        Some(Some(Token::UnknownThemed))
+    ));
+
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
+    );
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(tailwind.token_cache.entries.len(), 1);
+    assert!(matches!(
+        tailwind.token_cache.entries.get("p-4"),
+        Some(Some(Token::Rule(_)))
+    ));
+}
+
+#[test]
+fn cached_unknown_tokens_are_reported_in_every_new_string() {
+    let mut tailwind = Tailwind::new();
+    for classes in ["nope-1 px-3", "nope-1 py-2"] {
+        let list = tailwind.get(classes).0;
+        assert_eq!(list.unknown(), [Box::<str>::from("nope-1")]);
+    }
+}
+
+#[test]
+fn token_cache_is_bounded() {
+    let mut tailwind = Tailwind::new();
+    for i in 0..TOKEN_CACHE + 17 {
+        let class = format!("w-[{i}px]");
+        tailwind.get(&class);
+    }
+    assert!(tailwind.token_cache.entries.len() <= TOKEN_CACHE);
+}
+
+#[test]
+fn set_theme_reparses_cached_tokens() {
+    let mut tailwind = Tailwind::new();
+    let before = tailwind.get("p-4").0;
+    let theme = Theme::from_json(r#"{"spacing":8}"#).unwrap();
+    tailwind.set_theme(theme);
+    assert!(tailwind.token_cache.entries.is_empty());
+    let after = tailwind.get("p-4").0;
+    assert_ne!(before, after);
+}
+
+#[test]
+fn container_queries_parse_as_tailwind_4() {
+    let theme = themed();
+    assert_eq!(parse(&theme, "@container").containers(), &["".into()]);
+    assert_eq!(
+        parse(&theme, "@container/side flex").containers(),
+        &["side".into()]
+    );
+    for classes in [
+        "@md:p-8",
+        "@max-md:p-8",
+        "@min-md:p-8",
+        "@[480px]:p-8",
+        "@max-[30rem]:p-8",
+        "@md/side:p-8",
+        "@[480px]/side:p-8",
+        "@sm:@max-lg:flex-row",
+    ] {
+        let list = parse(&theme, classes);
+        assert!(list.unknown().is_empty(), "{classes}");
+        assert_ne!(list.deps() & deps::CONTAINER, 0, "{classes}");
+    }
+    // Unknown sizes, two containers at once, a name in brackets.
+    for classes in ["@huge:p-8", "@md/a:@lg/b:p-2", "@:p-2", "@md/[x]:p-2"] {
+        assert_eq!(parse(&theme, classes).unknown().len(), 1, "{classes}");
+    }
+}
+
+#[test]
+fn container_queries_compare_the_container_width() {
+    let theme = themed();
+    let resolve = |classes: &str, width: Option<f32>| {
+        let list = parse(&theme, classes);
+        let group = |_: &str| 0;
+        let cx = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(1024.0, 768.0),
+            rtl: false,
+            states: 0,
+            position: 0,
+            group: &group,
+        };
+        let data = |_: Option<&str>, _: &str| false;
+        let container = |name: &str| if name == "side" { Some(100.0) } else { width };
+        let tree = Tree {
+            data: &data,
+            container: &container,
+        };
+        let mut style = Style::default();
+        list.apply_with(
+            &cx,
+            &tree,
+            &theme,
+            CurrentColor::default(),
+            DEFAULT_CH,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        style.layout.padding.left
+    };
+    let p = |n: f32| taffy::LengthPercentage::length(n);
+    // `@md` is 28rem: 448 points, inclusive as `min-width`.
+    assert_eq!(resolve("p-2 @md:p-8", Some(447.0)), p(8.0));
+    assert_eq!(resolve("p-2 @md:p-8", Some(448.0)), p(32.0));
+    assert_eq!(resolve("p-2 @md:p-8", None), p(8.0));
+    // `@max-md` below 448; after `@md` in the string, ordered first.
+    assert_eq!(resolve("@max-md:p-1 p-2", Some(447.0)), p(4.0));
+    assert_eq!(resolve("@max-md:p-1 p-2", Some(448.0)), p(8.0));
+    // Arbitrary widths, ordered narrowest first whatever the string.
+    assert_eq!(resolve("@[600px]:p-4 @[300px]:p-8", Some(700.0)), p(16.0));
+    // A named query reads its own container.
+    assert_eq!(resolve("p-2 @[50px]/side:p-4", None), p(16.0));
+    assert_eq!(resolve("p-2 @[150px]/side:p-4", Some(1000.0)), p(8.0));
 }

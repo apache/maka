@@ -168,8 +168,6 @@ const sendResult = fromRecord((result) => {
       return [...status('Run started'), ...notification];
     case 'queued':
       return [...status('Message queued'), ...notification];
-    case 'not_your_worker':
-      return status('This conversation is not managed by the caller', 'error');
     default:
       return rejection(result);
   }

@@ -208,6 +208,12 @@ impl Runtime {
             true
         });
     }
+    /// A signal holding `value` for a Rust value mirrored to JS
+    /// (`JsHost::new_signal`): its handle, as op 100 gives JS's.
+    pub(super) fn rust_signal(&self, value: Value) -> Result<Value, PropError> {
+        let id = unsafe { self.host().graph() }.signal(value, Equals::Default);
+        self.handle(id)
+    }
     pub(super) fn owner(&self) -> u32 {
         unsafe { self.host().graph() }.owner()
     }

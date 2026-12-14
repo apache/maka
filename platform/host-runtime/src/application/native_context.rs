@@ -19,10 +19,29 @@
 
 use super::*;
 
+/// Read-only summary of another enrolled Root reachable through the active router.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerRootSummary {
+    pub root_id: String,
+    pub name: String,
+    pub online: bool,
+}
+
 /// An explicit Root route captured by a trusted embedding. The implementation
 /// owns connection selection and authentication and must verify the target Root.
 pub trait RootRouter: Send + Sync {
     fn ingress_grant(&self) -> Option<RootIngressGrant> {
+        None
+    }
+
+    /// Snapshot of other enrolled Roots known to the directory router.
+    fn peers(&self) -> Vec<PeerRootSummary> {
+        Vec::new()
+    }
+
+    /// Broadcast channel firing a target `root_id` whenever it transitions to online.
+    fn subscribe_online(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
         None
     }
 
@@ -34,6 +53,7 @@ pub trait RootRouter: Send + Sync {
         endpoint: &'a str,
         method: &'a str,
         input: Value,
+        attachments: Attachments,
         mutation: Option<uuid::Uuid>,
     ) -> BoxFuture<'a, std::result::Result<Value, RootCallError>>;
 }
@@ -62,6 +82,8 @@ pub struct NativeContext {
     pub(super) persistence: Option<NativePersistence>,
     pub(super) services: NativeServices,
     pub(super) root_router: Option<Arc<dyn RootRouter>>,
+    pub(super) active_packages:
+        tokio::sync::watch::Receiver<Arc<BTreeMap<PackageRef, Arc<maka_packages::Package>>>>,
 }
 impl NativeContext {
     /// Exact immutable package selected by the actual deployment plan.
@@ -86,6 +108,14 @@ impl NativeContext {
     pub fn persistence(&self) -> Option<&NativePersistence> {
         self.persistence.as_ref()
     }
+
+    /// Live immutable packages for instances currently in `Phase::Active` in this Host
+    /// that declare bundled skills.
+    pub fn active_packages(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<BTreeMap<PackageRef, Arc<maka_packages::Package>>>> {
+        self.active_packages.clone()
+    }
 }
 
 /// Exact applied source and its actual store travel together. Stable native
@@ -93,15 +123,54 @@ impl NativeContext {
 /// source revision and activation epoch identify execution, not a new data owner.
 /// Cloning the store retains its lease; it does not acknowledge native cleanup.
 pub struct NativePersistence {
+    pub(super) plan: Arc<maka_plugin_core::plan::Plan>,
     pub(super) source: DeploymentRef,
     pub(super) store: Arc<maka_event_log::root_store::RootStore>,
 }
 impl NativePersistence {
+    /// Checked plan for this activation's exact source, not a later deployment head.
+    pub fn plan(&self) -> &maka_plugin_core::plan::Plan {
+        &self.plan
+    }
+
     pub fn source(&self) -> &DeploymentRef {
         &self.source
     }
     pub fn store(&self) -> &Arc<maka_event_log::root_store::RootStore> {
         &self.store
+    }
+}
+
+/// Atomic snapshot of active dynamic import bindings together with the set of
+/// declared dynamic imports that still have a non-disabled local target starting.
+#[derive(Default)]
+pub struct DynamicImportsSnapshot {
+    bindings: BTreeMap<String, Vec<Binding>>,
+    settling: std::collections::BTreeSet<String>,
+}
+
+impl DynamicImportsSnapshot {
+    pub(super) fn new(
+        bindings: BTreeMap<String, Vec<Binding>>,
+        settling: std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self { bindings, settling }
+    }
+
+    pub fn bindings(&self, import: &str) -> &[Binding] {
+        self.bindings.get(import).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn is_settling(&self, import: &str) -> bool {
+        self.settling.contains(import)
+    }
+
+    pub(super) fn bindings_map(&self) -> &BTreeMap<String, Vec<Binding>> {
+        &self.bindings
+    }
+
+    pub(super) fn settling_set(&self) -> &std::collections::BTreeSet<String> {
+        &self.settling
     }
 }
 
@@ -112,6 +181,7 @@ impl NativePersistence {
 pub struct NativeServices {
     pub(super) activation: Activation,
     pub(super) imports: Arc<BTreeMap<String, Vec<Binding>>>,
+    pub(super) dynamic_imports: tokio::sync::watch::Receiver<Arc<DynamicImportsSnapshot>>,
     pub(super) exports: Arc<BTreeMap<String, Binding>>,
     pub(super) dispatch: Weak<Dispatch>,
     pub(super) issuer: Issuer,
@@ -171,6 +241,16 @@ impl NativeServices {
             .iter()
             .map(|(name, bindings)| (name.as_str(), bindings.as_slice()))
     }
+    /// Snapshot of currently active bindings for one declared dynamic import.
+    pub fn dynamic_bindings(&self, import: &str) -> Vec<Binding> {
+        self.dynamic_imports.borrow().bindings(import).to_vec()
+    }
+    /// Observe atomic dynamic import bindings and settling state without retiring this activation.
+    pub fn watch_dynamic_imports(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<DynamicImportsSnapshot>> {
+        self.dynamic_imports.clone()
+    }
     /// Select one captured service, including an export published by this owner.
     /// Own exports cannot execute until activation has successfully published them.
     pub fn binding(&self, target: &ServiceTarget) -> Result<&Binding> {
@@ -201,7 +281,7 @@ impl NativeServices {
         let Interface::Service { methods } = &binding.contract().interface else {
             return Err("selected native method requires a service".into());
         };
-        if !methods.contains_key(method) {
+        if !methods.contains_key(method) || !binding.allows_method(method) {
             return Err("selected native service method is unavailable".into());
         }
         let mut selected = self.clone();

@@ -30,6 +30,26 @@ use provider::configuration;
 
 pub const ID: &str = "maka.codex";
 pub const ADAPTER: &str = "codex-responses";
+pub const DEFAULT_IMAGE_MODEL: &str = "gpt-image-2";
+
+pub fn default_image_model() -> maka_agent_facts::configuration::ModelInfo {
+    use maka_agent_facts::configuration::{
+        ModelCapabilities, ModelInfo, ModelModalities, ModelModality,
+    };
+    let mut info = ModelInfo::new(DEFAULT_IMAGE_MODEL);
+    info.display_name = Some("GPT Image".into());
+    info.capabilities = Some(ModelCapabilities {
+        chat: Some(false),
+        vision: Some(true),
+        image_generation: Some(true),
+        ..Default::default()
+    });
+    info.modalities = Some(ModelModalities {
+        input: vec![ModelModality::Text, ModelModality::Image],
+        output: vec![ModelModality::Image],
+    });
+    info
+}
 
 /// ChatGPT subscription definition, authentication, and account model policy.
 #[derive(Clone)]

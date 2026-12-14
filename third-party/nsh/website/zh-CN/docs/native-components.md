@@ -15,7 +15,7 @@ NSH 本身就用系统原生视图渲染，所以原生组件只是同一视图�
 一样被裁剪、随内容滚动并接收触摸。
 
 > [!NOTE]
-> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)）；
+> 原生组件由嵌入 NSH 的应用注册（[iOS](./ios.md)、[Android](./android.md)、[macOS](./macos.md#嵌入-mac-应用)、[Linux](./linux.md#嵌入-gtk-应用)、[Windows](./windows.md#嵌入-win32-应用)，以及 Web 页面，见[在网页上注册](#在网页上注册javascript)）；
 > 在 Windows、macOS、Linux、iOS 和 Android 上也可以由应用自己的 Rust crate 注册，开发宿主和打包出的应用（`nsh package`）会注册这些组件（见[从应用的 crate 注册](#从应用的-crate-注册)）。
 > 没有任何地方注册的名称会渲染成一个空视图（并记录一次“未知名称”日志）。
 
@@ -157,6 +157,20 @@ function nativeComponent<P extends object = {}, E extends object = {}>(
 
 Props 携带 JSON 值；接口只传数据（函数和类实例留在应用中）。
 
+### props 如何到达
+
+- **一次一个 prop。** `setProp` 每个 prop 调用一次，不会同时带几个 prop。同一次更新中两个 prop 变化时，组件收到两次调用。
+- **没有设置顺序。** 不要依赖应用书写 prop 的顺序，也不要依赖创建时或同一次更新中各次调用的顺序。需要两个 prop 才能行动的组件（纬度和经度）在每次调用之后都必须是正确的。
+- **相等的值会被丢弃。** 把 prop 设为它已有的值不会发送任何东西，所以组件无法区分“再次设置”和“没有变化”。
+
+下面两种模式覆盖这些规则没有涉及的情况。组件每次都必须响应的值，即使它没有变化（把地图再次居中到同一个点、重播一段声音），用[命令](#命令)：命令不会被去重，并且在它之前做出的 prop 变更之后运行。组件必须一起读取的 props 做成一个对象值的 prop，它作为一次调用、带着一致的值到达：
+
+```tsx
+// 不要：<MapView latitude={lat()} longitude={lng()} />，它会以任意顺序到达两次调用。
+<MapView center={{ latitude: lat(), longitude: lng() }} />;
+map?.command("recenter"); // 对同一个 center 再次生效
+```
+
 ### 动画 props
 
 prop 也可以是一个动画值：`AnimatedValue`，或由它派生的节点（`interpolate`、滚动视图的 `scrollValue` 或
@@ -171,7 +185,7 @@ const pull = createAnimatedValue(0);
 
 组件通过 `setAnimatedNumber(name, value)` 收到数值，通过 `setAnimatedColor(name, argb)` 收到颜色（`0xAARRGGBB`）；两者默认都以该数值调用
 `setProp`，所以没有实现它们的组件也能收到值。Rust 组件实现 `set_animated_number` 和 `set_animated_color`，Rust 代码用
-`native(name).bind_animated_prop("progress", &value)` 绑定 prop。重新给该 prop 一个普通值即解除绑定，并发送这个值。Web 上没有注册的原生组件。
+`native(name).bind_animated_prop("progress", &value)` 绑定 prop。重新给该 prop 一个普通值即解除绑定，并发送这个值。Web 上的组件不接收动画 prop。
 
 ## 事件
 
@@ -385,6 +399,55 @@ nsh.registerComponent("embed.badge") { context -> Badge(context) }
 | `NshComponentContext.getContext()` | 组件所在 `NshView` 的 context（即其 Activity 的），用于创建组件的视图、读取资源和获取系统服务；生命周期比组件长的对象应持有它的 `getApplicationContext()`。在 Native Shell 自己的 Activity 中，它是包着 Activity 的 `ContextWrapper`：系统因配置变化重建 Activity 时，应用继续运行，它随之换到新的 Activity；需要 `Activity` 时通过 `getBaseContext()` 取得，不要持有。可在任意线程调用。 |
 | `NshComponentContext.emit(String event, Object data)` | 发出一个事件；`data` 使用同样的 Java 类型，或 `null`。可在任意线程调用。 |
 | `NshComponentContext.setSize(float width, float height)` | 以 dp 为单位上报组件自身的尺寸。可在任意线程调用。 |
+
+## 在网页上注册（JavaScript）
+
+Web 后端没有原生视图层，页面在应用运行之前用 `player.registerComponent(name, factory)` 在播放器上按名称注册组件，就像原生应用在自己的视图上注册一样。
+工厂收到 `ctx`，返回一个对象：`element` 是组件的 DOM 元素，NSH 把它放进容器并铺满（加上 `nsh-fill`）。
+
+```js
+const player = await createPlayer(container);
+player.registerComponent("embed.badge", (ctx) => {
+  const element = document.createElement("button");
+  let count = 0;
+  element.onclick = () => ctx.emit("tap", { count: ++count });
+  return {
+    element,
+    setProp(name, value) {
+      if (name === "text") element.textContent = value ?? "";
+      if (name === "color") element.style.background = value ?? "";
+    },
+    command(name, args) {
+      if (name === "reset") count = 0;
+    },
+    destroy() {},
+  };
+});
+await player.runModule("app.js");
+```
+
+发布出去的应用页面没有自己的 `createPlayer`：它的[宿主模块](./web.md#宿主的函数)在应用启动前，在拿到的播放器上注册组件。
+`nsh run --target web` 运行同一个模块；无界面的 `nsh test` 接受注册，但视图保持为空。
+
+```js
+// host.js（nsh.json 的 `web.host`）
+export function createHost(player) {
+  player.registerComponent("embed.badge", (ctx) => makeBadge(ctx));
+  return { call: (name, args) => callHost(name, args) };
+}
+```
+
+| 接口 | 说明 |
+|---|---|
+| `player.registerComponent(name, factory)` | 为之后创建的元素注册 `factory`，替换同名的；名称以 `nsh/` 开头或工厂不是函数时抛出异常。 |
+| `factory(ctx)` | 元素创建时调用，返回 `{ element, setProp, command?, destroy? }`；抛错或没有 `element` 时视图保持为空，并记录一条错误。 |
+| `setProp(name, value)` | 创建后立即收到全部 props，之后每次变化收到变化的那个；值是 JSON 值，被移除时为 `undefined`。 |
+| `command(name, args)` | 应用通过 `ref.command(name, args)` 调用。 |
+| `destroy()` | 元素被移除或应用停止时调用，之后 NSH 移除 `element`。 |
+| `ctx.emit(name, data)` | 发出一个事件，应用的 `on<Name>` 收到 `data`。`destroy` 之后调用无效。 |
+| `ctx.setSize(width, height)` | 以 CSS 像素上报组件自身的尺寸。 |
+
+Web 上的组件不接收动画 prop（`setAnimatedNumber` / `setAnimatedColor`），页面不能注册 `nsh/` 下的名称。
 
 ## 从 Rust 注册
 

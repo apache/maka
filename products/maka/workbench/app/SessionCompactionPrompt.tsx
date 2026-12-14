@@ -18,8 +18,7 @@
  */
 
 import { LoadingState } from './Loading';
-import { cleanup, inputAction, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
+import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
 import { useHost } from './host';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
@@ -29,13 +28,15 @@ import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import {
+  Button,
   C,
   bodyTextStyle,
   captionTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
+  quietFocusStyle,
   controlDisabledStyle,
+  stateLayer,
 } from './ui';
 
 type PromptChoice = { kind: 'inherited' } | { kind: 'custom'; text: string };
@@ -168,7 +169,7 @@ export function SessionCompactionPrompt(props: {
             value={editorText(value())}
             change={edit}
             disabled={pending()}
-            autoFocus
+            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           />
         )}
       </Each>
@@ -186,9 +187,8 @@ export function SessionCompactionPrompt(props: {
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
               style={controlStyle()}
-              selectedStyle={{ backgroundColor: C.raised }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              selectedStyle={{ backgroundColor: stateLayer('selected') }}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>

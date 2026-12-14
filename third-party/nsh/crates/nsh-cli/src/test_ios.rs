@@ -8,7 +8,7 @@
 //! closes the app.
 
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -56,8 +56,10 @@ pub(crate) fn starter(
 struct SimulatorHost {
     server: DevServer,
     udid: String,
-    /// The app's data directory, fresh for it and removed after it.
-    data: PathBuf,
+    /// The app's data directory, fresh for it and removed after it: as it
+    /// drops, once `drop` has terminated the host.
+    #[expect(dead_code, reason = "kept for its Drop guard")]
+    data: crate::test_host::DataDir,
     /// The simulator's appearance before the test changed it, to restore.
     appearance: std::sync::Mutex<Option<String>>,
 }
@@ -98,7 +100,6 @@ impl Drop for SimulatorHost {
         {
             let _ = simctl(&["ui", &self.udid, "appearance", &before]);
         }
-        let _ = std::fs::remove_dir_all(&self.data);
     }
 }
 
@@ -117,10 +118,10 @@ fn start(
     fps: bool,
     release: bool,
 ) -> Result<SimulatorHost, String> {
-    let server = crate::test_host::serve(entry, options, release)?;
+    let server = crate::test_host::serve(entry, options, release, crate::run::Target::Ios)?;
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     let data = crate::test_host::fresh_data_dir()?;
-    let data_arg = data.to_string_lossy().into_owned();
+    let data_arg = data.path().to_string_lossy().into_owned();
     let mut launch = vec![
         "launch",
         "--terminate-running-process",

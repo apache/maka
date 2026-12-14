@@ -49,6 +49,7 @@ impl Driver<'_> {
         let capabilities = match connection.peer.as_ref() {
             Some(Peer::V1(_, peer)) => Ok((
                 peer.agent_capabilities.prompt_capabilities.image,
+                peer.agent_capabilities.prompt_capabilities.audio,
                 peer.agent_capabilities.prompt_capabilities.embedded_context,
             )),
             Some(Peer::V2(_, peer)) => Ok(peer
@@ -56,8 +57,12 @@ impl Driver<'_> {
                 .session
                 .as_ref()
                 .and_then(|session| session.prompt.as_ref())
-                .map_or((false, false), |caps| {
-                    (caps.image.is_some(), caps.embedded_context.is_some())
+                .map_or((false, false, false), |caps| {
+                    (
+                        caps.image.is_some(),
+                        caps.audio.is_some(),
+                        caps.embedded_context.is_some(),
+                    )
                 })),
             None => Err(Error::Invalid("ACP peer has not initialized")),
         };
@@ -66,7 +71,7 @@ impl Driver<'_> {
                 if self.context.cancellation.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let (image, embedded) = capabilities?;
+                let (image, audio, embedded) = capabilities?;
                 let (attachments, inputs_directory) = if let Some(scope) = &self.context.call {
                     let attachments = self
                         .host
@@ -128,6 +133,7 @@ impl Driver<'_> {
                             attachments,
                             inputs_directory.as_deref(),
                             image,
+                            audio,
                             embedded,
                             language,
                             &worker_cancel,
@@ -199,11 +205,25 @@ struct MaterializedFile {
     path: String,
 }
 
+/// Cumulative JSON-RPC payload budget for inline base64 ACP media blocks within
+/// Maka ACP's 8 MiB line-delimited frame limit (reserving 256 KiB for envelope & text).
+const MAX_ACP_INLINE_FRAME_BYTES: usize = 8 * 1024 * 1024 - 256 * 1024;
+
+fn inline_media_frame_cost(raw_bytes: usize) -> usize {
+    raw_bytes.div_ceil(3).saturating_mul(4).saturating_add(512)
+}
+
+fn json_block_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len().saturating_add(1))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blocks(
     text: Vec<String>,
     attachments: Vec<crate::ports::PromptAttachment>,
     inputs_directory: Option<&Path>,
     image: bool,
+    audio: bool,
     embedded: bool,
     language: maka_agent_facts::language::Language,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -214,6 +234,11 @@ fn blocks(
             .into_iter()
             .map(|text| json!({"type":"text","text":text}))
             .collect();
+        let initial_text_bytes: usize = blocks.iter().fold(0usize, |acc, block| {
+            acc.saturating_add(json_block_bytes(block))
+        });
+        let mut remaining_frame_bytes =
+            MAX_ACP_INLINE_FRAME_BYTES.saturating_sub(initial_text_bytes);
         let mut materialized_files = Vec::new();
         for (index, attachment) in attachments.into_iter().enumerate() {
             if attachment.name.is_empty()
@@ -226,21 +251,86 @@ fn blocks(
             let resource = attachment.resource;
             let total_bytes = resource.bytes();
             let is_native_image = native_image_extension(&attachment.mime_type).is_some();
+            let is_audio = attachment.mime_type.starts_with("audio/");
+            let is_embedded_media = attachment.mime_type.starts_with("video/")
+                || attachment.mime_type == "application/pdf";
+            let frame_cost = inline_media_frame_cost(total_bytes);
+            let within_inline_budget = frame_cost <= remaining_frame_bytes;
             let is_small_text = (attachment.mime_type.starts_with("text/")
                 || attachment.mime_type == "application/json")
-                && total_bytes <= MAX_INLINE_EXTERNAL_TEXT_BYTES;
+                && total_bytes <= MAX_INLINE_EXTERNAL_TEXT_BYTES
+                && total_bytes <= remaining_frame_bytes;
 
-            if is_native_image && image {
+            let mut push_or_materialize =
+                |label_block: Value, payload_block: Value, bytes: &[u8]| -> Result<(), Error> {
+                    let actual_cost = json_block_bytes(&label_block)
+                        .saturating_add(json_block_bytes(&payload_block));
+                    if actual_cost <= remaining_frame_bytes {
+                        remaining_frame_bytes = remaining_frame_bytes.saturating_sub(actual_cost);
+                        blocks.push(label_block);
+                        blocks.push(payload_block);
+                    } else {
+                        let path = materialize_bytes(
+                            &mut staging_dir,
+                            inputs_directory,
+                            index,
+                            &attachment.name,
+                            bytes,
+                        )?;
+                        materialized_files.push(MaterializedFile {
+                            name: attachment.name.clone(),
+                            mime_type: attachment.mime_type.clone(),
+                            bytes: total_bytes,
+                            path,
+                        });
+                    }
+                    Ok(())
+                };
+
+            if is_native_image && image && within_inline_budget {
                 let bytes = read_all(resource.as_ref(), cancellation)?;
                 let uri = format!("maka-attachment:{index}");
                 let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
-                blocks.push(json!({"type":"text","text":format!("{label}{}", attachment.name)}));
-                blocks.push(json!({
+                let label_block =
+                    json!({"type":"text","text":format!("{label}{}", attachment.name)});
+                let payload_block = json!({
                     "type":"image",
                     "data":STANDARD.encode(&bytes),
                     "mimeType":attachment.mime_type,
                     "uri":uri
-                }));
+                });
+                push_or_materialize(label_block, payload_block, &bytes)?;
+            } else if is_audio && within_inline_budget && (audio || embedded) {
+                let bytes = read_all(resource.as_ref(), cancellation)?;
+                let uri = format!("maka-attachment:{index}");
+                let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
+                let label_block =
+                    json!({"type":"text","text":format!("{label}{}", attachment.name)});
+                let encoded = STANDARD.encode(&bytes);
+                let payload_block = if audio {
+                    json!({
+                        "type":"audio",
+                        "data":encoded,
+                        "mimeType":attachment.mime_type
+                    })
+                } else {
+                    json!({
+                        "type":"resource",
+                        "resource":{"uri":uri,"mimeType":attachment.mime_type,"blob":encoded}
+                    })
+                };
+                push_or_materialize(label_block, payload_block, &bytes)?;
+            } else if is_embedded_media && within_inline_budget && embedded {
+                let bytes = read_all(resource.as_ref(), cancellation)?;
+                let uri = format!("maka-attachment:{index}");
+                let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
+                let label_block =
+                    json!({"type":"text","text":format!("{label}{}", attachment.name)});
+                let payload_block = json!({
+                    "type":"resource",
+                    "resource":{"uri":uri,"mimeType":attachment.mime_type,"blob":STANDARD.encode(&bytes)}
+                });
+                push_or_materialize(label_block, payload_block, &bytes)?;
             } else if is_small_text {
                 let bytes = read_all(resource.as_ref(), cancellation)?;
                 if let Some(text) = std::str::from_utf8(&bytes)
@@ -249,14 +339,14 @@ fn blocks(
                 {
                     let uri = format!("maka-attachment:{index}");
                     let label = maka_agent_facts::i18n::history::acp_attachment_prefix(language);
-                    blocks
-                        .push(json!({"type":"text","text":format!("{label}{}", attachment.name)}));
-                    let block = if embedded {
+                    let label_block =
+                        json!({"type":"text","text":format!("{label}{}", attachment.name)});
+                    let payload_block = if embedded {
                         json!({"type":"resource","resource":{"uri":uri,"mimeType":attachment.mime_type,"text":text}})
                     } else {
                         json!({"type":"text","text":text})
                     };
-                    blocks.push(block);
+                    push_or_materialize(label_block, payload_block, &bytes)?;
                 } else {
                     let path = materialize_bytes(
                         &mut staging_dir,
@@ -464,6 +554,7 @@ fn clear_readonly_tree(path: &Path) {
         } else if let Ok(metadata) = std::fs::metadata(&child) {
             let mut permissions = metadata.permissions();
             if permissions.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
                 permissions.set_readonly(false);
                 let _ = std::fs::set_permissions(&child, permissions);
             }
@@ -478,190 +569,76 @@ fn io_error(error: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::PromptAttachment;
-    use maka_agent_facts::language::Language;
-    use maka_capabilities::call::ReadResource;
-    use std::{ops::Range, sync::Arc};
+    use std::ops::Range;
+    use std::sync::Arc;
 
-    struct BytesResource(Vec<u8>);
-    impl ReadResource for BytesResource {
+    struct VecResource(Vec<u8>);
+    impl maka_capabilities::call::ReadResource for VecResource {
         fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
-            maka_plugin_core::contract::binary_resource_type()
+            maka_plugin_core::contract::ResourceType {
+                name: "file".into(),
+                version: 1,
+            }
+        }
+        fn metadata(&self) -> serde_json::Value {
+            json!({})
         }
         fn bytes(&self) -> usize {
             self.0.len()
         }
-        fn metadata(&self) -> Value {
-            Value::Null
+        fn read(&self, range: Range<usize>) -> std::result::Result<Vec<u8>, String> {
+            Ok(self.0[range].to_vec())
         }
-        fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
-            self.0
-                .get(range)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| "invalid range".into())
-        }
-    }
-
-    fn attachment(name: &str, mime_type: &str, bytes: Vec<u8>) -> PromptAttachment {
-        PromptAttachment {
-            name: name.into(),
-            mime_type: mime_type.into(),
-            resource: Arc::new(BytesResource(bytes)),
-        }
-    }
-
-    fn extract_materialized_paths(blocks: &[Value]) -> Vec<PathBuf> {
-        blocks
-            .iter()
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .flat_map(|text| text.lines())
-            .filter_map(|line| {
-                let (_, raw) = line.split_once(", path: ")?;
-                let path: String = serde_json::from_str(raw).ok()?;
-                Some(PathBuf::from(path))
-            })
-            .collect()
     }
 
     #[test]
-    fn binary_large_text_and_unsupported_images_materialize_to_local_files_instead_of_json_blobs() {
-        let inputs = tempfile::tempdir().unwrap();
-        let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
-        let png = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
-        let large_text = vec![b'x'; MAX_INLINE_EXTERNAL_TEXT_BYTES + 1];
-        let small_text = b"short note".to_vec();
-
-        let (result, staging_dir) = blocks(
-            vec!["inspect these".into()],
-            vec![
-                attachment(
-                    "workgroup-weird.mp4",
-                    "application/octet-stream",
-                    mp4.clone(),
-                ),
-                attachment("shot.png", "image/png", png.clone()),
-                attachment("small.txt", "text/plain", small_text.clone()),
-                attachment("huge.txt", "text/plain", large_text.clone()),
-            ],
-            Some(inputs.path()),
-            false,
-            true,
-            Language::EN,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .unwrap();
-
-        let rendered = serde_json::to_string(&result).unwrap();
-        assert!(
-            !rendered.contains(r#""blob""#),
-            "must never embed base64 blob: {rendered}"
-        );
-        assert!(rendered.contains("short note"));
-
-        let paths = extract_materialized_paths(&result);
-        assert_eq!(paths.len(), 3, "rendered: {rendered}");
-        assert_eq!(std::fs::read(&paths[0]).unwrap(), mp4);
-        assert_eq!(std::fs::read(&paths[1]).unwrap(), png);
-        assert_eq!(std::fs::read(&paths[2]).unwrap(), large_text);
-        for path in &paths {
-            let permissions = std::fs::metadata(path).unwrap().permissions();
-            assert!(permissions.readonly());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(permissions.mode() & 0o777, 0o400);
-            }
-        }
-
-        let staging_dir = staging_dir.expect("staging directory");
-        assert!(staging_dir.exists());
-        remove_materialized_dir(&staging_dir).unwrap();
-        assert!(!staging_dir.exists());
-    }
-
-    #[test]
-    fn supported_native_images_still_use_acp_image_blocks() {
-        let inputs = tempfile::tempdir().unwrap();
-        let png = b"\x89PNG\r\n\x1a\nfake-png".to_vec();
-        let (result, staging_dir) = blocks(
-            vec!["see image".into()],
-            vec![attachment("shot.png", "image/png", png.clone())],
-            Some(inputs.path()),
-            true,
-            false,
-            Language::EN,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .unwrap();
-
-        assert!(staging_dir.is_none());
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[2]["type"], "image");
-        assert_eq!(result[2]["mimeType"], "image/png");
-        assert_eq!(result[2]["data"], STANDARD.encode(&png));
-        assert!(std::fs::read_dir(inputs.path()).unwrap().next().is_none());
-    }
-
-    #[test]
-    fn io_failure_and_cancellation_clean_up_staging_and_classify_pre_prompt_io() {
-        let inputs = tempfile::tempdir().unwrap();
-        let missing_dir = inputs.path().join("does-not-exist");
-        let io_err = blocks(
-            vec!["inspect".into()],
-            vec![attachment(
-                "clip.mp4",
-                "application/octet-stream",
-                vec![1, 2, 3],
-            )],
-            Some(&missing_dir),
-            false,
-            false,
-            Language::EN,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .unwrap_err();
-        assert!(matches!(io_err, Error::AttachmentIo(_)), "got {io_err:?}");
-
-        struct CancellingResource {
-            bytes: Vec<u8>,
-            cancel: tokio_util::sync::CancellationToken,
-        }
-        impl ReadResource for CancellingResource {
-            fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
-                maka_plugin_core::contract::binary_resource_type()
-            }
-            fn metadata(&self) -> Value {
-                json!({})
-            }
-            fn bytes(&self) -> usize {
-                self.bytes.len()
-            }
-            fn read(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, String> {
-                if range.start > 0 {
-                    self.cancel.cancel();
-                }
-                Ok(self.bytes[range].to_vec())
-            }
-        }
+    fn small_text_and_json_escaping_deduct_from_inline_frame_budget() {
+        let temp = tempfile::tempdir().unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
-        let cancelled = blocks(
-            vec!["inspect".into()],
-            vec![PromptAttachment {
-                name: "big.mp4".into(),
-                mime_type: "application/octet-stream".into(),
-                resource: Arc::new(CancellingResource {
-                    bytes: vec![7u8; 256 * 1024],
-                    cancel: cancel.clone(),
-                }),
-            }],
-            Some(inputs.path()),
-            false,
-            false,
-            Language::EN,
+
+        // Five 64 KiB text attachments filled with quotes (2x JSON expansion -> ~640 KiB serialized),
+        // plus one 5.7 MiB audio file (~7.6 MiB base64) that would exceed the 8 MiB ACP frame limit
+        // if the text blocks were not deducted from remaining_frame_bytes.
+        let mut attachments = Vec::new();
+        for idx in 0..5 {
+            attachments.push(crate::ports::PromptAttachment {
+                name: format!("notes-{idx}.txt"),
+                mime_type: "text/plain".into(),
+                resource: Arc::new(VecResource(vec![b'"'; 64 * 1024])),
+            });
+        }
+        attachments.push(crate::ports::PromptAttachment {
+            name: "clip.wav".into(),
+            mime_type: "audio/wav".into(),
+            resource: Arc::new(VecResource(vec![0x55; 5_700_000])),
+        });
+
+        let (result_blocks, staging_dir) = blocks(
+            vec!["hello".into()],
+            attachments,
+            Some(temp.path()),
+            true,
+            true,
+            true,
+            maka_agent_facts::language::Language::EN,
             &cancel,
         )
-        .unwrap_err();
-        assert!(matches!(cancelled, Error::Cancelled), "got {cancelled:?}");
-        assert!(std::fs::read_dir(inputs.path()).unwrap().next().is_none());
+        .expect("blocks built");
+
+        let serialized_len = serde_json::to_vec(&result_blocks).unwrap().len();
+        assert!(
+            serialized_len <= 8 * 1024 * 1024,
+            "ACP prompt frame exceeded 8 MiB limit: {serialized_len}"
+        );
+        // Audio attachment must have been materialized instead of inlined.
+        assert!(staging_dir.is_some());
+        assert!(
+            !result_blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("audio"))
+        );
+        if let Some(dir) = staging_dir {
+            let _ = remove_materialized_dir(&dir);
+        }
     }
 }

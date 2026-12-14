@@ -5,7 +5,7 @@ one snippet, and what trips people up. Full prop tables and Rust examples are at
 `https://nsh.dev/elements/{name}.md` (`website/elements/` in an NSH checkout).
 Check the project’s resolved crate source when its version differs from the site.
 
-Host elements come from `nsh_core::prelude`: `view`, `text`, `scroll`, `image`, `svg`, `virtual_list`, `canvas`,
+Host elements come from `nsh_core::prelude`: `view`, `text`, `scroll`, `image`, `svg`, `list`, `canvas`,
 `video`, `web_view`. Everything else comes from `nsh_base`, including `input`, which the prelude does **not** export.
 
 ## Rules for all of nsh_base
@@ -373,7 +373,7 @@ fn header(routes: Signal<Vec<Route>>, title: impl IntoReactive<SharedString>) ->
         .child(text(title).font_weight(FontWeight::SEMIBOLD))
 }
 
-fn inbox(routes: Signal<Vec<Route>>) -> Screen {
+fn inbox(routes: Signal<Vec<Route>>) -> NavPage {
     nav_page().title("Inbox").header(header(routes, "Inbox")).child(
         scroll().flex_1().children((1..=5).map(move |id| {
             view()
@@ -384,7 +384,7 @@ fn inbox(routes: Signal<Vec<Route>>) -> Screen {
     )
 }
 
-fn message(routes: Signal<Vec<Route>>, id: u32) -> Screen {
+fn message(routes: Signal<Vec<Route>>, id: u32) -> NavPage {
     let title = format!("Message {id}");
     nav_page()
         .title(title.clone())
@@ -475,7 +475,7 @@ fn sections() -> impl IntoElement {
 
 ## Lists and virtualized data
 
-Use `virtual_list(count, |at| row)` for anything that can grow. The list is native: cells are recycled, and only the rows
+Use `list(count, |at| row)` for anything that can grow. The list is native: cells are recycled, and only the rows
 near the viewport exist.
 
 **A cell's closure runs once per cell, not once per row.** A cell shows other rows as it is reused. `at` is a `Position`,
@@ -499,7 +499,7 @@ fn Feed() -> impl IntoElement {
     // Per-item state lives in data, by id. Not in a signal in the row.
     let liked = signal(HashSet::<u32>::new());
     let list = element_ref();
-    virtual_list(move || posts.with(Vec::len), move |at| {
+    list(move || posts.with(Vec::len), move |at| {
         // The current row's post. A memo, so bindings run only when it changes.
         let post = computed(move || posts.with(|p| p.get(at.index()).cloned()));
         let id = move || post.with(|p| p.as_ref().map_or(0, |p| p.id));
@@ -536,7 +536,7 @@ Wrong, and looks right on the first screen:
 use nsh_core::prelude::*;
 
 fn wrong(titles: Signal<Vec<SharedString>>) -> impl IntoElement {
-    virtual_list(move || titles.with(Vec::len), move |at| {
+    list(move || titles.with(Vec::len), move |at| {
         // Read once: this cell shows the first row it was given, forever.
         let title = titles.with(|t| t[at.index()].clone());
         // A signal in a cell travels with the cell to the next row.

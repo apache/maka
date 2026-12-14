@@ -382,7 +382,11 @@ export function executor(
     if (id === 'ios') {
       const packages = iosValidation.packages.flatMap((name) => ['-p', name]);
       await check('i18n');
-      await node(['--test', iosValidation.scriptTest]);
+      await node([
+        '--test',
+        iosValidation.scriptTest,
+        ...globSync(iosValidation.appTests, { cwd: root }).sort(),
+      ]);
       await cargo(['test', '--locked', ...packages]);
       await cargo(['check', '--locked', ...packages, '--target', iosValidation.simulator]);
     } else if (id === 'contracts') {
@@ -395,17 +399,21 @@ export function executor(
       await node(['scripts/asf-license-headers.mjs', 'check']);
       await check('migrations');
       await check('i18n');
+      await check('oracles');
+      await check('comments');
+      await node([
+        '--test',
+        'scripts/ci.test.mjs',
+        ...globSync(['scripts/ci/*.test.mjs'], { cwd: root }).sort(),
+      ]);
     } else if (id === 'tooling-tests') {
       await node([
         '--test',
         ...globSync(
-          [
-            'scripts/**/*.test.mjs',
-            'products/maka/ios-shell/tests/*.test.mjs',
-            'products/maka/workbench/tests/*.test.mjs',
-            'packages/cli/tests/*.test.mjs',
-          ],
-          { cwd: root },
+          ['scripts/**/*.test.mjs', 'packages/cli/tests/*.test.mjs', iosValidation.appTests],
+          {
+            cwd: root,
+          },
         ).sort(),
       ]);
     } else if (id === 'licenses') {
@@ -417,6 +425,27 @@ export function executor(
       await node(['scripts/rust/migration-lock.mjs', 'check']);
     } else if (id === 'i18n') {
       await node(['scripts/i18n/check.mjs']);
+    } else if (id === 'oracles') {
+      await node(['scripts/ci/oracle-guard.mjs', 'check']);
+    } else if (id === 'comments') {
+      await node(['scripts/ci/comment-hygiene.mjs', 'check']);
+    } else if (id === 'invariants') {
+      const invariantRuns = [
+        ['test', '--locked', '-p', 'maka-provider-protocol', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-event-log', '--test', 'content_invariants'],
+        ['test', '--locked', '-p', 'maka-agent-engine', '--lib', 'reconcile::invariants'],
+        ['test', '--locked', '-p', 'maka-sandbox', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'apply-patch', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-scheduler', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-plugin-core', '--test', 'invariants'],
+      ];
+      for (const args of invariantRuns) {
+        const output = await cargo(args, { capture: true });
+        if (output) process.stdout.write(output);
+        if (!/test result: ok\. [1-9]\d* passed/.test(output ?? '')) {
+          throw new Error(`Invariant suite matched zero tests: cargo ${args.join(' ')}`);
+        }
+      }
     } else {
       throw new Error(`Unknown check: ${id}`);
     }
@@ -488,6 +517,8 @@ export function executor(
       copyFileSync(join(target, 'debug/maka'), join(target, 'ci/maka-bridge'));
       await nextest(id, true);
     } else if (id === 'native-build') {
+      await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+      await run('rustup', ['component', 'add', 'llvm-tools']);
       await node(['scripts/rust/build-cli.mjs']);
       await run(join(target, 'debug/maka'), ['--version']);
       await run(join(target, 'debug/maka'), ['desktop', '--version']);
@@ -496,6 +527,8 @@ export function executor(
       await cargo(['build', '--locked', '-p', 'maka-schema']);
       await cargo(['build', '--locked', '--workspace', '--example', 'ui_types']);
     } else if (id === 'product') {
+      await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+      await run('rustup', ['component', 'add', 'llvm-tools']);
       await cargo(['build', '--locked', '-p', 'maka-ui-build', '--bin', 'maka-ui-build']);
     } else if (id === 'termina') {
       await run('rustup', ['target', 'add', 'x86_64-pc-windows-msvc']);
@@ -535,9 +568,11 @@ export function executor(
       });
     } else if (id === 'native') {
       if (process.platform === 'darwin') await nextest(id, true, filter, extra);
-      else if (worker.cacheRole === 'root')
+      else if (worker.cacheRole === 'root') {
+        await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+        await run('rustup', ['component', 'add', 'llvm-tools']);
         await cargo(['build', '--locked', '--workspace', '--bin', 'maka']);
-      else await cargo(['check', ...suites.native.cargoArgs]);
+      } else await cargo(['check', ...suites.native.cargoArgs]);
     } else if (!['tooling', 'windows-ci'].includes(id)) {
       throw new Error(`Unknown suite: ${id}`);
     }
@@ -570,7 +605,15 @@ export function executor(
 
   async function verify(id, filter, extra = []) {
     if (id === 'tooling') {
-      for (const name of ['format', 'tooling-tests', 'licenses', 'migrations', 'i18n'])
+      for (const name of [
+        'format',
+        'tooling-tests',
+        'licenses',
+        'migrations',
+        'i18n',
+        'oracles',
+        'comments',
+      ])
         await check(name);
     } else if (id === 'windows-ci') {
       await node(['--test', 'scripts/ci.test.mjs']);
@@ -727,6 +770,7 @@ export function executor(
     } else if (id === 'native' && process.platform === 'darwin') {
       await nextest(id, false, filter, extra);
     } else if (id === 'contracts') {
+      await node(['scripts/ui-button-imports.mjs']);
       await node(['packages/plugin-sdk/scripts/generate.mjs', 'check']);
       await node([
         'node_modules/typescript/bin/tsc',
@@ -967,19 +1011,14 @@ export function executor(
     await prepareRuntimeHelpers(listing, selected, args);
     const config = readFileSync(join(root, '.config/nextest.toml'), 'utf8');
     const groups = [];
-    for (const [group, shards, name] of [
-      ['native', 3, 'maka-agent-native'],
-      ['cli', 2, 'maka-cli'],
-    ]) {
+    for (const [group, shards, name] of [['cli', 2, 'maka-cli']]) {
       groups.push({
         group,
         shards,
         binaries: selected.filter((suite) => suite['package-name'] === name),
       });
     }
-    const remaining = selected.filter(
-      (binary) => !['maka-agent-native', 'maka-cli'].includes(binary['package-name']),
-    );
+    const remaining = selected.filter((binary) => binary['package-name'] !== 'maka-cli');
     if (remaining.length) {
       groups.push({
         group: 'rest',

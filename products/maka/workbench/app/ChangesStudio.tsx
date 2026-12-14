@@ -18,9 +18,19 @@
  */
 
 import { formatCount } from './numberFormat';
-import { cleanup, computed, effect, Scroll, signal, Text, untracked, View, windowSize } from 'nsh';
 import {
-  Button,
+  cleanup,
+  computed,
+  effect,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
+import {
   DiffView,
   type DiffAnnotation,
   type DiffFile,
@@ -81,6 +91,7 @@ import {
 import { errorText, renderText } from './text';
 import { WorktreePicker } from './WorktreePicker';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -92,10 +103,12 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
-  quietActiveStyle,
+  layered,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -1138,7 +1151,7 @@ export function ChangesStudio(props: {
           backgroundColor: C.card,
           borderTopWidth: 1,
           borderBottomWidth: file.collapsed ? 0 : 1,
-          borderColor: C.line,
+          borderColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -1161,6 +1174,7 @@ export function ChangesStudio(props: {
             gap: 8,
           }}
           hoverStyle={{ opacity: 0.85 }}
+          activeStyle={{ opacity: 0.72 }}
           focusStyle={quietFocusStyle()}
         >
           <DisclosureChevron open={!file.collapsed} size={14} color={C.muted} />
@@ -1255,7 +1269,6 @@ export function ChangesStudio(props: {
                 justifyContent: 'center',
                 backgroundColor: isViewed() ? `${C.success}22` : 'transparent',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
               focusStyle={quietFocusStyle()}
             >
               <Icon
@@ -1286,7 +1299,6 @@ export function ChangesStudio(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="arrow" size={13} color={C.muted} />
@@ -1385,7 +1397,7 @@ export function ChangesStudio(props: {
           paddingHorizontal: 12,
           paddingVertical: 4,
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -1434,13 +1446,14 @@ export function ChangesStudio(props: {
                   style={{
                     height: 28,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
+                    borderRadius: radius(PILL),
                     backgroundColor: C.card,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
+                  surface="filled"
+                  fill={C.card}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text
@@ -1462,7 +1475,6 @@ export function ChangesStudio(props: {
                         sourceTab.set(tab());
                       }}
                       style={menuRowStyle()}
-                      hoverStyle={menuRowHoverStyle()}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon
@@ -1474,7 +1486,7 @@ export function ChangesStudio(props: {
                               : 'gitCommit'
                         }
                         size={14}
-                        color={sourceTab() === tab() ? C.accentText : C.muted}
+                        color={sourceTab() === tab() ? C.accentText : C.secondary}
                       />
                       <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                         {sourceTabLabel(tab())}
@@ -1548,14 +1560,15 @@ export function ChangesStudio(props: {
                       minWidth: 0,
                       height: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.card,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'flex-start',
                       gap: 4,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    surface="filled"
+                    fill={C.card}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitBranch" size={13} color={C.secondary} />
@@ -1575,7 +1588,7 @@ export function ChangesStudio(props: {
                   <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
                     <Icon name="search" size={14} color={C.muted} />
                     <Input
-                      autoFocus
+                      autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                       value={branchSearch()}
                       onChange={({ value }) => branchSearch.set(value)}
                       placeholder={tr('Filter branches…')}
@@ -1619,13 +1632,14 @@ export function ChangesStudio(props: {
                                 selectedBaseBranch.set(b().name);
                               }}
                               style={menuRowStyle()}
-                              hoverStyle={menuRowHoverStyle()}
                               focusStyle={quietFocusStyle()}
                             >
                               <Icon
                                 name="gitBranch"
                                 size={14}
-                                color={selectedBaseBranch() === b().name ? C.accentText : C.muted}
+                                color={
+                                  selectedBaseBranch() === b().name ? C.accentText : C.secondary
+                                }
                               />
                               <Text
                                 style={[
@@ -1673,14 +1687,15 @@ export function ChangesStudio(props: {
                       minWidth: 0,
                       height: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.card,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'flex-start',
                       gap: 4,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    surface="filled"
+                    fill={C.card}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitCommit" size={13} color={C.secondary} />
@@ -1702,7 +1717,7 @@ export function ChangesStudio(props: {
                   <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
                     <Icon name="search" size={14} color={C.muted} />
                     <Input
-                      autoFocus
+                      autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                       value={commitSearch()}
                       onChange={({ value }) => commitSearch.set(value)}
                       placeholder={tr('Filter commits…')}
@@ -1746,7 +1761,6 @@ export function ChangesStudio(props: {
                                 selectedCommitOid.set(c().oid);
                               }}
                               style={menuRowStyle()}
-                              hoverStyle={menuRowHoverStyle()}
                               focusStyle={quietFocusStyle()}
                             >
                               <Text
@@ -1796,13 +1810,14 @@ export function ChangesStudio(props: {
                 style={{
                   height: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
+                  borderRadius: radius(PILL),
                   backgroundColor: `${C.accent}22`,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
                 }}
                 hoverStyle={{ opacity: 0.9 }}
+                activeStyle={{ opacity: 0.78 }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="note" size={13} color={C.accentText} />
@@ -1829,7 +1844,6 @@ export function ChangesStudio(props: {
                     }
                   }}
                   style={menuRowStyle()}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="send" size={14} color={C.accentText} />
@@ -1844,7 +1858,6 @@ export function ChangesStudio(props: {
                     }
                   }}
                   style={menuRowStyle()}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="plus" size={14} color={C.secondary} />
@@ -1860,7 +1873,6 @@ export function ChangesStudio(props: {
                   notesMenuOpen.set(false);
                 }}
                 style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="trash" size={14} color={C.danger} />
@@ -1903,7 +1915,6 @@ export function ChangesStudio(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="more" size={14} color={C.secondary} />
@@ -1918,10 +1929,9 @@ export function ChangesStudio(props: {
                   toggleAllCollapsed(true);
                 }}
                 style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="compaction" size={14} color={C.muted} />
+                <Icon name="compaction" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text }}>
                   {tr('Collapse all files')}
                 </Text>
@@ -1933,10 +1943,9 @@ export function ChangesStudio(props: {
                   toggleAllCollapsed(false);
                 }}
                 style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="expand" size={14} color={C.muted} />
+                <Icon name="expand" size={14} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Expand all files')}</Text>
               </Button>
               <View style={menuSeparatorStyle()} />
@@ -1947,10 +1956,13 @@ export function ChangesStudio(props: {
                   moreMenuOpen.set(false);
                 }}
                 style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="wrap" size={14} color={studio().softWrap ? C.accentText : C.muted} />
+                <Icon
+                  name="wrap"
+                  size={14}
+                  color={studio().softWrap ? C.accentText : C.secondary}
+                />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                   {tr('Wrap lines')}
                 </Text>
@@ -1965,10 +1977,9 @@ export function ChangesStudio(props: {
                   moreMenuOpen.set(false);
                 }}
                 style={menuRowStyle()}
-                hoverStyle={menuRowHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.muted} />
+                <Icon name="file" size={14} color={singleFileMode() ? C.accentText : C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                   {tr('Previous file').replace(/\s.*$/, '') ? '1 / N' : '1 / N'}
                 </Text>
@@ -1991,7 +2002,6 @@ export function ChangesStudio(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="refresh" size={13} color={C.secondary} />
@@ -2017,9 +2027,9 @@ export function ChangesStudio(props: {
               borderRadius: radius(4),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: studio().diffLayout === 'split' ? C.raised : 'transparent',
+              backgroundColor:
+                studio().diffLayout === 'split' ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
             focusStyle={quietFocusStyle()}
           >
             <Icon
@@ -2042,7 +2052,6 @@ export function ChangesStudio(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="compaction" size={13} color={C.secondary} />
@@ -2059,9 +2068,8 @@ export function ChangesStudio(props: {
               borderRadius: radius(4),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: fileTreeOpen() ? C.raised : 'transparent',
+              backgroundColor: fileTreeOpen() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
             focusStyle={quietFocusStyle()}
           >
             <Icon
@@ -2155,14 +2163,14 @@ export function ChangesStudio(props: {
                         style={{
                           height: 32,
                           paddingHorizontal: 12,
-                          borderRadius: 16,
+                          borderRadius: radius(PILL),
                           backgroundColor: C.card,
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 8,
                         }}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        activeStyle={quietActiveStyle()}
+                        hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                        activeStyle={{ backgroundColor: layered(C.card, 'press') }}
                         focusStyle={quietFocusStyle()}
                       >
                         <Text
@@ -2185,7 +2193,7 @@ export function ChangesStudio(props: {
                       height: 32,
                       paddingHorizontal: 12,
                       borderBottomWidth: 1,
-                      borderBottomColor: C.line,
+                      borderBottomColor: C.lineSoft,
                       backgroundColor: C.background,
                       flexDirection: 'row',
                       alignItems: 'center',
@@ -2208,7 +2216,6 @@ export function ChangesStudio(props: {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={quietHoverStyle()}
                       focusStyle={quietFocusStyle()}
                       disabledStyle={controlDisabledStyle}
                     >
@@ -2235,7 +2242,6 @@ export function ChangesStudio(props: {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={quietHoverStyle()}
                       focusStyle={quietFocusStyle()}
                       disabledStyle={controlDisabledStyle}
                     >
@@ -2320,7 +2326,7 @@ export function ChangesStudio(props: {
               minHeight: 0,
               overflow: 'hidden',
               borderLeftWidth: 1,
-              borderLeftColor: C.line,
+              borderLeftColor: C.lineSoft,
               backgroundColor: C.panel,
             }}
           >
@@ -2331,7 +2337,7 @@ export function ChangesStudio(props: {
                 paddingBottom: 8,
                 gap: 8,
                 borderBottomWidth: 1,
-                borderBottomColor: C.line,
+                borderBottomColor: C.lineSoft,
               }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -2386,7 +2392,6 @@ export function ChangesStudio(props: {
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
-                    hoverStyle={quietHoverStyle()}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="close" size={11} color={C.muted} />

@@ -39,9 +39,11 @@ mod find;
 pub(crate) use find::{
     FindWork, find_index, landmark_ranks, landmarks_count_index, landmarks_selected_index,
 };
+pub(crate) mod blocks;
 pub(crate) mod index;
 pub(crate) mod migrate_v58;
-mod query;
+pub(crate) mod migrate_v89;
+pub(crate) mod query;
 pub(crate) use query::{checked_source_cut, checked_source_range};
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};
@@ -223,6 +225,7 @@ impl RecallStore {
         session: String,
         through: Option<u64>,
     ) -> Result<HistoryCut, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
         self.data
             .query(Capture(self.clone(), session, through))
             .await
@@ -236,6 +239,7 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<RowPosition>, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &cut.session).await?;
         ensure_session_caught_up_through(
             &self.data,
             &self.owner,
@@ -262,6 +266,7 @@ impl RecallStore {
         input: Find,
         stop: CancellationToken,
     ) -> Result<FindPage, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &cut.session).await?;
         ensure_session_caught_up_through(
             &self.data,
             &self.owner,
@@ -280,6 +285,7 @@ impl RecallStore {
         limit: u32,
         stop: CancellationToken,
     ) -> Result<Vec<Landmark>, StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &cut.session).await?;
         ensure_session_caught_up_through(
             &self.data,
             &self.owner,
@@ -338,28 +344,6 @@ impl RecallStore {
             }
         }
     }
-    #[cfg(test)]
-    pub(crate) async fn search_at_cuts(
-        &self,
-        mut query: SearchQuery,
-        cuts: BTreeMap<String, HistoryCut>,
-        before: usize,
-        after: usize,
-        stop: CancellationToken,
-    ) -> Result<Batch, StoreError> {
-        query.normalize()?;
-        crate::session_history::snapshot::run_with_snapshot_rebuild(Some(&stop), || {
-            self.data.query(Search(
-                self.clone(),
-                query.clone(),
-                cuts.clone(),
-                before,
-                after,
-                stop.clone(),
-            ))
-        })
-        .await
-    }
     pub async fn context(
         &self,
         session: String,
@@ -371,6 +355,7 @@ impl RecallStore {
     ) -> Result<Context, StoreError> {
         check(&stop)?;
         self.session(&session)?;
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
         let cut = match cut {
             Some(cut) => {
                 if cut.session != session {
@@ -405,6 +390,7 @@ impl RecallStore {
         .await
     }
     pub async fn rebuild(&self, session: String) -> Result<(), StoreError> {
+        crate::cold_archive::ensure_thawed(&self.data, &self.owner, &session).await?;
         self.data.write(Rebuild(self.clone(), session)).await
     }
     pub async fn exclusion(&self, run: RunId) -> Result<ExcludedTail, StoreError> {
@@ -529,6 +515,7 @@ async fn catch_up_session_batches(
     through: Option<u64>,
     stop: Option<&CancellationToken>,
 ) -> Result<(), StoreError> {
+    crate::cold_archive::ensure_thawed(data, owner, session).await?;
     loop {
         if let Some(stop) = stop {
             check(stop)?;
@@ -694,27 +681,5 @@ impl Statement for Rebuild {
             e,
             StoreError::InvalidTransition(_) | StoreError::EventConflict | StoreError::Json(_)
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::fold;
-    use unicode_normalization::UnicodeNormalization;
-
-    #[test]
-    fn fold_matches_nfc_lowercase_across_ascii_unicode_and_cjk() {
-        for sample in [
-            "",
-            "Hello, World! 0123_SQLite",
-            "Café CAFÉ",
-            "é é É",
-            "Σσς ß İ Å",
-            "数据库迁移 Incremental_Vacuum 2026🚀",
-            "ậ Ậ",
-        ] {
-            let reference = sample.nfc().collect::<String>().to_lowercase();
-            assert_eq!(fold(sample), reference, "mismatch for {sample:?}");
-        }
     }
 }

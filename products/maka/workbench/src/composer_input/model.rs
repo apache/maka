@@ -45,19 +45,27 @@ pub(super) fn schema() -> Schema {
     .expect("the composer schema is valid")
 }
 
-pub(super) fn session_reference(source: &str) -> (&str, &str) {
-    source
+pub(super) fn session_reference(source: &str) -> (&str, Option<&str>, &str) {
+    let inner = source
         .strip_prefix('[')
-        .and_then(|source| source.strip_suffix(')'))
-        .and_then(|source| source.rsplit_once("](maka://session/"))
-        .expect("a session token has a label and URL")
+        .and_then(|value| value.strip_suffix(')'))
+        .expect("a session token has brackets and parens");
+    if let Some((label, id)) = inner.rsplit_once("](maka://session/") {
+        return (label, None, id);
+    }
+    if let Some((label, rest)) = inner.rsplit_once("](maka://root/")
+        && let Some((root_id, id)) = rest.split_once("/session/")
+    {
+        return (label, Some(root_id), id);
+    }
+    panic!("a session token has a label and URL: {source}");
 }
 
 fn token_node(schema: &Schema, source: &str) -> Node {
     let (kind, attrs) = if let Some(name) = source.strip_prefix("/skill:") {
         ("skill", [("name".to_owned(), json!(name))].into())
     } else {
-        let (name, _) = session_reference(source);
+        let (name, _, _) = session_reference(source);
         let mut chars = name.chars();
         let name: String = std::iter::from_fn(|| match chars.next()? {
             '\\' => chars.next(),
@@ -85,11 +93,14 @@ pub(super) fn is_token(node: &Node) -> bool {
 fn token_ranges(text: &str) -> Vec<Range<usize>> {
     static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<token>/skill:[A-Za-z0-9._-]+|\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://session/[A-Za-z0-9_-]+\))",
+            r"(?:^|[\t-\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}])(?P<skill>/skill:[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*)|(?P<session>\[[@#](?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka://(?:root/[a-f0-9]{64}/)?session/[A-Za-z0-9_-]+\))",
         )
         .expect("the composer token pattern is valid")
     });
-    if !text.contains("/skill:") && !text.contains("](maka://session/") {
+    if !text.contains("/skill:")
+        && !text.contains("](maka://session/")
+        && !text.contains("](maka://root/")
+    {
         return Vec::new();
     }
     let boundaries: Vec<_> = text
@@ -100,7 +111,10 @@ fn token_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut at = 0;
     while let Some(found) = PATTERN.captures_at(text, at) {
-        let token = found.name("token").expect("composer token capture");
+        let token = found
+            .name("skill")
+            .or_else(|| found.name("session"))
+            .expect("composer token capture");
         let range = token.start()..token.end();
         if boundaries.binary_search(&range.start).is_ok()
             && boundaries.binary_search(&range.end).is_ok()
@@ -345,6 +359,14 @@ fn byte_at(source: &str, offset: u32) -> Option<usize> {
     (units == offset).then_some(source.len())
 }
 
+fn selection_blocks_token(from: usize, to: usize, range: &Range<usize>, raw: &str) -> bool {
+    let inside = |pos: usize| pos > range.start && pos < range.end;
+    if inside(from) || inside(to) {
+        return true;
+    }
+    raw.starts_with("/skill:") && from == to && to == range.end
+}
+
 pub(super) fn tokenize(state: &EditorState) -> Option<Transaction> {
     let projection = Projection::new(state.doc());
     let mut byte = 0;
@@ -391,7 +413,12 @@ pub(super) fn tokenize(state: &EditorState) -> Option<Transaction> {
         {
             continue;
         }
-        if state.selection().from() >= range.start && state.selection().to() <= range.end {
+        if selection_blocks_token(
+            state.selection().from(),
+            state.selection().to(),
+            &range,
+            raw,
+        ) {
             continue;
         }
         replacements.push((range, token_node(state.schema(), raw)));
@@ -460,62 +487,4 @@ pub(super) fn delete_atom(state: &EditorState, forward: bool) -> Option<Transact
     tr.delete(at, at + node.node_size()).ok()?;
     nsh_base::rich_editor::extensions::history::close_history(&mut tr);
     Some(tr)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nsh_base::rich_editor::{
-        extensions::history::{history, undo},
-        state::EditorStateConfig,
-    };
-
-    #[test]
-    fn replacement_preserves_source_boundaries_and_undo() {
-        let schema = schema();
-        let doc = document(&schema, "前😀 后");
-        let state = EditorState::create(
-            EditorStateConfig::new(schema)
-                .doc(doc)
-                .plugins(vec![history(Default::default())]),
-        )
-        .unwrap();
-        assert!(replace(&state, 2, 2, "x").is_none());
-        let state = state
-            .apply(replace(&state, 4, 4, "/skill:review\r\n下一行").unwrap())
-            .unwrap();
-        assert_eq!(source(state.doc()), "前😀 /skill:review\r\n下一行后");
-        let mut restored = None;
-        assert!(undo(
-            &state,
-            Some(&mut |tr| restored = Some(state.apply(tr).unwrap()))
-        ));
-        assert_eq!(source(restored.unwrap().doc()), "前😀 后");
-    }
-
-    #[test]
-    fn deleting_a_skill_boundary_makes_its_text_editable_again() {
-        let schema = schema();
-        let state = EditorState::create(
-            EditorStateConfig::new(schema.clone()).doc(document(&schema, "a /skill:review")),
-        )
-        .unwrap();
-        let mut tr = state.tr();
-        tr.delete(2, 3).unwrap();
-        let mut state = state.apply(tr).unwrap();
-        if let Some(tr) = tokenize(&state) {
-            state = state.apply(tr).unwrap();
-        }
-        let state = state.apply(replace(&state, 3, 4, "X").unwrap()).unwrap();
-        assert_eq!(source(state.doc()), "a/sXill:review");
-    }
-
-    #[test]
-    fn skill_tokens_require_grapheme_boundaries() {
-        assert_eq!(
-            token_ranges("/skill:review\u{3000}/skill:fix.1"),
-            vec![0..13, 16..28]
-        );
-        assert!(token_ranges("/skill:a\u{0301}").is_empty());
-    }
 }

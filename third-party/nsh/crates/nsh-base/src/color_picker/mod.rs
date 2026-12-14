@@ -411,7 +411,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
         .inset_0()
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
-        .project_disabled(props.disabled)
+        .project_disabled(disabled)
         .style_with(move |s| s.bg(AdaptiveColor::from(picker.get().hue_color())))
         .app_class(props.panel_class)
         .inline_style(props.panel_style)
@@ -461,6 +461,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 max: Some(100.0),
                 now: Some(m.channel(ColorSpace::Hsb, ColorChannel::Brightness) as f32),
                 text: Some(m.format(ColorFormat::Hex).into()),
+                ..Default::default()
             })
         })
         .accessibility_actions(vec![action("increment"), action("decrement")])
@@ -776,7 +777,7 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
     let track = view()
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
-        .project_disabled(props.disabled)
+        .project_disabled(move || ctl.disabled())
         .on_layout(move |frame: &Bounds<Points>| ctl.rail.set(*frame))
         .app_class(props.track_class)
         .inline_style(props.track_style)
@@ -824,6 +825,7 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
                 max: Some(spec.max as f32),
                 now: Some(now as f32),
                 text: Some(spec.format(now).into()),
+                ..Default::default()
             })
         })
         .accessibility_actions(vec![action("increment"), action("decrement")])
@@ -887,6 +889,10 @@ pub struct ColorFieldProps {
     /// What screen readers say for the field, when no visible label names
     /// it.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
 }
 
 /// A text field of a [`ColorPicker`]'s color: the whole color, written as
@@ -946,10 +952,12 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         .readonly(move || props.disabled.get() || picker.disabled())
         .disabled(move || props.disabled.get() || picker.disabled())
         .optional_label(props.accessibility_label)
+        .accessibility_described_by_target(props.accessibility_described_by)
         .on_change(move |text: &str| {
             draft.set(Some(text.to_owned()));
             if let Some((space, channel)) = untracked(pair)
                 && let Ok(v) = text.trim().parse::<f64>()
+                && v.is_finite()
             {
                 picker.set(picker.now().with_channel(space, channel, v));
             }
@@ -1002,6 +1010,7 @@ pub enum ColorSwatchEvent {
 #[component]
 pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl IntoElement {
     let picker = use_context::<Picker>();
+    let disabled = move || props.disabled.get() || picker.is_some_and(|p| p.disabled());
     let shown = move || {
         props
             .color
@@ -1015,7 +1024,7 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
     };
     view()
         .overflow_hidden()
-        .disabled(props.disabled)
+        .disabled(disabled)
         .accessible(true)
         .role(AccessibilityRole::Button)
         .optional_label(move || {
@@ -1033,12 +1042,13 @@ pub fn ColorSwatch(props: ColorSwatchProps, cx: Scope<ColorSwatchEvent>) -> impl
         // would hold the focus where no key does anything.
         .focusable(move || props.color.get().is_some())
         .on_press(move |_: &()| {
+            if untracked(disabled) {
+                return;
+            }
             let Some(color) = props.color.get_untracked() else {
                 return;
             };
-            if let Some(picker) = picker
-                && !untracked(|| picker.disabled())
-            {
+            if let Some(picker) = picker {
                 picker.set(picker.now().follow(color));
                 picker.end();
             }

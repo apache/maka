@@ -19,7 +19,7 @@
 
 mod membership;
 
-pub(super) use membership::{Membership, enroll};
+pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
 
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
@@ -27,12 +27,13 @@ use maka_host_runtime::{
     application::host::remote_access::{JoinServer, ServerTrust},
 };
 use maka_remote_transport::{
-    TlsTrust,
     maka_server::WebGatewayLimits,
     maka_server::{
-        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
-        MirrorSessionCursor, MirrorSessionFilter, MirrorTranscriptCursor, PublishConfig,
-        RegisteredRootId, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
+        ExcludeSessionRequest, HostMirrorPauseRequest, InviteRequest, InviteRole, MakaServer,
+        MakaServerClient, MakaServerConfig, MirrorSessionCursor, MirrorSessionFilter,
+        MirrorTranscriptCursor, PruneOrphansRequest, PublishConfig, RegisteredRootId,
+        RestoreSessionRequest, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
+        StoragePolicyPreviewRequest, StoragePolicyUpdateRequest, WebAsset,
     },
     server::RelayTls,
 };
@@ -78,6 +79,9 @@ pub(super) enum ServerCommand {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// Inspect and clean up server mirror storage and retention policy.
+    #[command(subcommand)]
+    Storage(StorageCommand),
 }
 
 #[derive(Args)]
@@ -100,7 +104,96 @@ enum HostAction {
         directory: DirectoryArgs,
         #[arg(long)]
         root_id: RegisteredRootId,
+        /// Also delete mirrored history for this computer from the server.
+        #[arg(long)]
+        purge_mirror: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StorageCommand {
+    /// Show mirror disk usage, per-computer breakdown, policy, and largest sessions.
+    Status(DirectoryArgs),
+    /// Update (or preview) global retention policy and prune matching idle sessions.
+    Policy {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        /// Retain sessions updated within the last N days (1-3650). Omit with --keep-forever to retain all.
+        #[arg(long, conflicts_with = "keep_forever")]
+        retention_days: Option<u32>,
+        /// Retain sessions indefinitely.
+        #[arg(long)]
+        keep_forever: bool,
+        /// Skip mirroring archived sessions and remove existing archived copies.
+        #[arg(long, conflicts_with = "include_archived")]
+        exclude_archived: bool,
+        /// Include archived sessions in the mirror.
+        #[arg(long, conflicts_with = "exclude_archived")]
+        include_archived: bool,
+        /// Preview matching sessions without modifying policy or deleting data.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip database compaction (VACUUM) after pruning.
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Pause mirroring for a computer and clear its mirrored history on the server.
+    Pause {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        /// Keep existing mirrored copies while pausing future updates.
+        #[arg(long)]
+        keep_existing: bool,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Resume mirroring for a paused computer.
+    Resume {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+    },
+    /// Delete mirrored history for a revoked, orphan, or paused computer.
+    DeleteHost {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Delete residual mirrored history for all revoked and orphan computers.
+    PruneOrphans {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Remove a single session from the server mirror and exclude it from future mirroring.
+    ExcludeSession {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Restore mirroring for a previously excluded session.
+    RestoreSession {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        #[arg(long)]
+        session_id: String,
+    },
+    /// Optimize search index and compact mirror.sqlite (VACUUM) to reclaim disk space.
+    Compact(DirectoryArgs),
 }
 
 #[derive(Subcommand)]
@@ -180,20 +273,27 @@ pub(super) struct ServerUp {
     /// Destination for JSON notification POSTs.
     #[arg(long)]
     notify_webhook: Option<reqwest::Url>,
+    /// Serve the built-in Maka Web console and chat interface on this server.
+    #[arg(long)]
+    web: bool,
+    /// Allow plaintext HTTP control API and Web Gateway on non-loopback addresses
+    /// (for private encrypted networks such as Tailscale or WireGuard).
+    #[arg(long)]
+    allow_insecure_http: bool,
     /// Enable the HTTPS Web gateway and allow this browser Origin. Repeat to allow more.
     #[arg(long)]
     web_origin: Vec<String>,
     /// Maximum pending browser upgrades.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_handshakes: Option<NonZeroUsize>,
     /// Maximum live browser bridges.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_bridges: Option<NonZeroUsize>,
     /// Maximum outstanding browser tickets.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_tickets: Option<NonZeroUsize>,
     /// Maximum outstanding offers awaiting attach per Host.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_host_offers: Option<NonZeroUsize>,
     /// Also run the selected Host in this process.
     #[arg(long, requires = "root")]
@@ -258,8 +358,19 @@ pub(super) struct MirrorSessionsArgs {
 #[derive(Args)]
 pub(super) struct HostJoin {
     server_url: String,
+    /// Additional Maka Server addresses (repeatable).
+    #[arg(long = "alt-url")]
+    server_urls: Vec<String>,
+    /// Invitation token.
+    #[arg(
+        long,
+        required_unless_present = "token_stdin",
+        conflicts_with = "token_stdin"
+    )]
+    token: Option<String>,
+    /// Read the invitation token from stdin until EOF.
     #[arg(long)]
-    token: String,
+    pub(super) token_stdin: bool,
     #[command(flatten)]
     root: crate::args::Root,
     #[arg(long)]
@@ -282,24 +393,34 @@ struct TrustArgs {
     /// Trust this CA certificate (DER) for the control API.
     #[arg(long)]
     ca_der: Option<PathBuf>,
+    /// Allow plaintext HTTP to non-loopback servers (for private encrypted networks
+    /// such as Tailscale or WireGuard).
+    #[arg(long)]
+    allow_insecure_http: bool,
 }
 
 impl TrustArgs {
-    async fn read_server_trust(self) -> Result<ServerTrust, HostError> {
-        if let Some(pin) = self.cert_sha256 {
+    async fn read_server_trust(self) -> Result<(ServerTrust, bool), HostError> {
+        let allow_insecure_http = self.allow_insecure_http;
+        let trust = if let Some(pin) = self.cert_sha256 {
             let mut bytes = [0; 32];
             hex::decode_to_slice(pin, &mut bytes)?;
-            Ok(ServerTrust::LeafSha256(bytes))
+            ServerTrust::LeafSha256(bytes)
         } else if let Some(path) = self.ca_der {
-            Ok(ServerTrust::CaDer(
-                crate::serve::remote_access::read_ca(path).await?,
-            ))
+            ServerTrust::CaDer(crate::serve::remote_access::read_ca(path).await?)
         } else {
-            Ok(ServerTrust::System)
-        }
+            ServerTrust::System
+        };
+        Ok((trust, allow_insecure_http))
     }
-    async fn read(self) -> Result<TlsTrust, HostError> {
-        Ok(membership::tls_trust(&self.read_server_trust().await?))
+
+    async fn client(self, server_url: &str) -> Result<MakaServerClient, HostError> {
+        let (trust, allow_insecure_http) = self.read_server_trust().await?;
+        MakaServerClient::new_with_insecure_http(
+            server_url,
+            membership::tls_trust(&trust),
+            allow_insecure_http,
+        )
     }
 }
 
@@ -313,8 +434,7 @@ impl ServerCommand {
                 file,
             }) => {
                 use tokio::io::AsyncReadExt;
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let mut data = Vec::new();
                 tokio::fs::File::open(file)
                     .await?
@@ -341,8 +461,7 @@ impl ServerCommand {
                 connection,
                 since_revision,
             }) => {
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let result = client
                     .latest_config(&connection.token, since_revision)
                     .await?;
@@ -350,8 +469,12 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Invite(args) => {
-                let trust = args.trust.read_server_trust().await?;
-                let client = MakaServerClient::new(&args.server, membership::tls_trust(&trust))?;
+                let (trust, allow_insecure_http) = args.trust.read_server_trust().await?;
+                let client = MakaServerClient::new_with_insecure_http(
+                    &args.server,
+                    membership::tls_trust(&trust),
+                    allow_insecure_http,
+                )?;
                 let mut invite = client
                     .invite(
                         &args.admin_token,
@@ -382,9 +505,13 @@ impl ServerCommand {
                 let mut link = reqwest::Url::parse("maka://server/v1")?;
                 {
                     let mut query = link.query_pairs_mut();
-                    query
-                        .append_pair("url", &invite.server_url)
-                        .append_pair("invite", &invite.token);
+                    query.append_pair("url", &invite.server_url);
+                    for alt in &invite.server_urls {
+                        if alt != &invite.server_url {
+                            query.append_pair("alt", alt);
+                        }
+                    }
+                    query.append_pair("invite", &invite.token);
                     if let Some(pin) = admin_pin.as_ref().or(invite.cert_sha256.as_ref()) {
                         query.append_pair("pin", pin);
                     }
@@ -410,13 +537,18 @@ impl ServerCommand {
                     Some(HostAction::Revoke {
                         directory: args,
                         root_id,
+                        purge_mirror,
                     }),
                 ..
             }) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
-                    serde_json::to_string(&client.revoke_host(&args.token, root_id).await?)?
+                    serde_json::to_string(
+                        &client
+                            .revoke_host_with_options(&args.token, root_id, purge_mirror)
+                            .await?
+                    )?
                 );
                 Ok(())
             }
@@ -429,7 +561,7 @@ impl ServerCommand {
                 let (server, token) = server
                     .zip(token)
                     .ok_or("listing Hosts requires --server and --token")?;
-                let client = MakaServerClient::new(&server, trust.read().await?)?;
+                let client = trust.client(&server).await?;
                 let directory = client.directory(&token).await?;
                 println!(
                     "{}",
@@ -438,7 +570,7 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Devices(Devices::List(args)) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 let directory = client.directory(&args.token).await?;
                 println!(
                     "{}",
@@ -454,7 +586,7 @@ impl ServerCommand {
                 directory: args,
                 peer_id,
             }) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(&client.revoke(&args.token, peer_id).await?)?
@@ -462,7 +594,7 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Projects(args) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(&client.mirror_projects(&args.token).await?)?
@@ -471,8 +603,7 @@ impl ServerCommand {
             }
             Self::Sessions(args) => {
                 let connection = args.connection;
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let filter = MirrorSessionFilter {
                     repo_identity: args.repo_identity,
                     root_id: args.root_id,
@@ -498,8 +629,7 @@ impl ServerCommand {
                 cursor,
                 limit,
             } => {
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let cursor = cursor
                     .as_deref()
                     .map(serde_json::from_str::<MirrorTranscriptCursor>)
@@ -525,8 +655,7 @@ impl ServerCommand {
                 query,
                 limit,
             } => {
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(
@@ -537,6 +666,177 @@ impl ServerCommand {
                 );
                 Ok(())
             }
+            Self::Storage(cmd) => match cmd {
+                StorageCommand::Status(args) => {
+                    let client = args.trust.client(&args.server).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&client.storage_overview(&args.token).await?)?
+                    );
+                    Ok(())
+                }
+                StorageCommand::Policy {
+                    connection,
+                    retention_days,
+                    keep_forever,
+                    exclude_archived,
+                    include_archived,
+                    dry_run,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let preserve_retention = !keep_forever && retention_days.is_none();
+                    let days = if keep_forever { None } else { retention_days };
+                    let exclude_archived = if exclude_archived {
+                        Some(true)
+                    } else if include_archived {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if dry_run {
+                        let out = client
+                            .storage_policy_preview(
+                                &connection.token,
+                                &StoragePolicyPreviewRequest {
+                                    retention_days: days,
+                                    preserve_retention,
+                                    exclude_archived,
+                                },
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string(&out)?);
+                    } else {
+                        let out = client
+                            .storage_update_policy(
+                                &connection.token,
+                                &StoragePolicyUpdateRequest {
+                                    retention_days: days,
+                                    preserve_retention,
+                                    exclude_archived,
+                                    compact: !no_compact,
+                                },
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string(&out)?);
+                    }
+                    Ok(())
+                }
+                StorageCommand::Pause {
+                    connection,
+                    root_id,
+                    keep_existing,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_set_host_pause(
+                            &connection.token,
+                            &root_id,
+                            &HostMirrorPauseRequest {
+                                paused: true,
+                                purge_existing: !keep_existing,
+                                compact: !no_compact,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::Resume {
+                    connection,
+                    root_id,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_set_host_pause(
+                            &connection.token,
+                            &root_id,
+                            &HostMirrorPauseRequest {
+                                paused: false,
+                                purge_existing: false,
+                                compact: false,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::DeleteHost {
+                    connection,
+                    root_id,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_delete_host(&connection.token, &root_id, !no_compact)
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::PruneOrphans {
+                    connection,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_prune_orphans(
+                            &connection.token,
+                            &PruneOrphansRequest {
+                                compact: !no_compact,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::ExcludeSession {
+                    connection,
+                    root_id,
+                    session_id,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_exclude_session(
+                            &connection.token,
+                            &ExcludeSessionRequest {
+                                root_id,
+                                session_id,
+                                compact: !no_compact,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::RestoreSession {
+                    connection,
+                    root_id,
+                    session_id,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_restore_session(
+                            &connection.token,
+                            &RestoreSessionRequest {
+                                root_id,
+                                session_id,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::Compact(args) => {
+                    let client = args.trust.client(&args.server).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&client.storage_compact(&args.token).await?)?
+                    );
+                    Ok(())
+                }
+            },
         }
     }
 }
@@ -551,7 +851,7 @@ impl ServerUp {
                 self.api_https = Some(adjacent(relay)?);
             } else if let Some(relay) = self.http {
                 let mut api = adjacent(relay)?;
-                if !api.ip().is_loopback() {
+                if !self.allow_insecure_http && !api.ip().is_loopback() {
                     api.set_ip(if api.is_ipv4() {
                         std::net::Ipv4Addr::LOCALHOST.into()
                     } else {
@@ -600,6 +900,7 @@ impl ServerUp {
             api_http: self.api_http,
             api_https: self.api_https,
             advertise_host: self.advertise_host,
+            extra_advertise_hosts: Vec::new(),
             credentials,
             publish_pin: self.self_signed,
             relay_auth_token: self.relay_auth_token,
@@ -608,6 +909,8 @@ impl ServerUp {
             limits: Default::default(),
             web_origins: self.web_origin,
             web_limits,
+            web_ui: self.web.then(embedded_web_assets),
+            allow_insecure_http: self.allow_insecure_http,
         })
         .await?;
         let initialize_host = async {
@@ -629,7 +932,14 @@ impl ServerUp {
                     ServerTrust::System
                 };
                 Ok(Some(
-                    membership::join_local(owner, &server, &ready.server_url, trust).await?,
+                    membership::join_local(
+                        owner,
+                        &server,
+                        &ready.server_url,
+                        trust,
+                        self.allow_insecure_http,
+                    )
+                    .await?,
                 ))
             } else {
                 Ok(None)
@@ -664,6 +974,22 @@ impl ServerUp {
     }
 }
 
+pub(crate) fn embedded_web_assets() -> &'static [WebAsset] {
+    static ASSETS: std::sync::LazyLock<Vec<WebAsset>> = std::sync::LazyLock::new(|| {
+        maka_server_web::ASSETS
+            .iter()
+            .map(|asset| WebAsset {
+                path: asset.path,
+                content_type: asset.content_type,
+                bytes: asset.bytes,
+                gzipped: asset.gzipped,
+                immutable: asset.immutable,
+            })
+            .collect()
+    });
+    ASSETS.as_slice()
+}
+
 async fn run_server(mut server: MakaServer, cancel: &CancellationToken) -> Result<(), HostError> {
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
@@ -689,13 +1015,20 @@ impl HostJoin {
         use crate::host_client::HostClient;
         use std::io::ErrorKind;
 
+        let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
         let request = JoinServer {
             server_url: self.server_url,
-            invite: self.token,
+            server_urls: self.server_urls,
+            invite: match self.token {
+                Some(token) => token,
+                None => read_join_token().await?,
+            },
             name: self.name,
-            trust: self.trust.read_server_trust().await?,
+            trust,
             no_mirror: self.no_mirror,
             no_config_sync: self.no_config_sync,
+            allow_insecure_http,
+            companion_device: None,
         };
         let path = &self.root.root;
         let unavailable = |error: &HostError, kinds: &[ErrorKind]| {
@@ -724,5 +1057,57 @@ impl HostJoin {
         };
         println!("{}", serde_json::to_string(&result)?);
         Ok(())
+    }
+}
+
+pub(super) async fn read_join_token() -> Result<String, HostError> {
+    use std::io::Read;
+
+    const MAX_BYTES: u64 = 4096;
+    tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        std::io::stdin()
+            .lock()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut input)?;
+        if input.len() as u64 > MAX_BYTES {
+            return Err("stdin invitation token exceeds 4096 bytes".into());
+        }
+        let token = input.trim();
+        if !maka_remote_pairing::valid_relay_bearer(token) {
+            return Err("stdin must contain one valid invitation token".into());
+        }
+        Ok(token.to_owned())
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn host_join_requires_exactly_one_token_source() {
+        let args = [
+            "maka",
+            "host",
+            "join",
+            "https://example.com",
+            "--root",
+            "root",
+        ];
+        for (flags, error) in [
+            (&[][..], Some(ErrorKind::MissingRequiredArgument)),
+            (&["--token", "invite"], None),
+            (&["--token-stdin"], None),
+            (
+                &["--token", "invite", "--token-stdin"],
+                Some(ErrorKind::ArgumentConflict),
+            ),
+        ] {
+            let result =
+                crate::args::Cli::try_parse_from(args.into_iter().chain(flags.iter().copied()));
+            assert_eq!(result.err().map(|error| error.kind()), error);
+        }
     }
 }

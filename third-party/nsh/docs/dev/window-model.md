@@ -32,7 +32,7 @@ its own windows still open) as the user resizes or moves it, and the host's
 only while it shows none. On Linux the FPS panel (`--fps`) shows in that
 window too, and counts its frames, as it does on macOS (#2866). **`defaultVisible`**
 no longer applies: the host never shows, and an app that starts without a
-window opens none; the key is still parsed but has no effect.
+window opens none; the key is ignored with a build warning.
 
 Rust app roots have no implicit window: a Rust root that returns a plain
 view renders into the hidden host, invisible on the desktops, and
@@ -307,7 +307,7 @@ Events:
   a window. The app declares the window explicitly.
 - An app can start with zero visible windows (macOS), one window, or several
   windows created from app-level code.
-- `defaultVisible` is retired: it is still parsed but has no effect. The host
+- `defaultVisible` is retired: it is ignored with a build warning. The host
   is never visible, and an app that starts without a window opens none.
 
 ## Window registry and focus
@@ -336,7 +336,10 @@ open windows if it wants session restoration.
 ### macOS
 
 - `Menu.setApplicationMenu(items)` sets the system menu bar. It belongs to the
-  app host, not to a window.
+  app host, not to a window. Every platform completes it with its standard
+  menus (`nsh_core::desktop::menu_bar`): the app, Edit and Window menus on
+  macOS, Edit and Exit on Windows and Linux; GPUI embeds into a host app's
+  menu and does not.
 - The first submenu containing a window role becomes the Window menu; macOS
   appends the open windows by title (the registry keeps titles current).
 - Window roles run through the responder chain: Close, Minimize and Zoom act on
@@ -484,6 +487,10 @@ mount(App);
   `Application.quit()`.
 - `Window.open`, `Window.get`, `windows()`, `focusedWindow()`,
   `currentWindow()`, `keymap.bind` keep their names, with the changes above.
+- `level: "screenSaver"` maps to `NSScreenSaverWindowLevel` (1000) on AppKit and
+  `HWND_TOPMOST` on Win32. GPUI uses the same native mappings on its own windows.
+  List `"screenSaver"` in `capabilities.windows.levels` to select it. The `overlay`
+  kind defaults to `aboveDock`.
 
 ### nsh.json
 
@@ -571,8 +578,8 @@ migrations are documented by the app; this page records only the NSH contract.
 - Headless desktop tests: app host with zero, one and N windows; close any
   window; close the first window while others stay; last-window policy; app
   root state surviving window closure; per-window keymaps; per-window menu
-  models; an app that declares no top-level `<Window>` fails with a clear
-  error.
+  models; an app root that returns a plain view, or declares no top-level
+  `<Window>`, renders in the implicit first window (`main`).
 - macOS native tests: updated in this delivery (the host fixtures declare
   `<Window>`, and the native quit and title-bar tests expect app windows) but
   待平台验证: independent NSWindows, key-window menu roles, Window menu, Dock
@@ -604,9 +611,11 @@ Acceptance criteria:
 6. An example document app opens a document, closes it back to the launcher,
    opens two documents, quits with both, and never shows a hidden "main"
    window. (Example apps cover the model headlessly; native UI 待平台验证.)
-7. An app that declares no top-level `<Window>` fails with a clear error
-   instead of receiving an implicit window. (JS; Rust renders into the hidden
-   host as recorded above.)
+7. A released JS app whose root returns a plain view, or declares no
+   top-level `<Window>`, keeps running in the implicit first window (`main`);
+   a root that declares `<Window>` scenes gets only those. (Headless/TSX
+   tests pass; Rust has no implicit window and renders into the hidden host,
+   as recorded above.)
 
 ## Implementation phases
 
@@ -621,7 +630,7 @@ menu bars are deferred; phase 8 (release) is outside this delivery.
    window registry; move dialog roots to window roots; keep owned
    dialogs/panels; headless tests.
 2. **JS/Rust app root and scenes** — `mount` app root, explicit `<Window>`
-   scenes (no implicit window), `currentWindow`/`windows`/`focusedWindow`,
+   scenes (a plain JS root keeps the implicit first window), `currentWindow`/`windows`/`focusedWindow`,
    `Application` policy and events, window-scoped keymaps.
 3. **Menus** — application menu model, per-window menu bar, role resolution,
    Window menu, `nsh.json` application block.

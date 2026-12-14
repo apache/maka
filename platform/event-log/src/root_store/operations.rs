@@ -193,20 +193,24 @@ impl RecoveredOperation {
 /// The physical worker must finish provider cleanup before settling this handle.
 /// A physical child of the original dispatch and selected Session work.
 pub struct OperationWork {
-    work: Arc<crate::applications::operations::DispatchWork>,
+    work: Option<Arc<crate::applications::operations::DispatchWork>>,
     lease: Option<SessionWorkLease>,
 }
 impl OperationWork {
     /// Call only after the owned native worker has confirmed physical cleanup.
     pub fn finish_after_cleanup(mut self) {
-        self.work.finish();
-        self.lease.take().expect("live operation work").finish();
+        if let Some(work) = self.work.take() {
+            work.finish();
+        }
+        if let Some(lease) = self.lease.take() {
+            lease.finish();
+        }
     }
 }
 impl Drop for OperationWork {
     fn drop(&mut self) {
-        if self.lease.is_some() {
-            self.work.quarantine();
+        if let Some(work) = self.work.take() {
+            work.quarantine();
         }
     }
 }
@@ -434,8 +438,22 @@ impl OperationStore {
         session.scoped().await?.retain_session(session.id()).await?;
         let work = dispatch.acquire(&owner, &self.reference)?;
         Ok(OperationWork {
-            work,
+            work: Some(work),
             lease: pending.0.take(),
+        })
+    }
+
+    /// Acquire Root-level physical work custody for an operation without a Session lease.
+    pub fn acquire_root_work(
+        &self,
+        dispatch: &crate::applications::operations::OperationDispatchScope,
+    ) -> Result<OperationWork, StoreError> {
+        self.check(dispatch.reference())?;
+        let owner = self.log.upgrade().ok_or(StoreError::ConnectionClosed)?;
+        let work = dispatch.acquire(&owner, &self.reference)?;
+        Ok(OperationWork {
+            work: Some(work),
+            lease: None,
         })
     }
 }

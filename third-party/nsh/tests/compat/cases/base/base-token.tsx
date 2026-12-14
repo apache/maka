@@ -22,6 +22,11 @@ function App() {
       <View testID="token-ring" class="h-4 ring-(length:--ring-width) ring-up" />
       <View testID="token-ring-offset" class="h-4 ring-2 ring-up ring-offset-(length:--ring-gap)" />
       <View testID="token-inset-ring" class="h-4 inset-ring-(length:--ring-width) inset-ring-up" />
+      <View testID="token-calc-mul" class="h-4 rounded-[calc(var(--radius-card)*0.5)]" />
+      <View testID="token-calc-add" class="h-4 rounded-[calc(var(--radius-card)+2px)]" />
+      <View testID="token-calc-sub" class="h-4 rounded-[calc(var(--radius-card)-4px)]" />
+      <View testID="literal-calc" class="h-4 rounded-[calc(10px*0.8)]" />
+      <Text testID="token-calc-text" class="text-[length:calc(var(--radius-card)*15/14)]">Calc text</Text>
     </View>
   );
 }

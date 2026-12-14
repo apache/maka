@@ -8,12 +8,31 @@
 // throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`; the app and menu functions
 // are callable and do nothing, so an app that calls them runs on. Its
 // script checks each.
-import { Text, View, signal } from "nsh";
-import { Application, Menu, Window, currentWindow, displays, focusedWindow, isAvailable, titleBar, windowState, windows } from "nsh/desktop";
+import { Text, View, setSnapToWindowMargin, signal } from "nsh";
+import { Application, GlobalShortcut, Menu, Window, currentWindow, displays, focusedWindow, isAvailable, titleBar, windowState, windows } from "nsh/desktop";
 
 function App() {
   const calls = signal("not called");
   const popup = signal("not shown");
+  // Off the desktops no system takes a global shortcut: it resolves false,
+  // and giving shortcuts back does nothing.
+  const shortcut = signal("pending");
+  GlobalShortcut.register("mod+shift+k", () => {}).then(
+    (taken) => {
+      GlobalShortcut.unregister("mod+shift+k");
+      GlobalShortcut.unregisterAll();
+      shortcut.set(`${taken}`);
+    },
+    () => shortcut.set("rejected"),
+  );
+  // The popup margin takes 0 and refuses a negative number.
+  let snap = "accepted";
+  try {
+    setSnapToWindowMargin(0);
+    setSnapToWindowMargin(-1);
+  } catch (e) {
+    snap = (e as Error).name;
+  }
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
       <Text>{`Desktop: ${isAvailable}`}</Text>
@@ -21,6 +40,8 @@ function App() {
       <Text>{`Window state: ${windowState()} displays ${displays().length}`}</Text>
       <Text>{`Calls: ${calls()}`}</Text>
       <Text>{`Popup: ${popup()}`}</Text>
+      <Text>{`Global shortcut: ${shortcut()}`}</Text>
+      <Text>{`Snap margin: ${snap}`}</Text>
       <Window id="hidden" title="Hidden" defaultOpen>
         <Text>Inside a window</Text>
       </Window>
