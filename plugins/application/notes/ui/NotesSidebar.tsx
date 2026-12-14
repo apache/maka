@@ -49,7 +49,9 @@ import {
   formatPriorityBadge,
   hasActiveMetadataFilter,
   matchesNoteMetadataFilters,
+  normalizeNoteTag,
   prioritySortRank,
+  type FilterableNote,
   type NoteFilterState,
   type NoteSortBy,
 } from './noteFilters.ts';
@@ -297,6 +299,21 @@ function buildWorkspaceRows(
     else childFoldersByParent.set(parent, [f]);
   }
   for (const list of childFoldersByParent.values()) list.sort();
+  if (filterState.sortBy !== 'updated') {
+    for (const list of filesByFolder.values()) {
+      list.sort((a, b) => {
+        if (filterState.sortBy === 'priority') {
+          const rankDiff = prioritySortRank(a.meta.priority) - prioritySortRank(b.meta.priority);
+          if (rankDiff !== 0) return rankDiff;
+        }
+        const cmp = a.title.localeCompare(b.title, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+        return cmp !== 0 ? cmp : a.label.localeCompare(b.label);
+      });
+    }
+  }
 
   const rows: WorkspaceRow[] = [];
   const emitDir = (dir: string, depth: number) => {
@@ -356,7 +373,18 @@ export function NotesDocList(props: NotesDocListProps) {
       tag: cur.tag?.toLowerCase() === tag.toLowerCase() ? null : tag,
     });
   };
-  const facets = computed(() => extractNoteFilterFacets(props.notes()));
+  const facets = computed(() => {
+    const wsAsFilterable: FilterableNote[] = props.workspaceDocs().map((f) => ({
+      id: f.label,
+      title: f.title,
+      status: f.rawStatus ?? null,
+      hasExplicitStatus: Boolean(f.rawStatus),
+      priority: f.meta.priority ?? null,
+      tags: f.meta.tags,
+      updatedAt: 0,
+    }));
+    return extractNoteFilterFacets([...props.notes(), ...wsAsFilterable]);
+  });
   const activeMetaCount = computed(() => countActiveNoteFilters(filterState()));
   const hasFiltersAvailable = computed(() => facets().hasAnyMetadata || activeMetaCount() > 0);
   const anyFilterActive = computed(() =>
@@ -1104,8 +1132,18 @@ export function NotesDocList(props: NotesDocListProps) {
                       eff.explicit && eff.status ? formatStatusLabel(eff.status) : null;
                     const priorityLabel = note.priority ? formatPriorityLabel(note.priority) : null;
                     const isHighPriority = prioritySortRank(note.priority) <= 2;
-                    const previewTags = note.tags.slice(0, 2);
-                    const extraTags = Math.max(0, note.tags.length - previewTags.length);
+                    const normalizedTags: string[] = [];
+                    const seenTagKeys = new Set<string>();
+                    for (const rawTag of note.tags) {
+                      const clean = normalizeNoteTag(rawTag);
+                      if (!clean) continue;
+                      const key = clean.toLowerCase();
+                      if (seenTagKeys.has(key)) continue;
+                      seenTagKeys.add(key);
+                      normalizedTags.push(clean);
+                    }
+                    const previewTags = normalizedTags.slice(0, 2);
+                    const extraTags = Math.max(0, normalizedTags.length - previewTags.length);
                     const hasMeta = Boolean(statusLabel || priorityLabel || previewTags.length > 0);
                     return {
                       statusLabel,

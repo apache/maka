@@ -105,7 +105,8 @@ test('extractNoteFilterFacets dynamically extracts and orders workflow statuses,
     { id: '4', title: 'D', status: 'draft', priority: 'medium', tags: [], updatedAt: 40 },
     { id: '5', title: 'E', status: 'done', priority: undefined, tags: ['ux'], updatedAt: 50 },
     { id: '6', title: 'F', status: 'blocked', priority: 'p2', tags: [], updatedAt: 60 },
-    { id: '7', title: 'G', status: 'todo', tags: [], updatedAt: 70 },
+    { id: '7', title: 'G', status: 'todo', hasExplicitStatus: true, tags: [], updatedAt: 70 },
+    { id: '8', title: 'H (unhydrated plain)', status: 'todo', tags: [], updatedAt: 80 },
   ];
 
   const facets = extractNoteFilterFacets(notes);
@@ -378,4 +379,138 @@ test('buildNoteSessionPrompt produces structured quote and prompt payload with U
     promptText: 'Refer to note "Empty Idea" (note://empty)',
   });
   assert.equal(emptyBodyPayload.quotes[0].text, 'Empty Idea (note://empty)');
+});
+
+test('unhydrated implicit todo never matches To Do filter so plain notes never vanish on open', () => {
+  const notes = [
+    {
+      id: 'done-1',
+      title: 'Done Note',
+      status: 'done',
+      hasExplicitStatus: true,
+      tags: [],
+      updatedAt: 10,
+    },
+    {
+      id: 'todo-explicit',
+      title: 'Real To Do',
+      status: 'todo',
+      hasExplicitStatus: true,
+      tags: [],
+      updatedAt: 20,
+    },
+    { id: 'plain-unhydrated', title: 'Plain Note', status: 'todo', tags: [], updatedAt: 30 },
+  ];
+  const todoMatches = filterAndSortNotes(notes, { ...DEFAULT_NOTE_FILTER_STATE, status: 'todo' });
+  assert.deepEqual(
+    todoMatches.map((n) => n.id),
+    ['todo-explicit'],
+  );
+  // After hydration sets hasExplicitStatus: false, filtering result is identical (no vanish).
+  const hydratedNotes = notes.map((n) =>
+    n.id === 'plain-unhydrated' ? { ...n, status: undefined, hasExplicitStatus: false } : n,
+  );
+  assert.deepEqual(
+    filterAndSortNotes(hydratedNotes, { ...DEFAULT_NOTE_FILTER_STATE, status: 'todo' }).map(
+      (n) => n.id,
+    ),
+    ['todo-explicit'],
+  );
+});
+
+test('splitFrontmatter and updateFrontmatterStatus handle YAML ... closing delimiter without corrupting body HR', () => {
+  const withDotsAndHr = '---\ntitle: Foo\n...\n\n# Body\n\n---\n\nAfter HR\n';
+  const parts = splitFrontmatter(withDotsAndHr);
+  assert.equal(parts.frontmatter, '---\ntitle: Foo\n...\n');
+  assert.equal(parts.body, '\n# Body\n\n---\n\nAfter HR\n');
+
+  const updatedWithHr = updateFrontmatterStatus(withDotsAndHr, 'active');
+  assert.equal(
+    updatedWithHr,
+    '---\ntitle: Foo\nstatus: active\n...\n\n# Body\n\n---\n\nAfter HR\n',
+  );
+  assert.equal(extractFrontmatterStatus(updatedWithHr), 'active');
+
+  // ... closing delimiter with no --- in body must update existing frontmatter, never prepend a second block
+  const withDotsNoHr = '---\ntitle: Foo\n...\n\n# Body only\n';
+  const updatedNoHr = updateFrontmatterStatus(withDotsNoHr, 'idea');
+  assert.equal(updatedNoHr, '---\ntitle: Foo\nstatus: idea\n...\n\n# Body only\n');
+
+  // Empty frontmatter closed by ...
+  const emptyDots = '---\n...\n# Body\n';
+  assert.equal(updateFrontmatterStatus(emptyDots, 'draft'), '---\nstatus: draft\n...\n# Body\n');
+});
+
+test('updateFrontmatterStatus handles YAML 1.2 block indicators (|2-, >2+) and multiline quoted/plain scalars cleanly', () => {
+  // Indent-before-chomp block scalar (|2- and >2+)
+  const blockIndentFirst = '---\nstatus: |2-\n  idea\ntitle: Foo\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(blockIndentFirst), 'idea');
+  assert.equal(
+    updateFrontmatterStatus(blockIndentFirst, 'done'),
+    '---\nstatus: done\ntitle: Foo\n---\n# Body',
+  );
+
+  const foldedIndentFirst = '---\nstatus: >2+\n  in\n  progress\ntitle: Foo\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(foldedIndentFirst), 'in progress');
+  assert.equal(
+    updateFrontmatterStatus(foldedIndentFirst, 'archived'),
+    '---\nstatus: archived\ntitle: Foo\n---\n# Body',
+  );
+
+  // Multiline double-quoted scalar
+  const multiDouble = '---\nstatus: "in\n  progress"\ntitle: Foo\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(multiDouble), 'in progress');
+  assert.equal(
+    updateFrontmatterStatus(multiDouble, 'done'),
+    '---\nstatus: done\ntitle: Foo\n---\n# Body',
+  );
+
+  // Multiline single-quoted scalar
+  const multiSingle = "---\nstatus: 'in\n  progress'\ntitle: Foo\n---\n# Body";
+  assert.equal(extractFrontmatterStatus(multiSingle), 'in progress');
+  assert.equal(
+    updateFrontmatterStatus(multiSingle, 'active'),
+    '---\nstatus: active\ntitle: Foo\n---\n# Body',
+  );
+
+  // Multiline plain scalar
+  const multiPlain = '---\nstatus: in\n  progress\ntitle: Foo\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(multiPlain), 'in progress');
+  assert.equal(
+    updateFrontmatterStatus(multiPlain, 'idea'),
+    '---\nstatus: idea\ntitle: Foo\n---\n# Body',
+  );
+});
+
+test('extractFrontmatterStatus and updateFrontmatterStatus handle YAML null, indented comments, duplicates, and spaced colons', () => {
+  // Unquoted null / ~ are treated as absent, while quoted literals stay explicit strings
+  assert.equal(extractFrontmatterStatus('---\nstatus: null\n---\n# Body'), null);
+  assert.equal(extractFrontmatterStatus('---\nstatus: ~\n---\n# Body'), null);
+  assert.equal(extractFrontmatterStatus('---\nstatus: "null"\n---\n# Body'), 'null');
+  assert.equal(extractFrontmatterStatus("---\nstatus: '~'\n---\n# Body"), '~');
+
+  // Empty status followed by indented comment must NOT treat comment as value or delete it
+  const emptyWithComment = '---\nstatus:\n  # keep me\ntitle: Foo\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(emptyWithComment), null);
+  assert.equal(
+    updateFrontmatterStatus(emptyWithComment, 'idea'),
+    '---\nstatus: idea\n  # keep me\ntitle: Foo\n---\n# Body',
+  );
+
+  // Duplicate status keys follow last-wins on read and deduplicate cleanly on update/clear
+  const dupStatus = '---\nstatus: draft\ntitle: Foo\nstatus: done\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(dupStatus), 'done');
+  assert.equal(
+    updateFrontmatterStatus(dupStatus, 'archived'),
+    '---\ntitle: Foo\nstatus: archived\n---\n# Body',
+  );
+  assert.equal(updateFrontmatterStatus(dupStatus, null), '---\ntitle: Foo\n---\n# Body');
+
+  // Space before colon is recognized and updated in place
+  const spacedColon = '---\nstatus : idea\ntitle: Foo\n---\n# Body';
+  assert.equal(extractFrontmatterStatus(spacedColon), 'idea');
+  assert.equal(
+    updateFrontmatterStatus(spacedColon, 'active'),
+    '---\nstatus: active\ntitle: Foo\n---\n# Body',
+  );
 });

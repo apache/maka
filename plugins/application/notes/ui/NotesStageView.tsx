@@ -1449,7 +1449,7 @@ export function NotesStageView(props: {
     if (updatedMd === currentMd) return;
     statusSaving.set(true);
     try {
-      const saved = await docSession.applyFrontmatterMarkdown(updatedMd);
+      const outcome = await docSession.applyFrontmatterMarkdown(updatedMd);
       if (!alive) return;
       if (
         sourceMode() &&
@@ -1458,18 +1458,16 @@ export function NotesStageView(props: {
       ) {
         sourceDraft.set(docSession.current.rawDraft);
       }
-      if (!saved) {
-        if (incomingReview() !== null) {
-          toast.show({
-            tone: 'warning',
-            message: tr('Note changed externally — review conflict before saving'),
-          });
-        } else {
-          toast.show({
-            tone: 'danger',
-            message: saveError() ?? tr('Unable to save note.'),
-          });
-        }
+      if (outcome === 'conflict') {
+        toast.show({
+          tone: 'warning',
+          message: tr('Note changed externally — review conflict before saving'),
+        });
+      } else if (outcome === 'failed') {
+        toast.show({
+          tone: 'danger',
+          message: saveError() ?? tr('Unable to save note.'),
+        });
       }
     } finally {
       if (alive) statusSaving.set(false);
@@ -1479,9 +1477,32 @@ export function NotesStageView(props: {
   const sendCurrentNoteToSession = async (mode: 'insert' | 'send') => {
     sendMenuOpen.set(false);
     if (!sessionState().doc) return;
-    if (mode === 'send' && dirty() && incomingReview() === null) {
-      await docSession.flushSave();
-      if (!alive) return;
+    if (mode === 'send') {
+      if (incomingReview() !== null) {
+        toast.show({
+          tone: 'warning',
+          message: tr('Note changed externally — review conflict before saving'),
+        });
+        return;
+      }
+      if (dirty()) {
+        const saved = await docSession.flushSave();
+        if (!alive) return;
+        if (!saved) {
+          if (incomingReview() !== null) {
+            toast.show({
+              tone: 'warning',
+              message: tr('Note changed externally — review conflict before saving'),
+            });
+          } else {
+            toast.show({
+              tone: 'danger',
+              message: saveError() ?? tr('Unable to save note.'),
+            });
+          }
+          return;
+        }
+      }
     }
     const title = currentTitle();
     const uri = currentDocUri();

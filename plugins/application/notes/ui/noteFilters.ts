@@ -201,7 +201,12 @@ export function effectiveNoteStatus(note: Pick<FilterableNote, 'status' | 'hasEx
   if (note.hasExplicitStatus === true) {
     return { status: norm, explicit: true };
   }
-  return { status: norm, explicit: norm !== 'todo' };
+  // Unhydrated NoteSummary maps absent frontmatter and unknown statuses to "todo";
+  // keep unhydrated implicit "todo" isolated from explicit "To Do" filtering until hydrated.
+  if (norm === 'todo') {
+    return { status: null, explicit: false };
+  }
+  return { status: norm, explicit: true };
 }
 
 /**

@@ -1007,12 +1007,12 @@ test('applyFrontmatterMarkdown preserves untouched body bytes verbatim and repor
   await h.session.openPersonal('a');
 
   const updated = `---\r\n# header comment\r\nstatus: active\r\n---\r\n${untouchedBody}`;
-  const ok = await h.session.applyFrontmatterMarkdown(updated);
-  assert.equal(ok, true);
+  const outcome = await h.session.applyFrontmatterMarkdown(updated);
+  assert.equal(outcome, 'saved');
   assert.equal(h.personal.get('a')?.content, updated);
   assert.equal(h.session.current?.save.kind, 'clean');
 
-  // Concurrent revision change on Host causes applyFrontmatterMarkdown to return false and enter conflict.
+  // Concurrent revision change on Host causes applyFrontmatterMarkdown to return 'conflict'.
   h.personal.set('a', {
     id: 'a',
     content: `---\r\n# header comment\r\nstatus: done\r\n---\r\n${untouchedBody}`,
@@ -1021,8 +1021,69 @@ test('applyFrontmatterMarkdown preserves untouched body bytes verbatim and repor
   const conflictRes = await h.session.applyFrontmatterMarkdown(
     `---\r\n# header comment\r\nstatus: archived\r\n---\r\n${untouchedBody}`,
   );
-  assert.equal(conflictRes, false);
+  assert.equal(conflictRes, 'conflict');
   assert.equal(h.session.current?.save.kind, 'conflict');
   assert.equal(h.session.current?.save.externalVersion, 'rExternal');
+  h.session.dispose();
+});
+
+test('applyFrontmatterMarkdown returns queued (not failed) when user keeps editing while status save is in flight', async () => {
+  const saveGate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '---\nstatus: idea\n---\n# Body', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await saveGate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  const statusSave = h.session.applyFrontmatterMarkdown('---\nstatus: active\n---\n# Body');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // User types new body content while the status save RPC is still in flight.
+  h.editor.setBody('# Body updated while saving');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  saveGate.resolve();
+  const res = await statusSave;
+  assert.equal(res, 'queued');
+  assert.equal(h.session.current?.error, null);
+  assert.equal(h.session.current?.save.kind, 'dirty');
+
+  // Follow-up flush persists both the updated status and the new body cleanly.
+  assert.equal(await h.session.flushSave(), true);
+  assert.equal(
+    h.personal.get('a')?.content,
+    '---\nstatus: active\n---\n# Body updated while saving',
+  );
+  h.session.dispose();
+});
+
+test('applyFrontmatterMarkdown preserves UTF-8 BOM and newly inserted frontmatter blank-line separator without doubling', async () => {
+  const bomPlain = '\uFEFF# Heading\nBody line';
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: bomPlain, revision: 'r1' }]],
+  });
+  await h.session.openPersonal('a');
+
+  // First frontmatter insertion adds blank-line separator and preserves UTF-8 BOM.
+  const firstMd = '\uFEFF---\nstatus: idea\n---\n\n# Heading\nBody line';
+  assert.equal(await h.session.applyFrontmatterMarkdown(firstMd), 'saved');
+  assert.equal(h.personal.get('a')?.content, firstMd);
+
+  // Subsequent status update preserves BOM and single blank line (never doubles gap).
+  const secondMd = '\uFEFF---\nstatus: done\n---\n\n# Heading\nBody line';
+  assert.equal(await h.session.applyFrontmatterMarkdown(secondMd), 'saved');
+  assert.equal(h.personal.get('a')?.content, secondMd);
   h.session.dispose();
 });

@@ -69,23 +69,68 @@ export interface CollectionDocSummary {
   workspaceLabel?: string;
 }
 
-function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
+interface CachedFrontmatterMeta {
+  readonly revision: string;
+  readonly status: string | null;
+  readonly hasExplicitStatus: boolean;
+  readonly priority?: string;
+  readonly tags: readonly string[];
+}
+
+function parseCachedFrontmatterMeta(revision: string, content: string): CachedFrontmatterMeta {
+  const meta = parseFrontmatterMeta(content);
+  const rawStatus = extractFrontmatterStatus(content);
+  const normalizedStatus = normalizeNoteStatus(rawStatus);
+  return {
+    revision,
+    status: normalizedStatus,
+    hasExplicitStatus: normalizedStatus !== null,
+    ...(meta.priority ? { priority: meta.priority } : {}),
+    tags: meta.tags,
+  };
+}
+
+function summaryToPersonal(
+  s: NoteSummary,
+  cachedContent?: string,
+  cachedMeta?: CachedFrontmatterMeta,
+): PersonalNote {
   if (cachedContent !== undefined) {
-    const meta = parseFrontmatterMeta(cachedContent);
-    const rawStatus = extractFrontmatterStatus(cachedContent);
-    const normalizedStatus = normalizeNoteStatus(rawStatus);
+    const parsed = parseCachedFrontmatterMeta(s.revision, cachedContent);
     return {
       id: s.id,
       title: s.title,
       uri: s.uri,
-      ...(normalizedStatus ? { status: normalizedStatus } : {}),
-      hasExplicitStatus: normalizedStatus !== null,
-      ...(meta.priority ? { priority: meta.priority } : s.priority ? { priority: s.priority } : {}),
-      tags: meta.tags.length > 0 ? meta.tags : [...s.tags],
+      ...(parsed.status ? { status: parsed.status } : {}),
+      hasExplicitStatus: parsed.hasExplicitStatus,
+      ...(parsed.priority
+        ? { priority: parsed.priority }
+        : s.priority
+          ? { priority: s.priority }
+          : {}),
+      tags: parsed.tags.length > 0 ? [...parsed.tags] : [...s.tags],
       links: [...s.links],
       revision: s.revision,
       updatedAt: s.updatedAt,
       content: cachedContent,
+    };
+  }
+  if (cachedMeta !== undefined) {
+    return {
+      id: s.id,
+      title: s.title,
+      uri: s.uri,
+      ...(cachedMeta.status ? { status: cachedMeta.status } : {}),
+      hasExplicitStatus: cachedMeta.hasExplicitStatus,
+      ...(cachedMeta.priority
+        ? { priority: cachedMeta.priority }
+        : s.priority
+          ? { priority: s.priority }
+          : {}),
+      tags: cachedMeta.tags.length > 0 ? [...cachedMeta.tags] : [...s.tags],
+      links: [...s.links],
+      revision: s.revision,
+      updatedAt: s.updatedAt,
     };
   }
   const normalizedSummaryStatus = normalizeNoteStatus(s.status);
@@ -93,9 +138,8 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
     id: s.id,
     title: s.title,
     uri: s.uri,
-    ...(normalizedSummaryStatus ? { status: normalizedSummaryStatus } : {}),
     ...(normalizedSummaryStatus && normalizedSummaryStatus !== 'todo'
-      ? { hasExplicitStatus: true }
+      ? { status: normalizedSummaryStatus, hasExplicitStatus: true }
       : {}),
     ...(s.priority ? { priority: s.priority } : {}),
     tags: [...s.tags],
@@ -165,6 +209,11 @@ export function createPersonalNotesStore(host: Host) {
   const folders = signal<readonly string[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
+  const frontmatterCache = new Map<string, CachedFrontmatterMeta>();
+  const inflightHydrations = new Map<string, string>();
+  const FRONTMATTER_HYDRATE_CONCURRENCY = 4;
+  const FRONTMATTER_HYDRATE_LINE_LIMIT = 40;
+  const FRONTMATTER_HYDRATE_MAX_PER_PASS = 200;
   const assetDataUriCache = new Map<string, string>();
   const assetPlaybackUrlCache = new Map<string, string>();
   let activeVault: DraftVault = createDraftVault();
@@ -187,20 +236,96 @@ export function createPersonalNotesStore(host: Host) {
 
   bindRootBucket(host.rootId);
 
+  const scheduleFrontmatterHydration = (summaries: readonly NoteSummary[]) => {
+    const pending: NoteSummary[] = [];
+    for (const s of summaries) {
+      if (pending.length >= FRONTMATTER_HYDRATE_MAX_PER_PASS) break;
+      const contentHit = contentCache.get(s.id);
+      if (contentHit && contentHit.revision === s.revision) continue;
+      const fmHit = frontmatterCache.get(s.id);
+      if (fmHit && fmHit.revision === s.revision) continue;
+      if (inflightHydrations.get(s.id) === s.revision) continue;
+      inflightHydrations.set(s.id, s.revision);
+      pending.push(s);
+    }
+    if (pending.length === 0) return;
+
+    void (async () => {
+      let cursor = 0;
+      const hydrated = new Map<string, CachedFrontmatterMeta>();
+      const worker = async () => {
+        while (cursor < pending.length) {
+          const item = pending[cursor++]!;
+          try {
+            const res = await host.query('notes', 'read', {
+              id: item.id,
+              startLine: 1,
+              endLine: FRONTMATTER_HYDRATE_LINE_LIMIT,
+            });
+            const doc = res?.note;
+            if (doc && doc.id === item.id) {
+              const parsed = parseCachedFrontmatterMeta(doc.revision, doc.content);
+              frontmatterCache.set(doc.id, parsed);
+              hydrated.set(doc.id, parsed);
+            }
+          } catch {
+            // Keep existing summary fallback if an individual header read fails.
+          } finally {
+            if (inflightHydrations.get(item.id) === item.revision) {
+              inflightHydrations.delete(item.id);
+            }
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(FRONTMATTER_HYDRATE_CONCURRENCY, pending.length) }, () =>
+          worker(),
+        ),
+      );
+      if (hydrated.size === 0) return;
+      let changed = false;
+      const next = notes().map((note) => {
+        const meta = hydrated.get(note.id);
+        if (!meta || meta.revision !== note.revision) return note;
+        const nextStatus = meta.status ?? undefined;
+        const nextPriority = meta.priority ?? note.priority;
+        if (
+          note.status === nextStatus &&
+          note.hasExplicitStatus === meta.hasExplicitStatus &&
+          note.priority === nextPriority
+        ) {
+          return note;
+        }
+        changed = true;
+        return {
+          ...note,
+          ...(nextStatus ? { status: nextStatus } : { status: undefined }),
+          hasExplicitStatus: meta.hasExplicitStatus,
+          ...(nextPriority ? { priority: nextPriority } : {}),
+        };
+      });
+      if (changed) notes.set(next);
+    })();
+  };
+
   const refresh = async (): Promise<readonly PersonalNote[]> => {
     try {
       const res = await host.query('notes', 'list', {});
       bindRootBucket(res?.rootId);
-      const list = (res?.notes ?? []).map((s) => {
+      const rawSummaries = res?.notes ?? [];
+      const list = rawSummaries.map((s) => {
         const cached = contentCache.get(s.id);
+        const fmCached = frontmatterCache.get(s.id);
         return summaryToPersonal(
           s,
           cached && cached.revision === s.revision ? cached.content : undefined,
+          fmCached && fmCached.revision === s.revision ? fmCached : undefined,
         );
       });
       notes.set(list);
       folders.set([...(res?.folders ?? [])].sort());
       loaded.set(true);
+      scheduleFrontmatterHydration(rawSummaries);
       return list;
     } catch {
       loaded.set(true);
@@ -220,6 +345,7 @@ export function createPersonalNotesStore(host: Host) {
           if (!event) break;
           if (event.kind === 'deleted') {
             contentCache.delete(event.id);
+            frontmatterCache.delete(event.id);
           } else if (event.kind === 'moved') {
             activeVault.migratePersonalId(event.fromId, event.toId);
             const prev = contentCache.get(event.fromId);
@@ -228,6 +354,13 @@ export function createPersonalNotesStore(host: Host) {
               contentCache.set(event.toId, prev);
             } else {
               contentCache.delete(event.toId);
+            }
+            const prevFm = frontmatterCache.get(event.fromId);
+            frontmatterCache.delete(event.fromId);
+            if (prevFm && prevFm.revision === event.revision) {
+              frontmatterCache.set(event.toId, prevFm);
+            } else {
+              frontmatterCache.delete(event.toId);
             }
           } else if (event.kind === 'folder_moved') {
             for (const moved of event.movedNotes) {
@@ -239,11 +372,22 @@ export function createPersonalNotesStore(host: Host) {
               } else {
                 contentCache.delete(moved.toId);
               }
+              const prevFm = frontmatterCache.get(moved.fromId);
+              frontmatterCache.delete(moved.fromId);
+              if (prevFm && prevFm.revision === moved.revision) {
+                frontmatterCache.set(moved.toId, prevFm);
+              } else {
+                frontmatterCache.delete(moved.toId);
+              }
             }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {
               contentCache.delete(event.id);
+            }
+            const cachedFm = frontmatterCache.get(event.id);
+            if (cachedFm && cachedFm.revision !== event.revision) {
+              frontmatterCache.delete(event.id);
             }
           }
           void refresh();
@@ -278,6 +422,7 @@ export function createPersonalNotesStore(host: Host) {
     const doc = res?.note ?? null;
     if (doc) {
       contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+      frontmatterCache.set(doc.id, parseCachedFrontmatterMeta(doc.revision, doc.content));
       const mapped = docToPersonal(doc);
       notes.set(
         [mapped, ...notes().filter((n) => n.id !== doc.id)].sort(
@@ -306,6 +451,7 @@ export function createPersonalNotesStore(host: Host) {
     if (!out?.note) throw new Error('Unable to create note on Host.');
     const doc = out.note;
     contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+    frontmatterCache.set(doc.id, parseCachedFrontmatterMeta(doc.revision, doc.content));
     const created = docToPersonal(doc);
     notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
     if (cleanFolder && !folders().includes(cleanFolder)) {
@@ -348,6 +494,9 @@ export function createPersonalNotesStore(host: Host) {
       const cached = contentCache.get(item.fromId);
       contentCache.delete(item.fromId);
       if (cached) contentCache.set(item.toId, cached);
+      const cachedFm = frontmatterCache.get(item.fromId);
+      frontmatterCache.delete(item.fromId);
+      if (cachedFm) frontmatterCache.set(item.toId, cachedFm);
     }
     await refresh();
     return out;
@@ -358,7 +507,12 @@ export function createPersonalNotesStore(host: Host) {
     const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
     if (!out?.note) throw new Error('Unable to move note on Host.');
     contentCache.delete(id);
+    frontmatterCache.delete(id);
     contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+    frontmatterCache.set(
+      out.note.id,
+      parseCachedFrontmatterMeta(out.note.revision, out.note.content),
+    );
     const moved = docToPersonal(out.note);
     notes.set([moved, ...notes().filter((n) => n.id !== id && n.id !== moved.id)]);
     void refresh();
@@ -379,6 +533,10 @@ export function createPersonalNotesStore(host: Host) {
     if (!out) throw new Error('Unable to save note on Host.');
     if (out.kind === 'updated') {
       contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+      frontmatterCache.set(
+        out.note.id,
+        parseCachedFrontmatterMeta(out.note.revision, out.note.content),
+      );
       const updated = docToPersonal(out.note);
       notes.set([updated, ...notes().filter((n) => n.id !== out.note.id)]);
     }
@@ -390,6 +548,7 @@ export function createPersonalNotesStore(host: Host) {
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
     if (!out) throw new Error('Unable to delete note on Host.');
     contentCache.delete(id);
+    frontmatterCache.delete(id);
     notes.set(notes().filter((n) => n.id !== id));
   };
 
