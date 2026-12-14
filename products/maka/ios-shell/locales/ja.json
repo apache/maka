@@ -369,6 +369,7 @@
   "New Goal": "新しい目標",
   "New Goal…": "新しい目標…",
   "New Room": "新規ルーム",
+  "New messages: {count}": "新着メッセージ：{count} 件",
   "Next attempt: {time}": "次回の試行：{time}",
   "No MCP servers": "MCP サーバーがありません",
   "No approvals or questions are waiting across your connected computers.": "接続中のコンピュータに保留中の承認や質問はありません。",
