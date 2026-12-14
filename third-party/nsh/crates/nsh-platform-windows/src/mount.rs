@@ -234,6 +234,7 @@ impl Mounter {
                     crate::navigation::removing(surface, &view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
+                    crate::gpu_view::deleted(surface, &view);
                     crate::navigation::deleted(surface, &view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
@@ -271,6 +272,7 @@ impl Mounter {
                     view.moved_translation_only();
                 } else {
                     view.moved();
+                    crate::scroll::resized(surface, view);
                 }
                 crate::transition::frame_changed(
                     surface,
@@ -289,7 +291,10 @@ impl Mounter {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);
                     }
-                    _ => crate::shader::resized(view),
+                    _ => {
+                        crate::shader::resized(view);
+                        crate::gpu_view::resized(surface, view);
+                    }
                 }
             }
             MountItem::ViewStyle { id, style } => {
@@ -415,9 +420,11 @@ impl Mounter {
                     crate::canvas::set(surface, view, drawing.clone());
                 }
             }
-            // GPU views draw nothing on this backend yet
-            // (`docs/dev/gpu-views.md`).
-            MountItem::GpuView { .. } => {}
+            MountItem::GpuView { id, source } => {
+                if let Some(view) = &self.get(*id) {
+                    crate::gpu_view::set(surface, view, source.clone());
+                }
+            }
             MountItem::Shader { id, layer } => {
                 if let Some(view) = &self.get(*id) {
                     crate::shader::set(surface, view, layer.clone());
@@ -484,7 +491,9 @@ impl Mounter {
                 }
             }
             MountItem::ComponentProps { id, props } => {
-                if let Some(view) = &self.get(*id) {
+                if let Some(view) = &self.get(*id)
+                    && !crate::gpu_view::props(surface, view, props)
+                {
                     crate::native::component_props(surface, view, props);
                 }
             }

@@ -56,6 +56,8 @@ const SYNC_DBSTAT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const DBSTAT_REFRESH_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
 const COLD_DBSTAT_WAIT_MS: u64 = 150;
+/// Evict the in-memory `AgentStorageTracker` after 5 minutes without Storage Settings reads.
+const TRACKER_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Canonical 64-character lowercase hex managed worktree identity, matching
 /// `maka_fs_tools::worktree::is_valid_id`. Enforcing this type at the deletion
@@ -99,6 +101,9 @@ struct RootCacheState {
     summary: Option<Arc<AgentStorageSummary>>,
     tracker_generation: Option<u64>,
     tracker: Option<AgentStorageTracker>,
+    tracker_expires_at: Option<tokio::time::Instant>,
+    tracker_reaper_id: u64,
+    tracker_reaper: Option<tokio::task::AbortHandle>,
     dbstat_available: bool,
     dbstat_table_bytes: Option<BTreeMap<String, u64>>,
     dbstat_page_count: u64,
@@ -135,21 +140,95 @@ fn cache_for_root(root_id: &str) -> Arc<RootStorageCache> {
         .clone()
 }
 
+async fn run_tracker_reaper(
+    cache: std::sync::Weak<RootStorageCache>,
+    reaper_id: u64,
+    mut sleep_until: tokio::time::Instant,
+) {
+    loop {
+        tokio::time::sleep_until(sleep_until).await;
+        let Some(cache) = cache.upgrade() else {
+            return;
+        };
+        let evicted = {
+            let Ok(mut state) = cache.state.lock() else {
+                return;
+            };
+            if state.tracker_reaper_id != reaper_id {
+                return;
+            }
+            if state.tracker.is_none() {
+                state.tracker_reaper = None;
+                return;
+            }
+            match state.tracker_expires_at {
+                Some(deadline) if deadline > tokio::time::Instant::now() => {
+                    sleep_until = deadline;
+                    continue;
+                }
+                _ => {
+                    state.tracker_generation = None;
+                    state.tracker_expires_at = None;
+                    state.tracker_reaper = None;
+                    state.tracker.take()
+                }
+            }
+        };
+        drop(evicted);
+        return;
+    }
+}
+
+pub(crate) fn evict_tracker_for_root(root_id: &str, instance_id: u64) {
+    let Some(map) = ROOT_STORAGE_CACHES.get() else {
+        return;
+    };
+    let cache = map
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(root_id).cloned());
+    let Some(cache) = cache else {
+        return;
+    };
+    let (evicted_tracker, old_reaper) = if let Ok(mut state) = cache.state.lock()
+        && state.instance_id == Some(instance_id)
+    {
+        state.tracker_generation = None;
+        state.tracker_expires_at = None;
+        state.tracker_reaper_id = state.tracker_reaper_id.wrapping_add(1);
+        (state.tracker.take(), state.tracker_reaper.take())
+    } else {
+        (None, None)
+    };
+    if let Some(handle) = old_reaper {
+        handle.abort();
+    }
+    drop(evicted_tracker);
+}
+
 /// Ordered invalidation: bumps `invalidation_epoch`, clears in-memory state, and removes
 /// the on-disk dbstat cache under `disk_publish_lock` so in-flight refreshes cannot clobber it.
 async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
     let cache = cache_for_root(root_id);
     let _pub_guard = cache.disk_publish_lock.lock().await;
-    if let Ok(mut state) = cache.state.lock() {
+    let (evicted_tracker, old_reaper) = if let Ok(mut state) = cache.state.lock() {
         state.invalidation_epoch = state.invalidation_epoch.saturating_add(1);
         state.write_generation = None;
         state.summary = None;
         state.tracker_generation = None;
-        state.tracker = None;
+        state.tracker_expires_at = None;
+        state.tracker_reaper_id = state.tracker_reaper_id.wrapping_add(1);
         state.dbstat_table_bytes = None;
         state.dbstat_page_count = 0;
         state.dbstat_freelist_count = 0;
+        (state.tracker.take(), state.tracker_reaper.take())
+    } else {
+        (None, None)
+    };
+    if let Some(handle) = old_reaper {
+        handle.abort();
     }
+    drop(evicted_tracker);
     let cache_file = root_path.join(DISK_CACHE_FILE);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = fs::remove_file(cache_file);
@@ -268,12 +347,20 @@ async fn cached_agent_summary(
     // L0: exact (instance_id, write_generation) fast path so reopening RootStore in-process
     // with a fresh generation counter starting at 0 can NEVER collide with a closed instance.
     let gen_before = log.write_generation();
-    if let Ok(state) = cache.state.lock()
+    if let Ok(mut state) = cache.state.lock()
         && state.instance_id == Some(instance_id)
         && state.write_generation == Some(gen_before)
-        && let Some(summary) = state.summary.as_ref()
+        && let Some(summary) = state.summary.clone()
     {
-        return Ok(summary.clone());
+        if state.tracker.is_some() {
+            let next_deadline = tokio::time::Instant::now() + TRACKER_IDLE_TTL;
+            state.tracker_expires_at = Some(
+                state
+                    .tracker_expires_at
+                    .map_or(next_deadline, |cur| cur.max(next_deadline)),
+            );
+        }
+        return Ok(summary);
     }
 
     // Singleflight: coalesce concurrent overview/sessions requests for the same root.
@@ -284,27 +371,48 @@ async fn cached_agent_summary(
         .lock()
         .map(|s| s.invalidation_epoch)
         .unwrap_or(0);
-    if let Ok(state) = cache.state.lock()
+    if let Ok(mut state) = cache.state.lock()
         && state.instance_id == Some(instance_id)
         && state.write_generation == Some(gen_locked)
-        && let Some(summary) = state.summary.as_ref()
+        && let Some(summary) = state.summary.clone()
     {
-        return Ok(summary.clone());
+        if state.tracker.is_some() {
+            let next_deadline = tokio::time::Instant::now() + TRACKER_IDLE_TTL;
+            state.tracker_expires_at = Some(
+                state
+                    .tracker_expires_at
+                    .map_or(next_deadline, |cur| cur.max(next_deadline)),
+            );
+        }
+        return Ok(summary);
     }
 
     // Take existing in-memory tracker ONLY if it belongs to this writer instance.
-    let taken_tracker = cache.state.lock().ok().and_then(|mut s| {
-        if s.instance_id != Some(instance_id) {
-            s.tracker = None;
-            s.tracker_generation = None;
-            s.summary = None;
-            s.write_generation = None;
-            return None;
+    let (taken_tracker, stale_tracker, stale_reaper) = match cache.state.lock() {
+        Ok(mut s) => {
+            if s.instance_id != Some(instance_id) {
+                let stale_tracker = s.tracker.take();
+                let stale_reaper = s.tracker_reaper.take();
+                s.tracker_reaper_id = s.tracker_reaper_id.wrapping_add(1);
+                s.tracker_generation = None;
+                s.tracker_expires_at = None;
+                s.summary = None;
+                s.write_generation = None;
+                (None, stale_tracker, stale_reaper)
+            } else {
+                s.tracker_expires_at = None;
+                match (s.tracker.take(), s.tracker_generation.take()) {
+                    (Some(tracker), Some(t_gen)) => (Some((tracker, t_gen)), None, None),
+                    (stale, _) => (None, stale, None),
+                }
+            }
         }
-        let tracker = s.tracker.take()?;
-        let t_gen = s.tracker_generation.take()?;
-        Some((tracker, t_gen))
-    });
+        Err(_) => (None, None, None),
+    };
+    if let Some(handle) = stale_reaper {
+        handle.abort();
+    }
+    drop(stale_tracker);
 
     let (summary, updated_tracker, snapshot_lower_bound_gen) = if let Some((tracker, tracker_gen)) =
         taken_tracker
@@ -339,12 +447,27 @@ async fn cached_agent_summary(
     };
 
     let gen_after = log.write_generation();
+    let mut deferred_drop: Option<AgentStorageTracker> = Some(updated_tracker);
     if let Ok(mut state) = cache.state.lock()
         && state.invalidation_epoch == start_epoch
     {
         state.instance_id = Some(instance_id);
-        state.tracker = Some(updated_tracker);
+        let next_tracker = deferred_drop.take().expect("tracker present");
+        deferred_drop = state.tracker.replace(next_tracker);
         state.tracker_generation = Some(snapshot_lower_bound_gen);
+        let deadline = tokio::time::Instant::now() + TRACKER_IDLE_TTL;
+        let next_deadline = state
+            .tracker_expires_at
+            .map_or(deadline, |cur| cur.max(deadline));
+        state.tracker_expires_at = Some(next_deadline);
+        if state.tracker_reaper.is_none() {
+            state.tracker_reaper_id = state.tracker_reaper_id.wrapping_add(1);
+            let reaper_id = state.tracker_reaper_id;
+            let weak = Arc::downgrade(&cache);
+            let handle =
+                tokio::spawn(run_tracker_reaper(weak, reaper_id, next_deadline)).abort_handle();
+            state.tracker_reaper = Some(handle);
+        }
         if gen_after == snapshot_lower_bound_gen {
             state.write_generation = Some(snapshot_lower_bound_gen);
             state.summary = Some(summary.clone());
@@ -353,6 +476,7 @@ async fn cached_agent_summary(
             state.summary = None;
         }
     }
+    drop(deferred_drop);
 
     Ok(summary)
 }
@@ -362,6 +486,7 @@ fn is_contents_storage_object(name: &str) -> bool {
         || name.starts_with("sqlite_autoindex_contents")
         || name == "content_payload_sizes"
         || name == "content_packs"
+        || name == "content_packs_gc"
         || name == "contents_pack_id"
         || name == "content_pack_state"
         || name == "loose_contents"
@@ -379,7 +504,7 @@ fn should_measure_dbstat_table(name: &str) -> bool {
         || is_conversation_table(name)
 }
 
-/// Shared bidirectional drift predicate for both foreground overview and background warmup.
+/// Bidirectional drift predicate for `dbstat` cache freshness.
 /// Detects total page growth/shrinkage, freelist growth/shrinkage (e.g. bulk deletes before
 /// VACUUM), and used-page changes so stale table breakdowns never persist indefinitely.
 fn dbstat_needs_refresh(
@@ -418,7 +543,7 @@ impl Drop for ClearDbstatInflight {
 }
 
 /// True singleflight for `dbstat`: at most ONE refresh task runs per root at a time;
-/// concurrent callers (foreground overview or background warmup) join the same watch channel.
+/// concurrent callers join the same watch channel.
 fn start_or_join_dbstat_refresh(
     log: Arc<RootStore>,
     root_path: PathBuf,
@@ -538,19 +663,14 @@ async fn cached_dbstat_table_bytes(
         })
     });
 
-    if let Some((available, map, stale)) = cached {
-        if stale && let Some(arc_log) = bg_log {
-            let _ = start_or_join_dbstat_refresh(
-                Arc::clone(arc_log),
-                root_path.to_owned(),
-                root_id,
-                cache,
-                quick.page_count,
-                quick.freelist_count,
-            );
+    let stale_fallback = if let Some((available, map, stale)) = cached {
+        if !stale || bg_log.is_none() {
+            return Ok((available, false, map));
         }
-        return Ok((available, false, map));
-    }
+        Some((available, map))
+    } else {
+        None
+    };
 
     let Some(arc_log) = bg_log else {
         let (available, table_bytes) = log
@@ -560,10 +680,6 @@ async fn cached_dbstat_table_bytes(
         return Ok((available, false, table_bytes));
     };
 
-    // Cold uncached multi-GB database: start/join the single in-flight dbstat scan.
-    // On initial open (`wait_for_dbstat == false`), bound wait to 150 ms and return
-    // `dbstat_pending = true`; the single follow-up request (`wait_for_dbstat == true`)
-    // awaits the same watch channel and propagates query failures without caching empty state.
     let mut rx = start_or_join_dbstat_refresh(
         Arc::clone(arc_log),
         root_path.to_owned(),
@@ -576,6 +692,9 @@ async fn cached_dbstat_table_bytes(
         return res
             .map(|(available, map)| (available, false, map))
             .map_err(str::to_owned);
+    }
+    if !wait_for_dbstat && let Some((available, map)) = stale_fallback {
+        return Ok((available, true, map));
     }
     let await_result = async {
         while rx.changed().await.is_ok() {
@@ -604,53 +723,6 @@ async fn cached_dbstat_table_bytes(
             Err(_) => Ok((true, true, BTreeMap::new())),
         }
     }
-}
-
-/// Low-priority background warmup invoked once when the Settings plugin activates.
-/// Hydrates the in-memory `AgentStorageTracker` and refreshes stale `dbstat` cache via
-/// the exact same singleflight and drift rules as foreground `overview()`.
-pub fn spawn_background_warmup(log: Arc<RootStore>) {
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let Ok(owner) = log.owned_root() else {
-            return;
-        };
-        let root_path = owner.canonical_path().to_owned();
-        let root_id = owner.root_id().to_owned();
-        let Ok(writer) = log.data_writer() else {
-            return;
-        };
-        let _ = cached_agent_summary(&log, &writer).await;
-        if let Ok(quick) = log.storage_database_quick_stats().await {
-            let cache = cache_for_root(&root_id);
-            ensure_dbstat_disk_loaded(&cache, &root_path, &root_id).await;
-            let needs_dbstat = cache
-                .state
-                .lock()
-                .map(|s| match s.dbstat_table_bytes.as_ref() {
-                    None => true,
-                    Some(_) => dbstat_needs_refresh(
-                        s.dbstat_page_count,
-                        s.dbstat_freelist_count,
-                        quick.page_count,
-                        quick.freelist_count,
-                        quick.page_size,
-                    ),
-                })
-                .unwrap_or(false);
-            if needs_dbstat {
-                let mut rx = start_or_join_dbstat_refresh(
-                    Arc::clone(&log),
-                    root_path,
-                    root_id,
-                    cache,
-                    quick.page_count,
-                    quick.freelist_count,
-                );
-                let _ = rx.changed().await;
-            }
-        }
-    });
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -722,6 +794,8 @@ pub struct OverviewDetails {
     pub client_state_bytes: u64,
     pub updates_cache_bytes: u64,
     pub updates_cache_files: u64,
+    pub host_logs_bytes: u64,
+    pub host_logs_files: u64,
     pub checkpoint_orphan_bytes: u64,
     pub checkpoint_orphan_objects: u64,
     pub checkpoint_orphan_sessions: u64,
@@ -912,6 +986,7 @@ pub struct CheckpointsPage {
 pub enum SafeReclaimTarget {
     Database,
     UpdatesCache,
+    HostLogs,
     OrphanCheckpoints,
     CleanWorktrees,
     OrphanPluginData,
@@ -1002,6 +1077,7 @@ async fn overview_inner(
         .map_err(|_| "settings_storage_unavailable")?;
 
     let root_for_fs = root_path.clone();
+    let owner_for_fs = Arc::clone(&owner);
     // Run all 4 independent probes truly in parallel (quick stats ~2 ms, checkpoints ~1 ms,
     // incremental agent summary ~2-5 ms, parallel filesystem/worktree scan ~35 ms).
     let (quick_stats, ckpt_overview, agent_summary, raw_fs) = tokio::try_join!(
@@ -1017,7 +1093,7 @@ async fn overview_inner(
         },
         async { cached_agent_summary(log, &writer).await },
         async {
-            tokio::task::spawn_blocking(move || scan_filesystem_raw(&root_for_fs))
+            tokio::task::spawn_blocking(move || scan_filesystem_raw(&root_for_fs, &owner_for_fs))
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         }
@@ -1278,6 +1354,18 @@ pub async fn cleanup(
                 removed_items = removed_items.saturating_add(files);
             }
 
+            if set.contains(&SafeReclaimTarget::HostLogs) {
+                let owner_clone = Arc::clone(&owner);
+                let (bytes, items, skipped) =
+                    tokio::task::spawn_blocking(move || clean_host_logs(&owner_clone))
+                        .await
+                        .map_err(|_| "settings_storage_cleanup_failed")?
+                        .map_err(|_| "settings_storage_cleanup_failed")?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                removed_items = removed_items.saturating_add(items);
+                skipped_items = skipped_items.saturating_add(skipped);
+            }
+
             if set.contains(&SafeReclaimTarget::OrphanCheckpoints)
                 && !log.is_shared_checkpoint_storage()
             {
@@ -1457,13 +1545,15 @@ pub async fn cleanup(
             .await
             .map_err(|_| "settings_storage_cleanup_failed")?;
             if dry_run {
-                CleanupResult {
+                let preview = CleanupResult {
                     reclaimed_bytes: sweep.estimated_reclaimable_bytes,
                     removed_items: sweep
                         .eligible_to_freeze
                         .saturating_add(sweep.eligible_to_prune),
                     skipped_items: sweep.skipped_busy,
-                }
+                };
+                return serde_json::to_value(preview)
+                    .map_err(|_| "settings_storage_encode_failed".into());
             } else {
                 let reclaimed_bytes = if sweep.frozen_sessions > 0 || sweep.pruned_sessions > 0 {
                     let compact = log
@@ -1492,6 +1582,8 @@ struct FilesystemScan {
     client_state_bytes: u64,
     updates_cache_bytes: u64,
     updates_cache_files: u64,
+    host_logs_bytes: u64,
+    host_logs_files: u64,
     worktrees_total_bytes: u64,
     worktrees_reclaimable_bytes: u64,
     worktree_count: u64,
@@ -1538,6 +1630,8 @@ struct RawFilesystemScan {
     client_state_bytes: u64,
     updates_cache_bytes: u64,
     updates_cache_files: u64,
+    host_logs_bytes: u64,
+    host_logs_files: u64,
     worktree_dirs: Vec<RawWorktreeDirScan>,
     plugin_data_dirs: BTreeMap<String, u64>,
 }
@@ -1618,7 +1712,10 @@ fn scan_worktree_dirs_parallel(
     results.into_inner().unwrap_or_default()
 }
 
-fn scan_filesystem_raw(root_path: &Path) -> RawFilesystemScan {
+fn scan_filesystem_raw(
+    root_path: &Path,
+    owner: &maka_event_log::root::RootOwner,
+) -> RawFilesystemScan {
     let config_bytes = [
         "configuration-rust.sqlite",
         "configuration-rust.sqlite-wal",
@@ -1633,6 +1730,7 @@ fn scan_filesystem_raw(root_path: &Path) -> RawFilesystemScan {
 
     let updates_dir = std::env::temp_dir().join("maka-updates");
     let (updates_cache_bytes, updates_cache_files) = scan_updates_cache(&updates_dir);
+    let (host_logs_bytes, host_logs_files) = scan_host_logs(owner);
 
     let wt_root = root_path.join("subagent-worktrees");
     let worktree_dirs = scan_worktree_dirs_parallel(&wt_root, false, false);
@@ -1656,6 +1754,8 @@ fn scan_filesystem_raw(root_path: &Path) -> RawFilesystemScan {
         client_state_bytes,
         updates_cache_bytes,
         updates_cache_files,
+        host_logs_bytes,
+        host_logs_files,
         worktree_dirs,
         plugin_data_dirs,
     }
@@ -1735,6 +1835,8 @@ fn finalize_filesystem_scan(
         client_state_bytes: raw.client_state_bytes,
         updates_cache_bytes: raw.updates_cache_bytes,
         updates_cache_files: raw.updates_cache_files,
+        host_logs_bytes: raw.host_logs_bytes,
+        host_logs_files: raw.host_logs_files,
         worktrees_total_bytes,
         worktrees_reclaimable_bytes,
         worktree_count,
@@ -1811,6 +1913,7 @@ fn assemble_overview(
         .saturating_add(fs_scan.config_bytes)
         .saturating_add(fs_scan.client_state_bytes)
         .saturating_add(fs_scan.updates_cache_bytes)
+        .saturating_add(fs_scan.host_logs_bytes)
         .saturating_add(worktrees_bytes)
         .saturating_add(ckpt.total_bytes)
         .saturating_add(plugin_dirs_total);
@@ -1833,10 +1936,13 @@ fn assemble_overview(
         .sum();
 
     let db_reclaimable_bytes = db.freelist_bytes.saturating_add(db.wal_bytes);
-    let system_reclaimable_bytes = db_reclaimable_bytes.saturating_add(fs_scan.updates_cache_bytes);
+    let system_reclaimable_bytes = db_reclaimable_bytes
+        .saturating_add(fs_scan.updates_cache_bytes)
+        .saturating_add(fs_scan.host_logs_bytes);
 
     let reclaimable_safe_bytes = db_reclaimable_bytes
         .saturating_add(fs_scan.updates_cache_bytes)
+        .saturating_add(fs_scan.host_logs_bytes)
         .saturating_add(ckpt.orphan_bytes)
         .saturating_add(fs_scan.worktrees_reclaimable_bytes)
         .saturating_add(orphan_plugin_dir_bytes);
@@ -1914,6 +2020,8 @@ fn assemble_overview(
             client_state_bytes: fs_scan.client_state_bytes,
             updates_cache_bytes: fs_scan.updates_cache_bytes,
             updates_cache_files: fs_scan.updates_cache_files,
+            host_logs_bytes: fs_scan.host_logs_bytes,
+            host_logs_files: fs_scan.host_logs_files,
             checkpoint_orphan_bytes: ckpt.orphan_bytes,
             checkpoint_orphan_objects: ckpt.orphan_object_count,
             checkpoint_orphan_sessions: ckpt.orphan_session_count,
@@ -2545,6 +2653,151 @@ fn clean_updates_cache() -> (u64, u64) {
     (bytes, removed)
 }
 
+fn is_root_id_dir_name(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn scan_host_logs(owner: &maka_event_log::root::RootOwner) -> (u64, u64) {
+    let (mut total_bytes, mut total_files) = maka_host_runtime::logs::Source::from_owner(owner)
+        .map(|source| source.current_bytes())
+        .unwrap_or((0, 0));
+
+    let (Some(control_root), Some(ownership_root)) = (
+        owner.control_directory().parent(),
+        owner.lock_path().parent(),
+    ) else {
+        return (total_bytes, total_files);
+    };
+    let namespaces = maka_event_log::root::RootNamespaces {
+        ownership: ownership_root.to_path_buf(),
+        control: control_root.to_path_buf(),
+    };
+    let current_id = owner.root_id();
+    let Ok(entries) = fs::read_dir(control_root) else {
+        return (total_bytes, total_files);
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == current_id || !is_root_id_dir_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let lock_path = ownership_root.join(format!("{name}.lock"));
+        let is_inactive = match maka_event_log::root::try_acquire_existing_root_lease(&lock_path) {
+            Ok(Some(_guard)) => true,
+            Ok(None) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if is_inactive
+            && let Ok(source) = maka_host_runtime::logs::Source::for_root(&name, &namespaces)
+        {
+            let (bytes, files) = source.current_bytes();
+            total_bytes = total_bytes.saturating_add(bytes);
+            total_files = total_files.saturating_add(files);
+        }
+    }
+    (total_bytes, total_files)
+}
+
+fn clean_host_logs(owner: &maka_event_log::root::RootOwner) -> std::io::Result<(u64, u64, u64)> {
+    let (mut reclaimed_bytes, mut removed_items) =
+        maka_host_runtime::logs::Source::from_owner(owner)?.clear()?;
+    let mut skipped_items = 0u64;
+
+    let (Some(control_root), Some(ownership_root)) = (
+        owner.control_directory().parent(),
+        owner.lock_path().parent(),
+    ) else {
+        return Ok((reclaimed_bytes, removed_items, skipped_items));
+    };
+    let namespaces = maka_event_log::root::RootNamespaces {
+        ownership: ownership_root.to_path_buf(),
+        control: control_root.to_path_buf(),
+    };
+    let current_id = owner.root_id();
+    let entries = match fs::read_dir(control_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((reclaimed_bytes, removed_items, skipped_items));
+        }
+        Err(_) => {
+            return Ok((
+                reclaimed_bytes,
+                removed_items,
+                skipped_items.saturating_add(1),
+            ));
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            skipped_items = skipped_items.saturating_add(1);
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name == current_id || !is_root_id_dir_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let lock_path = ownership_root.join(format!("{name}.lock"));
+        // Clear only the known log files while preserving peer control directories
+        // and active log inodes so offline Roots remain openable via open_existing
+        // and candidate launch handoffs keep their inherited O_APPEND descriptor.
+        match maka_event_log::root::try_acquire_existing_root_lease(&lock_path) {
+            Ok(Some(_guard)) => {
+                match maka_host_runtime::logs::Source::for_root(&name, &namespaces)
+                    .and_then(|source| source.clear())
+                {
+                    Ok((bytes, files)) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                        removed_items = removed_items.saturating_add(files);
+                    }
+                    Err(_) => {
+                        skipped_items = skipped_items.saturating_add(1);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match maka_host_runtime::logs::Source::for_root(&name, &namespaces)
+                    .and_then(|source| source.clear())
+                {
+                    Ok((bytes, files)) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                        removed_items = removed_items.saturating_add(files);
+                    }
+                    Err(_) => {
+                        skipped_items = skipped_items.saturating_add(1);
+                    }
+                }
+            }
+            Err(_) => {
+                skipped_items = skipped_items.saturating_add(1);
+            }
+        }
+    }
+    Ok((reclaimed_bytes, removed_items, skipped_items))
+}
+
 fn remove_plugin_data_subdir(root_path: &Path, dir_name: &str) -> Option<u64> {
     if !is_safe_single_component(dir_name) {
         return None;
@@ -2632,4 +2885,271 @@ fn is_checkpoint_table(name: &str) -> bool {
 
 fn is_conversation_table(name: &str) -> bool {
     name.starts_with("agent_") || name.starts_with("session_") || name.starts_with("shell_runs")
+}
+
+#[cfg(test)]
+mod host_log_storage_tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS,
+        root::{RootNamespaces, RootOwner},
+    };
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn host_logs_overview_and_safe_cleanup_respect_live_and_stale_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("ownership"),
+            control: dir.path().join("control"),
+        };
+
+        // 1. Current live Host root with both active and rotated log files.
+        let current_owner =
+            Arc::new(RootOwner::create(&dir.path().join("root-current"), &ns).unwrap());
+        let current_source = maka_host_runtime::logs::Source::from_owner(&current_owner).unwrap();
+        let mut active_log = current_source.open_capture_with_limit(64).unwrap();
+        active_log.write_all(&[b'x'; 80]).unwrap();
+        drop(active_log);
+        let mut active_log = current_source.open_capture_with_limit(64).unwrap();
+        active_log.write_all(b"current-active-line\n").unwrap();
+        // Backup holds bounded tail (64 bytes) plus active bytes.
+        let current_log_bytes = 64 + b"current-active-line\n".len() as u64;
+
+        // 2. Another live Host root that must never be counted or cleared.
+        let other_live_owner = RootOwner::create(&dir.path().join("root-other-live"), &ns).unwrap();
+        let other_live_source =
+            maka_host_runtime::logs::Source::from_owner(&other_live_owner).unwrap();
+        let mut other_live_log = other_live_source.open_capture().unwrap();
+        other_live_log.write_all(&vec![b'L'; 512]).unwrap();
+        drop(other_live_log);
+
+        // 3. An offline Root with an open capture handle simulating candidate launch handoff
+        //    (deployment/local.rs opens capture, drops RootOwner, then spawns candidate).
+        let offline_root_path = dir.path().join("root-offline");
+        let offline_owner = RootOwner::create(&offline_root_path, &ns).unwrap();
+        let offline_dir = offline_owner.control_directory().to_path_buf();
+        let offline_lock = offline_owner.lock_path().to_path_buf();
+        let offline_source = maka_host_runtime::logs::Source::from_owner(&offline_owner).unwrap();
+        let mut handoff_log = offline_source.open_capture().unwrap();
+        handoff_log.write_all(&vec![b'S'; 300]).unwrap();
+        drop(offline_owner);
+
+        // 4. An orphan control directory with no lock file at all.
+        let orphan_id = "a".repeat(64);
+        let orphan_dir = ns.control.join(&orphan_id);
+        maka_event_log::root::private_directory(&orphan_dir).unwrap();
+        let orphan_source = maka_host_runtime::logs::Source::for_root(&orphan_id, &ns).unwrap();
+        let mut orphan_log = orphan_source.open_capture().unwrap();
+        orphan_log.write_all(&[b'O'; 200]).unwrap();
+        drop(orphan_log);
+
+        let expected_host_log_bytes = current_log_bytes + 300 + 200;
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = RootStore::open(Arc::clone(&current_owner), &migrations)
+            .await
+            .unwrap();
+        let config = maka_config::ConfigurationStore::for_root(Arc::clone(&current_owner))
+            .await
+            .unwrap();
+
+        let before: StorageOverview =
+            serde_json::from_value(overview(&store, serde_json::json!({})).await.unwrap()).unwrap();
+        assert_eq!(before.details.host_logs_bytes, expected_host_log_bytes);
+        assert_eq!(before.details.host_logs_files, 4);
+        let system_cat = before
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::System)
+            .unwrap();
+        assert!(system_cat.reclaimable_bytes >= expected_host_log_bytes);
+        assert!(before.reclaimable_safe_bytes >= expected_host_log_bytes);
+
+        let cleaned: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                &config,
+                serde_json::json!({
+                    "action": {
+                        "kind": "reclaim_safe",
+                        "targets": ["host_logs"]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleaned.reclaimed_bytes, expected_host_log_bytes);
+        assert_eq!(cleaned.removed_items, 4);
+        assert_eq!(cleaned.skipped_items, 0);
+
+        // Offline Root control directory and lock survive cleanup and remain open_existing-capable.
+        assert!(offline_dir.exists());
+        assert!(offline_lock.exists());
+        assert_eq!(offline_source.current_bytes(), (0, 0));
+        let reopened = RootOwner::open_existing(&offline_root_path, &ns)
+            .expect("offline Root must remain usable via open_existing after Host log cleanup");
+        drop(reopened);
+
+        // Candidate launch-handoff descriptor on the offline Root keeps writing to the active file.
+        handoff_log.write_all(b"handoff-line\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(offline_source.path()).unwrap(),
+            "handoff-line\n"
+        );
+        offline_source.clear().unwrap();
+
+        // Orphan control directory itself is preserved while its logs are cleared; live peer untouched.
+        assert!(orphan_dir.exists());
+        assert_eq!(orphan_source.current_bytes(), (0, 0));
+        assert!(other_live_owner.control_directory().exists());
+        assert_eq!(other_live_source.current_bytes(), (512, 1));
+        assert!(current_owner.control_directory().exists());
+        assert_eq!(current_source.current_bytes(), (0, 0));
+
+        // Existing O_APPEND writer on the current Host remains usable after cleanup.
+        active_log.write_all(b"post-cleanup\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(current_source.path()).unwrap(),
+            "post-cleanup\n"
+        );
+
+        let after: StorageOverview =
+            serde_json::from_value(overview(&store, serde_json::json!({})).await.unwrap()).unwrap();
+        assert_eq!(
+            after.details.host_logs_bytes,
+            b"post-cleanup\n".len() as u64
+        );
+        assert_eq!(after.details.host_logs_files, 1);
+
+        store.drain().await;
+    }
+
+    #[tokio::test]
+    async fn storage_tracker_survives_dry_run_and_evicts_after_idle_or_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("ownership"),
+            control: dir.path().join("control"),
+        };
+        let owner = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+        let root_id = owner.root_id().to_owned();
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = RootStore::open(Arc::clone(&owner), &migrations)
+            .await
+            .unwrap();
+        let config = maka_config::ConfigurationStore::for_root(Arc::clone(&owner))
+            .await
+            .unwrap();
+        let instance_id = store.instance_id();
+
+        let _ = overview(&store, serde_json::json!({})).await.unwrap();
+        let epoch_after_overview = {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert!(state.tracker.is_some());
+            assert!(state.tracker_reaper.is_some());
+            state.invalidation_epoch
+        };
+
+        // Read-only lifecycle dry-run triggered on Storage page open must not wipe cached tracker.
+        let _ = cleanup(
+            &store,
+            &config,
+            serde_json::json!({
+                "action": {
+                    "kind": "apply_storage_lifecycle",
+                    "dryRun": true
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.invalidation_epoch, epoch_after_overview);
+            assert!(state.tracker.is_some());
+            assert!(state.summary.is_some());
+        }
+
+        // Pause only across pure Tokio timer/L0 steps; Tokio's auto-advance jumps paused
+        // clocks past timers whenever a task awaits an external OS blocking thread.
+        tokio::time::pause();
+
+        // L0 read at t=200s extends the 300s idle deadline past t=300s.
+        tokio::time::advance(std::time::Duration::from_secs(200)).await;
+        tokio::task::yield_now().await;
+        let _ = sessions(&store, serde_json::json!({})).await.unwrap();
+
+        tokio::time::advance(std::time::Duration::from_secs(150)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            cache_for_root(&root_id)
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .is_some(),
+            "active Storage read must keep tracker alive until the extended deadline"
+        );
+
+        // Passing the extended deadline evicts the heavy tracker while keeping L0 summary intact.
+        tokio::time::advance(std::time::Duration::from_secs(160)).await;
+        tokio::task::yield_now().await;
+        {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert!(state.tracker.is_none());
+            assert!(state.tracker_reaper.is_none());
+            assert!(state.summary.is_some());
+        }
+
+        tokio::time::resume();
+
+        // A later invalidation + read rebuilds the tracker cleanly.
+        invalidate_root_cache(&root_id, owner.canonical_path()).await;
+        let _ = overview(&store, serde_json::json!({})).await.unwrap();
+        assert!(
+            cache_for_root(&root_id)
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .is_some()
+        );
+
+        // Wrong instance_id cannot evict an active instance's tracker; matching close evicts it.
+        evict_tracker_for_root(&root_id, instance_id.wrapping_add(1));
+        assert!(
+            cache_for_root(&root_id)
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .is_some()
+        );
+        evict_tracker_for_root(&root_id, instance_id);
+        {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert!(state.tracker.is_none());
+            assert!(state.tracker_reaper.is_none());
+        }
+        config.shutdown().await.unwrap();
+        store.drain().await;
+    }
+
+    #[test]
+    fn content_packs_gc_is_classified_as_contents_storage_object() {
+        assert!(is_contents_storage_object("content_packs"));
+        assert!(is_contents_storage_object("content_packs_gc"));
+        assert!(is_contents_storage_object("contents_pack_id"));
+        assert!(!should_measure_dbstat_table("content_packs_gc"));
+    }
 }

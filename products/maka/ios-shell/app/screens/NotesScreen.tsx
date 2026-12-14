@@ -30,6 +30,7 @@ import {
   Text,
   token,
   View,
+  type Signal,
 } from 'nsh';
 import { Dialog, NavPage, TextView } from 'nsh/base';
 import { formatCompactTime } from '../../../../../plugins/shared/makaServer';
@@ -107,8 +108,8 @@ const pageSize = 40;
 
 function NotesList(props: {
   target: NotesConnection;
-  search: ReturnType<typeof signal<string>>;
-  request: ReturnType<typeof signal<{ query: string; offset: number }>>;
+  search: Signal<string>;
+  request: Signal<{ query: string; offset: number }>;
   onOpen: (id: string) => void;
   onChange: (value: string) => void;
 }) {

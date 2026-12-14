@@ -18,7 +18,7 @@
  */
 
 import { fontScale, Image, resource, Scroll, signal, Text, View, token } from 'nsh';
-import { MenuButton, type MenuButtonItem } from 'nsh/base';
+import type { MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import type { AgentAttachmentImageSource } from '../../state/attachmentPreview';
 import {
@@ -27,7 +27,6 @@ import {
   type AttachmentComposer,
   type AttachmentInfo,
   type DraftAttachment,
-  type PickerKind,
   type ReadyAttachment,
 } from '../../state/attachments';
 import { showToast } from '../../state/hostPool';
@@ -87,43 +86,17 @@ function status(item: DraftAttachment): string {
   }
 }
 
-export function attachmentPickerItems(disabled: boolean): MenuButtonItem[] {
-  return [
+export function attachmentPickerItems(composer: AttachmentComposer): MenuButtonItem[] {
+  const disabled = !composer.canPick();
+  const items: MenuButtonItem[] = [
     { id: 'photos', label: tr('Photos and videos'), icon: 'photo.on.rectangle', disabled },
     { id: 'camera', label: tr('Take a photo or video'), icon: 'camera', disabled },
     { id: 'files', label: tr('Files'), icon: 'doc', disabled },
   ];
-}
-
-export function AttachmentMenu(props: { composer: AttachmentComposer; failed: boolean }) {
-  return (
-    <MenuButton
-      testID="chat-add-attachments"
-      accessibilityLabel={tr('Add attachments')}
-      items={attachmentPickerItems(!props.composer.canPick())}
-      onSelect={({ id }) => void props.composer.pick(id as PickerKind)}
-      activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-      style={{
-        ...glassSurfaceStyle(22, { interactive: true }),
-        width: 44,
-        height: 44,
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <AttachmentMenuGlyph failed={props.failed} />
-    </MenuButton>
-  );
-}
-
-export function AttachmentMenuGlyph(props: { compact?: boolean; failed?: boolean }) {
-  return (
-    <Icon
-      name={props.compact ? (props.failed ? 'warning' : 'more') : 'plus'}
-      size={20}
-      color={token(props.failed ? 'glass-destructive' : 'glass-foreground')}
-    />
-  );
+  if (composer.scanAvailable()) {
+    items.push({ id: 'scan', label: tr('Scan Documents'), icon: 'doc.viewfinder', disabled });
+  }
+  return items;
 }
 
 function AttachmentGlyph(props: { mimeType: string; failed?: boolean }) {

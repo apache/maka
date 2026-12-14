@@ -81,8 +81,8 @@ export function ApprovalButton(props: {
       }
       style={{
         minHeight: 44,
-        flex: props.weight,
-        minWidth: props.floating ? 44 : 0,
+        flex: props.floating ? props.weight : 'auto',
+        minWidth: 44,
         paddingHorizontal: 5,
         paddingVertical: 8,
         borderRadius: props.floating ? spacing.controlRadius : 13,
@@ -100,8 +100,6 @@ export function ApprovalButton(props: {
       <Text
         style={{
           ...type.footnote,
-          numberOfLines: props.floating ? undefined : 1,
-          textOverflow: 'ellipsis',
           fontWeight: '600',
           color: color(),
           flexShrink: 1,
@@ -175,7 +173,7 @@ export function ApprovalActions(props: {
   floating?: boolean;
 }) {
   return (
-    <View style={{ flexDirection: 'row', gap: 8 }}>
+    <View style={{ flexDirection: 'row', flexWrap: props.floating ? 'nowrap' : 'wrap', gap: 8 }}>
       <If when={props.onDeny && props.denyLabel}>
         <ApprovalButton
           title={props.denyLabel!}

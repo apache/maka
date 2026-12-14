@@ -22,6 +22,7 @@ mod image_generation;
 mod provider_compatible;
 mod responses_media;
 mod responses_ws;
+mod wire_empty_text;
 
 async fn http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
     use tokio::io::AsyncReadExt;

@@ -17,46 +17,94 @@
  * under the License.
  */
 
-import { Scroll, Text, token, View, windowSize } from 'nsh';
+import { computed, Scroll, Text, token, View } from 'nsh';
+import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
-import { type createChatProjects, projectName } from '../../state/chatProjects';
-import { hostById } from '../../state/hostPool';
+import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
+import { selectedScopeRootId } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
+  hasMoreSessions,
   loadMoreSessions,
   loadingMoreSessions,
   scopedCatalogPartial,
+  showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Button, GroupRow, Icon, InsetGroup } from '../../ui';
+import { ActionButton, Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 type Projects = ReturnType<typeof createChatProjects>;
 
+export function projectMenu(projects: Projects): MenuItem[] {
+  const { selected, shortcuts, scope, archived } = projects.menu();
+  const inScope = () => selectedScopeRootId() === scope && showingArchivedSessions() === archived;
+  const showCurrent = selected && !shortcuts.some((group) => group.key === selected.key);
+  return [
+    {
+      label: tr('All projects'),
+      symbol: 'tray.full',
+      checked: !projects.selectionKey(),
+      onSelect: () => {
+        if (inScope()) projects.choose(null);
+      },
+    },
+    {
+      label: tr('Group by project'),
+      symbol: 'rectangle.3.group',
+      checked: projects.grouped(),
+      onSelect: () => {
+        if (inScope()) projects.choose('grouped');
+      },
+    },
+    ...(showCurrent
+      ? [{ label: selected.name, checked: true, disabled: true, symbol: 'folder' }]
+      : []),
+    ...shortcuts.map(({ key, checkout, label }) => ({
+      label,
+      symbol: 'folder',
+      checked: selected?.key === key,
+      onSelect: () => {
+        if (inScope()) projects.chooseShortcut(key, checkout);
+      },
+    })),
+    { type: 'separator' },
+    {
+      label: tr('Browse projects…'),
+      symbol: 'magnifyingglass',
+      onSelect: () => {
+        if (inScope()) projects.open.set(true);
+      },
+    },
+  ];
+}
+
 export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
+  const label = () => (projects.grouped() ? tr('Group by project') : projects.selected()?.name);
+  const partial = computed(() => scopedCatalogPartial() || hasMoreSessions());
   const layout = sheetInsets();
   const close = () => projects.open.set(false);
   return (
     <View>
-      <If when={projects.selected()}>
-        {(project) => (
+      <If when={label()}>
+        {(name) => (
           <View
             style={{
               flexDirection: 'row',
               alignItems: 'center',
               marginHorizontal: spacing.pageX,
               marginBottom: 12,
-              backgroundColor: token('primary-tint'),
-              borderRadius: spacing.controlRadius,
+              ...glassSurfaceStyle(spacing.pillRadius),
               overflow: 'hidden',
             }}
           >
             <Button
               accessibilityLabel={tr('Projects')}
-              accessibilityValue={{ text: project().name }}
+              accessibilityValue={{ text: name() }}
               onPress={() => projects.open.set(true)}
+              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
               style={{
                 flex: 1,
                 minHeight: spacing.rowMinHeight,
@@ -66,23 +114,24 @@ export function ProjectFilter(props: { projects: Projects }) {
                 alignItems: 'center',
               }}
             >
-              <Icon name="folder" color={token('primary')} size={18} />
+              <Icon name="folder" color={token('glass-accent')} size={18} />
               <Text
                 style={{
                   ...type.bodyMedium,
                   flexShrink: 1,
-                  color: token('foreground'),
+                  color: token('glass-foreground'),
                   numberOfLines: 1,
                   textOverflow: 'ellipsis',
                 }}
               >
-                {project().name}
+                {name()}
               </Text>
-              <Icon name="chevronDown" color={token('muted-foreground')} size={14} />
+              <Icon name="chevronDown" color={token('glass-muted')} size={14} />
             </Button>
             <Button
               accessibilityLabel={tr('Clear project filter')}
               onPress={() => projects.choose(null)}
+              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
               style={{
                 width: spacing.rowMinHeight,
                 height: spacing.rowMinHeight,
@@ -90,7 +139,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                 justifyContent: 'center',
               }}
             >
-              <Icon name="close" color={token('muted-foreground')} size={16} />
+              <Icon name="close" color={token('glass-muted')} size={16} />
             </Button>
           </View>
         )}
@@ -98,7 +147,7 @@ export function ProjectFilter(props: { projects: Projects }) {
       <Sheet
         open={projects.open()}
         accessibilityLabel={tr('Projects')}
-        detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+        detents={['large']}
         onOpenChange={({ open }) => projects.open.set(open)}
         backdropStyle={{ backgroundColor: token('scrim') }}
         popupStyle={{
@@ -115,32 +164,37 @@ export function ProjectFilter(props: { projects: Projects }) {
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{ paddingBottom: layout.bottomPadding() }}
         >
-          <InsetGroup
-            elevated
-            footer={scopedCatalogPartial() ? tr('Showing partial results') : undefined}
-          >
+          <InsetGroup elevated footer={partial() ? tr('Showing partial results') : undefined}>
             <GroupRow
               title={tr('All projects')}
-              selected={!projects.selected()}
+              selected={!projects.selectionKey()}
               leading={<Icon name="chat" size={18} color={token('muted-foreground')} />}
               trailing={
-                !projects.selected() ? (
+                !projects.selectionKey() ? (
                   <Icon name="check" color={token('primary')} size={18} />
                 ) : undefined
               }
               onPress={() => projects.choose(null)}
+              divider
+            />
+            <GroupRow
+              title={tr('Group by project')}
+              selected={projects.grouped()}
+              leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
+              trailing={
+                projects.grouped() ? (
+                  <Icon name="check" color={token('primary')} size={18} />
+                ) : undefined
+              }
+              onPress={() => projects.choose('grouped')}
               divider={projects.groups().length > 0}
             />
             <Each of={projects.groups()} key={(group) => group.key}>
               {(group, index) => (
                 <GroupRow
                   title={projectName(group())}
-                  subtitle={group()
-                    .checkouts.map(({ rootId, path }) =>
-                      [hostById(rootId)?.hostName, path].join(' · '),
-                    )
-                    .join('\n')}
-                  value={formatCount(group().sessions.length)}
+                  subtitle={group().checkouts.map(checkoutLabel).join('\n')}
+                  value={partial() ? undefined : formatCount(group().sessions.length)}
                   leading={<Icon name="folder" size={18} color={token('muted-foreground')} />}
                   selected={projects.selected()?.key === group().key}
                   trailing={

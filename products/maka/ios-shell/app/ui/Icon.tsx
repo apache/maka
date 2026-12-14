@@ -95,6 +95,10 @@ const glyphs = {
     { tag: 'circle', cx: 12, cy: 12, r: 9 },
     { tag: 'path', d: 'm8.5 12.3 2.4 2.4 4.8-5.2' },
   ],
+  clock: [
+    { tag: 'circle', cx: 12, cy: 12, r: 9 },
+    { tag: 'path', d: 'M12 6.5V12l3.5 2' },
+  ],
   chat: [{ tag: 'path', d: 'M20 12a7.5 7.5 0 0 1-7.5 7.5H5l1.8-3A7.5 7.5 0 1 1 20 12z' }],
   inbox: [
     { tag: 'rect', x: 3.5, y: 4.5, width: 17, height: 15, rx: 2.5 },
@@ -227,6 +231,7 @@ const glyphs = {
     { tag: 'line', x1: 4.5, y1: 12, x2: 15, y2: 12 },
     { tag: 'line', x1: 4.5, y1: 17, x2: 12, y2: 17 },
   ],
+  fork: [{ tag: 'path', d: 'M12 21v-5c0-5-7-4-7-9V3m7 13c0-5 7-4 7-9V3M2 6l3-3 3 3m8 0 3-3 3 3' }],
   sideQuestion: [
     { tag: 'path', d: 'M4 5v6a4 4 0 0 0 4 4h5' },
     {
@@ -238,6 +243,7 @@ const glyphs = {
     { tag: 'path', d: 'M6 9h4v4H7.5c0 1.5.8 2.5 2 3' },
     { tag: 'path', d: 'M14 9h4v4h-2.5c0 1.5.8 2.5 2 3' },
   ],
+  returnToReading: [{ tag: 'path', d: 'M4 5v7a4 4 0 0 0 4 4h12m-5-5 5 5-5 5' }],
   arrowDown: [
     { tag: 'line', x1: 12, y1: 6, x2: 12, y2: 18 },
     { tag: 'path', d: 'm7 13 5 5 5-5' },

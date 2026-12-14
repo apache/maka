@@ -35,9 +35,14 @@ pub enum MemoryMode {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum MemorySection {
+    Always,
+    Automatic,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryState {
     Active,
-    Unresolved,
     Suppressed,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +124,7 @@ pub struct MemoryRecord {
     pub created_at: i64,
     pub modified_at: i64,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryVersion {
@@ -145,6 +151,11 @@ pub enum MemoryEdit {
         reference: MemoryEvidenceReference,
     },
     Create {
+        body: String,
+        #[serde(default)]
+        metadata: MemoryMetadata,
+    },
+    CreateAlways {
         body: String,
         #[serde(default)]
         metadata: MemoryMetadata,
@@ -189,10 +200,7 @@ pub enum MemoryResult {
         id: MemoryId,
         revision: MemoryRevision,
     },
-    Unresolved {
-        id: MemoryId,
-        revision: MemoryRevision,
-    },
+    SkippedConflict,
     Retryable {
         reason: String,
     },
@@ -276,7 +284,14 @@ pub enum MemoryBatchResult {
 )]
 pub enum MemoryScope {
     Personal,
-    Project { session_id: String },
+    Project {
+        session_id: String,
+    },
+    RegisteredProject {
+        project_id: uuid::Uuid,
+        #[schemars(length(min = 1))]
+        path: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]

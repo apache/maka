@@ -14,7 +14,7 @@ use nsh_core::{
     geometry::point,
     prelude::*,
 };
-use nsh_engine::{Engine, EngineConfig};
+use nsh_engine::{Engine, EngineConfig, LocalEngine};
 
 use crate::ChannelSink;
 
@@ -208,4 +208,167 @@ fn rust_scroll_views_and_lists_send_how_they_scroll() {
         .dispatch_event(list, EventKind::Refresh, EventPayload::None);
     seen.drain(&rx);
     assert!(seen.shows("refreshing"), "{:?}", seen.texts);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ThrottleProps {
+    ms: f32,
+}
+
+/// A scroll view reporting its offsets into a text, with `ms` as its
+/// `scrollEventThrottle`.
+#[component]
+fn ThrottledScroll(props: ThrottleProps) -> impl IntoElement {
+    let offset = signal(0.0);
+    view()
+        .flex_1()
+        .child(
+            scroll()
+                .h(px(100.0))
+                .event_throttle(props.ms)
+                .on_scroll(move |e: &ScrollEvent| offset.set(e.offset.y.0))
+                .child(view().h(px(1000.0))),
+        )
+        .child(text(move || format!("{}", offset.get())))
+}
+
+/// The nonempty offset texts and pump deadlines two scroll reports produce.
+fn two_scrolls_with_throttle(ms: f32) -> (Vec<String>, Vec<Option<nsh_core::time::Instant>>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let root = Root::new::<ThrottledScroll>(move || ThrottleProps { ms });
+    let mut engine =
+        LocalEngine::start(EngineConfig::new(root), ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let drain = |rx: &Receiver<MountBatch>, texts: &mut Vec<String>| {
+        while let Ok(batch) = rx.try_recv() {
+            for item in batch.items {
+                if let MountItem::Text { text, .. } = item
+                    && !text.text.is_empty()
+                {
+                    texts.push(text.text.clone());
+                }
+            }
+        }
+    };
+    let mut id = None;
+    while let Ok(batch) = rx.try_recv() {
+        for item in batch.items {
+            if let MountItem::ScrollBehavior { id: scroll, .. } = item {
+                id = Some(scroll);
+            }
+        }
+    }
+    let id = id.expect("the scroll view mounted");
+    let mut texts = Vec::new();
+    let mut deadlines = Vec::new();
+    for y in [10.0, 20.0] {
+        engine.control().scroll(id, point(px(0.0), px(y)), u32::MAX);
+        deadlines.push(engine.pump());
+        drain(&rx, &mut texts);
+    }
+    (texts, deadlines)
+}
+
+#[test]
+fn scroll_event_throttle_infinity_does_not_panic() {
+    let (texts, _) = two_scrolls_with_throttle(f32::INFINITY);
+    assert_eq!(texts, ["10", "20"]);
+}
+
+#[test]
+fn scroll_event_throttle_duration_overflow_does_not_panic() {
+    let (texts, deadlines) = two_scrolls_with_throttle(3.4e38);
+    assert_eq!(texts, ["10"]);
+    assert_eq!(deadlines.len(), 2);
+    assert!(deadlines[1].is_none());
+}
+
+#[test]
+fn scroll_event_throttle_instant_overflow_does_not_panic() {
+    let (texts, deadlines) = two_scrolls_with_throttle(1e22);
+    assert_eq!(texts, ["10"]);
+    let throttle = Duration::try_from_secs_f32(1e22 / 1000.0).unwrap();
+    if nsh_core::time::now().checked_add(throttle).is_none() {
+        assert_eq!(deadlines.len(), 2);
+        assert!(deadlines[1].is_none());
+    }
+}
+
+#[component]
+fn ListContentSizeApp() -> impl IntoElement {
+    let row_h = signal(40.0f32);
+    let list_seen = signal(Vec::<String>::new());
+    view()
+        .flex_1()
+        .child(view().test_id("grow-rows").on_press(move || {
+            row_h.update(|h| *h += 25.0);
+        }))
+        .child(
+            list(|| 2usize, move |_at| view().h(move || px(row_h.get())))
+                .estimated_item_size(|| px(90.0))
+                .w(px(260.0))
+                .h(px(120.0))
+                .on_content_size_change(move |size: &nsh_core::geometry::Size<Points>| {
+                    list_seen.update(|v| {
+                        v.push(format!(
+                            "{}x{}",
+                            size.width.0.round(),
+                            size.height.0.round()
+                        ))
+                    });
+                }),
+        )
+        .child(text(move || format!("list:{}", list_seen.get().join(","))))
+}
+
+#[test]
+fn rust_list_on_content_size_change_reports_growth() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let root = Root::new::<ListContentSizeApp>(|| ());
+    let mut engine =
+        LocalEngine::start(EngineConfig::new(root), ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let drain = |rx: &Receiver<MountBatch>| {
+        let mut texts = Vec::new();
+        let mut grow_id = None;
+        while let Ok(batch) = rx.try_recv() {
+            for item in batch.items {
+                match item {
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some("grow-rows") =>
+                    {
+                        grow_id = Some(id);
+                    }
+                    MountItem::Text { text, .. } => texts.push(text.text.clone()),
+                    _ => {}
+                }
+            }
+        }
+        (texts, grow_id)
+    };
+    engine.pump();
+    let (initial, grow_id) = drain(&rx);
+    let grow_id = grow_id.expect("grow-rows view mounted");
+    assert_eq!(
+        initial
+            .iter()
+            .rfind(|t| t.starts_with("list:"))
+            .map(String::as_str),
+        Some("list:260x80"),
+        "{initial:?}"
+    );
+
+    engine.control().dispatch_event(
+        grow_id,
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    engine.pump();
+    let (after, _) = drain(&rx);
+    assert_eq!(
+        after
+            .iter()
+            .rfind(|t| t.starts_with("list:"))
+            .map(String::as_str),
+        Some("list:260x80,260x130"),
+        "{after:?}"
+    );
 }

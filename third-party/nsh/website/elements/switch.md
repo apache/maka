@@ -89,6 +89,7 @@ the state methods (`.checked(..)`, `.disabled_style(..)`) that follow the switch
 | `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes it (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
 | `trackClass`, `trackStyle` | `.track_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The track, the part the thumb moves along. |
 | `thumbClass`, `thumbStyle` | `.thumb_style(\|s\| ..)` | `string`, `StyleProp<ViewStyle>` | none | The thumb, inside the track. |
+| `thumb` | `.thumb(..)` | `JSX.Element` | none | The content of the thumb: a mark that travels with it (a check in Material 3's handle), which the app shows by the value it owns. |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | none | How far outside its bounds presses still count, in points: one number for every side, or the sides named. As a view's `hitSlop`. |
 | `children` | `.child(..)` | `JSX.Element` | none | The content after the track: a label, which screen readers say. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | The switch itself: the row around the track and the label. |
@@ -109,11 +110,25 @@ A disabled switch reports nothing.
 | The switch | | `class`, `style` | `checked:`, `disabled:`, `active:`, `hover:`, `focus:` (or `checkedStyle`, `disabledStyle`, ...) |
 | The track | the switch, first | `trackClass`, `trackStyle` | `checked:`, `disabled:`, `active:` follow the switch |
 | The thumb | the track | `thumbClass`, `thumbStyle` | `checked:`, `disabled:`, `active:` follow the switch |
+| The mark | the thumb | its own elements (`thumb`) | `group-checked:` and the other `group-*:` variants with `group` on `thumbClass` |
 | The label | the switch, after the track | its own elements (`children`) | `group-checked:` and the other `group-*:` variants with `group` on the switch's `class` |
 
 The thumb moves by its own `checked:` styles: a translation (`checked:translate-x-5`), or a margin or the track's
 alignment (`checked:justify-end` on the track). A `transition-*` class animates the change natively. To place the
 label before the track, reverse the row: `class="flex-row-reverse justify-between"`.
+
+The thumb can hold a mark that moves with it, such as the check in Material 3's handle. Give `thumb` the content, and
+`group` on `thumbClass` lets `group-checked:` classes show it only while the switch is on:
+
+```tsx
+<Switch
+  checked={on()}
+  onChange={({ checked }) => on.set(checked)}
+  trackClass="w-13 rounded-full bg-muted p-1 checked:bg-primary"
+  thumbClass="group size-5 items-center justify-center rounded-full bg-background transition-transform checked:translate-x-5"
+  thumb={<Text class="hidden text-xs text-primary group-checked:flex">✓</Text>}
+/>
+```
 
 ## Held down
 

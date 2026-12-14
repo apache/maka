@@ -1157,7 +1157,7 @@ async fn dingtalk_host_js_boundary_vault_stream_pairing_outbox_and_bounded_shutd
                     inbox.sequence,
                     1,
                     "hello from maka dingtalk boundary".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

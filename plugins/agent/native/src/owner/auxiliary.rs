@@ -36,7 +36,7 @@ use settlement::Journal;
 pub(super) use settlement::{Cleanup, MetadataFailure, PhysicalSettlement};
 
 pub(super) enum Error {
-    Cleanup(Cleanup),
+    Cleanup(Box<Cleanup>),
     Metadata(Arc<MetadataFailure>),
     Model(ModelError),
     Admission(ToolError),
@@ -339,7 +339,9 @@ impl Auxiliary {
         }
         .await;
         let result = match result {
-            Err(Error::Cleanup(cleanup)) => return Err(Error::Cleanup(cleanup.retain(custody))),
+            Err(Error::Cleanup(cleanup)) => {
+                return Err(Error::Cleanup(Box::new(cleanup.retain(custody))));
+            }
             result => result,
         };
         let outcome = match &result {
@@ -529,7 +531,9 @@ async fn receive(
     if let Err(error) = stream.cancel_and_wait().await {
         tracing::error!(stage = "auxiliary_model_cleanup_unconfirmed", %error,
             request_id = %journal.id(), "Auxiliary model stream cleanup is unconfirmed");
-        return Err(Error::Cleanup(Cleanup::new(error, observer, result)));
+        return Err(Error::Cleanup(Box::new(Cleanup::new(
+            error, observer, result,
+        ))));
     }
     custody.phase = ProviderPhase::Drained;
     result

@@ -1189,3 +1189,196 @@ fn catalog_update_keeps_sidebar_row_mounted_and_clears_hover_on_leave() {
     app.press(row_a).unwrap();
     app.wait_for("text:selected:s-alpha").unwrap();
 }
+
+#[test]
+fn role_select_hover_does_not_shift_rows_or_leave_footer_gap() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/role-select.tsx",
+        Size::new(px(960.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    let trigger = "role:button[Role]";
+    let row_astra = "role:button[astra reviewer]";
+    let row_maka = "role:button[maka regular]";
+    let row_deep = "role:button[deep auditor]";
+    let row_long = "role:button[long verifier]";
+    let row_offline = "role:button[offline helper]";
+    let footer = "role:button[New role from current settings]";
+
+    app.wait_for(trigger).unwrap();
+    let trigger_box = app.screen().layout(trigger).unwrap().unwrap();
+    app.press(trigger).unwrap();
+
+    app.wait_for(row_astra).unwrap();
+    app.wait_for(row_maka).unwrap();
+    app.wait_for(row_deep).unwrap();
+    app.wait_for(row_long).unwrap();
+    app.wait_for(footer).unwrap();
+
+    let snapshot = |app: &nsh_testing::Headless| {
+        (
+            app.screen().layout(row_astra).unwrap().unwrap(),
+            app.screen().layout(row_maka).unwrap().unwrap(),
+            app.screen().layout(row_deep).unwrap().unwrap(),
+            app.screen().layout(footer).unwrap().unwrap(),
+        )
+    };
+
+    app.hover(row_maka).unwrap();
+    app.wait_for("text:@maka-regular · Personal").unwrap();
+    let (astra_maka, maka_maka, deep_maka, footer_maka) = snapshot(&app);
+
+    app.hover(row_astra).unwrap();
+    app.wait_for("text:@astra-reviewer · Personal").unwrap();
+    let (astra_astra, maka_astra, deep_astra, footer_astra) = snapshot(&app);
+
+    app.hover(row_deep).unwrap();
+    app.wait_for("text:@deep-auditor · Personal").unwrap();
+    let (astra_deep, maka_deep, deep_deep, footer_deep) = snapshot(&app);
+
+    let assert_same_y = |label: &str, a: f32, b: f32| {
+        assert!(
+            (a - b).abs() < 0.5,
+            "{label} shifted vertically on hover: {a:.1} -> {b:.1} (delta {:.1}pt)",
+            b - a
+        );
+    };
+
+    assert_same_y(
+        "astra row (maka -> astra)",
+        astra_maka.bounds.origin.y.0,
+        astra_astra.bounds.origin.y.0,
+    );
+    assert_same_y(
+        "maka row (maka -> astra)",
+        maka_maka.bounds.origin.y.0,
+        maka_astra.bounds.origin.y.0,
+    );
+    assert_same_y(
+        "deep row (maka -> astra)",
+        deep_maka.bounds.origin.y.0,
+        deep_astra.bounds.origin.y.0,
+    );
+    assert_same_y(
+        "footer (maka -> astra)",
+        footer_maka.bounds.origin.y.0,
+        footer_astra.bounds.origin.y.0,
+    );
+
+    assert_same_y(
+        "astra row (maka -> deep)",
+        astra_maka.bounds.origin.y.0,
+        astra_deep.bounds.origin.y.0,
+    );
+    assert_same_y(
+        "maka row (maka -> deep)",
+        maka_maka.bounds.origin.y.0,
+        maka_deep.bounds.origin.y.0,
+    );
+    assert_same_y(
+        "deep row (maka -> deep)",
+        deep_maka.bounds.origin.y.0,
+        deep_deep.bounds.origin.y.0,
+    );
+    assert_same_y(
+        "footer (maka -> deep)",
+        footer_maka.bounds.origin.y.0,
+        footer_deep.bounds.origin.y.0,
+    );
+
+    let footer_bottom = footer_deep.bounds.origin.y.0 + footer_deep.bounds.size.height.0;
+    let gap_to_trigger = trigger_box.bounds.origin.y.0 - footer_bottom;
+    assert!(
+        gap_to_trigger <= 20.0,
+        "unexpected dead gap below footer button: footer_bottom={footer_bottom:.1}, trigger_top={:.1}, gap={gap_to_trigger:.1}pt",
+        trigger_box.bounds.origin.y.0
+    );
+
+    let slug_deep_before = app
+        .screen()
+        .layout("text:@deep-auditor · Personal")
+        .unwrap()
+        .unwrap();
+    app.scroll("text:@deep-auditor · Personal", px(120.0))
+        .unwrap();
+    app.wait_until("deep preview scrolled", Duration::from_secs(2), |screen| {
+        screen
+            .layout("text:@deep-auditor · Personal")
+            .ok()
+            .flatten()
+            .is_some_and(|l| l.bounds.origin.y.0 < slug_deep_before.bounds.origin.y.0 - 10.0)
+    })
+    .unwrap();
+
+    app.hover(row_long).unwrap();
+    app.wait_for("text:@long-verifier · Personal").unwrap();
+    let slug_long = app
+        .screen()
+        .layout("text:@long-verifier · Personal")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !slug_long.clipped
+            && (slug_long.bounds.origin.y.0 - slug_deep_before.bounds.origin.y.0).abs() < 1.0,
+        "preview inherited prior scroll offset: expected y≈{:.1} unclipped, got y={:.1} clipped={}",
+        slug_deep_before.bounds.origin.y.0,
+        slug_long.bounds.origin.y.0,
+        slug_long.clipped
+    );
+
+    app.press(row_maka).unwrap();
+    app.wait_for("text:selected:maka-regular").unwrap();
+
+    app.send_host_event("fixture.grouped", serde_json::json!({}))
+        .unwrap();
+    app.wait_for("text:selected:astra-reviewer").unwrap();
+    let selected_trigger = "role:button[Role: astra reviewer]";
+    app.press(selected_trigger).unwrap();
+    app.wait_for(row_offline).unwrap();
+    app.wait_for("text:@astra-reviewer · Personal").unwrap();
+
+    let offline_before = app.screen().layout(row_offline).unwrap().unwrap();
+    let footer_grouped = app.screen().layout(footer).unwrap().unwrap();
+    assert!(
+        !offline_before.clipped
+            && offline_before.bounds.origin.y.0 + offline_before.bounds.size.height.0
+                <= footer_grouped.bounds.origin.y.0,
+        "last grouped role row was clipped despite available height: offline={offline_before:?}, footer={footer_grouped:?}"
+    );
+
+    app.hover(row_deep).unwrap();
+    app.wait_for("text:@deep-auditor · Personal").unwrap();
+    let offline_after = app.screen().layout(row_offline).unwrap().unwrap();
+    assert_same_y(
+        "grouped last row (default -> deep)",
+        offline_before.bounds.origin.y.0,
+        offline_after.bounds.origin.y.0,
+    );
+
+    app.set_viewport(Size::new(px(500.0), px(640.0))).unwrap();
+    app.wait_until(
+        "narrow viewport hides preview",
+        Duration::from_secs(2),
+        |screen| !screen.shows("@deep-auditor · Personal"),
+    )
+    .unwrap();
+    let narrow_offline = app.screen().layout(row_offline).unwrap().unwrap();
+    assert!(
+        !narrow_offline.clipped,
+        "narrow single-column list clipped last row: {narrow_offline:?}"
+    );
+
+    app.set_viewport(Size::new(px(960.0), px(220.0))).unwrap();
+    app.wait_for("text:@deep-auditor · Personal").unwrap();
+    let short_footer = app.screen().layout(footer).unwrap().unwrap();
+    assert!(
+        short_footer.bounds.origin.y.0 >= 0.0,
+        "short viewport pushed footer above viewport: {short_footer:?}"
+    );
+}

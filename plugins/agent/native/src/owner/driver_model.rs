@@ -188,6 +188,7 @@ pub(super) struct DriverModel {
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
     pub replay_cache: replay_cache::ReplayCache,
     pub handoffs: Arc<PromptHandoffs>,
+    pub video_view_enabled: bool,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -636,6 +637,16 @@ struct ItemContinuation {
 }
 
 impl DriverModel {
+    pub(super) fn media_projection(
+        &self,
+        modalities: maka_agent_facts::configuration::InputModalities,
+    ) -> preparation::MediaProjection {
+        preparation::MediaProjection::new(
+            modalities,
+            self.video_view_enabled && !modalities.video && modalities.image,
+        )
+    }
+
     async fn summary_instruction(
         &self,
         view: &RunView,
@@ -1002,7 +1013,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.input_modalities(),
+                                self.media_projection(model.input_modalities()),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -1219,6 +1230,21 @@ impl DriverModel {
             } else {
                 None
             };
+            let inherited_wire = if !summary && matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache
+                    .inherited_wire
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| {
+                        (matches!(mode, Preparation::Initial) && view.run == self.execution.run_id)
+                            .then(|| self.handoffs.take(&view.spec.owner, &view.spec.session_id))
+                            .flatten()
+                            .and_then(|handoff| handoff.wire)
+                    })
+            } else {
+                None
+            };
             let reusable_wire = if let Some(snapshot) = &shared_snapshot
                 && !summary
                 && preflight.is_none()
@@ -1237,8 +1263,8 @@ impl DriverModel {
                     previous_checkpoint_id.as_deref(),
                     model,
                 )?;
-                let prior = match (&mode, cached_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(cached)) => {
+                let prior = match (&mode, cached_wire, inherited_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
                         match cached.take() {
                             Some((previous, _metadata)) => previous
                                 .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
@@ -1246,15 +1272,31 @@ impl DriverModel {
                             None => None,
                         }
                     }
+                    (Preparation::Initial, _, Some(cached)) => match cached.take() {
+                        Some((previous, _metadata)) => {
+                            let encoding = maka_model::WireEncoding::new(
+                                settings.language,
+                                settings.provider,
+                                settings.options,
+                                &definitions,
+                            )?;
+                            previous
+                                .extend(
+                                    &view.spec.owner,
+                                    &view.spec.session_id,
+                                    encoding.codec(),
+                                    snapshot,
+                                )
+                                .await?
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
-                let had_prior = prior.is_some();
-                let prepared = if had_prior
-                    || matches!(
-                        mode,
-                        Preparation::Initial | Preparation::ToolContinuation { .. }
-                    )
-                {
+                let prepared = if matches!(
+                    mode,
+                    Preparation::Initial | Preparation::ToolContinuation { .. }
+                ) {
                     if let Some(wire) = snapshot
                         .prepare_chat_wire(
                             &mut prompt,
@@ -1274,25 +1316,51 @@ impl DriverModel {
                     None
                 };
                 #[cfg(test)]
-                if matches!(mode, Preparation::ToolContinuation { .. }) {
-                    let hit = had_prior && prepared.is_some();
-                    let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
-                    if hit {
-                        stats.wire_hits += 1;
-                    } else {
-                        stats.wire_misses += 1;
-                    }
-                    replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                match mode {
+                    Preparation::ToolContinuation { .. } => {
+                        let hit = prepared
+                            .as_ref()
+                            .is_some_and(|(_, wire, _)| wire.reused_messages() > 0);
+                        let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
                         if hit {
-                            s.wire_hits += 1;
+                            stats.wire_hits += 1;
                         } else {
-                            s.wire_misses += 1;
+                            stats.wire_misses += 1;
                         }
-                    });
+                        replay_cache::record_session_prefix_stat(
+                            &self.execution.session_id,
+                            |s| {
+                                if hit {
+                                    s.wire_hits += 1;
+                                } else {
+                                    s.wire_misses += 1;
+                                }
+                            },
+                        );
+                    }
+                    Preparation::Initial => {
+                        let reused = prepared
+                            .as_ref()
+                            .map_or(0, |(_, wire, _)| wire.reused_messages());
+                        if reused > 0 {
+                            let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
+                            stats.inherited_wire_hits += 1;
+                            stats.inherited_wire_reused_messages = reused;
+                            replay_cache::record_session_prefix_stat(
+                                &self.execution.session_id,
+                                |s| {
+                                    s.inherited_wire_hits += 1;
+                                    s.inherited_wire_reused_messages = reused;
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 prepared
             } else {
                 drop(cached_wire);
+                drop(inherited_wire);
                 None
             };
             let needs_responses_confirm = self
@@ -2435,11 +2503,23 @@ impl DriverModel {
         }
     }
 
-    /// Keep this Run's last prompt prefix for the next Run of the session.
+    /// Keep this Run's last prompt and wire prefixes for the next Run of the session.
     pub(super) fn hand_off_prompt_prefix(&self) {
-        if let Some(prefix) = self.replay_cache.prompt_prefix.lock().unwrap().take() {
-            self.handoffs.put(prefix);
-        }
+        let prompt = self.replay_cache.prompt_prefix.lock().unwrap().take();
+        let wire = self
+            .replay_cache
+            .wire
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|cached| {
+                let (step_wire, permit) = cached.take()?;
+                let handoff = step_wire.into_handoff();
+                let bytes = handoff.heap_bytes();
+                self.resources
+                    .retain_idle_with_permit(handoff, bytes, Some(permit))
+            });
+        self.handoffs.put(prompt, wire);
     }
 
     /// Rebuild the history before a new Run from the previous Run's last prompt
@@ -2454,8 +2534,13 @@ impl DriverModel {
         target_digest: &str,
         cut: &maka_agent_state::session_history::HistoryCut,
     ) -> Result<Option<InheritedHistory>, RunError> {
-        let Some((prev, permit)) = self.handoffs.take(&view.spec.owner, &view.spec.session_id)
-        else {
+        let Some(handoff) = self.handoffs.take(&view.spec.owner, &view.spec.session_id) else {
+            return Ok(None);
+        };
+        if let Some(wire) = handoff.wire {
+            *self.replay_cache.inherited_wire.lock().unwrap() = Some(wire);
+        }
+        let Some((prev, permit)) = handoff.prompt.and_then(|prefix| prefix.take()) else {
             return Ok(None);
         };
         if prev.run == view.run
@@ -2734,7 +2819,7 @@ impl DriverModel {
             },
             notification,
             view.spec.language,
-            modalities,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -2753,7 +2838,7 @@ impl DriverModel {
                 knowledge.cell,
                 &knowledge.children,
                 view.spec.language,
-                modalities,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )
@@ -2906,7 +2991,7 @@ impl DriverModel {
                                 reader.media_source(scope.clone().into()),
                                 projected_content.as_ref(),
                                 view.spec.language,
-                                modalities,
+                                self.media_projection(modalities),
                                 steering,
                                 None,
                                 &self.resources,
@@ -2936,7 +3021,7 @@ impl DriverModel {
                                     reader.media_source(scope.clone().into()),
                                     projected_content.as_ref(),
                                     view.spec.language,
-                                    modalities,
+                                    self.media_projection(modalities),
                                     steering,
                                     source.message.origin.as_ref(),
                                     &self.resources,
@@ -4223,7 +4308,7 @@ impl DriverModel {
                     cell,
                     &evidence,
                     language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -4250,7 +4335,7 @@ impl DriverModel {
                     cell,
                     &knowledge.children,
                     language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )

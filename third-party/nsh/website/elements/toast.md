@@ -152,6 +152,8 @@ included).
 
 - `push(id, value, options)` adds the newest toast, replacing one with the same id (whose value it returns);
   `options.timeout` is its present time in milliseconds (none: it stays until dismissed).
+  Pass JSON data for `value`. The manager reads the data as `JSON.stringify` does: `Infinity` becomes `null`,
+  and function-valued properties are omitted. Keep callbacks and JSX in app state keyed by the toast id.
 - `dismiss(id)` begins a toast's exit; `dismissAll()` every toast's, returning their ids.
 - `advance(paused)` moves the lifecycle on and reports what changed: `presented`, `ending` (their timeout ran out),
   `removed` (with their values), and `changed`.

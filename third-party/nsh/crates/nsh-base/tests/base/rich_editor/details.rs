@@ -168,3 +168,121 @@ fn a_caret_deep_in_a_closed_details_goes_to_the_outer_summary() {
         .expect("both contents go away");
     see(&mut app, "Sel 3-3");
 }
+
+fn details_after_a_paragraph() -> Value {
+    json!({
+        "type": "doc",
+        "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "前" }] },
+            details("", true, "")
+        ]
+    })
+}
+
+/// The commands bound to `key`, as the editor runs them with the details
+/// extension on: the extension's own before the base keymap's, as an editor
+/// built from the starter kit and `Details` has them.
+fn bindings(schema: &Schema, key: &str) -> Vec<nsh_base::rich_editor::commands::BoxCommand> {
+    use nsh_base::rich_editor::extensions::{ExtensionManager, kit};
+    let manager = ExtensionManager::new(vec![kit::starter_kit(), kit::details_kit()])
+        .expect("the starter kit and details resolve");
+    manager
+        .keymap()
+        .into_iter()
+        .chain(starter::keymap(schema))
+        .filter(|(name, _)| name == key)
+        .map(|(_, command)| command)
+        .collect()
+}
+
+/// The state after `key`, with the caret at `at`: the first binding that
+/// applies, as the editor's keymap runs them.
+fn pressed_in(doc: Value, at: usize, key: &str) -> Option<EditorState> {
+    use nsh_base::rich_editor::state::TextSelection;
+    let s = session(doc);
+    let state = s.state();
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(state.doc(), at, None));
+    let state = state.apply(tr).ok()?;
+    for command in bindings(state.schema(), key) {
+        let mut out = None;
+        if !command(&state, Some(&mut |tr| out = Some(tr))) {
+            continue;
+        }
+        return Some(match out {
+            Some(tr) => state.apply(tr).ok()?,
+            None => state,
+        });
+    }
+    None
+}
+
+fn caret(state: &EditorState) -> (usize, usize) {
+    (state.selection().from(), state.selection().to())
+}
+
+#[test]
+fn backspace_deletes_a_fold_that_holds_nothing() {
+    let after = pressed_in(details_after_a_paragraph(), 5, "Backspace")
+        .expect("Backspace deletes a fold with an empty title and an empty body");
+    assert_eq!(doc_text(after.doc()), "前");
+    assert_eq!(
+        caret(&after),
+        (2, 2),
+        "the caret at the end of the block before"
+    );
+}
+
+#[test]
+fn backspace_in_the_body_of_a_fold_that_holds_nothing_deletes_it() {
+    let after = pressed_in(details_after_a_paragraph(), 8, "Backspace")
+        .expect("Backspace in the body deletes the fold holding nothing");
+    assert_eq!(doc_text(after.doc()), "前");
+    assert_eq!(caret(&after), (2, 2));
+}
+
+#[test]
+fn backspace_keeps_a_fold_that_holds_a_rule() {
+    let mut doc = details_after_a_paragraph();
+    doc["content"][1]["content"][1]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "horizontalRule" }));
+    assert!(
+        pressed_in(doc, 5, "Backspace").is_none(),
+        "a fold holding a rule is not empty: it is not deleted"
+    );
+}
+
+#[test]
+fn backspace_in_a_fold_holding_only_text_keeps_it() {
+    assert!(
+        pressed_in(
+            json!({ "type": "doc", "content": [details("标题", true, "里")] }),
+            2,
+            "Backspace"
+        )
+        .is_none(),
+        "a fold with a title and a body is not empty"
+    );
+}
+
+#[test]
+fn backspace_in_the_only_fold_leaves_an_empty_paragraph() {
+    let after = pressed_in(details_doc("", true, ""), 2, "Backspace")
+        .expect("the document cannot be empty: a paragraph takes the fold's place");
+    assert_eq!(doc_text(after.doc()), "");
+    assert_eq!(after.doc().child_count(), 1);
+    assert_eq!(after.doc().child(0).ty().name(), "paragraph");
+    assert_eq!(caret(&after), (1, 1));
+}
+
+#[test]
+fn backspace_deletes_a_fold_that_holds_nothing_in_the_app() {
+    let mut app = start(details_doc("", true, ""));
+    // The first press puts the caret in the summary, as in any text block.
+    app.type_text("id:editor", "").unwrap();
+    see(&mut app, "Sel 2-2");
+    keys(&mut app, &["Backspace"]);
+    see(&mut app, "Tree doc(paragraph)");
+}

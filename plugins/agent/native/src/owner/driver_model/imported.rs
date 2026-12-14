@@ -113,7 +113,7 @@ impl DriverModel {
                                 },
                                 &content,
                                 language,
-                                modalities,
+                                self.media_projection(modalities),
                                 false,
                                 None,
                                 &self.resources,
@@ -175,7 +175,7 @@ impl DriverModel {
                                 },
                                 &result.body,
                                 language,
-                                modalities,
+                                self.media_projection(modalities),
                                 &self.resources,
                                 &self.cancellation,
                             )

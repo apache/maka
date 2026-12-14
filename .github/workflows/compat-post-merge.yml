@@ -39,6 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: ./.github/actions/ci-setup
@@ -63,6 +64,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           node scripts/rust/compat-capsule.mjs verify-release \
             --bin "${CARGO_TARGET_DIR:-target}/debug/maka" \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_REPOSITORY" \
+            --target-commit "$GITHUB_SHA"

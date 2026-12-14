@@ -2,7 +2,7 @@
 //! values as `nsh-js` does with QuickJS's, in an arena of JSON values
 //! (`undefined` apart), so props, events and results convert as they do
 //! for an app; and for UI sets that read values the core keeps as JSON
-//! ([`from_json`]).
+//! ([`from_json`], [`to_json`]).
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::{cell::RefCell, rc::Rc};
@@ -86,6 +86,16 @@ pub fn from_json<T: super::JsValue>(json: &JsonValue) -> Result<T, PropError> {
     let host = JsonHost::default();
     let raw = host.value(json.clone());
     T::from_js(JsIn::new(&host, raw))
+}
+
+/// JSON value `value` is as JS sees it: the inverse of [`from_json`], so
+/// a UI set that keeps an app's objects as JSON (a native view's list of
+/// items) writes them without a second set of derives. A value JS reads
+/// as `undefined` is `null`.
+pub fn to_json<T: super::JsValue>(value: &T) -> Result<JsonValue, PropError> {
+    let host = JsonHost::default();
+    let raw = value.to_js(&host)?;
+    Ok(host.read(raw).unwrap_or(JsonValue::Null))
 }
 
 /// The data JS hears with `event` (`None`: none).

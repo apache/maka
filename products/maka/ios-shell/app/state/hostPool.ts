@@ -96,7 +96,6 @@ export const clearDeepLink = () => deepLinkRequest.set(null);
 
 // Inline notices & transient feedback toast.
 const recoveryNotices = signal(new Map<string, OperationRecovery>());
-const disconnectNotices = signal(new Map<string, string>());
 const toastMessage = signal<string | null>(null);
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -107,7 +106,16 @@ export const isBootstrapped = () => bootstrapped();
 export const hostBootstrapError = () => bootstrapError();
 export const savedHosts = computed<SavedHostItem[]>(() => snapshot()?.hosts ?? []);
 export const devicePeerId = computed<string>(() => snapshot()?.devicePeerId ?? '');
-export const serverConfigured = () => snapshot()?.serverConfigured === true;
+export const joinedServer = () => snapshot()?.server;
+export const serverConfigured = () => joinedServer() != null;
+export function directoryStatus() {
+  const status = joinedServer()?.sync;
+  if (!status) return undefined;
+  if (status === 'accessDenied') return tr('Maka Server denied access');
+  if (status === 'unavailable' || !network().online) return tr('Can’t reach Maka Server');
+  if (status === 'loading') return tr('Syncing computers…');
+  return undefined;
+}
 export const hasPairedHosts = computed<boolean>(
   () => savedHosts().length > 0 || serverConfigured(),
 );
@@ -143,8 +151,26 @@ export function hostRecoveryNotice(rootId: string): OperationRecovery | undefine
   if (notice?.session === activeHostInfo(rootId)?.session) return notice;
 }
 
-export function hostDisconnectNotice(rootId: string): string | undefined {
-  if (!hostConnectionProgress(rootId)) return disconnectNotices().get(rootId);
+export function manualHostConnection(rootId: string) {
+  const state = hostConnectionState(rootId);
+  return (state.status === 'offline' || state.status === 'error') && state.autoReconnect === false
+    ? state
+    : null;
+}
+
+export function hostListStatus(hosts: SavedHostItem[]) {
+  if (!hosts.length) return 'empty';
+  if (hosts.some(({ rootId }) => isHostConnected(rootId))) return 'connected';
+  if (hosts.some(({ rootId }) => manualHostConnection(rootId))) return 'needsConnect';
+  for (const { rootId, mirrored } of hosts) {
+    const retry = reconnects().get(rootId);
+    const state = hostConnectionState(rootId);
+    if (retry?.kind === 'manual' && state.status === 'connecting') return 'connecting';
+    if (mirrored || state.status === 'error') continue;
+    if (retry?.kind === 'scheduled' && reconnectAvailable()) return 'connecting';
+    if (retry?.kind === 'dialing' && retry.error === undefined) return 'connecting';
+  }
+  return 'offline';
 }
 
 const paths = signal<Record<string, { generation: number; pathSummary: PathSummary | null }>>({});
@@ -271,14 +297,6 @@ export function dismissRecoveryNotice(rootId: string) {
   });
 }
 
-export function dismissDisconnectNotice(rootId: string) {
-  disconnectNotices.update((previous) => {
-    const next = new Map(previous);
-    next.delete(rootId);
-    return next;
-  });
-}
-
 export function selectScope(scope: string | null) {
   hapticSelection();
   selectedScope.set(scope);
@@ -333,16 +351,6 @@ function applySnapshot(next: HostStateSnapshot) {
     for (const rootId of recoveryNotices().keys()) {
       if (!roots.has(rootId)) dismissRecoveryNotice(rootId);
     }
-    for (const rootId of disconnectNotices().keys()) {
-      if (!roots.has(rootId) || isHostConnected(rootId)) dismissDisconnectNotice(rootId);
-    }
-    if (next.disconnectedRootId && next.disconnectReason && roots.has(next.disconnectedRootId)) {
-      const { disconnectedRootId, disconnectReason } = next;
-      disconnectNotices.update((previous) =>
-        new Map(previous).set(disconnectedRootId, disconnectReason),
-      );
-    }
-
     syncReconnect(prev === null);
   });
 
@@ -666,19 +674,24 @@ function syncHostReconnect(rootId: string, immediate = false) {
   setReconnect(rootId, scheduled);
 }
 
-let directoryFlight: Promise<void> | undefined;
+let directoryFlight: { generation: number; done: Promise<void> } | undefined;
 
-export function discoverServer() {
-  return (directoryFlight ??= refreshServer()
+function discoverServer() {
+  const { generation } = joinedServer()!;
+  if (directoryFlight?.generation === generation) return directoryFlight.done;
+  const done = refreshServer(generation)
     .then(applySnapshot)
     .finally(() => {
-      directoryFlight = undefined;
-    }));
+      if (directoryFlight?.done === done) directoryFlight = undefined;
+    });
+  directoryFlight = { generation, done };
+  return done;
 }
 
 export async function configureServer(input: Parameters<typeof enrollServer>[0]) {
-  await enrollServer(input);
-  await discoverServer();
+  const joined = await enrollServer(input);
+  applySnapshot(joined);
+  if (joined.server?.generation === joinedServer()?.generation) refreshDirectory();
 }
 
 function syncReconnect(immediate = false) {
@@ -701,8 +714,9 @@ function refreshDirectory() {
 }
 
 export function retryDisconnectedHosts(scopeRootId: string | null = null) {
-  let refreshMirrors = false;
-  for (const { rootId, mirrored, ephemeral } of savedHosts()) {
+  const hosts = savedHosts();
+  let refreshMirrors = scopeRootId === null && !hosts.some((host) => host.mirrored);
+  for (const { rootId, mirrored, ephemeral } of hosts) {
     if (ephemeral || (scopeRootId !== null && scopeRootId !== rootId)) continue;
     const state = hostConnectionState(rootId);
     if (state.status !== 'offline' && state.status !== 'error') continue;

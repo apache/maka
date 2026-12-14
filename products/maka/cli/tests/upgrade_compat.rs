@@ -482,11 +482,34 @@ async fn wait_work_completed(client: &Client, session: &str, target: Value) -> V
     }
 }
 
+async fn set_global_memory(client: &Client, enabled: bool) {
+    let prefs = call(
+        client,
+        "settings",
+        "assistantPreferences",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    let result = call(
+        client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": prefs["revision"],
+            "mutation": {"kind": "memory", "value": {"enabled": enabled, "agentReadEnabled": enabled}}
+        }),
+        Attachments::new(),
+    ).await;
+    assert_eq!(result["kind"], "committed", "{result}");
+}
+
 async fn seed_automatic_memory(
     client: &Client,
     workspace: &Path,
     connection_id: &str,
 ) -> AutomaticMemoryCapsule {
+    set_global_memory(client, false).await;
     let automatic_session = call(
             client,
             "agent",
@@ -513,6 +536,28 @@ async fn seed_automatic_memory(
     .await;
     assert_eq!(seeded["kind"], "queued", "{seeded}");
     wait_run_completed(client, &session_id, seeded["messageId"].as_str().unwrap()).await;
+    let before = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId":session_id}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(before["enabled"], false, "{before}");
+    assert_eq!(before["epoch"], 0, "{before}");
+    set_global_memory(client, true).await;
+    let inherited = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId": session_id}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(inherited["enabled"], true, "{inherited}");
+    assert_eq!(inherited["epoch"], 0, "{inherited}");
+    assert_eq!(inherited["receipts"], json!([]), "{inherited}");
     let (status, authorization) = call_with_ref(
         client,
         "agent",
@@ -966,6 +1011,30 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&98) {
+                let retired: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_memories WHERE state='unresolved')
+                        OR EXISTS(SELECT 1 FROM agent_memory_relations WHERE kind='conflict')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !retired,
+                    "memory conflict candidates survived upgrade in {rel}"
+                );
+                let mut receipts = conn.prepare(
+                    "SELECT result FROM agent_memory_automatic_receipts WHERE result IS NOT NULL",
+                ).unwrap();
+                let mut rows = receipts.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    serde_json::from_str::<maka_agent_facts::memory::MemoryBatchResult>(
+                        row.get_ref(0).unwrap().as_str().unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
             if has_runs > 0 && versions.contains(&72) {
                 // v72 installs an empty preparation journal on old Roots, without
                 // treating any existing Session or inspection archive as activated.
@@ -1474,7 +1543,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         }
                     }
                 }
-                for missing in expected_former.difference(&existing_former) {
+                if let Some(missing) = expected_former.difference(&existing_former).next() {
                     panic!(
                         "migration 87 left Bot identity without former/ marker {missing} on {rel}"
                     );
@@ -1943,6 +2012,21 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 assert_eq!(
                     fk_violations, 0,
                     "v94 foreign key integrity violated on {rel}"
+                );
+            }
+            if versions.contains(&99) {
+                let partial: Option<i64> = conn
+                    .query_row(
+                        "SELECT partial FROM pragma_index_list('content_packs') WHERE name = 'content_packs_gc'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap();
+                assert_eq!(
+                    partial,
+                    Some(1),
+                    "v99 must create partial index content_packs_gc on content_packs ({rel})"
                 );
             }
             if has_runs > 0 && versions.contains(&95) {
@@ -2737,18 +2821,6 @@ async fn produce_capsule(
         let memory_id = memory["id"].as_str().unwrap().to_owned();
         let _ = recall_search(&client, &nonce).await;
 
-        let prefs = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
-        let memory_enabled = call(
-            &client,
-            "settings",
-            "updateAssistantPreferences",
-            json!({
-                "expectedRevision": prefs["revision"],
-                "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
-            }),
-            Attachments::new(),
-        ).await;
-        assert_eq!(memory_enabled["kind"], "committed", "{memory_enabled}");
         let automatic_memory = Some(seed_automatic_memory(&client, &dirs.workspace, &connection_id).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
@@ -3391,7 +3463,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "cold upgrade did not preserve exactly the valid legacy pairing");
         }
         if let Some((_, directory, fixture, config_revision)) = &maka_server {
-            maka_server_compat::verify_live(directory, fixture, &manifest).await;
+            maka_server_compat::verify_live(directory, fixture, &manifest, &dirs).await;
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     match tokio::fs::read(dirs.root.join("shared-config.json")).await {
@@ -3531,6 +3603,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             Attachments::new(),
         )
         .await;
+        let global_memory_policy = manifest.migrations["configuration-rust.sqlite"].contains(&12);
+        assert_eq!(prefs["memory"]["enabled"], global_memory_policy, "{prefs}");
+        assert_eq!(prefs["memory"]["agentReadEnabled"], global_memory_policy, "{prefs}");
         assert_eq!(
             prefs["compactionPrompt"], COMPACTION_PROMPT,
             "assistantPreferences lost across upgrade: {prefs}"
@@ -3795,7 +3870,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 json!({"sessionId": automatic.session_id}),
                 Attachments::new(),
             ).await;
-            for field in ["enabled", "epoch", "settledThrough", "pendingThrough", "receipts"] {
+            assert_eq!(restored["enabled"], global_memory_policy, "{restored}");
+            for field in ["epoch", "settledThrough", "pendingThrough", "receipts"] {
                 assert_eq!(restored[field], automatic.status[field], "{restored}");
             }
             let authorization = call(
@@ -4149,6 +4225,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 json!({"sessionId": automatic.session_id}),
                 Attachments::new(),
             ).await;
+            assert_eq!(after_continuation["enabled"], true, "{after_continuation}");
             assert_eq!(after_continuation["settledThrough"], automatic.status["settledThrough"]);
             assert!(after_continuation["pendingThrough"].is_null());
             let manual = call(&client, "agent", "compact", json!({
@@ -5330,8 +5407,16 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&98),
+            "cold startup must retire pending memory candidates",
+        );
+        assert!(
             upgraded_migrations["configuration-rust.sqlite"].contains(&7),
             "cold startup must apply the unified Settings migration",
+        );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&12),
+            "cold startup must migrate global memory consent",
         );
         assert!(
             upgraded_migrations["configuration-rust.sqlite"].contains(&10),
@@ -5340,6 +5425,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(
             upgraded_migrations["runtime-rust.sqlite"].contains(&97),
             "cold startup must converge legacy archive retirements (0097)",
+        );
+        assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&99),
+            "cold startup must install content_packs_gc partial index (0099)",
         );
         {
             use maka_config::channels::{
@@ -5402,6 +5491,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         sender_id: "compat-sender".into(),
                         external_message_id: "compat-msg-1".into(),
                         text: "hello".into(),
+                    attachments: Vec::new(),
                         reply_target: json!({"chat": "compat-conv"}),
                     },
                 )
@@ -5413,7 +5503,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             };
             assert!(
                 compat_settings
-                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into())
+                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into(), Vec::new())
                     .await
                     .unwrap()
             );
@@ -5486,7 +5576,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         "compat-bot-1".into(),
                         2,
                         "proactive compat".into(),
-                    )
+                     Vec::new(),)
                     .await
                     .unwrap()
             );
@@ -5511,10 +5601,68 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 compat_settings
                     .channel_outbox_ack(
                         dep,
-                        provider,
+                        provider.clone(),
                         ch_id,
                         2,
                         proactive_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            let maka_config::channel_media::StageOutboundMedia::Staged(staged_media) =
+                compat_settings
+                    .channel_media_stage_outbound(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat.png".into(),
+                        "image/png".into(),
+                        b"compat-png".to_vec(),
+                    )
+                    .await
+                    .unwrap()
+            else {
+                panic!("outbound media should stage after v13 upgrade");
+            };
+            assert!(
+                compat_settings
+                    .channel_proactive_enqueue(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat-bot-1".into(),
+                        3,
+                        String::new(),
+                        vec![staged_media.clone()],
+                    )
+                    .await
+                    .unwrap()
+            );
+            let media_outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].text.is_empty());
+                    assert_eq!(items[0].attachments, vec![staged_media.clone()]);
+                    items[0].id
+                }
+                other => panic!("expected attachment-only proactive item, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        media_outbox_id,
                         OutboxAckOutcome::Delivered,
                         None,
                         None,
@@ -5540,6 +5688,148 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 prev_versions.iter().all(|v| now_versions.contains(v)),
                 "database {db} lost previously applied migrations: before={prev_versions:?}, after={now_versions:?}"
             );
+        }
+
+        // Verify post-upgrade v99 content_packs_gc behavior end-to-end on the upgraded Root:
+        // packed reads, orphan non-app pack GC, active pack preservation, and app-owned pack protection.
+        {
+            let db_path = dirs.root.join("runtime-rust.sqlite");
+            let pre_existing_packed_shas: Vec<String> = {
+                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+                conn.prepare(
+                    "SELECT content_sha256 FROM contents WHERE encoding = 4 ORDER BY id ASC LIMIT 32",
+                )
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+            };
+
+            let run_compact = || async {
+                let store = maka_transport::open_store(
+                    open_compat_root_owner(&dirs.root).await,
+                    &maka_product_native::root_migrations(),
+                )
+                .await
+                .unwrap();
+                store.compact_storage().await.unwrap();
+                store.close().await.unwrap();
+            };
+
+            // Seed >= 16 rows / >= 16 KiB first so compact_storage crosses pack thresholds,
+            // advances the cursor, and safely absorbs any pre-existing small unpacked rows into active_pack_id.
+            let active_batch: Vec<(i64, String, Vec<u8>)> = {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let shared_blob: String = (0..24usize)
+                    .map(|chunk| {
+                        hex::encode(Sha256::digest(format!(
+                            "upgrade-compat-active-pack-chunk-{chunk}"
+                        )))
+                    })
+                    .collect();
+                let mut rows = Vec::new();
+                let tx = conn.unchecked_transaction().unwrap();
+                for i in 0..16usize {
+                    let body = format!(
+                        r#"{{"compat":"v99","batch":"active","seq":{i},"pad":"{shared_blob}"}}"#
+                    )
+                    .into_bytes();
+                    let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                    let cid = maka_event_log::content::put(&tx, &sha, &body).unwrap();
+                    rows.push((cid, sha, body));
+                }
+                tx.commit().unwrap();
+                rows
+            };
+
+            run_compact().await;
+
+            let (active_pack_id, orphan_pack_id, app_pack_id): (i64, i64, i64) = {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let active_id: Option<i64> = conn
+                    .query_row(
+                        "SELECT pack_id FROM contents WHERE id = ?1",
+                        [active_batch[0].0],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let active_id = active_id.expect("active compat batch must be packed into content_packs");
+                let tx = conn.unchecked_transaction().unwrap();
+                tx.execute(
+                    "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
+                     SELECT logical_bytes, payload, 0 FROM content_packs WHERE id = ?1",
+                    [active_id],
+                )
+                .unwrap();
+                let orphan_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
+                     SELECT logical_bytes, payload, 1 FROM content_packs WHERE id = ?1",
+                    [active_id],
+                )
+                .unwrap();
+                let app_id = tx.last_insert_rowid();
+                tx.commit().unwrap();
+                (active_id, orphan_id, app_id)
+            };
+
+            run_compact().await;
+
+            let conn =
+                Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            maka_event_log::content::register_sql_functions(&conn).unwrap();
+            let pack_exists = |id: i64| -> bool {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM content_packs WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert!(
+                !pack_exists(orphan_pack_id),
+                "compact_storage must reclaim unreferenced non-app pack {orphan_pack_id}"
+            );
+            assert!(
+                pack_exists(active_pack_id),
+                "compact_storage must preserve active referenced pack {active_pack_id}"
+            );
+            assert!(
+                pack_exists(app_pack_id),
+                "compact_storage must preserve owned_by_apps = 1 pack {app_pack_id}"
+            );
+            for (_, sha, expected) in &active_batch {
+                let actual = maka_event_log::content::read(&conn, sha)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("packed content {sha} missing after compact_storage"));
+                assert_eq!(
+                    &actual, expected,
+                    "packed content {sha} bytes diverged after compact_storage"
+                );
+            }
+            for sha in &pre_existing_packed_shas {
+                let actual = maka_event_log::content::read(&conn, sha)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("pre-existing packed content {sha} missing after compact_storage")
+                    });
+                let expected_hex = sha.strip_prefix("sha256:").unwrap_or(sha);
+                assert_eq!(
+                    hex::encode(Sha256::digest(&actual)),
+                    expected_hex,
+                    "pre-existing packed content {sha} failed independent SHA-256 verification"
+                );
+            }
+            let integrity: String = conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
         }
     })
     .catch_unwind()

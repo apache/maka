@@ -831,6 +831,18 @@ pub fn channel_runtime_contract() -> Contract {
                         MethodMode::Mutation,
                     ),
                 ),
+                (
+                    "channelMediaPut".into(),
+                    method::<crate::channels::MediaPut, maka_config::channels::ChannelMediaPutResult>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "channelMediaGet".into(),
+                    method::<crate::channels::MediaGet, crate::channels::MediaGetResponse>(
+                        MethodMode::Query,
+                    ),
+                ),
             ]),
         },
     }

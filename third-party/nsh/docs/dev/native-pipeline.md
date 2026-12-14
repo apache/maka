@@ -48,12 +48,12 @@ loader). Where each one is implemented and declared: `js-modules.md`.
   `ErrorBoundary` (Rust's `catch_error`);
   the primitives `View`, `Text`, `Scroll`, `Input`, `Overlay`.
 - `nsh:rt` (only compiled code imports it): `element`, `text`, `append`, `insert`, `prop`, `bindProp`, `spread`,
-  `component`, `cond`, `each`, `merge`, `list`, `setup`, `font`, `metaUrl`. The bundle shares one `import.meta`, so
+  `component`, `cond`, `each`, `merge`, `list`, `setup`, `font`, `metaUrl`, `template`, `clone`. The bundle shares one `import.meta`, so
   the compiler turns each module's `import.meta.url` into `metaUrl("<its path in the app>")` (a module that mentions
   `import.meta` goes through the compiler even without JSX), which `dom.rs` resolves against the app's directory
   (`${pluginDir}` as a `file:` URL), else the page's URL (`HostOptions::base_url`), else `asset:/`. `import.meta`
   itself is left as it is.
-- `nsh`'s `windowSize`, `colorScheme`, `fontScale`, `pixelRatio`, `locale`, `platform` and
+- `nsh`'s `windowSize`, `colorScheme`, `accentColor`, `fontScale`, `pixelRatio`, `locale`, `platform` and
   `reduceMotion`, `screenReaderEnabled`, `announce`, `setAccessibilityFocus`: the environment (`env.rs`), one
   signal per part written when the platform reports a change, read through read-only accessors.
 - `nsh`'s primitives `List`, `Canvas` (with `Path2D`, `CanvasRenderingContext2D`, `CanvasGradient`), `WebView`,
@@ -100,8 +100,22 @@ module:
 - **Host elements and components**: static props and children are set once, changing ones are followed natively
   (Solid's rule: an expression changes when it calls something or reads a member outside nested functions).
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
+  A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
+  `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
+  `mergeProps` does; a name or a literal is passed as it is.
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
+- **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and
+  plain objects of them, such as a `style` object) and whose children are such elements or text compiles to one
+  description, `[tag, props, ...children]`, declared at the top of the module with `template` (identical subtrees
+  share one), and each place that renders it to `clone(template)`. A bare element with no prop or child stays an
+  `element` call. The renderer decodes the description's styles and props once, on the first instance, and sends each
+  instance as one `Op::CreateTemplate` (node `i` gets id `id + 2 * i`), which `Core::apply` applies as the `Create`,
+  `CreateText`, `SetStyle`, `SetProp` and `Insert` ops it stands for: the nodes, styles, mount items and native views
+  are the ones those ops make, with no JS call, prop decoding or op per node. A description holding a prop only
+  `set_prop`'s other branches handle (a handler, a ref, platform props, part styles, animated values; `dom.rs`
+  `packs`), an element other than a view or a text, or text outside a text is made node by node as `element`,
+  `prop`, `text` and `append` make it; so is every instance in the browser runtime (`browser/dom.js`).
 - **Components** that take their props apart in their first parameter (`function Title({ text })`) get a build
   warning naming the props to read instead (`props.rs`, target `nsh::build`): each would be read once. Taking them
   apart in the body (`const { id } = props;`) is left alone. This check and the unknown-class one (`classes.rs`) read
@@ -164,7 +178,8 @@ module:
 `createNavStack`, `NavStack`, `NavPage` and `Dialog` are natives (`navigation.rs`), which `nsh/base` exports
 (`Registry::native_values`). A stack renders each route (each push its own entry, the same route pushed twice
 included) with the app's function into a page, the app's `<NavPage>` or one around what it rendered (also when a hot
-component returns an accessor); a page the user pops natively removes its route and calls `onDismiss`; pages and dialogs
+component returns an accessor, and when a context provider or a fragment around the `<NavPage>` renders a list of
+it alone); a page the user pops natively removes its route and calls `onDismiss`; pages and dialogs
 provide the insets they report to what they render (`safeAreaInsets`). The handlers of a page's and a dialog's native
 events are the runtime's: they keep the stack in step and call the app's props (`onDismiss`, `onBackPress`, `onOpen`,
 `onClose`, `onCancel`, `onOpenChange`), so the app's names are not the core's events' (`onDismiss`,

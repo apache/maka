@@ -83,6 +83,7 @@ fn Fields() -> impl IntoElement {
                             .w_full()
                             .h(px(30.0))
                             .focusable(true)
+                            .disabled(move || query.with(|q| q == "@a"))
                             .style_when(
                                 move || query.with(|q| q == "@a"),
                                 |s| s.h(px(40.0)).bg(rgb(0xcccccc)),
@@ -450,7 +451,8 @@ pub(super) fn run() {
     accepts_past_max_length(&window, &root, "accepted");
     accepts_past_max_length(&window, &root, "accepted_area");
 
-    println!("ime: a composition is committed and reported when its input loses the focus");
+    // Disabling a focusable row in an inactive overlay panel must not steal
+    // keyboard focus from the main window's editing input.
     compose(&window, &root, "query", &NSString::from_str("@"));
     assert_eq!(commit(&window, "@"), "@");
     let choice_height = || {
@@ -461,9 +463,202 @@ pub(super) fn run() {
     };
     until("the suggestion", || choice_height() == Some(30.0));
     assert_eq!(commit(&window, "a"), "@a");
-    until("the updated suggestion", || choice_height() == Some(40.0));
+    until("the disabled suggestion", || choice_height() == Some(40.0));
     assert_eq!(editor_text(&window), "@a");
     assert_eq!(commit(&window, "b"), "@ab");
+
+    println!("ime: a composition is committed and reported when its input loses the focus");
+    surface.stop();
+    window.close();
+    #[cfg(feature = "js")]
+    reparenting_composing_multiline_commits_and_unfocuses(mtm);
+}
+
+#[cfg(feature = "js")]
+fn reparenting_composing_multiline_commits_and_unfocuses(mtm: MainThreadMarker) {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let channel = nsh_engine::HostChannel::new();
+    let log: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let log_cb = log.clone();
+    channel.handle("evt", move |mut call| {
+        if let Some(s) = call.take_data().as_str() {
+            log_cb.lock().unwrap().push(s.to_owned());
+        }
+    });
+    let js = r#"
+        import { mount, host } from "nsh";
+        import { element, prop, append } from "nsh:rt";
+        mount(() => {
+            const root = element("view");
+            prop(root, "style", { flex: 1, padding: 16, gap: 8 });
+            const slotA = element("view");
+            prop(slotA, "testID", "slot-a");
+            prop(slotA, "style", { width: 320, height: 100 });
+            const slotB = element("view");
+            const detached = element("view");
+            prop(slotB, "testID", "slot-b");
+            prop(slotB, "style", { width: 320, height: 100 });
+            const single = element("input");
+            prop(single, "testID", "reparent-single");
+            prop(single, "style", { width: 300, height: 32 });
+            prop(single, "onBlur", () => host.post("evt", "single-blur"));
+            const area = element("input");
+            prop(area, "testID", "reparent-area");
+            prop(area, "multiline", true);
+            prop(area, "style", { width: 300, height: 40 });
+            prop(area, "onChange", (e) => host.post("evt", "change " + e.value));
+            prop(area, "onCompositionChange", (c) => host.post("evt", "comp " + c.composing + " " + c.text));
+            prop(area, "onBlur", () => host.post("evt", "area-blur"));
+            append(slotA, single);
+            append(slotA, area);
+            append(root, slotA);
+            append(root, slotB);
+            host.on("move-single", () => append(slotB, single));
+            host.on("move-area", () => append(slotB, area));
+            host.on("move-area-back", () => append(slotA, area));
+            host.on("detach-area", () => append(detached, area));
+            return root;
+        });
+    "#;
+    let mut bundle = nsh_engine::Bundle::source(js.to_owned());
+    bundle.policy.declared = Some(
+        nsh_core::access::Capabilities::from_json(&serde_json::json!({ "host": true })).unwrap(),
+    );
+    let frame = NSRect::new(NSPoint::new(220.0, 220.0), NSSize::new(400.0, 260.0));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    let options = platform::AppOptions {
+        size: (400, 260),
+        host: channel.clone(),
+        ..Default::default()
+    };
+    let surface = platform::AppView::new(mtm, options);
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Js(bundle));
+    window.makeKeyAndOrderFront(None);
+    let root = surface.view();
+    until("reparent inputs mount", || {
+        view_with_id(&root, "reparent-single").is_some()
+            && view_with_id(&root, "reparent-area").is_some()
+    });
+
+    // 1. Focused single-line input without composition keeps focus across a same-window move.
+    let single_host = view_with_id(&root, "reparent-single").expect("single host");
+    let tf = find(&single_host, &|v| v.downcast_ref::<NSTextField>().is_some())
+        .and_then(|v| v.downcast::<NSTextField>().ok())
+        .expect("single text field");
+    assert!(window.makeFirstResponder(Some(&tf)));
+    until("single editor active", || tf.currentEditor().is_some());
+    channel
+        .send("move-single", serde_json::Value::Null)
+        .unwrap();
+    until("reparent-single moved to slot-b", || {
+        view_with_id(&root, "slot-b").is_some_and(|b| view_with_id(&b, "reparent-single").is_some())
+    });
+    pump(50);
+    assert!(
+        tf.currentEditor().is_some(),
+        "focused single-line input must keep its field editor across same-window reparent"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|e| e == "single-blur"),
+        "same-window move must not blur a focused single-line input: {:?}",
+        log.lock().unwrap()
+    );
+
+    // 2. Focused multiline input without composition keeps focus across a same-window move.
+    let area_host = view_with_id(&root, "reparent-area").expect("area host");
+    let tv = find(&area_host, &|v| v.downcast_ref::<NSTextView>().is_some())
+        .and_then(|v| v.downcast::<NSTextView>().ok())
+        .expect("multiline text view");
+    assert!(window.makeFirstResponder(Some(&tv)));
+    until("area first responder", || {
+        window.firstResponder().is_some_and(|r| {
+            std::ptr::eq(&*r as *const _ as *const (), &*tv as *const _ as *const ())
+        })
+    });
+    channel.send("move-area", serde_json::Value::Null).unwrap();
+    until("reparent-area moved to slot-b", || {
+        view_with_id(&root, "slot-b").is_some_and(|b| view_with_id(&b, "reparent-area").is_some())
+    });
+    pump(50);
+    assert!(
+        window.firstResponder().is_some_and(|r| std::ptr::eq(
+            &*r as *const _ as *const (),
+            &*tv as *const _ as *const ()
+        )),
+        "focused multiline input must stay first responder across same-window reparent"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|e| e == "area-blur"),
+        "same-window move must not blur a focused multiline input: {:?}",
+        log.lock().unwrap()
+    );
+    assert!(
+        !tv.isHiddenOrHasHiddenAncestor(),
+        "in-tree pad must stay unhidden after same-window reparent"
+    );
+
+    // 3. A composing multiline input keeps focus and its active IME composition across
+    // a same-window reparent, then commits and blurs when detached from the window.
+    compose(&window, &root, "reparent-area", &NSString::from_str("かな"));
+    until("reparent-area composition started", || {
+        log.lock().unwrap().iter().any(|e| e == "comp true かな")
+    });
+    channel
+        .send("move-area-back", serde_json::Value::Null)
+        .unwrap();
+    until("reparent-area moved back to slot-a", || {
+        view_with_id(&root, "slot-a").is_some_and(|a| view_with_id(&a, "reparent-area").is_some())
+    });
+    pump(50);
+    assert!(
+        tv.hasMarkedText(),
+        "same-window reparent must keep active IME composition intact"
+    );
+    assert!(
+        window.firstResponder().is_some_and(|r| std::ptr::eq(
+            &*r as *const _ as *const (),
+            &*tv as *const _ as *const ()
+        )),
+        "same-window reparent must keep composing multiline input as first responder"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|e| e == "area-blur"),
+        "same-window reparent must not blur a composing multiline input: {:?}",
+        log.lock().unwrap()
+    );
+    channel
+        .send("detach-area", serde_json::Value::Null)
+        .unwrap();
+    until("reparent-area detached", || {
+        view_with_id(&root, "reparent-area").is_none()
+    });
+    until("detached area committed and ended composition", || {
+        let events = log.lock().unwrap();
+        events.iter().any(|e| e == "change かな")
+            && events.iter().any(|e| e == "comp false ")
+            && events.iter().any(|e| e == "area-blur")
+    });
+    assert!(
+        !tv.hasMarkedText(),
+        "marked text must be committed before leaving the window"
+    );
+    assert!(
+        !tv.isHidden(),
+        "in-tree pad must stay unhidden after leaving the window"
+    );
     surface.stop();
     window.close();
 }

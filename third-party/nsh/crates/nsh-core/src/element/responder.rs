@@ -79,6 +79,12 @@ impl PanGesture {
             return;
         }
         self.active_touches = n;
+        if n == 0 {
+            // The last finger lifted: no centroid is left to follow, so the
+            // gesture ends where the fingers were (the release reads it).
+            self.last = (lx, ly, touch.timestamp, 0);
+            return;
+        }
         if n == ln {
             // Timestamps are milliseconds, velocities per second.
             let dt = (touch.timestamp - lt).max(1.0) as f32 / 1000.0;
@@ -263,4 +269,62 @@ pub(crate) struct ResponderEl {
 /// `node`'s part in the negotiation, made on first use.
 pub(crate) fn of(node: &mut super::ElNode) -> &mut ResponderEl {
     std::rc::Rc::make_mut(node.responder.get_or_insert_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PointerType;
+
+    fn finger(id: u32, x: f32, y: f32, changed: bool) -> TouchPoint {
+        TouchPoint {
+            id,
+            target: 1,
+            path: Vec::new(),
+            page: point(px(x), px(y)),
+            location: point(px(x), px(y)),
+            changed,
+            pointer_type: PointerType::Touch,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        }
+    }
+
+    fn touch(phase: TouchPhase, timestamp: f64, points: Vec<TouchPoint>) -> TouchEvent {
+        TouchEvent {
+            phase,
+            timestamp,
+            points,
+            activated: None,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_last_finger_lifting_leaves_the_gesture_where_it_was() {
+        let mut gesture = PanGesture::begin(&touch(
+            TouchPhase::Start,
+            0.0,
+            vec![finger(1, 10.0, 20.0, true)],
+        ));
+        gesture.update(&touch(
+            TouchPhase::Move,
+            16.0,
+            vec![finger(1, 40.0, 60.0, true)],
+        ));
+        let moved = gesture;
+        // The finger lifts: no finger is down, so no centroid to follow.
+        gesture.update(&touch(
+            TouchPhase::End,
+            32.0,
+            vec![finger(1, 40.0, 60.0, true)],
+        ));
+        assert_eq!(gesture.active_touches, 0);
+        assert_eq!(gesture.position, moved.position);
+        assert_eq!(gesture.delta, moved.delta);
+    }
 }

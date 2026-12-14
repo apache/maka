@@ -86,8 +86,8 @@ mod trust;
 pub use crate::{
     keys::{PublicKey, SecretKey},
     package::{
-        App, Contents, FileKind, Header, PackageReceipt, VerifiedPackage, build, resign,
-        source_map, verify_signature,
+        ApiVersion, App, Contents, Extension, FileKind, Header, PackageReceipt, VerifiedPackage,
+        build, resign, source_map, verify_signature,
     },
     trust::{Certificate, Revocations, TrustStore, certify, revoke},
 };
@@ -165,17 +165,27 @@ pub(crate) fn app_matches(pattern: &str, id: &str) -> bool {
 
 /// Whether semver-like `have` (`1.2.3`) is at least `needs`. Missing parts
 /// count as 0 (`1.2` is `1.2.0`); pre-release and build suffixes are
-/// ignored (`0.2.0-beta.1` is `0.2.0`).
-pub(crate) fn version_at_least(have: &str, needs: &str) -> bool {
-    let parse = |v: &str| -> [u64; 3] {
+/// ignored (`0.2.0-beta.1` is `0.2.0`). A version with a part that is not
+/// a number a `u64` holds (`abc`, an overflowing one) is not met: reading
+/// `needs` as 0 would let every runtime run a package that asked for more,
+/// and an unreadable `have` cannot prove it meets anything. A version with
+/// more than three parts (`1.2.3.4`) is not met either: dropping the fourth
+/// would read it as `1.2.3`.
+pub fn version_at_least(have: &str, needs: &str) -> bool {
+    let parse = |v: &str| -> Option<[u64; 3]> {
         let mut parts = [0; 3];
         let core = v.split(['-', '+']).next().unwrap_or_default();
-        for (part, text) in parts.iter_mut().zip(core.split('.')) {
-            *part = text.parse().unwrap_or(0);
+        let mut texts = core.split('.');
+        for (part, text) in parts.iter_mut().zip(&mut texts) {
+            *part = text.parse().ok()?;
         }
-        parts
+        // A fourth part is more than the version says, not nothing.
+        texts.next().is_none().then_some(parts)
     };
-    parse(have) >= parse(needs)
+    match (parse(have), parse(needs)) {
+        (Some(have), Some(needs)) => have >= needs,
+        _ => false,
+    }
 }
 
 /// Checks a package's minimum runtime before signing: `MAJOR.MINOR.PATCH`,
@@ -219,6 +229,21 @@ mod tests {
         assert!(version_at_least("1.2", "1.2.0"));
         assert!(version_at_least("0.2.0-beta.1", "0.2.0"));
         assert!(version_at_least("0.2.0", "0.2.0+abc"));
+        // A part that is not a number is not met, as it is not 0.
+        // Nor is a version with more than three parts: they would be dropped.
+        for needs in [
+            "abc",
+            "",
+            "1.x.0",
+            "0.2.99999999999999999999",
+            "0.-1.0",
+            "0.2.0.1",
+            "0.2.0.x",
+        ] {
+            assert!(!version_at_least("999.0.0", needs), "{needs}");
+        }
+        assert!(!version_at_least("abc", "0.0.0"));
+        assert!(!version_at_least("0.2.0.1", "0.0.0"));
     }
 
     #[test]

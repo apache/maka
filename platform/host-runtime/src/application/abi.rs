@@ -158,6 +158,12 @@ pub enum HostRequest {
         headers: BTreeMap<String, String>,
         #[serde(default)]
         body: Option<String>,
+        #[serde(default, rename = "bodyBinary")]
+        body_binary: bool,
+        #[serde(default, rename = "responseBinary")]
+        response_binary: bool,
+        #[serde(default, rename = "maxResponseBytes")]
+        max_response_bytes: Option<usize>,
         #[serde(default, rename = "timeoutMs")]
         timeout_ms: Option<u64>,
     },

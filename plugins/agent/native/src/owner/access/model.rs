@@ -218,10 +218,10 @@ impl RunAccess {
                     .memory_scope(MemoryScope::Personal)
                     .await
                     .map_err(source_authority_changed)?;
-                scope.binding = Some((
-                    self.execution.session_id.clone(),
-                    current.permission_basis(),
-                ));
+                scope.binding = maka_agent_state::memory::ScopeBinding::Session {
+                    id: self.execution.session_id.clone(),
+                    basis: current.permission_basis(),
+                };
                 scope
             };
             data.query(Authorize {

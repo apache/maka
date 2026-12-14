@@ -39,8 +39,8 @@ impl DragOptions {
     pub(crate) fn from_ms(hold: Option<f64>) -> Result<Self, String> {
         let hold = hold
             .map(|ms| {
-                Duration::try_from_secs_f64(ms / 1000.0)
-                    .map_err(|_| format!("a drag hold is milliseconds, zero or more, not {ms}"))
+                crate::duration::milliseconds(ms)
+                    .ok_or_else(|| format!("a drag hold is milliseconds, zero or more, not {ms}"))
             })
             .transpose()?;
         Ok(Self { hold })

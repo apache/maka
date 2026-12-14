@@ -174,6 +174,7 @@ impl Owner {
             .map(|_| CompletionRegistration::Registered);
         let statement = PreparedAgentSend {
             independent_append: false,
+            copies: None,
             order: None,
             queue: durable_queue::PreparedEnqueue {
                 session: session.into(),

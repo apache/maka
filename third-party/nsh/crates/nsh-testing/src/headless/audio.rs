@@ -108,7 +108,10 @@ fn wav(bytes: &[u8]) -> Option<(Duration, u64)> {
             b"data" => {
                 let rate = u64::from(byte_rate.filter(|r| *r > 0)?);
                 let size = size as u64;
-                return Some((Duration::from_secs_f64(size as f64 / rate as f64), size));
+                return Some((
+                    Duration::try_from_secs_f64(size as f64 / rate as f64).ok()?,
+                    size,
+                ));
             }
             _ => {}
         }
