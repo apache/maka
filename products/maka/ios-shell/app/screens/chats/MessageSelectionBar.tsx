@@ -25,9 +25,16 @@ import type { createMessageSelection } from './messageSelection';
 
 type Selection = ReturnType<typeof createMessageSelection>;
 
-const target = { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' } as const;
+const target = {
+  width: 44,
+  height: 44,
+  alignItems: 'center',
+  justifyContent: 'center',
+} as const;
 
 export function MessageCheckbox(props: {
+  sender: string;
+  position: number;
   selected: boolean;
   disabled: boolean;
   onPress: () => void;
@@ -35,7 +42,13 @@ export function MessageCheckbox(props: {
   return (
     <Button
       style={target}
-      accessibilityLabel={props.selected ? tr('Deselect message') : tr('Select message')}
+      accessibilityLabel={
+        (props.selected ? tr('Deselect message') : tr('Select message')) +
+        ': ' +
+        props.sender +
+        ' ' +
+        props.position
+      }
       accessibilityState={{ selected: props.selected }}
       disabled={props.disabled}
       onPress={props.onPress}

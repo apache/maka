@@ -96,7 +96,7 @@ mount(() => {
   let previews = 0;
   const previewImage = (rows: Parameters<typeof projectReply>[0]) =>
     preview.set('Preview ' + ++previews + ': ' + projectReply(rows, 'txt').replaceAll('\n\n', ' '));
-  const share = replyShare(complete, () => true, previewImage);
+  const share = replyShare(complete, () => () => true, previewImage);
   const batch = createMessageSelection({
     previewImage,
     generation: () => 1,

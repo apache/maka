@@ -36,6 +36,7 @@ import {
   withinPreviewBudget,
   type ExportMessage as Message,
 } from './replyShare';
+import { retainAvailable } from './selectionSnapshot';
 
 interface Turn {
   key: string;
@@ -111,7 +112,21 @@ export function createMessageSelection(source: {
   cleanup(reset);
   effect(() => {
     const current = state();
-    if (current && current.generation !== source.generation()) reset();
+    if (!current) return;
+    if (current.generation !== source.generation()) {
+      reset();
+      return;
+    }
+    if (current.busy || !current.picked.size) return;
+    const available = source
+      .turns()
+      .map(candidate)
+      .filter((message) => message !== undefined);
+    const picked = retainAvailable(current.picked, available, unchanged);
+    if (picked.size !== current.picked.size) {
+      state.set({ ...current, picked });
+      showToast(tr('Source unavailable'));
+    }
   });
 
   function candidate(turn: Turn): Message | undefined {
@@ -193,6 +208,7 @@ export function createMessageSelection(source: {
     const content = (format: BodyFormat) =>
       resolve()
         ?.map((message) => project(message, format))
+        .filter((text) => text.trim())
         .join('\n\n');
     const completed =
       action === 'copy'

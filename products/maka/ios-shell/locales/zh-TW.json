@@ -177,7 +177,7 @@
   "Could not save the proxy password.": "無法儲存 Proxy 密碼。",
   "Could not save the search API key.": "無法儲存搜尋 API 金鑰。",
   "Could not send the message.": "無法傳送訊息。",
-  "Could not share the reply.": "無法分享這則回覆。",
+  "Could not share text.": "無法分享文字。",
   "Could not stop the reply. Try again.": "無法停止回覆，請再試一次。",
   "Could not sync Pending": "無法同步待處理請求",
   "Could not sync chats": "無法同步聊天",

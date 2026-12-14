@@ -25,13 +25,14 @@ import { withinPreviewBudget } from './replyShare';
 
 export class ImageTooLarge extends Error {}
 
-const width = 432;
+export const replyImageWidth = 432;
+const width = replyImageWidth;
 const inset = 20;
 const maxHeight = 4096;
 // Clipboard.writeImage needs both the encoded bytes and a base64 data URL.
 const maxPngBytes = 4 * 1024 * 1024;
 // Dismissing the preview cannot cancel a submitted native bitmap render.
-let encoding = false;
+let encoding: Promise<void> = Promise.resolve();
 const body = '16px system-ui';
 const heading = '600 20px system-ui';
 const code = '14px monospace';
@@ -39,7 +40,7 @@ const cell = '14px system-ui';
 const lineHeight = 24;
 
 function wrap(ctx: CanvasRenderingContext2D, text: string, available: number) {
-  if (available < 48) throw new ImageTooLarge();
+  if (available <= 0) throw new ImageTooLarge();
   const lines: string[] = [];
   for (const line of text.replaceAll('\t', '    ').split('\n')) {
     if (lines.length * lineHeight > maxHeight) throw new ImageTooLarge();
@@ -77,13 +78,26 @@ function wrap(ctx: CanvasRenderingContext2D, text: string, available: number) {
   return lines;
 }
 
-export async function renderReplyImage(rows: readonly HistoryRow[]) {
-  if (encoding) throw new Error('Another reply image is still encoding');
+export async function renderReplyImage(rows: readonly HistoryRow[], alive: () => boolean) {
+  const previous = encoding;
+  let release!: () => void;
+  encoding = new Promise<void>((resolve) => (release = resolve));
+  await previous;
+  try {
+    if (!alive()) return null;
+    return await render(rows);
+  } finally {
+    release();
+  }
+}
+
+async function render(rows: readonly HistoryRow[]) {
   if (!withinPreviewBudget(rows)) throw new ImageTooLarge();
   const measure = new OffscreenCanvas(1, 1).getContext('2d');
   const draw: ((ctx: CanvasRenderingContext2D) => void)[] = [];
   let y = inset;
   let hasText = false;
+  const accessible: string[] = [];
   const advance = (height: number) => {
     y += height;
     if (y + inset > maxHeight) throw new ImageTooLarge();
@@ -95,6 +109,7 @@ export async function renderReplyImage(rows: readonly HistoryRow[]) {
     });
   };
   const write = (lines: string[], font: string, x: number, top: number, w: number) => {
+    accessible.push(lines.join('\n'));
     draw.push((ctx) => {
       ctx.font = font;
       ctx.fillStyle = token('foreground');
@@ -115,7 +130,11 @@ export async function renderReplyImage(rows: readonly HistoryRow[]) {
               ? block.code
               : block.type === 'math'
                 ? block.tex
-                : projectInlines(block.type === 'details' ? block.summary : block.content, 'txt');
+                : projectInlines(
+                    block.type === 'details' ? block.summary : block.content,
+                    'txt',
+                    true,
+                  );
           if (!text.trim()) break;
           hasText = true;
           const font =
@@ -131,6 +150,13 @@ export async function renderReplyImage(rows: readonly HistoryRow[]) {
         }
         case 'blockquote': {
           const top = y;
+          if (block.alert) {
+            hasText = true;
+            measure.font = body;
+            const label = block.alert.toUpperCase();
+            write(wrap(measure, label, w - 14), body, x + 14, y, w - 14);
+            advance(lineHeight + 10);
+          }
           layout(block.children, x + 14);
           if (y > top) rect(x, top, 3, y - top - 10, token('separator'));
           break;
@@ -165,7 +191,7 @@ export async function renderReplyImage(rows: readonly HistoryRow[]) {
             measure.font = font;
             const cells = row.map((c) => {
               const size = unit * (c.colspan ?? 1);
-              const text = projectInlines(c.content, 'txt');
+              const text = projectInlines(c.content, 'txt', true);
               if (text.trim()) hasText = true;
               return { size, lines: wrap(measure, text, size - 16) };
             });
@@ -200,12 +226,7 @@ export async function renderReplyImage(rows: readonly HistoryRow[]) {
   ctx.fillRect(0, 0, width, height);
   ctx.textBaseline = 'middle';
   for (const paint of draw) paint(ctx);
-  encoding = true;
-  try {
-    const png = await canvas.convertToBlob({ type: 'image/png', scale: 2 });
-    if (png.size > maxPngBytes) throw new ImageTooLarge();
-    return { png, width, height };
-  } finally {
-    encoding = false;
-  }
+  const png = await canvas.convertToBlob({ type: 'image/png', scale: 2 });
+  if (png.size > maxPngBytes) throw new ImageTooLarge();
+  return { png, width, height, accessible: accessible.filter(Boolean).join('\n') };
 }

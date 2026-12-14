@@ -171,7 +171,7 @@ import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged } from './messageSelection';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
-import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
+import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -824,8 +824,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -1511,6 +1510,10 @@ export function ChatScreen(
   const replyImage = signal<readonly HistoryRow[] | null>(null);
   const previewImage = (rows: readonly HistoryRow[]) => {
     if (replyImage()) return;
+    if (!withinPreviewBudget(rows)) {
+      showToast(tr('This reply is too large for one image.'));
+      return;
+    }
     inputRef?.blur();
     replyImage.set(rows);
   };
@@ -1787,6 +1790,9 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
+  const selectionPositions = computed(
+    () => new Map(turns().map((turn, index) => [turn.key, index + 1])),
+  );
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const candidate = computed(() => selection.candidate(props.turn));
     let mounted = true;
@@ -1794,14 +1800,20 @@ export function ChatScreen(
       mounted = false;
     });
     const share = computed(() => {
-      const scope = shareScope();
-      if (!scope || selection.active() || props.turn.role !== 'assistant') return;
+      if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
       const reply = candidate();
       if (!reply) return;
       return replyShare(
         reply,
-        () =>
-          mounted && scope === shareScope() && !selection.active() && unchanged(reply, candidate()),
+        () => {
+          const scope = shareScope();
+          return () =>
+            mounted &&
+            !!scope &&
+            scope === shareScope() &&
+            !selection.active() &&
+            unchanged(reply, candidate());
+        },
         previewImage,
       );
     });
@@ -1811,6 +1823,8 @@ export function ChatScreen(
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
+              sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
+              position={selectionPositions().get(props.turn.key)!}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -1906,6 +1920,7 @@ export function ChatScreen(
                 text={() => row().text}
                 expanded={expandedUserMessages().has(props.turn.key)}
                 onToggle={() => {
+                  if (selection.busy()) return;
                   const message = selection.candidate(props.turn);
                   if (message && selection.selected(message)) selection.toggle(message);
                   toggleUserMessage(props.turn.key);
