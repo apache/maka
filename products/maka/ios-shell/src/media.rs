@@ -96,6 +96,9 @@ pub(crate) async fn preview_document(
     if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
         return Err(error("Invalid document size"));
     }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let file = StagedFile::write(name.into(), blob).await?;
     let result = ios::quick_look::show(&file.path, cancel).await;
     blocking(move || file._directory.close())

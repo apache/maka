@@ -207,6 +207,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                           ...type.body,
                           color: token('image-viewer-foreground'),
                           textAlign: 'center',
+                          numberOfLines: 3,
                         }}
                       >
                         {info()?.name}
@@ -215,20 +216,24 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                         <Button
                           testID="chat-document-quick-look"
                           disabled={sharing()}
-                          accessibilityLabel={tr('Quick Look')}
+                          accessibilityLabel={action() === 'preview' ? tr('Loading…') : tr('Quick Look')}
                           onPress={inputAction(quickLook, file())}
                           activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
                           style={{
                             ...previewGlass(true),
                             minHeight: spacing.rowMinHeight,
+                            maxWidth: '100%',
                             justifyContent: 'center',
                             paddingHorizontal: 20,
+                            paddingVertical: 8,
                           }}
                         >
                           <Text
                             style={{
                               ...type.subheadlineMedium,
                               color: token('image-viewer-foreground'),
+                              flexShrink: 1,
+                              textAlign: 'center',
                             }}
                           >
                             {action() === 'preview' ? tr('Loading…') : tr('Quick Look')}
@@ -237,7 +242,11 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                       </If>
                       <If when={action() === 'previewFailed'}>
                         <Text
-                          style={{ ...type.footnote, color: token('image-viewer-destructive') }}
+                          style={{
+                            ...type.footnote,
+                            color: token('image-viewer-destructive'),
+                            textAlign: 'center',
+                          }}
                         >
                           {tr('Could not preview document')}
                         </Text>

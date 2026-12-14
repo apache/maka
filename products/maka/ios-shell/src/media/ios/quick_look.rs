@@ -167,12 +167,19 @@ pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Re
     let path = path.to_owned();
     let pending = cancel.clone();
     DispatchQueue::main().exec_async(move || {
-        if !pending.is_cancelled() && !tx.is_closed() {
+        if tx.is_closed() {
+            return;
+        }
+        if pending.is_cancelled() {
+            let _ = tx.send(Ok(None));
+        } else {
             let mtm = MainThreadMarker::new().expect("main queue");
-            let _ = tx.send(present(mtm, &path, closed, pending));
+            let _ = tx.send(present(mtm, &path, closed, pending).map(Some));
         }
     });
-    let presentation = rx.await.map_err(error)??;
+    let Some(presentation) = rx.await.map_err(error)?? else {
+        return Ok(());
+    };
     let result = cancel.run_until_cancelled(dismissed).await;
     let (released, release) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
