@@ -79,8 +79,7 @@ fn apps_read_bundled_fonts_from_the_dev_server() {
             .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
     )
     .expect("OFL font fixture");
-    std::fs::write(fonts.join("Pacifico-Regular.ttf"), font_bytes)
-    .unwrap();
+    std::fs::write(fonts.join("Pacifico-Regular.ttf"), font_bytes).unwrap();
     let server = DevServer::start(
         "127.0.0.1:0".parse().unwrap(),
         "source-only",

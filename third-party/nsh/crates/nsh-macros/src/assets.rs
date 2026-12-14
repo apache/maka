@@ -888,7 +888,8 @@ mod tests {
     #[test]
     #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_woff_or_woff2_font_names_the_family_it_holds() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/cases/layout/fonts");
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/cases/layout/fonts");
         for name in ["Pacifico-Regular.woff", "Pacifico-Regular.woff2"] {
             let data = std::fs::read(dir.join(name)).expect("OFL font fixture");
             assert_eq!(font_family(&data).as_deref(), Ok("Pacifico"));

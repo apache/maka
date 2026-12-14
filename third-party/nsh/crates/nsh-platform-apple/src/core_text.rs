@@ -1958,7 +1958,13 @@ mod tests {
         let intermediate = styled_face(ui.clone(), FamilyName::System, &style, false);
         let mut skipped = 0;
         let mut grew = 0;
-        let mut fonts = vec![ui, intermediate, italic(&system_font()), oblique(&ping), ping];
+        let mut fonts = vec![
+            ui,
+            intermediate,
+            italic(&system_font()),
+            oblique(&ping),
+            ping,
+        ];
         if let Some(variable) = variable {
             fonts.push(variable);
         }

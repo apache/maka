@@ -83,8 +83,6 @@ fn main() {
              or set `KATEX_FONTS=/path/to/katex/fonts`."
         )
     });
-    println!("cargo:rerun-if-changed={}", fonts_dir.display());
-
     let mut pack = Vec::new();
     for name in KATEX_FONT_NAMES {
         let font_path = fonts_dir.join(format!("KaTeX_{name}.ttf"));

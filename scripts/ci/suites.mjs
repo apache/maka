@@ -174,10 +174,6 @@ export const suites = {
       },
       { inputs: skillInputs, packages: skillConsumers },
       { inputs: distributionInputs, packages: distributionConsumers },
-      {
-        inputs: ['products/maka/workbench/tests/fonts'],
-        packages: ['maka-workbench', 'maka-terminal-shell', 'maka-cli'],
-      },
       { inputs: [externalCodexFixture], packages: ['maka-cli'] },
       { inputs: [externalAgentFixture], packages: ['maka-terminal-shell'] },
     ],

@@ -1750,7 +1750,8 @@ mod tests {
     #[test]
     #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_font_import_names_its_family_from_truetype_woff_and_woff2() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/cases/layout/fonts");
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/cases/layout/fonts");
         for name in [
             "Pacifico-Regular.ttf",
             "Pacifico-Regular.woff",

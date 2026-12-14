@@ -3593,8 +3593,7 @@ mod tests {
                 .join("../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf"),
         )
         .expect("OFL font fixture");
-        std::fs::write(dir.join("assets/Pacifico-Regular.ttf"), fixture)
-        .unwrap();
+        std::fs::write(dir.join("assets/Pacifico-Regular.ttf"), fixture).unwrap();
         let entry = dir.join("tests/SubApp.tsx");
         let built = release(&entry).unwrap();
         assert!(
