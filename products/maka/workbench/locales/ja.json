@@ -3402,7 +3402,7 @@
   "That connection ID is already in use. Choose another ID.": "その接続 ID は既に使用されています。別の ID を指定してください。",
   "The Bot did not reply this time": "今回は Bot から返信がありませんでした",
   "The Goal changed. Review it and try again.": "ゴールが変更されました。内容を確認してから再試行してください。",
-  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "ホストはまだこの履歴をコピーできません。完了済みのターンからフォークするか、現在のターンが終わるまでお待ちください。",
+  "The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.": "ここから会話を分岐できません。実行中のタスクがある場合は、完了するまでお待ちください。ない場合は、前のターンから分岐してみてください。",
   "The Host closed output without an end marker.": "ホストが終了マーカーなしで出力を閉じました。",
   "The Host closed the terminal list.": "ホストがターミナル一覧を閉じました。",
   "The Host closed the terminal resource observation.": "ホストがターミナルリソースの監視を終了しました。",

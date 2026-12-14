@@ -3402,7 +3402,7 @@
   "That connection ID is already in use. Choose another ID.": "Cet ID de connexion est déjà utilisé. Choisissez-en un autre.",
   "The Bot did not reply this time": "Le Bot n’a pas répondu cette fois",
   "The Goal changed. Review it and try again.": "L’objectif a changé. Vérifiez-le et réessayez.",
-  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Le Host ne peut pas encore copier cet historique. Forkez un tour terminé ou attendez la fin du tour en cours.",
+  "The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.": "L’hôte ne peut pas créer de branche ici. Si des tâches sont en cours, attendez qu’elles se terminent. Sinon, essayez à partir d’un échange antérieur.",
   "The Host closed output without an end marker.": "Le Host a fermé la sortie sans marqueur de fin.",
   "The Host closed the terminal list.": "Le Host a fermé la liste des terminaux.",
   "The Host closed the terminal resource observation.": "Le Host a fermé l’observation de ressource du terminal.",
