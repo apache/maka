@@ -655,7 +655,7 @@ impl Owner {
                         || runs
                             .finishing
                             .get(&entry.session_id)
-                            .is_some_and(|finishing| *finishing == entry.run)
+                            .is_some_and(|finishing| finishing.run == entry.run)
                     {
                         continue;
                     }
@@ -1302,7 +1302,7 @@ impl Owner {
                 .run_with_capabilities(current, claim.clone(), cancellation.clone())
                 .await;
             drop(activity.take());
-            let transient = matches!(cleanup, OperationCleanup::Confirmed)
+            let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);
             if !transient || retries == DRIVER_RETRY_DELAYS.len() {
                 break (result, cleanup);
@@ -1348,7 +1348,7 @@ impl Owner {
         let result = match result {
             Err(error)
                 if !taken_over
-                    && matches!(cleanup, OperationCleanup::Confirmed)
+                    && matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                     && !self.stop.is_cancelled()
                     && !cancellation.is_cancelled()
                     && fails_run(&error) =>
@@ -1370,7 +1370,7 @@ impl Owner {
             }
             result => result,
         };
-        if matches!(&cleanup, OperationCleanup::Unconfirmed) {
+        if matches!(&cleanup, super::driver_cleanup::ScopeCleanup::Unconfirmed) {
             tracing::error!(stage = "queue_cleanup_unconfirmed", cause = "cleanup_unconfirmed", consequence = "resources_retained", run_id = %run, session_id = %session, turn_id = %turn, activation = %self.revision.activation, outcome = ?result, "Agent original Root work remains unconfirmed");
         } else if let Err(error) = &result {
             let cause = match error {
@@ -1457,7 +1457,12 @@ impl Owner {
             )
             .await;
         drop(root);
-        (cleanup, retry)
+        let completion_cleanup = match cleanup {
+            super::driver_cleanup::ScopeCleanup::Confirmed => OperationCleanup::Confirmed,
+            super::driver_cleanup::ScopeCleanup::Pending
+            | super::driver_cleanup::ScopeCleanup::Unconfirmed => OperationCleanup::Unconfirmed,
+        };
+        (completion_cleanup, retry)
     }
 
     async fn abandon_local_probe(
@@ -1592,7 +1597,7 @@ impl Owner {
         if runs
             .finishing
             .get(session)
-            .is_some_and(|finishing| *finishing == run)
+            .is_some_and(|finishing| finishing.run == run)
         {
             runs.finishing.remove(session);
         }

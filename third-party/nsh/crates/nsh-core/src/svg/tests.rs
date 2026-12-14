@@ -50,6 +50,14 @@ fn svg_raster_sniffs_bytes_not_names() {
     );
     assert!(sniff(b"\xEF\xBB\xBF  \n<svg/>"));
     assert!(sniff(b"<!DOCTYPE svg [ <!ENTITY a \"b>\"> ]><svg>"));
+    // A `]` in a quoted value or a comment of the internal subset is no end.
+    assert!(sniff(b"<!DOCTYPE svg [ <!ENTITY a \"]\"> ]><svg>"));
+    assert!(sniff(
+        b"<!DOCTYPE svg [ <!ENTITY a 'x]'> <!-- ] > ' --> ]><svg>"
+    ));
+    assert!(sniff(b"<!DOCTYPE svg PUBLIC \"a>\" \"b[\" [ ]><svg>"));
+    assert!(!sniff(b"<!DOCTYPE svg [ <!ENTITY a \"]\"> ]><html>"));
+    assert!(!sniff(b"<!DOCTYPE svg [ <!-- ]><svg>"));
     assert!(sniff(&gzip(ICON)), ".svgz");
     assert!(!sniff(b"\x89PNG\r\n\x1a\n"));
     assert!(!sniff(b"\xFF\xD8\xFF\xE0"));

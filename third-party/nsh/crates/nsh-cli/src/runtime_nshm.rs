@@ -99,7 +99,9 @@ pub(crate) fn app_nshm(
         return Ok(None);
     }
     let dir = nsh_bundler::app_dir::app_dir_of(&entry);
-    let Ok(text) = nsh_bundler::app_dir::read(&dir.join("nsh.json")) else {
+    let Some(text) = nsh_bundler::app_dir::read_optional(&dir.join("nsh.json"))
+        .with_context(|| format!("read {}", dir.join("nsh.json").display()))?
+    else {
         return Ok(None);
     };
     let config: serde_json::Value = serde_json::from_str(&text).context("nsh.json is not JSON")?;
@@ -344,6 +346,19 @@ fn metadata_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_config_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("nsh-runtime-nshm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = app_nshm(&entry, None).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn serves_nsh_icon_of_the_linked_major_version() {

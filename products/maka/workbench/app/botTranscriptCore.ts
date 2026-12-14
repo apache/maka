@@ -51,6 +51,7 @@ export type BotTranscriptMessage = {
   messageId: string;
   index: number;
   text: string;
+  attachments?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['attachments'];
   at: number;
   turnId?: string;
 };
@@ -67,7 +68,12 @@ export function botOutlineSources(messages: readonly BotTranscriptMessage[]) {
 
 /** The latest SendUser in transcript order supplies this turn's preview. */
 export function botTurnReply(messages: readonly BotTranscriptMessage[]): string | undefined {
-  return messages.at(-1)?.text;
+  const latest = messages.at(-1);
+  if (!latest) return undefined;
+  if (latest.text.trim()) return latest.text;
+  const atts = latest.attachments;
+  if (!atts || atts.length === 0) return latest.text;
+  return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
 }
 
 export function quoteBotMessage(

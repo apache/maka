@@ -78,7 +78,7 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>]
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--sign <IDENTITY>] [--extension <ENTRY>]...
 ```
 
 ```sh
@@ -97,6 +97,7 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--device <DEVICE>` | | iOS simulator to use, by name (`"iPhone 16 Pro"`) or UDID. Default: a booted one, else the newest iPhone, which is booted. With `--target android`: the device or emulator, by its serial (`emulator-5554`, as `adb devices` lists it). Default: the one `ANDROID_SERIAL` names, else the first one. |
 | `--port <PORT>` | The app's last port, else the first free one from `8790` | Dev server port. Replaces the previous NSH development session on this port after its cleanup completes. |
 | `--release` | | Minify and strip debug info. Release bundles have no hot module replacement: every save reloads the app. An app with a Rust crate also gets an optimized (`--release`) development host, with its crates and NSH's built as in a package. |
+| `--auto-reload` | Off; `NSH_AUTO_RELOAD=1` turns it on | Apply each build as soon as it is ready instead of showing **Update ready · Reload** ([Reloading on your terms](./dev-server-and-debugging.md#reloading-on-your-terms)): a change to the app's Rust code restarts the app at once too. A way out when the prompt gets in the way, such as a window whose title bar covers it. The desktop hosts; the others already apply each build. |
 | `--limits [<LIMITS>]` | | Runs the app as an app embedded in another one, within the limits its host app sets: `memory` and `stack` (in `KB`, `MB` or `GB`), `load` and `call` (in `ms` or `s`) and `nodes`, such as `--limits memory=128MB,call=500ms`. The ones left out keep the embedding defaults, which `--limits` alone runs with ([Sandbox and capabilities](./sandbox-and-capabilities.md#limits)). Without it the app runs on its own, as a packaged app does. TSX entries. |
 | `--trace` | | The host logs the timing of every commit (JS, layout, mount items) to the terminal. |
 | `--fps` | | The performance monitor: frame rate, what frames and commits cost, CPU, GPU and memory, shown over the app on macOS ([macOS](./macos.md#performance-monitor)) and logged once a second on macOS, Linux, Windows and iOS, shown with `-v`. On `tui`, a corner line shows FPS/idle, frame p95, apply/draw/flush times, bytes and changed Cells; `C-h p` toggles it. |
@@ -106,6 +107,7 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--display <N>` | The main display | The display the window opens on, centered: `1` is the primary display (the one with the menu bar), `2` the next, and so on; a number with no display opens it on the main one (`--target macos`, TSX entries). |
 | `--background` | | The app never becomes the active app, as `nsh test` runs its apps: its window shows, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
 | `--sign <IDENTITY>` | Signed ad hoc | The code signing identity the macOS host is signed with, as `nsh package --sign` takes it, such as `"Apple Development: …"`. The host's signature then stays the same from one build to the next, so the app keeps access to its keychain items when its Rust code is rebuilt ([macOS](./macos.md#signing-the-development-host)) (`--target macos`). |
+| `--extension <ENTRY>` | | An [extension package](./extensions.md)'s entry or directory to run on top of the app, as an installed one runs. It is built and served with the app; a change to it reloads the app. Repeatable. The app declares the API it offers (`nsh.json` `"extensions"`). TSX entries. |
 
 With `--target android`, the device `--device` or `ANDROID_SERIAL` names is used, else the first one `adb devices` lists (`nsh` names it when several are connected); the dev server's port is forwarded to it with `adb reverse`. See [Getting started](./getting-started.md#run-it) and [Dev server and debugging](./dev-server-and-debugging.md).
 
@@ -117,7 +119,7 @@ On Unix, the terminal host exits on SIGHUP, SIGTERM, SIGINT or terminal disconne
 ## nsh dev
 
 ```sh
-nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--server-only] [--port <PORT>] [--host <HOST>] [--release] [--limits [<LIMITS>]]
+nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--server-only] [--port <PORT>] [--host <HOST>] [--release] [--auto-reload] [--limits [<LIMITS>]]
 ```
 
 Starts the dev server and opens this system’s native host: AppKit on macOS, GTK on Linux, Win32 on Windows. Choose `--target ios` or `--target android` explicitly for mobile development. `--server-only` serves hosts you start yourself. The server builds the app, watches the entry’s directory and the app’s `nsh.json`, theme and translations, and pushes every rebuild to connected hosts. With `--server-only`, it prints the URL for hosts on this machine and, unless bound to loopback, one per LAN address for devices, and, when the web runtime is there, the page browsers open to run the app ([Web](./web.md#develop-in-the-browser)):
@@ -130,7 +132,7 @@ Starts the dev server and opens this system’s native host: AppKit on macOS, GT
   browsers on this network: http://192.168.1.20:8790/
 ```
 
-Use `nsh dev --server-only` with an app that embeds the development SDK (`NativeShellDev.xcframework`, `nsh-dev.aar`). `--target`, `--device`, `--port`, `--release` and `--limits` work as for `nsh run`; `--server-only` selects a server without a launched host. `--host <HOST>` binds the dev server to a specific IPv4 address instead of the default (`0.0.0.0` for `--server-only` and `--target ios`, `android`, or `web`; `127.0.0.1` for local targets), for example `nsh dev App.tsx --server-only --host 127.0.0.1` to listen on loopback only. With `--target android`, `--host` must be `127.0.0.1` or `0.0.0.0` because `adb reverse` forwards the device's `127.0.0.1` to this machine's `127.0.0.1`.
+Use `nsh dev --server-only` with an app that embeds the development SDK (`NativeShellDev.xcframework`, `nsh-dev.aar`). `--target`, `--device`, `--port`, `--release`, `--limits` and `--auto-reload` work as for `nsh run`; `--server-only` selects a server without a launched host. `--host <HOST>` binds the dev server to a specific IPv4 address instead of the default (`0.0.0.0` for `--server-only` and `--target ios`, `android`, or `web`; `127.0.0.1` for local targets), for example `nsh dev App.tsx --server-only --host 127.0.0.1` to listen on loopback only. With `--target android`, `--host` must be `127.0.0.1` or `0.0.0.0` because `adb reverse` forwards the device's `127.0.0.1` to this machine's `127.0.0.1`.
 
 ## nsh test
 
@@ -386,7 +388,8 @@ nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--
 
 Writes `latest.json` (and `latest.json.sig` with `--key`) for the archives `nsh package` made on each platform and,
 with `--package`, a signed package of the app's code (`nsh publish`'s), which it checks against the app's id and
-`updater.packages.roots` first: see [OTA Updates](/docs/ota-updates). A release may have only a package.
+`updater.packages.roots` first: see [OTA Updates](/docs/ota-updates). A release may have only a package. An
+[extension package](./extensions.md#update-it) is described the same way, in the extension's directory.
 `--notes <TAG>=<FILE>` adds the notes in another language (a BCP 47 tag), written beside the manifest as
 `notes.<TAG>.md`; it needs an untagged `--notes` too.
 `--previous <ARCHIVE>` takes the previous release's archive of a platform and writes a patch from it beside the
@@ -416,9 +419,13 @@ Certifies a release key with a root key for some app ids and a time window; pack
 ```sh
 nsh publish [ENTRY] --key <KEY.secret> --cert <CERT> [-o <OUT>] [--id <ID>] [--app-version <V>] [--build <N>]
             [--source-map package|file|none] [--strip-debug] [--min-runtime <VERSION>]
+            [--extension [--host <APP_ID>] [--api <MAJOR.MINOR>] [--app <DIR>]]
 ```
 
 Builds the app in release mode and signs it into a package. Metadata comes from `nsh.json`, overridden by the flags.
+
+With `--extension`, it builds an [extension package](./extensions.md) of a host app instead: the entry's default
+export is the `activate` the host app calls with its API.
 
 Given a package (`ENTRY` is a `.nshpkg` file), it signs that package again with this key, as a platform does that signs
 the packages of its apps with one key of its own. The package's files and header stay as they are; its certificate,
@@ -436,6 +443,10 @@ may name the package read, and only `--key`, `--cert` and `-o` apply.
 | `--source-map <WHERE>` | Where the source map goes: `package` (default), `file` (`<package>.map` next to the package) or `none` ([Signed packages](./signed-packages.md#errors-from-published-packages)). |
 | `--strip-debug` | Leave the line and column tables out of the bytecode: smaller, but error stacks have no positions. |
 | `--min-runtime <VERSION>` | The lowest runtime that runs the package, e.g. `0.2.0`; older runtimes refuse it. Default: this CLI's version ([Signed packages](./signed-packages.md#which-runtimes-run-a-package)). |
+| `--extension` | Build an extension package ([Extension packages](./extensions.md#publish)). |
+| `--host <APP_ID>` | With `--extension`: the host app's id. Default: `--app`'s. |
+| `--api <MAJOR.MINOR>` | With `--extension`: the host API it is built for. Default: what `--app` offers. |
+| `--app <DIR>` | With `--extension`: the host app's directory. Its Rust crates' modules stay imports of the extension. |
 
 ### nsh publish android
 
@@ -532,7 +543,7 @@ listing) is made in Partner Center; later ones go through this command.
 nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 ```
 
-Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes.
+Verifies a package as an app trusting the given roots would. Without `--root`, only the package's own signature is checked. It prints the package's SHA-256, which `nsh revoke --package` takes. For an extension package, it prints the host app and the API it is built for.
 
 ### nsh symbolicate
 

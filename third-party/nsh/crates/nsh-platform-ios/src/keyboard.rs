@@ -733,7 +733,9 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(flags),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     // The app's shortcuts keep their precedence over the capture, as a
     // UIPress's path does.
     if crate::keymap::tab_binding_consumes(&target, stroke, false, view.takes_presses()) {
@@ -779,7 +781,9 @@ pub(crate) fn area_tab_command(view: &UIView, command: &UIKeyCommand) {
         key: Key::Tab,
         modifiers: modifiers_of(command.modifierFlags()),
     };
-    target.input_with(nsh_core::platform::InputModality::Keyboard);
+    if !stroke.modifiers.holds_shortcut() {
+        target.input_with(nsh_core::platform::InputModality::Keyboard);
+    }
     if crate::keymap::tab_binding_consumes(&target, stroke, true, false) {
         return;
     }

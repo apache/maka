@@ -212,16 +212,13 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write # create the release
-    env:
-      # The nsh the apps in the field were built with, such as v0.5.0 (a repository variable); empty: the latest.
-      NSH_VERSION: ${{ vars.NSH_VERSION }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install nsh
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: native-shell/setup-nsh@v1
+        with:
+          # The nsh the apps in the field were built with, such as v0.5.0 (a repository variable); empty: the latest.
+          version: ${{ vars.NSH_VERSION }}
 
       - name: Write the keys
         env:

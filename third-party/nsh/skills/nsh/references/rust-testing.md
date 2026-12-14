@@ -214,7 +214,7 @@ nsh test --filter "counts"     # by name
 nsh test nsh.json --trace      # headless: what the root mounts, and the time of each commit
 ```
 
-`open` options include `width`, `height`, `safeArea`, `colorScheme`, `locale`, `reducedMotion`, `platform`, `storage`,
+`open` options include `width`, `height`, `safeArea`, `colorScheme`, `locale`, `reducedMotion`, `fontScale`, `platform`, `storage`,
 `network`, `clock`. Headless, `platform` defaults to `"ios"`, so `platform: "macos"` tests a desktop idiom. All steps and
 options: `website/docs/testing-and-trace.md`.
 

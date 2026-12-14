@@ -60,3 +60,17 @@ fn several_fingers_reach_the_responder_tick_by_tick() {
         );
     }
 }
+
+#[test]
+fn a_drag_releases_at_its_frames_speed_on_either_clock() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag/Speed.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}

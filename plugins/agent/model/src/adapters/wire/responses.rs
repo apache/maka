@@ -460,7 +460,7 @@ async fn encode_message(
                         if plaintext.is_some_and(|contract| {
                             contract.reasoning_replay == PlaintextReasoningReplay::PlaintextContent
                         }) {
-                            if source::escaped_equals(&value, b"", budget.clone())
+                            if source::is_empty_text(&value, budget.clone())
                                 .await
                                 .map_err(failure)?
                             {
@@ -1015,18 +1015,16 @@ pub(in crate::adapters) fn open_staged_cursor(
                             self.active_seq = None;
                         }
                         if written == 0 {
-                            if done {
-                                if let Some((prev_bytes, prev_start)) = self.buffered.take() {
-                                    return Ok(Some(
-                                        maka_agent_facts::model::prompt_source::WireChunk {
-                                            bytes: prev_bytes,
-                                            item_start: prev_start,
-                                            item_end: true,
-                                            message_index: self.active_message_index,
-                                            metadata: None,
-                                        },
-                                    ));
-                                }
+                            if done && let Some((prev_bytes, prev_start)) = self.buffered.take() {
+                                return Ok(Some(
+                                    maka_agent_facts::model::prompt_source::WireChunk {
+                                        bytes: prev_bytes,
+                                        item_start: prev_start,
+                                        item_end: true,
+                                        message_index: self.active_message_index,
+                                        metadata: None,
+                                    },
+                                ));
                             }
                             continue;
                         }
@@ -1191,7 +1189,7 @@ async fn replay_text(
         ));
     }
     let Some(text_field) = text_field else {
-        if !source::escaped_equals(&value, b"", budget.clone())
+        if !source::is_empty_text(&value, budget.clone())
             .await
             .map_err(failure)?
         {

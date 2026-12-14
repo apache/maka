@@ -248,6 +248,9 @@ impl Owner {
                 conversation: Default::default(),
                 replay_cache: Default::default(),
                 handoffs: self.prompt_handoffs.clone(),
+                video_view_enabled: basis.allowed_tools.as_deref().is_none_or(|allowed| {
+                    allowed.iter().any(|name| name == super::video_view::NAME)
+                }),
                 preview,
             });
             original_model

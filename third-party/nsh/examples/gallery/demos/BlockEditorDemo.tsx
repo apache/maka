@@ -642,6 +642,7 @@ export function BlockEditorDemo() {
   };
   const query = signal("");
   const index = signal(0);
+  // The suggestion's `keyCount` only grows: the keys it took this session that the menu has acted on.
   let seen = 0;
   // The menu's list, and where it is scrolled: the highlighted block stays in view as the arrows move it.
   let scroller: ScrollRef | undefined;
@@ -727,7 +728,6 @@ export function BlockEditorDemo() {
       query.set("");
       index.set(0);
       scrolled = 0;
-      seen = 0;
     }
     const sel = editor.selection;
     if (range() && sel.type !== "node") selectRange(null);

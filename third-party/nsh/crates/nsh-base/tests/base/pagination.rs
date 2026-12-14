@@ -19,9 +19,9 @@ use nsh_base::{
     PaginationItem::{self, Ellipsis, Page},
     PaginationItemKind, PaginationItemState, pagination, pagination_items,
 };
-use nsh_core::{AccessibilityCurrent, MountItem, Size, platform::Os, prelude::*};
+use nsh_core::{AccessibilityCurrent, MountItem, NodeId, Size, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{Headless, Screen};
 
 // The pages shown.
 
@@ -209,6 +209,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .page(move || page.get())
         .total_pages(props.total)
         .visible_pages(props.visible)
+        .item_class("flex")
         .disabled(props.disabled)
         .compact(props.compact)
         .accessibility_label("Results pages")
@@ -635,4 +636,168 @@ fn a_page_change_draws_only_the_items_it_changes() {
         "{:?}",
         DRAWN.lock().unwrap()
     );
+}
+
+#[component]
+fn DisabledStyleHarness() -> impl IntoElement {
+    let disabled = signal(true);
+    let compact = signal(false);
+    view()
+        .child(
+            pagination()
+                .page(5)
+                .total_pages(10)
+                .visible_pages(5)
+                .disabled(move || disabled.get())
+                .compact(move || compact.get())
+                .item_class("flex w-8 h-8 disabled:opacity-50")
+                .accessibility_label("Results pages")
+                .previous_accessibility_label("Previous")
+                .next_accessibility_label("Next"),
+        )
+        .child(
+            view()
+                .test_id("toggle-disabled")
+                .on_press(move || disabled.update(|d| *d = !*d))
+                .child(text("Toggle disabled")),
+        )
+        .child(
+            view()
+                .test_id("toggle-compact")
+                .on_press(move || compact.update(|c| *c = !*c))
+                .child(text("Toggle compact")),
+        )
+        .child(text(move || format!("Disabled {}", disabled.get())))
+        .child(text(move || format!("Compact {}", compact.get())))
+}
+
+/// The visible ellipsis container views inside `navigation`, in screen order.
+fn visible_ellipsis_views(screen: &Screen, navigation: NodeId) -> Vec<NodeId> {
+    let nodes = screen.layout_nodes();
+    let count = screen.count("text:…").unwrap();
+    (0..count)
+        .map(|nth| {
+            let text_id = screen.id(&format!("text:… >> nth={nth}")).unwrap();
+            let text_node = nodes
+                .iter()
+                .find(|n| n.id == text_id)
+                .expect("ellipsis text in layout tree");
+            let container = nodes
+                .iter()
+                .find(|n| n.id == text_node.parent)
+                .expect("ellipsis container in layout tree");
+            assert_eq!(
+                container.parent, navigation,
+                "expected ellipsis container directly under Pagination"
+            );
+            assert!(
+                !container.hidden && !container.bounds.is_empty(),
+                "expected visible ellipsis container"
+            );
+            container.id
+        })
+        .collect()
+}
+
+fn assert_own_opacity(screen: &Screen, selector: &str, expected: f32) {
+    let opacity = screen
+        .view_style(selector)
+        .unwrap()
+        .expect("view style")
+        .opacity;
+    assert!(
+        (opacity - expected).abs() < 0.01,
+        "{selector}: opacity {opacity} != {expected}"
+    );
+}
+
+#[test]
+fn disabled_styles_apply_to_ellipsis_items() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DisabledStyleHarness>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("role:button[Next]").unwrap();
+    app.settle();
+
+    let navigation = app.screen().id("role:navigation[Results pages]").unwrap();
+    let arrows_gap = |app: &Headless| {
+        let prev = app
+            .screen()
+            .layout("role:button[Previous]")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let next = app
+            .screen()
+            .layout("role:button[Next]")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        next.left() - prev.right()
+    };
+
+    // Page 5 of 10 with 5 visible shows 7 items (1, …, 4, 5, 6, …, 10);
+    // disabled:opacity-50 applies to both visible ellipsis containers without
+    // adding accessibility disabled semantics, and hidden places stay hidden.
+    let ellipses = visible_ellipsis_views(app.screen(), navigation);
+    assert_eq!(ellipses.len(), 2);
+    for id in &ellipses {
+        let selector = format!("view:{id}");
+        assert_own_opacity(app.screen(), &selector, 0.5);
+        assert!(
+            !app.screen()
+                .accessibility_state(&selector)
+                .unwrap()
+                .disabled
+        );
+    }
+    assert_own_opacity(app.screen(), "role:button[5]", 0.5);
+    assert_eq!(arrows_gap(&app), px(7.0 * 32.0));
+
+    // Hiding places via `compact` while disabled still clears their styles and
+    // leaves them occupying no layout space.
+    app.press("id:toggle-compact").unwrap();
+    app.wait_for("text:Compact true").unwrap();
+    app.settle();
+    assert_eq!(app.screen().count("text:…").unwrap(), 0);
+    assert_eq!(arrows_gap(&app), px(0.0));
+
+    // Returning from `compact` while still disabled restores `disabled:` styling.
+    app.press("id:toggle-compact").unwrap();
+    app.wait_for("text:Compact false").unwrap();
+    app.settle();
+    let ellipses = visible_ellipsis_views(app.screen(), navigation);
+    assert_eq!(ellipses.len(), 2);
+    for id in &ellipses {
+        assert_own_opacity(app.screen(), &format!("view:{id}"), 0.5);
+    }
+    assert_eq!(arrows_gap(&app), px(7.0 * 32.0));
+
+    // Toggling `disabled` off restores normal opacity on visible ellipses.
+    app.press("id:toggle-disabled").unwrap();
+    app.wait_for("text:Disabled false").unwrap();
+    app.settle();
+    for id in &ellipses {
+        assert_own_opacity(app.screen(), &format!("view:{id}"), 1.0);
+    }
+    assert_own_opacity(app.screen(), "role:button[5]", 1.0);
+
+    // Toggling `disabled` back on reactively re-applies `disabled:` styling.
+    app.press("id:toggle-disabled").unwrap();
+    app.wait_for("text:Disabled true").unwrap();
+    app.settle();
+    for id in &ellipses {
+        let selector = format!("view:{id}");
+        assert_own_opacity(app.screen(), &selector, 0.5);
+        assert!(
+            !app.screen()
+                .accessibility_state(&selector)
+                .unwrap()
+                .disabled
+        );
+    }
 }

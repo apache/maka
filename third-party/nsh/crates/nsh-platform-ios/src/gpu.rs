@@ -14,7 +14,10 @@
 //! it is back in one ([`SurfaceGpu::reveal`]). The renderers' events reach
 //! the app as the views' `NativeEvent`s.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use nsh_core::{
     EventKind, EventPayload, JsonValue, NodeId, ViewStyle,
@@ -54,16 +57,21 @@ struct GpuState {
 /// wants a frame.
 pub(crate) struct SurfaceGpu {
     views: Option<GpuViews>,
+    /// The mounter, for waking the display link from [`GpuViews::on_ready`].
+    mounter: std::sync::Weak<
+        dispatch2::MainThreadBound<std::cell::RefCell<Option<crate::mount::Mounter>>>,
+    >,
     shown: FxHashMap<NodeId, GpuState>,
     /// The screen's pixels per point.
     scale: CGFloat,
     link: Retained<CADisplayLink>,
-    /// The link is unpaused.
-    ticking: bool,
+    /// The link is unpaused; shared with [`GpuViews::on_ready`] to avoid
+    /// dispatching to the main queue while the display link already ticks.
+    ticking: Arc<AtomicBool>,
 }
 
 impl SurfaceGpu {
-    pub(crate) fn new(target: &EventTarget) -> Self {
+    pub(crate) fn new(target: &EventTarget, mounter: &crate::mount::SharedMounter) -> Self {
         // SAFETY: `gpuFrame:` is implemented by `EventTarget`, which
         // outlives the link (it is invalidated in `Drop`).
         let link =
@@ -75,16 +83,28 @@ impl SurfaceGpu {
         unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
         Self {
             views: None,
+            mounter: std::sync::Arc::downgrade(mounter),
             shown: FxHashMap::default(),
             scale: 2.0,
             link,
-            ticking: false,
+            ticking: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn views(&mut self) -> &mut GpuViews {
-        self.views
-            .get_or_insert_with(|| GpuViews::new(PixelFormat::Rgba))
+        let mounter = &self.mounter;
+        let ticking = &self.ticking;
+        self.views.get_or_insert_with(|| {
+            let views = GpuViews::new(PixelFormat::Rgba);
+            let mounter = mounter.clone();
+            let ticking = Arc::clone(ticking);
+            views.on_ready(move || {
+                if !ticking.load(Ordering::SeqCst) {
+                    schedule_ready(mounter.clone());
+                }
+            });
+            views
+        })
     }
 
     /// Mounts `source`'s renderer on `host`, view `id` (`None`: it draws
@@ -242,10 +262,10 @@ impl SurfaceGpu {
 
     /// Runs the display link while a view wants a frame.
     fn start(&mut self) {
-        if self.ticking || !self.sync() {
+        if self.ticking.load(Ordering::SeqCst) || !self.sync() {
             return;
         }
-        self.ticking = true;
+        self.ticking.store(true, Ordering::SeqCst);
         self.link.setPaused(false);
     }
 
@@ -270,20 +290,26 @@ impl SurfaceGpu {
                 views.with_frame(id, |f| show_pixels(layer, f));
             }
         }
-        for (id, name, data) in views.take_events() {
-            control.dispatch_event(
-                id,
-                EventKind::NativeEvent,
-                EventPayload::Native { name, data },
-            );
-        }
+        send_events(control, views.take_events());
         if !views.wants_frame() {
             self.pause();
+            // Re-check after clearing `ticking` to close the window with
+            // `on_ready`.
+            let trailing = self
+                .views
+                .as_mut()
+                .map(GpuViews::take_events)
+                .unwrap_or_default();
+            send_events(control, trailing);
+            if self.views.as_ref().is_some_and(GpuViews::wants_frame) {
+                self.ticking.store(true, Ordering::SeqCst);
+                self.link.setPaused(false);
+            }
         }
     }
 
     fn pause(&mut self) {
-        self.ticking = false;
+        self.ticking.store(false, Ordering::SeqCst);
         self.link.setPaused(true);
     }
 
@@ -293,6 +319,51 @@ impl SurfaceGpu {
         if self.views.is_some() {
             self.start();
         }
+    }
+
+    /// The render thread or an external [`nsh_gpu::GpuWaker`] signalled that a
+    /// view wants a frame or has events ready while the display link was idle.
+    pub(crate) fn ready(&mut self, control: &EngineControl) {
+        let events = self
+            .views
+            .as_mut()
+            .map(GpuViews::take_events)
+            .unwrap_or_default();
+        send_events(control, events);
+        self.reveal();
+    }
+}
+
+fn schedule_ready(
+    mounter: std::sync::Weak<
+        dispatch2::MainThreadBound<std::cell::RefCell<Option<crate::mount::Mounter>>>,
+    >,
+) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let Some(shared) = mounter.upgrade() else {
+            return;
+        };
+        let mtm = objc2::MainThreadMarker::new().expect("main queue");
+        match shared.get(mtm).try_borrow_mut() {
+            Ok(mut guard) => {
+                if let Some(m) = guard.as_mut() {
+                    m.gpu_ready();
+                }
+            }
+            // Re-schedule instead of dropping a coalesced wake if a nested
+            // runloop currently holds the mounter.
+            Err(_) => schedule_ready(mounter),
+        }
+    });
+}
+
+fn send_events(control: &EngineControl, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
+    for (id, name, data) in events {
+        control.dispatch_event(
+            id,
+            EventKind::NativeEvent,
+            EventPayload::Native { name, data },
+        );
     }
 }
 

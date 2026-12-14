@@ -334,7 +334,9 @@ pub(crate) fn released(
     let Some(view) = view else {
         return;
     };
-    if !listens(surface, view) || native_owns(view) {
+    if !listens(surface, view)
+        || (native_owns(view) && !crate::key_focus::field_passes(view, keyval, state))
+    {
         return;
     }
     // The view focused now hears the release, even when the press went to

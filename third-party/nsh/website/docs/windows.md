@@ -75,6 +75,9 @@ nsh package App.tsx --target windows [--run]   # a TSX app
 
 Writes a directory, the same as an archive, and an installer:
 
+File and directory names use the app's name without the characters Windows forbids in file names, trailing dots
+and spaces dropped, a device name such as `NUL` prefixed with `_`; display metadata keeps the name as written.
+
 ```text
 .nsh\out\<Name>\
   <Name>.exe             the executable, with the app's icon: a Rust app's own runner, built with its crate; nsh's release runner for TSX

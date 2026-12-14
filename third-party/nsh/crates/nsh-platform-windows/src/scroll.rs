@@ -116,6 +116,7 @@ impl ScrollHost for Host<'_> {
 
     fn relayout(&self) {
         self.view.moved();
+        pin_sticky(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -301,14 +302,14 @@ pub(crate) fn config(
     );
 }
 
-/// The viewport size changed.
-pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    shared::resized(&Host::new(surface, view));
-}
-
 /// `ScrollContent`.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
     shared::content(&Host::new(surface, view), size);
+}
+
+/// The scroll view's frame changed size (nothing for other views).
+pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    shared::resized(&Host::new(surface, view));
 }
 
 /// `ScrollBy`.
@@ -696,7 +697,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
-    shared::key_scroll(&Host::new(surface, &view), m, horizontal);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }
 

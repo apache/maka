@@ -183,3 +183,11 @@ test('roomOpenTarget waits for layout and opens at the end when the row already 
   assert.deepEqual(roomOpenTarget({ ...base, rowY: 1900 }), { kind: 'end' });
   assert.deepEqual(roomOpenTarget({ ...base, rowY: 500 }), { kind: 'line', y: 420 });
 });
+
+test('dayMarks respects explicit timeZone across UTC midnight', () => {
+  const sections = [
+    [head('a', Date.UTC(2026, 11, 11, 23, 58)), head('b', Date.UTC(2026, 11, 12, 0, 1))],
+  ];
+  assert.deepEqual([...dayMarks(sections, true, 'UTC').keys()], ['a', 'b']);
+  assert.deepEqual([...dayMarks(sections, true, 'America/New_York').keys()], ['a']);
+});

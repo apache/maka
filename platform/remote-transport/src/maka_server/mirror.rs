@@ -1928,4 +1928,299 @@ PRAGMA user_version = 2;
                 .is_empty()
         );
     }
+
+    #[test]
+    fn transcript_paginates_oversized_multipart_messages_and_rejects_oversized_single_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_database(&dir.path().join("mirror_transcript.sqlite")).unwrap();
+        let root_id: RegisteredRootId =
+            serde_json::from_value(serde_json::Value::String("d".repeat(64))).unwrap();
+        let policy = MirrorSyncPolicy::default();
+        let mut cur: Option<Uuid> = None;
+        let mut push = |db: &mut Connection, delta: MirrorDelta| {
+            let next = Uuid::new_v4();
+            let tx = db.transaction().unwrap();
+            let res = apply_push(
+                &tx,
+                &root_id,
+                MirrorPush::Update {
+                    previous_cursor: cur,
+                    cursor: next,
+                    delta: Box::new(delta),
+                },
+                &policy,
+            )
+            .unwrap();
+            assert!(matches!(res, MirrorPushed::Applied { cursor } if cursor == next));
+            tx.commit().unwrap();
+            cur = Some(next);
+        };
+        let part = |message_id: &str, sequence: u64, offset: u64, body: String| MirrorMessagePart {
+            message: MirrorMessage {
+                message_id: message_id.into(),
+                sequence,
+                role: "assistant".into(),
+                body_text: body,
+                created_at_ms: Some(1_000 + sequence),
+            },
+            offset,
+        };
+
+        let mut parts = vec![part("m-before", 1, 0, "before".into())];
+        let mut expected_large = String::new();
+        for idx in 0..5u64 {
+            let piece = format!("{:03}-{}", idx, "x".repeat(296));
+            assert_eq!(piece.len(), 300);
+            parts.push(part("m-large", 2 + idx, idx * 300, piece.clone()));
+            expected_large.push_str(&piece);
+        }
+        parts.push(part("m-after", 7, 0, "after".into()));
+
+        push(
+            &mut db,
+            MirrorDelta {
+                sessions: vec![
+                    MirrorSession {
+                        session_id: "sess-multi".into(),
+                        project_id: None,
+                        title: "Multi".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_000,
+                    },
+                    MirrorSession {
+                        session_id: "sess-single-too-big".into(),
+                        project_id: None,
+                        title: "TooBig".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_000,
+                    },
+                ],
+                history: Some(MirrorHistory {
+                    session_id: "sess-multi".into(),
+                    messages: parts,
+                    truncate_after: Some(7),
+                    source_digest: Some("d1".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        push(
+            &mut db,
+            MirrorDelta {
+                history: Some(MirrorHistory {
+                    session_id: "sess-single-too-big".into(),
+                    messages: vec![part("m-huge", 1, 0, "z".repeat(2000))],
+                    truncate_after: Some(1),
+                    source_digest: Some("d2".into()),
+                }),
+                ..Default::default()
+            },
+        );
+
+        let limits = crate::maka_server::MakaServerLimits {
+            mirror_transcript_bytes: std::num::NonZeroUsize::new(1200).unwrap(),
+            mirror_transcript_rows: std::num::NonZeroU32::new(3).unwrap(),
+            ..Default::default()
+        };
+
+        let mut cursor = None;
+        let mut pages = Vec::new();
+        loop {
+            let page = transcript::get_session_transcript(
+                &db,
+                root_id.clone(),
+                "sess-multi",
+                true,
+                cursor,
+                None,
+                limits,
+            )
+            .unwrap();
+            let encoded = serde_json::to_vec(&page).unwrap().len();
+            assert!(
+                encoded <= limits.mirror_transcript_bytes.get(),
+                "page exceeded byte_limit: {encoded} > {}",
+                limits.mirror_transcript_bytes.get()
+            );
+            cursor = page.next_cursor.clone();
+            pages.push(page);
+            if cursor.is_none() {
+                break;
+            }
+            assert!(pages.len() <= 10, "pagination did not terminate");
+        }
+
+        // Page 1 stops cleanly before splitting m-large while earlier messages already fit.
+        assert_eq!(pages[0].messages.len(), 1);
+        assert_eq!(pages[0].messages[0].message_id, "m-before");
+
+        let all_messages: Vec<_> = pages.iter().flat_map(|p| &p.messages).collect();
+        let ids: std::collections::BTreeSet<_> =
+            all_messages.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            all_messages.len(),
+            "continuation message_ids must be unique"
+        );
+
+        let large_fragments: Vec<_> = all_messages
+            .iter()
+            .filter(|m| m.message_id == "m-large" || m.message_id.starts_with("m-large#"))
+            .collect();
+        assert!(
+            large_fragments.len() >= 2,
+            "oversized message must span multiple pages"
+        );
+        assert_eq!(large_fragments[0].message_id, "m-large");
+        let reconstructed: String = large_fragments
+            .iter()
+            .map(|m| m.body_text.as_str())
+            .collect();
+        assert_eq!(reconstructed, expected_large);
+        assert_eq!(all_messages.last().unwrap().message_id, "m-after");
+        assert_eq!(all_messages.last().unwrap().body_text, "after");
+
+        // A final 3-part message that fits without a cursor must succeed even when part1/part1+2 + cursor exceed byte_limit.
+        push(
+            &mut db,
+            MirrorDelta {
+                sessions: vec![
+                    MirrorSession {
+                        session_id: "sess-tight-final".into(),
+                        project_id: None,
+                        title: "Tight".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_000,
+                    },
+                    MirrorSession {
+                        session_id: "sess-tight-rollback".into(),
+                        project_id: None,
+                        title: "Rollback".into(),
+                        kind: MirrorSessionKind::Agent,
+                        activity: MirrorActivity::Idle,
+                        archived: false,
+                        pending_approvals_count: 0,
+                        updated_at_ms: 1_000,
+                    },
+                ],
+                history: Some(MirrorHistory {
+                    session_id: "sess-tight-final".into(),
+                    messages: vec![
+                        part("m-tight", 1, 0, "a".repeat(300)),
+                        part("m-tight", 2, 300, "b".into()),
+                        part("m-tight", 3, 301, "c".into()),
+                    ],
+                    truncate_after: Some(3),
+                    source_digest: Some("d3".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        let full_tight = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-final",
+            true,
+            None,
+            None,
+            limits,
+        )
+        .unwrap();
+        let exact_tight_bytes = serde_json::to_vec(&full_tight).unwrap().len();
+        let mut tight_limits = limits;
+        tight_limits.mirror_transcript_bytes =
+            std::num::NonZeroUsize::new(exact_tight_bytes + 5).unwrap();
+        let tight_page = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-final",
+            true,
+            None,
+            None,
+            tight_limits,
+        )
+        .unwrap();
+        assert_eq!(tight_page.messages.len(), 1);
+        assert_eq!(tight_page.messages[0].body_text.len(), 302);
+        assert!(tight_page.next_cursor.is_none());
+
+        // When a 2-part message enters the cursor margin and another message follows, it rolls back to part 1 + cursor.
+        push(
+            &mut db,
+            MirrorDelta {
+                history: Some(MirrorHistory {
+                    session_id: "sess-tight-rollback".into(),
+                    messages: vec![
+                        part("m-rb", 1, 0, "p".repeat(150)),
+                        part("m-rb", 2, 150, "q".repeat(150)),
+                        part("m-tail", 3, 0, "tail".into()),
+                    ],
+                    truncate_after: Some(3),
+                    source_digest: Some("d4".into()),
+                }),
+                ..Default::default()
+            },
+        );
+        let rb_page1 = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-rollback",
+            true,
+            None,
+            None,
+            tight_limits,
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_vec(&rb_page1).unwrap().len()
+                <= tight_limits.mirror_transcript_bytes.get()
+        );
+        assert_eq!(rb_page1.messages.len(), 1);
+        assert_eq!(rb_page1.messages[0].message_id, "m-rb");
+        assert_eq!(rb_page1.messages[0].body_text.len(), 150);
+        let rb_cursor = rb_page1
+            .next_cursor
+            .clone()
+            .expect("rollback page must have cursor");
+        let rb_page2 = transcript::get_session_transcript(
+            &db,
+            root_id.clone(),
+            "sess-tight-rollback",
+            true,
+            Some(rb_cursor),
+            None,
+            tight_limits,
+        )
+        .unwrap();
+        assert_eq!(rb_page2.messages.len(), 2);
+        assert_eq!(rb_page2.messages[0].message_id, "m-rb#150");
+        assert_eq!(rb_page2.messages[0].body_text.len(), 150);
+        assert_eq!(rb_page2.messages[1].message_id, "m-tail");
+        assert!(rb_page2.next_cursor.is_none());
+
+        // A single part that cannot fit on an empty page still returns TooLarge (HTTP 413).
+        let err = transcript::get_session_transcript(
+            &db,
+            root_id,
+            "sess-single-too-big",
+            true,
+            None,
+            None,
+            limits,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::TooLarge(_)),
+            "expected TooLarge, got {err:?}"
+        );
+    }
 }

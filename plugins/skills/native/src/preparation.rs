@@ -48,7 +48,6 @@ pub(super) fn prepare(
     let available_skills = if input.include_available_skills && input.load_tool.is_some() {
         catalog
             .available()
-            .into_iter()
             .map(|skill| {
                 let meta = maka_skills::SkillMetadata::from(skill);
                 maka_skills_api::contract::AvailableSkill {

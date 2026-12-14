@@ -26,6 +26,8 @@ Input                        native gestures -> EngineControl::dispatch_event ->
   painted with `paint_glyph`).
   Implementations must not touch main-thread-only UI objects.
 - Measurements are cached per engine (`MeasureCache` in `nsh-core`); a color-only change does not trigger layout.
+  Within a commit, equal texts share one typesetting state (`SharedPrepared`), and an engine that prepares in batches
+  (`TextEngine::prepare_batch`, CoreText on macOS) gets a layout's new texts in one call before the layout measures them.
 - One `Surface` (Apple, Linux, Windows) / `NshView` (Android) is one engine (one QuickJS runtime), with no global singletons, so NSH can be embedded in
   existing apps with several instances. `AppView` (Apple: a `UIView` or, on macOS, an `NSView`; Linux: a GTK widget; Windows: a window; GPUI: a GPUI view) wraps a surface for embedding and owns its dev session. A standalone app's
   engine is an invisible app host: its `AppView` roots no visible window, and
