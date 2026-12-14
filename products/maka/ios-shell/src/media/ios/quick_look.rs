@@ -88,24 +88,22 @@ impl Source {
 
 struct Presentation {
     controller: Retained<UIViewController>,
-    // Quick Look's data source and delegate are both weak.
-    _source: Retained<Source>,
+    source: Retained<Source>,
 }
 
-fn dismiss(controller: &UIViewController) {
-    if !controller.isBeingDismissed()
-        && let Some(parent) = controller.presentingViewController()
-    {
-        parent.dismissViewControllerAnimated_completion(false, None);
-    }
-}
-
-impl Drop for Presentation {
-    fn drop(&mut self) {
-        // UIKit can ignore dismissal during presentation; the completion handles that race.
-        if !self.controller.isBeingPresented() {
-            dismiss(&self.controller);
+impl Presentation {
+    fn dismiss(&self) {
+        if self.controller.isBeingPresented() || self.controller.isBeingDismissed() {
+            // The presentation completion or the dismissal delegate owns this transition.
+            return;
         }
+        let Some(parent) = self.controller.presentingViewController() else {
+            self.source.finish();
+            return;
+        };
+        let source = self.source.clone();
+        let done = RcBlock::new(move || source.finish());
+        parent.dismissViewControllerAnimated_completion(false, Some(&done));
     }
 }
 
@@ -141,11 +139,16 @@ fn present(
         source
     };
     let weak = Weak::from_retained(&controller);
+    let shown_source = source.clone();
     let shown = RcBlock::new(move || {
         if cancel.is_cancelled()
             && let Some(controller) = weak.load()
         {
-            dismiss(&controller);
+            Presentation {
+                controller,
+                source: shown_source.clone(),
+            }
+            .dismiss();
         }
     });
     top.presentViewController_animated_completion(&controller, true, Some(&shown));
@@ -153,17 +156,14 @@ fn present(
         return Err(error("Could not present Quick Look"));
     }
     Ok(MainThreadBound::new(
-        Presentation {
-            controller,
-            _source: source,
-        },
+        Presentation { controller, source },
         mtm,
     ))
 }
 
 pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
-    let (closed, dismissed) = oneshot::channel();
+    let (closed, mut dismissed) = oneshot::channel();
     let path = path.to_owned();
     let pending = cancel.clone();
     DispatchQueue::main().exec_async(move || {
@@ -180,13 +180,26 @@ pub(in crate::media) async fn show(path: &Path, cancel: CancellationToken) -> Re
     let Some(presentation) = rx.await.map_err(error)?? else {
         return Ok(());
     };
-    let result = cancel.run_until_cancelled(dismissed).await;
+    // Keep the weak UIKit data source and the staged file alive until either
+    // UIKit's delegate or our programmatic dismissal signals completion.
+    let presentation = std::sync::Arc::new(presentation);
+    let result = match cancel.run_until_cancelled(&mut dismissed).await {
+        Some(result) => result,
+        None => {
+            let pending = presentation.clone();
+            DispatchQueue::main().exec_async(move || {
+                pending
+                    .get(MainThreadMarker::new().expect("main queue"))
+                    .dismiss();
+            });
+            dismissed.await
+        }
+    };
     let (released, release) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         drop(presentation);
         let _ = released.send(());
     });
     release.await.map_err(error)?;
-    result.transpose().map_err(error)?;
-    Ok(())
+    result.map_err(error)
 }

@@ -220,10 +220,7 @@ async function upload(
     if (result.kind === 'uploaded') {
       const { sessionId: target, ...record } = result.attachment;
       if (target === sessionId) {
-        const keep =
-          isPreviewableImage(record.mimeType) || isVideo(record.mimeType) ? preview : undefined;
-        if (!keep && preview) URL.revokeObjectURL(preview.url);
-        return { key, info: record, local: keep, video: current.video, kind: 'ready' };
+        return { key, info: record, local: preview, video: current.video, kind: 'ready' };
       }
       console.warn('Host returned an attachment for a different session', target);
       result = { kind: 'unconfirmed' };
@@ -280,6 +277,7 @@ export function createAttachmentComposer(
   sessionId: string,
   active: Accessor<boolean>,
   generation: Accessor<number | undefined>,
+  previewKey: Accessor<number | undefined>,
 ) {
   const owner = conversationKey(rootId, sessionId);
   const picking = signal(false);
@@ -319,6 +317,26 @@ export function createAttachmentComposer(
     });
   });
   const items = () => draftAttachments(owner);
+  // A local document stays readable while its upload completes. Images and videos
+  // still need their local URLs for the draft strip after the viewer closes.
+  effect(() => {
+    if (!active()) return;
+    const current = previewKey();
+    for (const item of items()) {
+      if (
+        item.kind !== 'ready' ||
+        !item.local ||
+        item.key === current ||
+        isPreviewableImage(item.info.mimeType) ||
+        isVideo(item.info.mimeType)
+      )
+        continue;
+      URL.revokeObjectURL(item.local.url);
+      update(owner, (list) =>
+        list.map((entry) => (entry === item ? { ...entry, local: undefined } : entry)),
+      );
+    }
+  });
   const begin = (entry: Entry & { local: Local }, bound: number, replace?: number) => {
     const item = {
       ...entry,

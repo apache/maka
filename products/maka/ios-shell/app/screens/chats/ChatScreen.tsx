@@ -830,9 +830,16 @@ export function ChatScreen(
     query: string;
     generation: number;
   } | null>(null);
+  const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
   const attachments = sideDraft
     ? undefined
-    : createAttachmentComposer(rootId, sessionId, props.active, generation);
+    : createAttachmentComposer(
+        rootId,
+        sessionId,
+        props.active,
+        generation,
+        () => attachmentPreview.state()?.request.draftKey,
+      );
   const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
   let caret: Selection | undefined;
   effect(() => {
@@ -967,7 +974,6 @@ export function ChatScreen(
     if (id === actions.queue.id && !actions.queue.disabled) send('queue', actions.target);
   };
 
-  const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
   const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
     inputRef?.blur();
     composerSheet.set(null);

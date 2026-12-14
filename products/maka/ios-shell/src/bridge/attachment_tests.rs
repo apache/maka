@@ -983,7 +983,7 @@ fn attachment_driver(
             if (event.phase === 'confirming') host.post('test.uploadEvent', event);
         });
         host.on('test.document', async () => {
-            const preview = iosAttachments.documentPreview('application/pdf');
+            const preview = iosAttachments.documentPreview('application/pdf', 'Report.pdf');
             const present = preview.present.bind(preview);
             const rejected = async value => {
                 try {
@@ -999,7 +999,7 @@ fn attachment_driver(
             const revoked = await rejected(url);
             preview.dispose();
             host.post('test.uploadEvent', {
-                unsupported: iosAttachments.documentPreview('text/html') === null,
+                unsupported: iosAttachments.documentPreview('text/html', 'Report.pdf') === null,
                 path, revoked,
             });
         });

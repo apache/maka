@@ -126,7 +126,7 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
     const state = props.preview.state();
     const handle =
       state?.kind === 'ready' && !image() && !video()
-        ? iosAttachments.documentPreview(state.request.info.mimeType)
+        ? iosAttachments.documentPreview(state.request.info.mimeType, state.request.info.name)
         : null;
     document.set(handle);
     action.update((current) => (current === 'share' ? current : null));
@@ -216,7 +216,9 @@ function PreviewBody(props: { preview: AttachmentPreview; onRemove?: () => void 
                         <Button
                           testID="chat-document-quick-look"
                           disabled={sharing()}
-                          accessibilityLabel={action() === 'preview' ? tr('Loading…') : tr('Quick Look')}
+                          accessibilityLabel={
+                            action() === 'preview' ? tr('Loading…') : tr('Quick Look')
+                          }
                           onPress={inputAction(quickLook, file())}
                           activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
                           style={{
