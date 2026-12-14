@@ -423,15 +423,19 @@ impl TabDelegate {
     }
 }
 
+/// The glyph of a badge with no text: a dot, drawn in the badge's red on a
+/// clear badge. Header bar buttons draw theirs the same way.
+pub(crate) const DOT_GLYPH: &str = "\u{25CF}";
+
 /// The size of the dot's glyph: a 7 pt dot, as small as Android's.
-const DOT_FONT_SIZE: f64 = 9.0;
+pub(crate) const DOT_FONT_SIZE: f64 = 9.0;
 
 /// Shows a badge with no text as a small dot. UIKit draws an empty badge as
 /// large as a one-digit one whatever its font, but sizes a badge with text
 /// to the text: the dot is a glyph in the badge's red on a clear badge, in
 /// the place UIKit gives badges.
 fn set_dot_badge(item: &UITabBarItem) {
-    item.setBadgeValue(Some(&NSString::from_str("\u{25CF}")));
+    item.setBadgeValue(Some(&NSString::from_str(DOT_GLYPH)));
     item.setBadgeColor(Some(&UIColor::clearColor()));
     // SAFETY: immutable UIKit constants.
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };

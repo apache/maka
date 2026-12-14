@@ -58,7 +58,7 @@ pub(crate) struct Components {
     /// The events each component host has an `on<Event>` handler for, so
     /// an event nobody handles is not converted to JS (a component may
     /// report on every scroll frame).
-    handled: RefCell<FxHashMap<nsh_core::NodeId, Box<[&'static str]>>>,
+    handled: RefCell<FxHashMap<nsh_core::NodeId, Handlers>>,
     /// What the functions components hold themselves rendered
     /// (`JsEvent::Render` with a function), by (host, prop U+001F key).
     fn_renders: RefCell<FxHashMap<(nsh_core::NodeId, String), FnRender>>,
@@ -98,9 +98,17 @@ struct FnRender {
     inline: bool,
 }
 
+/// The names supplied by this component and the props that resolve their
+/// current callbacks. A reactive handler prop can become undefined.
+struct Handlers {
+    names: Box<[&'static str]>,
+    props: Owned,
+}
+
 impl Components {
     /// Frees the values the components hold (the state is unregistered).
     pub(crate) fn free_all(&mut self, raw: *mut JsContext) {
+        self.handled.get_mut().clear();
         for (_, (resolve, reject)) in self.pending.borrow_mut().drain() {
             // SAFETY: values the table owned; no JS runs from here on.
             unsafe {
@@ -389,14 +397,24 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
         JsEvent::Event(..) | JsEvent::LayoutListener { .. } => Ok(()),
         JsEvent::Component { host, event } => {
             let name = event.name();
-            let handled = components(cx)
-                .handled
-                .borrow()
-                .get(&host)
-                .is_some_and(|names| names.contains(&name));
-            if !handled {
-                // Dropped here, unconverted: no handler would read it.
-                return Ok(());
+            let props = components(cx).handled.borrow().get(&host).and_then(|h| {
+                // SAFETY: retain the props before running a JS getter, which
+                // may dispose the component and remove the table entry.
+                h.names
+                    .contains(&name)
+                    .then(|| Owned(cx, unsafe { qjs::JS_DupValue(cx, h.props.1) }))
+            });
+            let Some(props) = props else { return Ok(()) };
+            let handler = Owned(cx, get_atom(cx, props.1, handler_atom(cx, name)));
+            // SAFETY: the getter's result belongs to this context. Only a
+            // live callback is entitled to the native event's payload.
+            unsafe {
+                if qjs::JS_IsException(handler.1) {
+                    return Err(qjs::JS_GetException(cx));
+                }
+                if !qjs::JS_IsFunction(cx, handler.1) {
+                    return Ok(());
+                }
             }
             let host_js = crate::classes::host_outside_calls(cx);
             let data = catch_unwind(AssertUnwindSafe(move || {
@@ -420,8 +438,19 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
                     return Ok(());
                 }
             };
-            let data = crate::classes::from_raw(data);
-            component_event(cx, host, name, data)
+            let data = Owned(cx, crate::classes::from_raw(data));
+            // SAFETY: the callback and its argument stay alive through the call.
+            let mut args = [data.1];
+            unsafe {
+                let result = Owned(
+                    cx,
+                    qjs::JS_Call(cx, handler.1, UNDEFINED, 1, args.as_mut_ptr()),
+                );
+                if qjs::JS_IsException(result.1) {
+                    return Err(qjs::JS_GetException(cx));
+                }
+            }
+            Ok(())
         }
         JsEvent::Children { host, wanted } => {
             let data = if wanted { qjs::JS_TRUE } else { qjs::JS_FALSE };
@@ -1147,7 +1176,15 @@ fn render_component(
     let handles_events = !handled.is_empty();
     if handles_events {
         let id = dom::node_id(cx, node).unwrap_or(0);
-        components(cx).handled.borrow_mut().insert(id, handled);
+        // SAFETY: this table owns its reference until the host or VM is disposed.
+        let props = Owned(cx, unsafe { qjs::JS_DupValue(cx, props) });
+        components(cx).handled.borrow_mut().insert(
+            id,
+            Handlers {
+                names: handled,
+                props,
+            },
+        );
         let mut cdata = [qjs::JS_NewFloat64(id as f64)];
         // SAFETY: the function keeps a dup of `cdata`; the owner takes it.
         let cleanup = unsafe {

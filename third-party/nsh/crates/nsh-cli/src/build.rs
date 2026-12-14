@@ -16,6 +16,17 @@ pub(crate) struct BuildError {
     pub(crate) plain: String,
 }
 
+impl BuildError {
+    /// A build that failed before bundling (a manifest it cannot read).
+    pub(crate) fn other(err: anyhow::Error) -> Self {
+        let message = format!("{err:#}");
+        Self {
+            colored: message.clone(),
+            plain: message,
+        }
+    }
+}
+
 impl From<BundleError> for BuildError {
     fn from(err: BundleError) -> Self {
         Self {
@@ -336,6 +347,7 @@ fn compile_with(
         asset_root_from: None,
         locales: None,
         validate_output: skip_bytecode,
+        extension: None,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.

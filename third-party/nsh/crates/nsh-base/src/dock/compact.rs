@@ -11,7 +11,8 @@
 //!   on touch screens) only reorders: it moves the panel next to the tab
 //!   it is dropped by, in that tab's group; nothing splits.
 //! - **The side docks** are drawers over the center from their edge, as
-//!   wide as the dock, and **the bottom dock** a sheet as tall. One at a
+//!   wide as the dock, and **the bottom dock** a sheet as tall, within the
+//!   area's own frame (not the window's). One at a
 //!   time is presented (`AreaCx::presented`), none when the area becomes
 //!   compact, whatever the layout's `open` says: `toggleDock` /
 //!   `setDockOpen` present one (dismissing the other) or dismiss it, and
@@ -206,8 +207,17 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
             };
             let size = move || info.with(|i| i.as_ref().map_or(Points::ZERO, |i| i.size));
             let bottom = placement == DockPlacement::Bottom;
+            // Both overlays are boxes of the root view: they keep the
+            // area's own edges (a narrow pane beside a sidebar), not the
+            // window's.
             let backdrop = overlay()
-                .inset_0()
+                .style_with(move |s| {
+                    let edges = a.insets.get();
+                    s.top(Length::from(edges.top))
+                        .right(Length::from(edges.right))
+                        .bottom(Length::from(edges.bottom))
+                        .left(Length::from(edges.left))
+                })
                 .bind_opacity(&motion.fade)
                 .focusable(false)
                 .app_class(a.props.backdrop_class)
@@ -220,17 +230,25 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 // its dock; otherwise its height is the dock's size.
                 .style_with(move |s| {
                     let lift = keyboard_lift();
-                    let above = Length::from(lift);
+                    let edges = a.insets.get();
+                    let (top, left, right) = (
+                        Length::from(edges.top),
+                        Length::from(edges.left),
+                        Length::from(edges.right),
+                    );
+                    // The keyboard covers the window's bottom: the area's
+                    // edge, or the keyboard's when that is higher.
+                    let above = Length::from(edges.bottom.max(lift));
                     match side {
-                        Placement::Left => s.top_0().bottom(above).left_0().w(size()),
-                        Placement::Right => s.top_0().bottom(above).right_0().w(size()),
-                        _ if lift > Points::ZERO => s
-                            .left_0()
-                            .right_0()
+                        Placement::Left => s.top(top).bottom(above).left(left).w(size()),
+                        Placement::Right => s.top(top).bottom(above).right(right).w(size()),
+                        _ if lift > edges.bottom => s
+                            .left(left)
+                            .right(right)
                             .bottom(above)
                             .h(size())
                             .max_h(bottom_panel_max_height()),
-                        _ => s.left_0().right_0().bottom_0().h(size()),
+                        _ => s.left(left).right(right).bottom(above).h(size()),
                     }
                 })
                 .app_class(if bottom {
@@ -246,7 +264,12 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .bind_translate_x(&motion.x)
                 .bind_translate_y(&motion.y)
                 .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
-                .on_cancel(close);
+                // The top overlay's Escape comes before every binding: during
+                // a drag of a tab it cancels the drag, and the drawer stays.
+                .on_cancel(move || match a.drag.with_untracked(|d| d.is_some()) {
+                    true => a.cancel_drag(),
+                    false => close(),
+                });
             let header = dynamic(move || {
                 let info = info.get()?;
                 a.props

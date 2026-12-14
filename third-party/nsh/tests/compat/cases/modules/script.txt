@@ -61,6 +61,12 @@ expect Write: not written
 tap id:copy-html
 expect Write: written
 covers [nsh] Clipboard
+# mod-extensions
+tap id:case-mod-extensions
+# no extension packages: none listed, and activating resolves with no results, once.
+expect Extensions: 0
+expect Activated: 0 results, once true
+covers [nsh/extensions] Extensions
 # mod-i18n
 tap id:case-mod-i18n
 # en-US shows English; a missing key reads as its locale and key; German
@@ -192,11 +198,17 @@ expect Install on quit: rejected
 expect Prompt: resolved
 expect Download update: rejected
 expect Install and restart: rejected
+expect Extensions: 0
+expect Extension: null
+expect Download extension: rejected
+covers [nsh/updater] checkForExtension
 covers [nsh/updater] checkForPackage
 covers [nsh/updater] checkForUpdate
+covers [nsh/updater] downloadExtension
 covers [nsh/updater] downloadPackage
 covers [nsh/updater] downloadUpdate
 covers [nsh/updater] installAndRestart
+covers [nsh/updater] installedExtensions
 covers [nsh/updater] installOnQuit
 covers [nsh/updater] promptForUpdate
 covers [nsh/updater] restartToPackage
@@ -251,6 +263,7 @@ expect Font scale: 1
 expect Window: 390x844
 expect Size classes: compact regular
 expect Scheme: light
+expect Accent: null
 expect Lifecycle: active
 expect Wakes: 0
 expect Network: true unknown false false unknown
@@ -263,6 +276,12 @@ expect Scheme: dark
 absent Scheme: light
 tap id:system
 expect Scheme: light
+# The app's own text size, then the system's again.
+tap id:larger-text
+expect Font scale: 1.3
+tap id:system-text
+expect Font scale: 1
+absent Font scale: 1.3
 # openUrl: a promise for a web page, rejected with a TypeError for a
 # `javascript:` URL.
 expect Open: not opened
@@ -273,7 +292,9 @@ covers [nsh] platform
 covers [nsh] pixelRatio
 covers [nsh] colorScheme
 covers [nsh] setColorScheme
+covers [nsh] accentColor
 covers [nsh] fontScale
+covers [nsh] setFontScale
 covers [nsh] windowSize
 covers [nsh] horizontalSizeClass
 covers [nsh] verticalSizeClass
@@ -312,8 +333,10 @@ expect Label alt: ⌥↩
 expect Invalid: refused
 expect Kept: refused
 expect Bound: not bound
+expect Keys: 0
 tap id:bind
 expect Bound: function function
+expect Keys: cmd+k
 covers [nsh] keymap
 # mod-mobile
 tap id:case-mod-mobile

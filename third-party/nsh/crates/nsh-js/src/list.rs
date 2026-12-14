@@ -46,6 +46,7 @@ const FORWARDED: &[&str] = &[
     "refreshIndicator",
     "onLoadMore",
     "onLoadMoreAtStart",
+    "onPrefetch",
     "onScrollEnd",
     "scrollValue",
     "keyboardDismissMode",
@@ -2399,6 +2400,12 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
   onLoadMoreAtStart?: () => void;
   /** How close to the start (in viewports) `onLoadMoreAtStart` fires; default 1. */
   loadMoreAtStartThreshold?: number;
+  /** Rows came within a few rows past those the list renders, in the direction it
+   * scrolls: items `first` to `last` (inclusive) are next, so warm their images
+   * (`Image.prefetch`) or parse their text now. Each row once as it enters the
+   * lookahead; one that leaves and comes back is reported again, and a change of the
+   * items starts over. An idle list reports nothing. */
+  onPrefetch?: (e: { first: number; last: number }) => void;
   ref?: ListRef | ((node: ListRef) => void);
   /** Renders one row. Called once per recycled cell; `item` and `index`
    * change when the cell is reused for another item. */

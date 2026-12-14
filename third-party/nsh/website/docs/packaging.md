@@ -56,7 +56,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 | Key | Type | Default | Used for |
 |---|---|---|---|
-| `name` | string | the entry's directory name | The display name under the icon (`CFBundleDisplayName`, Android `android:label`) and the output file name. |
+| `name` | string | the entry's directory name | The display name under the icon (`CFBundleDisplayName`, Android `android:label`) and the output file name, so it is not empty, `.` or `..` and has no `/`, `\` or control character: `nsh.json` leaves out one that does and warns. |
 | `id` | string | required | The bundle identifier / Android package name, in reverse-DNS form under a domain you own. It also names where the app keeps its [storage](../modules/nsh.md#storage), so each app has its own. `nsh package` and `nsh publish` warn about the `com.example.` placeholder. |
 | `version` | string | `"1.0.0"` | The user-visible version (`CFBundleShortVersionString`, `versionName`). |
 | `build` | number | `1` | The build number (`CFBundleVersion`, `versionCode`). Raise it for every release you upload. |
@@ -64,7 +64,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
-[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
+[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `minSdk`, `screenOrientation`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
 of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
@@ -208,7 +208,8 @@ without Gradle. Requirements:
   `libnsh.so`.
 
 The app targets API 35 (`targetSdkVersion`, what Google Play requires) unless `nsh.json` names another level, and
-needs API 26 (Android 8) or newer. It contains native code for the ABIs of phones,
+needs API 26 (Android 8) or newer, or the later level it names ([Minimum API level](#minimum-api-level)). It contains
+native code for the ABIs of phones,
 `arm64-v8a` and `armeabi-v7a`; with `--run`, also the device's, such as an emulator's `x86_64`. `--abi` picks them
 yourself, for example `--abi arm64-v8a` for 64-bit phones only, the smallest APK:
 
@@ -247,6 +248,43 @@ against that level, so the SDK needs its platform (`sdkmanager "platforms;androi
 }
 ```
 
+### Minimum API level
+
+Android packages run on API 26 (Android 8) or later, the level NSH's runtime runs on. An app whose
+[Java libraries](#java-code) need a later Android raises its minimum with `android.minSdk` (`minSdkVersion`):
+
+```json
+{
+  "android": { "minSdk": 28 }
+}
+```
+
+The value is an API level from 26 up to the level the app targets (`android.targetSdk`); a lower or a higher one is an
+error that names the bounds. The package declares it, so the app does not install on older devices, and its Java
+libraries may need up to that level: their dex is built for it. `nsh run --target android` installs the development
+host with the same minimum. The runtime and the app's Rust code are built for API 26, which runs on every later level.
+
+### Screen orientation
+
+Android lets the system choose the screen orientation by default. Set `android.screenOrientation` to declare
+[`android:screenOrientation`](https://developer.android.com/guide/topics/manifest/activity-element#screen) on the app's
+main `<activity>`:
+
+```json
+{
+  "android": { "screenOrientation": "sensorLandscape" }
+}
+```
+
+The value must be one of Android's `<activity android:screenOrientation>` names, such as `landscape`, `portrait`,
+`sensorLandscape`, `sensorPortrait`, `reverseLandscape`, `reversePortrait`, `userLandscape`, `userPortrait`, `sensor`,
+`fullSensor`, `nosensor`, `user`, `fullUser`, or `locked` (`unspecified` and `behind` are also accepted, though omitting
+the key already gives Android's default behavior). Any other string is an error that lists the allowed values.
+
+Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
+setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
+overrides the activity's orientation while that page is shown and restores it on exit.
+
 ### Plain HTTP
 
 Packaged apps make requests over HTTPS. For servers without TLS, such as one on the local network,
@@ -259,7 +297,9 @@ Packaged apps make requests over HTTPS. For servers without TLS, such as one on 
 }
 ```
 
-Development builds (`nsh run --target android`) always allow plain HTTP: they load the app from the dev server over it.
+`nsh run --target android` follows this setting too. By default, the development host allows plain HTTP only to
+`127.0.0.1` for the dev server. Set `android.usesCleartextTraffic` to `true` to allow plain HTTP to other hosts in
+development as well.
 
 ### Backups
 
@@ -321,6 +361,9 @@ when packaging. A file listed twice, or by two
 crates, goes in once; a class that two different files define stops the build, naming both files. An app that lists
 no libraries is packaged as before, without `d8`.
 
+If a library uses Java records and `d8` needs to adapt them for your minimum Android version, use SDK Build Tools
+whose `d8 --help` lists both `--globals-output` and `--globals`. NSH includes the shared class the records need.
+
 The libraries are local files: NSH does not download them or resolve Maven dependencies, so list the libraries an SDK
 depends on as well. The third-party tool [nsh-maven](https://github.com/SuperNSH/maven) resolves a library from Maven
 repositories with what it depends on (`nsh-maven add com.google.firebase:firebase-messaging:26.0.1`), downloads the
@@ -348,7 +391,7 @@ placeholders in its manifest, or in a crate's `android.application`, take their 
 Each library goes in once, as its manifest's package names it: the same file from two crates goes in once, two
 versions of one library stop the build naming both, and the version the app lists in its own `nsh.json` is the one the
 package takes. The package also stops, naming the library, when it needs what an NSH app does not have: a minimum API
-level above 26, a newer platform than `android.targetSdk`, an `Application` class of its own, a manifest merge rule
+level above `android.minSdk` (26 unless the app raises it), a newer platform than `android.targetSdk`, an `Application` class of its own, a manifest merge rule
 (`tools:node="remove"`, `tools:replace`), native libraries that leave out an ABI the package has, or resources
 without the `R.txt` Android's build writes next to them.
 
@@ -880,6 +923,12 @@ which the Store reserves. The Store signs what it publishes, so submit the unsig
 packages: `--sign <cert.pfx>` signs it with `signtool` on Windows or `osslsigncode` (2.6 or newer) elsewhere, its
 password in `NSH_WINDOWS_CERT_PASSWORD`; the certificate's subject must equal `windows.publisher`.
 
+The manifest declares the app's URL schemes (`"schemes"`, [UrlScheme](../modules/nsh.md#urlscheme)) and file types
+(`"fileTypes"`, [Opening files](../modules/nsh-desktop.md#opening-files)), so links and files open the installed
+package as they open the app installed from the `.zip` or the installer. A scheme in an MSIX has 2 to 39 characters.
+A file type extension is declared once, by the first type that lists it, and only with one part (`tgz`, not
+`tar.gz`); `nsh package` warns about the extensions it leaves out.
+
 ### Sign and distribute
 
 `nsh package --target windows` writes everything a Windows release needs for direct download: the app's directory, a
@@ -1260,7 +1309,8 @@ The value is a string of one to three numbers joined by dots (`"15"`, `"15.2"`, 
 `"15.0"` on iOS, `"14.0"` on macOS. The package declares it as written, the app's Rust code (Rust and C alike) is
 built for it, and the iOS app icon is compiled for it. A deployment target set in the environment
 (`IPHONEOS_DEPLOYMENT_TARGET`, `MACOSX_DEPLOYMENT_TARGET`) is used as it is. A lower version, or a value of another
-form, is an error that names NSH's minimum, reported as soon as `nsh.json` is read.
+form, is an error that names NSH's minimum, reported as soon as `nsh.json` is read. Android apps raise theirs with
+`android.minSdk` ([Minimum API level](#minimum-api-level)).
 
 ## Icons
 
@@ -1412,7 +1462,7 @@ logcat on Android, the debugger's output on Windows, standard error on Linux and
 
 ## Finding the runtime
 
-A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit and without the symbol table, so linking one again after a change takes minutes rather than seconds, for a smaller executable. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
+A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit and without the symbol table, so linking one again after a change takes minutes rather than seconds, for a smaller executable. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
 NSH it uses `target/<triple>/<profile>` and `target/android/<profile>`, with the CLI's own profile (a debug CLI uses
 debug runtimes): build them with `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim` (or `aarch64-apple-ios`
 for devices) and `cargo xtask android` (add `--release` for a release CLI); `nsh-macos-app` (on macOS), `nsh-linux-app` (on Linux) and `nsh-windows-app` (on Windows) are built for this

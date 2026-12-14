@@ -102,7 +102,10 @@ WORKFLOWS = {
     # out.
     "ios.yml": {
         "packages": ["nsh-platform-ios", "nsh-ios-host", "nsh-ios-app", "nsh-extra"],
-        "files": ["examples/gallery/fonts/**"],
+        "files": [
+            "examples/gallery/fonts/**",
+            "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+        ],
         "target_os": "ios",
     },
     "android.yml": {

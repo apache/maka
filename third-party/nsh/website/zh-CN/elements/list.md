@@ -111,6 +111,7 @@ list(move || messages.with(|m| m.len()), move |at| {
 | `loadMoreThreshold` | `.load_more_threshold(viewports)` | `number` | `1` | 距末端多近（以视口为单位）时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start(..)` | `() => void` | | 用户或滚动命令移动列表后快到开头了：加载第一项之前的内容。 |
 | `loadMoreAtStartThreshold` | `.load_more_at_start_threshold(viewports)` | `number` | `1` | 距开头多近（以视口为单位）时触发 `onLoadMoreAtStart`。 |
+| `onPrefetch` | `.on_prefetch(..)` | `(e: { first: number; last: number }) => void` | | 沿滚动方向、在已渲染的行之后即将出现第 `first` 到 `last` 项：现在就预热它们的图片（`Image.prefetch`）或准备它们的文本。 |
 | `onViewableItemsChange` | `.on_viewable_items_change(..)` | `(info: { viewableItems: ViewToken<T>[]; changed: ViewToken<T>[] }) => void` | | 有条目变为可见或不再可见。 |
 | `viewabilityConfig` | `.viewability(..)`、`.minimum_view_time(..)` | `ViewabilityConfig` | | 条目何时算作可见（见下文）。 |
 | `refreshing` | `.refreshing(..)` | `boolean` | | 显示下拉刷新的转圈。 |
@@ -148,6 +149,7 @@ list(move || messages.with(|m| m.len()), move |at| {
 | `onScrollEnd` | `.on_scroll_end` | `{ offset }` | 滚动停止。 |
 | `onLoadMore` | `.on_load_more` | 无 | 距末端不足 `loadMoreThreshold` 个视口。 |
 | `onLoadMoreAtStart` | `.on_load_more_at_start` | 无 | 滚动后距开头不足 `loadMoreAtStartThreshold` 个视口，每次接近触发一次。 |
+| `onPrefetch` | `.on_prefetch` | `{ first, last }`（`RangeInclusive<usize>`） | 沿滚动方向（列表刚打开时朝末尾）、渲染范围之外的几行内出现了新行。每行进入时报告一次；离开后再回来会再次报告，条目变化后重新开始。静止的列表不报告。 |
 | `onViewableItemsChange` | `.on_viewable_items_change` | `{ viewableItems, changed }`（`ViewableItems`） | 可见性变化。 |
 | `onRefresh` | `.on_refresh` | 无 | 下拉刷新。 |
 

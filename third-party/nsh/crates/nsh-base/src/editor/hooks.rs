@@ -14,7 +14,12 @@
 //! scrolling, which it knows; so a box of the text is placed with what was
 //! last seen and the scrolling since.
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
 use nsh_core::{
     keymap::Modifiers,
@@ -349,6 +354,16 @@ impl Ed {
             ed.scroll_y.get();
             ed.end_hover();
         });
+        // The horizontal scroll view is made or gone with the wrap, and starts
+        // at 0: what the signal last held does not carry over.
+        let ed = self.clone();
+        let first = Cell::new(true);
+        effect(move || {
+            ed.props.soft_wrap.get();
+            if !first.replace(false) {
+                ed.scroll_x.set(px(0.0));
+            }
+        });
         let ed = self.clone();
         let gutter = computed(move || {
             ed.text_rev.get();
@@ -366,15 +381,46 @@ impl Ed {
     pub(crate) fn measure_place(&self) {
         let ed = self.clone();
         self.spawn(async move {
+            let wrap = ed.props.soft_wrap.get_untracked();
             let outer = ed.hooks.outer.measure();
             let rows = ed.hooks.rows.measure();
-            let (Some(outer), Some(rows)) = (outer.await, rows.await) else {
+            let vertical = ed.vscroll.measure();
+            // Wrapped text has no horizontal scroll view.
+            let horizontal = (!wrap).then(|| ed.hscroll.measure());
+            let (Some(outer), Some(rows), Some(vertical)) =
+                (outer.await, rows.await, vertical.await)
+            else {
                 return;
             };
+            let viewport_x = match horizontal {
+                Some(horizontal) => {
+                    let Some(horizontal) = horizontal.await else {
+                        return;
+                    };
+                    horizontal.page.x - outer.page.x
+                }
+                None => px(0.0),
+            };
+            // The rows' place in the editor is where the scroll views really
+            // have them, so the scroll is the one that put them there: the
+            // rows' top left in the scroll content (laid out with them, in
+            // the content part: `rows_left`, `rows_top`) plus where the
+            // scroll content's viewport starts in the editor (past the
+            // gutter, inside a border), less that place. The scroll signal
+            // can run ahead of the view (`set_scroll_offset`), so it is not
+            // read here.
+            let rows_in_editor = rows.page - outer.page;
+            let viewport = Point::new(viewport_x, vertical.page.y - outer.page.y);
+            let content = Point::new(ed.rows_left.get_untracked(), ed.rows_top.get_untracked());
+            let mut scroll = viewport + content - rows_in_editor;
+            if wrap {
+                // The text does not scroll sideways.
+                scroll.x = px(0.0);
+            }
             *ed.hooks.place.borrow_mut() = Some(Place {
                 page: outer.page,
-                rows: rows.page - outer.page,
-                scroll: ed.scroll_offset(),
+                rows: rows_in_editor,
+                scroll,
             });
             ed.hooks.placed.update(|n| *n += 1);
         });

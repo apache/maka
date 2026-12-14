@@ -31,7 +31,7 @@
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
   `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
   Liquid Glass on iOS 26 / macOS 26, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
-  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
+  glass on iOS 26 and macOS 26), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
   text shorter than its `<Text>` box sits); value forms past CSS's:
   `transform` lists, `translate` / `scale` pairs, shadows' layers (`{ x, y, blur, spread, color, inset }`),
@@ -129,7 +129,13 @@
   (`bg-(--primary)`, `rounded-(--radius)`, `text-(length:--x)`, `font-(family-name:--font-mono)`); the fonts
   `font-sans` / `font-mono`, when the theme sets them, are what the `font-sans` / `font-mono` utilities set
   (`ClassTokens::replaces`), and `font-sans` is the default font of every text (Tailwind's `--font-sans`, a page's
-  preflight). Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
+  preflight). The numbers `radius-<step>` and `text-<step>` are the values of the steps of the same names of the
+  Tailwind theme's `radius` and `text` scales (`ClassTokens::step`, read by `utilities.rs` `radius` / `text`), as
+  Tailwind 4's `--radius-*` and `--text-*`: a token wins over `nsh.json` `"tailwind"`'s step, which wins over
+  Tailwind's; `rounded` and the bare sides read `radius-sm`; a `text-<step>` token sets only the font size, the line
+  height staying the step's multiple (a `Decl::Default`, as before). Such a rule is one rule (numbers have one value)
+  marked `theme` (`utilities::reads_token`), so it depends on `deps::THEME` only when such a token exists; without
+  one the step resolves as before. Typed methods keep Tailwind's default scales. Such a utility is parsed with the light and the dark values as arbitrary ones (two rules of its rank
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
@@ -186,7 +192,8 @@
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
-  Tab, a group's arrows and a shortcut show it, a press or a tap does not, a move the app makes (`focus()`, a calendar
+  Tab and a group's arrows show it, a press or a tap does not, a shortcut (a key held with Command, Control or Alt,
+  `Modifiers::holds_shortcut`) is not reported and leaves the last input as it was, a move the app makes (`focus()`, a calendar
   or a dialog opening) shows it after a key and not after a press, and a key typed while the focus does not show
   shows it. Apps read the same last input (`inputModality()`, Rust `input_modality()`). `focus:` is any focus. A part projected focused (`project_focused`: a tree's or a list's cursor, the
   control keeping the platform's focus) also shows `focus-visible:` while the focus shows, so on such a part
@@ -369,7 +376,7 @@
   the `transform`): a style's `scale` replaces a class's scale and leaves its rotation. The list keeps how many steps
   each property holds (`Pending::transform_counts`), so setting one moves the animated bindings of those after it.
   Applied right to left like CSS; Android has no skew, `zIndex` (stable order of the native views), `boxShadow`
-  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
+  (CSS's, the one shadow of styles, classes and typed styles alike; `effects.rs`), `tintColor` (images), `glassTintColor` (Liquid Glass), `objectPosition` (images: where the fitted image sits, CSS's `object-position`; `images.md`), `imageRendering` (images: `auto` or `pixelated`, CSS's `image-rendering`; no Tailwind utility, as Tailwind has none; `images.md`), `android={{ elevation }}` (a prop, not a style: Android's material shadow), `macos={{ backdrop }}` (a prop, not a style: macOS's `NSVisualEffectView` material, `MacOsBackdrop` in `effects.rs`: an explicit one selects the native view with no blur needed, and wins over `glassEffect` and `backdropFilter`; `None` keeps the fallback), `windows={{ backdrop }}` (a prop, not a style: the system's blur of what is behind a transparent window on Windows 11, `WindowsBackdrop` in `effects.rs`; `docs/dev/windows.md`), `transformOrigin` (keywords / percentages / lengths; iOS conjugates the matrix around it,
   Android sets the pivot), `backfaceVisibility` (iOS `doubleSided`; Android hides the view while its rotations turn it away). `style` may be an array of styles merged left to right
   (falsy entries skipped), decoded in Rust. In one style object (an array is flattened into one, as React Native does) a
   longhand wins over its shorthand whatever the key order (`StylePatch::set`, `StyleKey::longhands`: border widths and

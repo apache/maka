@@ -1228,6 +1228,50 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
     None
 }
 
+/// Provides on the current owner what `caller` sees and the current owner
+/// does not: the frames of the types it has no value of, the nearest of
+/// each. A component placed away from the code that built its element
+/// reads what is provided where it is placed first, and the rest from that
+/// code.
+pub(crate) fn provide_context_from(caller: Owner) {
+    if !caller.is_live() {
+        return;
+    }
+    let frames = {
+        let graph = graph();
+        let here = graph.context();
+        let mut frame = graph.context_of(caller.graph_id());
+        let mut frames: Vec<(TypeId, Rc<dyn Any>)> = Vec::new();
+        while let Some(f) = frame {
+            // The rest is what the current owner sees too.
+            let mut seen = here.clone();
+            let mut shadowed = false;
+            let mut shared = false;
+            while let Some(h) = seen {
+                if Rc::ptr_eq(&h, &f) {
+                    shared = true;
+                    break;
+                }
+                shadowed |= h.data.0 == f.data.0;
+                seen = h.parent.clone();
+            }
+            if shared {
+                break;
+            }
+            if !shadowed && !frames.iter().any(|(ty, _)| *ty == f.data.0) {
+                frames.push(f.data.clone());
+            }
+            frame = f.parent.clone();
+        }
+        frames
+    };
+    // Outermost first, as the caller's runs provided them.
+    for data in frames.into_iter().rev() {
+        let replaced = graph().provide(data);
+        drop(replaced);
+    }
+}
+
 /// Provides on the current owner, again, what `memo`'s run provided itself:
 /// the context frames it sees above those of `root`, the root it was made
 /// in. The elements a memo made are expanded under the owner that places

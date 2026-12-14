@@ -307,13 +307,24 @@ pub(crate) struct Apk<'a> {
     /// The API level the app targets (`targetSdkVersion`), which it also
     /// compiles against.
     pub(crate) target_sdk: u32,
+    /// The oldest API level the app runs on (`minSdkVersion`): [`MIN_SDK`]
+    /// unless `nsh.json` `android.minSdk` raises it. Its Java libraries
+    /// may need up to this level, and `d8` desugars them for it. The
+    /// runtime and the app's native code stay built for [`MIN_SDK`], which
+    /// runs on every later level.
+    pub(crate) min_sdk: u32,
+    /// Screen orientation declared on the app's main `<activity>`
+    /// (`android:screenOrientation`), from `nsh.json`
+    /// `android.screenOrientation`. `None` leaves the attribute off.
+    pub(crate) screen_orientation: Option<&'a str>,
     /// `com.longbridge.nsh.DevActivity` or `com.longbridge.nsh.AppActivity`.
     pub(crate) activity: &'a str,
-    /// Development builds: debuggable, cleartext HTTP (the dev server).
+    /// Development builds: debuggable, uncompressed native libraries.
     pub(crate) dev: bool,
-    /// Plain HTTP is allowed (`android:usesCleartextTraffic`): development
-    /// builds (the dev server's assets) and apps whose `nsh.json` sets
-    /// `android.usesCleartextTraffic`.
+    /// Plain HTTP is allowed to any host (`android:usesCleartextTraffic`):
+    /// apps whose `nsh.json` sets `android.usesCleartextTraffic`. When false
+    /// on the development host (`DevActivity`), plain HTTP is limited to
+    /// `127.0.0.1` via [`DEV_NETWORK_SECURITY_CONFIG`].
     pub(crate) cleartext: bool,
     /// The app's data may leave the device: Android's default, and the
     /// development host's. Off (`nsh.json` `android.allowBackup`), the
@@ -692,6 +703,20 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The network security config the development host names when plain HTTP
+    // is limited to the dev server on 127.0.0.1.
+    if dev_host_loopback_only(apk) {
+        let dir = work.join("res").join("xml");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_dev_network_security.xml");
+        fs::write(&path, DEV_NETWORK_SECURITY_CONFIG)?;
+        flat.extend(compile_resources(
+            sdk,
+            &[path],
+            &work.join("compiled-network-security"),
+        )?);
+    }
+
     // Notification sounds: raw resources, which a channel's sound names.
     if !apk.sounds.is_empty() {
         let raw = work.join("res").join("raw");
@@ -739,7 +764,7 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         .arg(sdk.android_jar(apk.target_sdk)?)
         .arg("--manifest")
         .arg(&manifest)
-        .args(["--min-sdk-version", &MIN_SDK.to_string()])
+        .args(["--min-sdk-version", &apk.min_sdk.to_string()])
         .args(["--target-sdk-version", &apk.target_sdk.to_string()])
         .args(["--version-code", &apk.version_code.to_string()])
         .args(["--version-name", apk.version_name]);
@@ -1006,6 +1031,26 @@ fn data_extraction_rules(apk: &Apk<'_>) -> bool {
     !apk.backup && apk.target_sdk >= 31
 }
 
+/// The network security config of the development host (`DevActivity`) when
+/// `nsh.json` does not set `android.usesCleartextTraffic`: plain HTTP is
+/// blocked by default and allowed only to `127.0.0.1`, where `adb reverse`
+/// forwards the dev server.
+const DEV_NETWORK_SECURITY_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain>127.0.0.1</domain>
+    </domain-config>
+</network-security-config>
+"#;
+
+/// Whether the manifest names [`DEV_NETWORK_SECURITY_CONFIG`]
+/// (`res/xml/nsh_dev_network_security.xml`): the development host
+/// (`DevActivity`) without global cleartext traffic enabled.
+fn dev_host_loopback_only(apk: &Apk<'_>) -> bool {
+    apk.activity == "com.longbridge.nsh.DevActivity" && !apk.cleartext
+}
+
 /// The size of the launch screen's image, which must be a PNG (it is copied
 /// into the package as one).
 fn png_size(path: &Path) -> anyhow::Result<(u32, u32)> {
@@ -1111,6 +1156,8 @@ fn manifest_xml(
     };
     let cleartext = if apk.cleartext {
         r#" android:usesCleartextTraffic="true""#
+    } else if dev_host_loopback_only(apk) {
+        r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#
     } else {
         ""
     };
@@ -1150,6 +1197,13 @@ fn manifest_xml(
         } else {
             r#" android:launchMode="singleTask""#
         };
+    let screen_orientation = match apk.screen_orientation {
+        Some(orientation) => format!(
+            " android:screenOrientation=\"{}\"",
+            xml_attribute(orientation)
+        ),
+        None => String::new(),
+    };
     let schemes = if apk.schemes.is_empty() {
         String::new()
     } else {
@@ -1250,7 +1304,7 @@ fn manifest_xml(
             android:authorities="{package}.files"
             android:exported="false"
             android:grantUriPermissions="true" />
-        <activity android:name="{activity}" android:exported="true"{launch_mode}
+        <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
             <intent-filter>
@@ -2271,13 +2325,15 @@ mod tests {
         }
     }
 
-    fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
+    pub(super) fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
         super::Apk {
             package: "com.example.app",
             label: "App",
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::DEFAULT_TARGET_SDK,
+            min_sdk: super::MIN_SDK,
+            screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
             cleartext: false,
@@ -3160,16 +3216,123 @@ mod tests {
 
     #[test]
     fn only_an_app_that_asks_allows_cleartext_traffic() {
-        let attribute = r#"android:usesCleartextTraffic="true""#;
-        assert!(!manifest_of(&apk(false, false)).contains(attribute));
-        let manifest = manifest_of(&super::Apk {
+        let cleartext = r#"android:usesCleartextTraffic="true""#;
+        let network_security = r#"android:networkSecurityConfig="@xml/nsh_dev_network_security""#;
+
+        // Packaged AppActivity without cleartext emits neither attribute (even
+        // for a Rust app's development build, which uses AppActivity).
+        for dev in [false, true] {
+            let packaged = super::Apk {
+                dev,
+                ..apk(false, false)
+            };
+            let manifest = manifest_of(&packaged);
+            assert!(!manifest.contains(cleartext), "{manifest}");
+            assert!(!manifest.contains(network_security), "{manifest}");
+            assert!(!super::dev_host_loopback_only(&packaged));
+        }
+
+        // Packaged AppActivity with cleartext emits usesCleartextTraffic only.
+        let allowed = super::Apk {
             cleartext: true,
             ..apk(false, false)
-        });
+        };
+        let manifest = manifest_of(&allowed);
         let application = manifest.find("<application").unwrap();
         let activity = manifest.find("<activity").unwrap();
-        let at = manifest.find(attribute).expect(&manifest);
+        let at = manifest.find(cleartext).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
+        assert!(!manifest.contains(network_security), "{manifest}");
+        assert!(!super::dev_host_loopback_only(&allowed));
+    }
+
+    #[test]
+    fn the_development_host_limits_cleartext_to_loopback_unless_asked() {
+        let cleartext = r#"android:usesCleartextTraffic="true""#;
+        let network_security = r#"android:networkSecurityConfig="@xml/nsh_dev_network_security""#;
+
+        let loopback = super::Apk {
+            activity: "com.longbridge.nsh.DevActivity",
+            dev: true,
+            cleartext: false,
+            ..apk(false, false)
+        };
+        let manifest = manifest_of(&loopback);
+        let application = manifest.find("<application").unwrap();
+        let activity = manifest.find("<activity").unwrap();
+        let at = manifest.find(network_security).expect(&manifest);
+        assert!(application < at && at < activity, "{manifest}");
+        assert!(!manifest.contains("usesCleartextTraffic"), "{manifest}");
+        assert!(super::dev_host_loopback_only(&loopback));
+
+        // The generated XML blocks cleartext by default and permits 127.0.0.1.
+        let xml = super::DEV_NETWORK_SECURITY_CONFIG;
+        assert!(
+            xml.contains(r#"<base-config cleartextTrafficPermitted="false" />"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<domain-config cleartextTrafficPermitted="true">"#),
+            "{xml}"
+        );
+        assert!(xml.contains("<domain>127.0.0.1</domain>"), "{xml}");
+        // Placed in `work/res/xml/`, so `library_resources::generated` protects
+        // it from AAR collisions.
+        let (values, defined) =
+            super::library_resources::defined("xml/nsh_dev_network_security.xml", xml.as_bytes())
+                .unwrap();
+        assert!(!values);
+        assert_eq!(
+            defined,
+            [super::library_resources::Defined {
+                kind: "xml".to_owned(),
+                name: "nsh_dev_network_security".to_owned(),
+                config: String::new(),
+            }]
+        );
+
+        // Opting in via `android.usesCleartextTraffic` switches to global
+        // cleartext and omits the loopback-only network security config.
+        let allowed = super::Apk {
+            cleartext: true,
+            ..loopback
+        };
+        let manifest = manifest_of(&allowed);
+        let application = manifest.find("<application").unwrap();
+        let activity = manifest.find("<activity").unwrap();
+        let at = manifest.find(cleartext).expect(&manifest);
+        assert!(application < at && at < activity, "{manifest}");
+        assert!(!manifest.contains("networkSecurityConfig"), "{manifest}");
+        assert!(!super::dev_host_loopback_only(&allowed));
+    }
+
+    #[test]
+    fn an_app_that_declares_screen_orientation_sets_it_on_the_activity() {
+        assert!(!manifest_of(&apk(false, false)).contains("android:screenOrientation"));
+        for orientation in ["landscape", "sensorLandscape"] {
+            let manifest = manifest_of(&super::Apk {
+                screen_orientation: Some(orientation),
+                ..apk(false, false)
+            });
+            let attribute = format!(r#" android:screenOrientation="{orientation}""#);
+            let activity = manifest.find("<activity").unwrap();
+            let intent_filter = manifest.find("<intent-filter>").unwrap();
+            let at = manifest.find(&attribute).expect(&manifest);
+            assert!(activity < at && at < intent_filter, "{manifest}");
+        }
+        // Combines cleanly with `android:launchMode` when schemes are also set.
+        let schemes = ["demo".to_owned()];
+        let manifest = manifest_of(&super::Apk {
+            schemes: &schemes,
+            screen_orientation: Some("sensorLandscape"),
+            ..apk(false, false)
+        });
+        assert!(
+            manifest.contains(
+                r#"android:launchMode="singleTask" android:screenOrientation="sensorLandscape""#
+            ),
+            "{manifest}"
+        );
     }
 
     #[test]

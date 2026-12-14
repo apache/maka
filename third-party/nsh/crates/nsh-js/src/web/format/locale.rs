@@ -17,6 +17,11 @@
 //! `buddhistEra`, `short` and the names' `monthsNarrow` and `monthsAlone`,
 //! which only some languages have.
 //!
+//! `units` holds a language's unit patterns by display, unit and plural
+//! category, and `unitRegions` by region the ones that differ there;
+//! both are generated from CLDR by `nsh-i18n`'s `units.py` ([`Units`]).
+//! Data without `units` writes English's.
+//!
 //! `currencies` holds a language's currency symbols by ISO 4217 code,
 //! and `currencyRegions` by region the ones that differ there; both are
 //! generated from CLDR by `nsh-i18n`'s `currencies.py` ([`currencies`]).
@@ -43,7 +48,7 @@ use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Part, numbering, relative::Relative};
+use super::{Part, numbering, plural::Forms, relative::Relative};
 
 /// What a language (and its region) formats numbers with.
 #[derive(Clone, Debug, Deserialize)]
@@ -108,6 +113,32 @@ pub(crate) struct Numbers {
     /// the tag asks for ([`numbering_keyword`]); [`read`] resolves them.
     #[serde(skip)]
     pub(crate) numbering: Numbering,
+    /// Unit patterns (`style: "unit"`), from the file's `units` with its
+    /// region's `unitRegions` entries over them ([`units`]).
+    #[serde(skip)]
+    pub(crate) units: Rc<Units>,
+    /// The language and region whose plural rules pick a unit's pattern
+    /// (`pt-PT`).
+    #[serde(skip)]
+    pub(crate) plural_tag: String,
+}
+
+/// CLDR's unit patterns by display and unit (`hour`, as
+/// `Intl.NumberFormat`'s `unit` names it), each by plural category:
+/// `{0}` is the number, the text around it the unit's, its spaces
+/// literals. `nsh-i18n`'s `units.py` writes them from CLDR.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct Units {
+    pub(crate) long: HashMap<String, Forms>,
+    pub(crate) short: HashMap<String, Forms>,
+    pub(crate) narrow: HashMap<String, Forms>,
+}
+
+/// English's unit patterns: every unit `Intl.NumberFormat` knows, and
+/// what a language without one of them writes.
+pub(crate) fn english_units() -> &'static Units {
+    static UNITS: OnceLock<Units> = OnceLock::new();
+    UNITS.get_or_init(|| units(english(), "US").expect("English data"))
 }
 
 fn plus() -> String {
@@ -448,8 +479,8 @@ impl Languages {
                     let with_systems = listed
                         .iter()
                         .filter_map(|(system, _)| numbering::system(system))
-                        .map(|system| read(&value, &at, Some(system)));
-                    std::iter::once(read(&value, &at, None))
+                        .map(|system| read(&value, &lang, &at, Some(system)));
+                    std::iter::once(read(&value, &lang, &at, None))
                         .chain(with_systems)
                         .find_map(Result::err)
                         .map(|e| (at, e))
@@ -508,8 +539,8 @@ impl Languages {
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates, lists, relative) = read(value, &region, system)
-            .or_else(|_| read(english(), &region, None))
+        let (numbers, dates, lists, relative) = read(value, &lang, &region, system)
+            .or_else(|_| read(english(), "en", &region, None))
             .expect("English data");
         let name: Rc<str> = match system {
             Some((name, _)) => format!("{}-u-nu-{name}", tag.as_str()).into(),
@@ -666,6 +697,7 @@ fn root((system, _): numbering::System, numbers: &Value) -> Option<Value> {
 /// each under `numberingSystems`.
 fn read(
     data: &Value,
+    lang: &str,
     region: &str,
     system: Option<numbering::System>,
 ) -> Result<(Numbers, Dates, Lists, Relative), serde_json::Error> {
@@ -698,10 +730,34 @@ fn read(
     if numbers.compact_long.is_empty() {
         numbers.compact_long = numbers.compact_short.clone();
     }
+    numbers.units = Rc::new(units(data, region)?);
+    numbers.plural_tag = if region.is_empty() {
+        lang.to_owned()
+    } else {
+        format!("{lang}-{region}")
+    };
     let dates = Dates::deserialize(merged("dates"))?;
     let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
     let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
     Ok((numbers, dates, lists, relative))
+}
+
+/// `data`'s unit patterns in `region`: its `units`, then the entries
+/// `unitRegions` holds for the region, by display and unit. Data without
+/// `units` takes English's.
+fn units(data: &Value, region: &str) -> Result<Units, serde_json::Error> {
+    let mut value = data
+        .get("units")
+        .unwrap_or_else(|| &english()["units"])
+        .clone();
+    if let Some(over) = data.get("unitRegions").and_then(|r| r.get(region)) {
+        for display in ["long", "short", "narrow"] {
+            if let Some(table) = value.get_mut(display) {
+                overlay(table, over.get(display));
+            }
+        }
+    }
+    Units::deserialize(value)
 }
 
 /// `data`'s currency symbols in `region`: its `currencies`, then the
@@ -1097,6 +1153,35 @@ mod tests {
                             pattern.contains("{0}") && pattern.contains("{1}"),
                             "{lang} has no {name} {style} {part} pattern"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_language_has_every_unit() {
+        let english = english_units();
+        for lang in nsh_i18n::LANGUAGES.iter().chain(&["en"]) {
+            let numbers = resolve(&[(*lang).to_owned()], "en-US").numbers;
+            for (display, table, own) in [
+                ("long", &english.long, &numbers.units.long),
+                ("short", &english.short, &numbers.units.short),
+                ("narrow", &english.narrow, &numbers.units.narrow),
+            ] {
+                assert_eq!(table.len(), own.len(), "{lang} {display}");
+                for (unit, forms) in own {
+                    assert!(table.contains_key(unit), "{lang} {display} {unit}");
+                    for pattern in [
+                        Some(&forms.other),
+                        forms.one.as_ref(),
+                        forms.few.as_ref(),
+                        forms.many.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        assert_eq!(pattern.matches("{0}").count(), 1, "{lang} {display} {unit}");
                     }
                 }
             }

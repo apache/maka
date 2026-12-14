@@ -21,6 +21,7 @@ mod components;
 mod counter;
 mod desktop_files;
 mod errors;
+mod extensions;
 mod external_wake;
 mod fetch;
 mod first_poll;
@@ -53,6 +54,8 @@ mod parity;
 mod platform;
 mod process;
 mod pump_bench;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rich_editor_paste;
 mod runtime;
 mod rust_animation;
 mod rust_app;

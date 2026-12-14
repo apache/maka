@@ -587,3 +587,15 @@ expect Row 120
 origin id:row-120 0 5100
 absent Row 160
 covers [props] viewport
+
+# props-list-prefetch
+tap id:case-props-list-prefetch
+# 16 rows of 40 points render in 200 (with the overscan): the six after
+# them come next, reported once as the list opens.
+expect Prefetch: 16-21
+expect Reports: 1
+# Scrolled down: the rows that came into the lookahead, after those.
+scroll scroll:text:"Row 0" 0 300
+absent Reports: 1
+absent Prefetch: 16-21
+covers [events] onPrefetch

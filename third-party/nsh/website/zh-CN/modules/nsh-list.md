@@ -100,6 +100,7 @@ interface ReadonlyListSource<T> {
 | `loadMoreThreshold` | `number` | `1` | 距离末端多近（以视口长度计）时触发 `onLoadMore`。 |
 | `onLoadMoreAtStart` | `() => void` | | 用户或滚动命令移动列表后，距离开头不超过 `loadMoreAtStartThreshold` 个视口时调用：加载第一项之前的内容。 |
 | `loadMoreAtStartThreshold` | `number` | `1` | 距离开头多近（以视口长度计）时触发 `onLoadMoreAtStart`。 |
+| `onPrefetch` | `(e: { first: number; last: number }) => void` | | 沿列表滚动方向、渲染范围之外的几行内出现新行时调用：接下来是第 `first` 到 `last` 项。 |
 | `refreshing` | `boolean` | | 显示下拉刷新的加载指示器。 |
 | `onRefresh` | `() => void` | | 启用下拉刷新；加载期间设置 `refreshing`。 |
 | `refreshIndicator` | `{ height: number }` | | 应用自己绘制下拉刷新指示器，高 `height`，取代转圈。 |

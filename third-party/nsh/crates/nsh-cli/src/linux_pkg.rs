@@ -12,7 +12,7 @@
 
 use std::{
     fs,
-    io::Write as _,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -450,16 +450,14 @@ fn rpm_header(region: u32, mut tags: Vec<(u32, Value)>) -> Vec<u8> {
     out
 }
 
-/// A `cpio` archive (`newc`) of `files`, named `./<path>`.
-fn cpio(files: &[Entry], mtime: u64) -> Vec<u8> {
-    fn pad(out: &mut Vec<u8>) {
-        while !out.len().is_multiple_of(4) {
-            out.push(0);
-        }
-    }
-    let mut out = Vec::new();
-    let put = |out: &mut Vec<u8>, ino: usize, mode: u32, nlink: u32, name: &str, data: &[u8]| {
-        out.extend_from_slice(b"070701");
+/// Write `./<path>` entries to the compressor in `newc` format. The RPM signature
+/// needs its uncompressed size, including padding and the trailer.
+fn write_cpio(mut out: impl Write, files: &[&Entry], mtime: u64) -> io::Result<usize> {
+    let mut size = 0;
+    let mut header = Vec::new();
+    let mut put = |ino: usize, mode: u32, nlink: u32, name: &str, data: &[u8]| -> io::Result<()> {
+        header.clear();
+        header.extend_from_slice(b"070701");
         for n in [
             ino as u32,
             mode,
@@ -475,13 +473,17 @@ fn cpio(files: &[Entry], mtime: u64) -> Vec<u8> {
             name.len() as u32 + 1,
             0,
         ] {
-            out.extend_from_slice(format!("{n:08x}").as_bytes());
+            write!(&mut header, "{n:08x}")?;
         }
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        pad(out);
-        out.extend_from_slice(data);
-        pad(out);
+        header.extend_from_slice(name.as_bytes());
+        header.push(0);
+        header.resize(header.len().next_multiple_of(4), 0);
+        out.write_all(&header)?;
+        out.write_all(data)?;
+        let padded = data.len().next_multiple_of(4);
+        out.write_all(&[0; 3][..padded - data.len()])?;
+        size += header.len() + padded;
+        Ok(())
     };
     for (i, f) in files.iter().enumerate() {
         let data: &[u8] = match &f.kind {
@@ -490,17 +492,10 @@ fn cpio(files: &[Entry], mtime: u64) -> Vec<u8> {
             Kind::Link(to) => to.as_bytes(),
         };
         let nlink = if f.kind == Kind::Dir { 2 } else { 1 };
-        put(
-            &mut out,
-            i + 1,
-            f.full_mode(),
-            nlink,
-            &format!("./{}", f.path),
-            data,
-        );
+        put(i + 1, f.full_mode(), nlink, &format!("./{}", f.path), data)?;
     }
-    put(&mut out, 0, 0, 1, "TRAILER!!!", &[]);
-    out
+    put(0, 0, 1, "TRAILER!!!", &[])?;
+    Ok(size)
 }
 
 fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Result<Vec<u8>> {
@@ -509,15 +504,13 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
     // system.
     let own = format!("usr/lib/{id}");
     let prefix = format!("{own}/");
-    let owned: Vec<Entry> = all
+    let owned: Vec<&Entry> = all
         .iter()
         .filter(|f| f.kind != Kind::Dir || f.path == own || f.path.starts_with(&prefix))
-        .cloned()
         .collect();
     let release = "1";
-    let payload_raw = cpio(&owned, meta.mtime);
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz.write_all(&payload_raw)?;
+    let raw_size = write_cpio(&mut gz, &owned, meta.mtime)?;
     let payload = gz.finish()?;
 
     let mut dirnames: Vec<String> = Vec::new();
@@ -547,7 +540,7 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
     ];
     let rpmlib = requires.len();
     requires.extend(RPM_REQUIRES.iter().map(|r| (*r, "")));
-    let size: u64 = owned.iter().map(Entry::size).sum();
+    let size: u64 = owned.iter().map(|f| f.size()).sum();
     let mut tags = vec![
         (100, Value::Strings(vec!["C".into()])),
         (1000, Value::String(meta.name.clone())),
@@ -660,19 +653,21 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
     }
     let header = rpm_header(63, tags);
 
-    let mut signed = header.clone();
-    signed.extend_from_slice(&payload);
+    let signed_len = header.len() + payload.len();
+    let mut digest = Md5::new();
+    digest.update(&header);
+    digest.update(&payload);
     let signature = rpm_header(
         62,
         vec![
             (273, Value::String(crate::hex(&Sha256::digest(&header)))),
-            (1000, Value::Int32(vec![signed.len() as u32])),
-            (1004, Value::Bin(Md5::digest(&signed).to_vec())),
-            (1007, Value::Int32(vec![payload_raw.len() as u32])),
+            (1000, Value::Int32(vec![signed_len as u32])),
+            (1004, Value::Bin(digest.finalize().to_vec())),
+            (1007, Value::Int32(vec![raw_size as u32])),
         ],
     );
 
-    let mut out = Vec::with_capacity(96 + signature.len() + 8 + signed.len());
+    let mut out = Vec::with_capacity(96 + signature.len() + 8 + signed_len);
     out.extend_from_slice(&[0xed, 0xab, 0xee, 0xdb, 3, 0]);
     out.extend_from_slice(&0u16.to_be_bytes()); // binary
     out.extend_from_slice(&(if arch == "x86_64" { 1u16 } else { 19 }).to_be_bytes());
@@ -688,7 +683,8 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
     while !out.len().is_multiple_of(8) {
         out.push(0);
     }
-    out.extend_from_slice(&signed);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&payload);
     Ok(out)
 }
 
@@ -842,6 +838,46 @@ mod tests {
     }
 
     #[test]
+    fn cpio_aligns_names_and_data_and_reports_write_errors() {
+        let files: Vec<_> = (0..4)
+            .map(|n| Entry {
+                path: format!("界{}", "x".repeat(n)),
+                kind: Kind::File(vec![0xff; n]),
+                mode: 0o644,
+            })
+            .collect();
+        let refs: Vec<_> = files.iter().collect();
+        let mut bytes = Vec::new();
+        assert_eq!(write_cpio(&mut bytes, &refs, 0).unwrap(), bytes.len());
+        let mut at = 0;
+        for (n, f) in files.iter().enumerate() {
+            assert_eq!(&bytes[at..at + 6], b"070701");
+            let name = format!("./{}\0", f.path);
+            at += 110;
+            assert!(bytes[at..].starts_with(name.as_bytes()));
+            at = (at + name.len()).next_multiple_of(4);
+            assert_eq!(bytes[at..at + n], vec![0xff; n]);
+            at = (at + n).next_multiple_of(4);
+        }
+        assert_eq!(&bytes[at + 110..], b"TRAILER!!!\0\0\0\0");
+        let mut short = [0; 111];
+        assert!(write_cpio(&mut short[..], &refs, 0).is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_rpm_large_file() {
+        let files = [Entry {
+            path: "usr/lib/com.example.notes/Notes".into(),
+            kind: Kind::File(vec![0x41; 64 * 1024 * 1024]),
+            mode: 0o755,
+        }];
+        let bytes = rpm_bytes(&meta(), "x86_64", "com.example.notes", &files).unwrap();
+        eprintln!("64 MiB RPM: {} bytes", bytes.len());
+        assert!(bytes.starts_with(&[0xed, 0xab, 0xee, 0xdb]));
+    }
+
+    #[test]
     fn the_rpm_has_a_lead_signed_headers_and_a_cpio_payload() {
         let bytes = rpm_bytes(&meta(), "x86_64", "com.example.notes", &files()).unwrap();
         assert_eq!(&bytes[..4], [0xed, 0xab, 0xee, 0xdb]);
@@ -887,6 +923,20 @@ mod tests {
         assert_eq!(get(1117)[3], 6);
         let mut cpio = Vec::new();
         std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(payload), &mut cpio).unwrap();
+        let signature = |tag| sig.iter().find(|e| e[0] == tag).unwrap()[2] as usize;
+        let size = signature(1007);
+        assert_eq!(
+            &sig_data[size..size + 4],
+            &(cpio.len() as u32).to_be_bytes()
+        );
+        let signed = &bytes[header_at..];
+        let len = signature(1000);
+        assert_eq!(
+            &sig_data[len..len + 4],
+            &(signed.len() as u32).to_be_bytes()
+        );
+        let md5 = signature(1004);
+        assert_eq!(&sig_data[md5..md5 + 16], &Md5::digest(signed)[..]);
         let text = String::from_utf8_lossy(&cpio);
         assert!(text.contains("./usr/bin/Notes\0"));
         assert!(text.contains("./usr/lib/com.example.notes/nsh/app.json\0"));

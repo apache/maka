@@ -233,7 +233,10 @@ impl WebTextEngine {
             let mut cached_maps: Vec<Option<&FxHashMap<Box<str>, f32>>> = Vec::new();
 
             let mut visit = |idx: usize, atom: &mut Atom| {
-                if !matches!(atom.kind, AtomKind::Text | AtomKind::Space) || atom.text.is_empty() {
+                if atom.padding_glue
+                    || !matches!(atom.kind, AtomKind::Text | AtomKind::Space)
+                    || atom.text.is_empty()
+                {
                     return;
                 }
                 let style_i = atom.style as usize;
@@ -539,6 +542,9 @@ struct Atom {
     style: u16,
     width: f32,
     kind: AtomKind,
+    /// The synthetic word joiner of a span's horizontal padding: zero wide,
+    /// kept for line breaking but never drawn in the DOM.
+    padding_glue: bool,
     /// UTF-16 offsets in the text.
     start: u32,
     end: u32,
@@ -887,6 +893,8 @@ struct Part {
     style: u16,
     width: f32,
     kind: AtomKind,
+    /// The synthetic word joiner of a span's horizontal padding.
+    padding_glue: bool,
     /// Offset of its first character (not meaningful for the ellipsis).
     start: u32,
     /// Its slot in the layout's attachments.
@@ -961,6 +969,24 @@ fn paragraph_end(atoms: &[Atom], from: usize) -> usize {
         .map_or(atoms.len(), |i| from + i)
 }
 
+/// The UTF-16 offsets of `text`'s synthetic padding glue
+/// ([`AttributedText::is_padding_glue`]), in order. Empty without an empty
+/// attachment, so ordinary text does not scan for joiners here.
+fn padding_glue(text: &AttributedText) -> Vec<u32> {
+    if !text.attachments.iter().any(|a| a.height <= Points::ZERO) {
+        return Vec::new();
+    }
+    let mut at = 0;
+    text.text
+        .chars()
+        .filter_map(|c| {
+            let here = at;
+            at += c.len_utf16() as u32;
+            text.is_padding_glue(here, c).then_some(here)
+        })
+        .collect()
+}
+
 /// How many UTF-16 units `old` and `new` share at their start and, of the
 /// rest, at their end, never splitting a surrogate pair.
 fn common_ends(old: &[u16], new: &[u16]) -> (usize, usize) {
@@ -1023,6 +1049,10 @@ impl WebTextEngine {
     /// measured: `range` starts and ends where atoms do, as the text's
     /// ends, its spans' and its pieces' (between which atoms are cut by
     /// the characters on either side alone) do.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the text, its spans, styles, attachments and glue are separate inputs"
+    )]
     fn atomize(
         &self,
         out: &mut Vec<Atom>,
@@ -1030,6 +1060,7 @@ impl WebTextEngine {
         spans: &[nsh_core::TextSpan],
         styles: &[RunStyle],
         attachments: &FxHashMap<u32, AttachmentBox>,
+        padding_glue: &[u32],
         range: Range<u32>,
     ) {
         let first_new = out.len();
@@ -1061,6 +1092,7 @@ impl WebTextEngine {
                     style: index,
                     width,
                     kind,
+                    padding_glue: false,
                     start,
                     end,
                     in_wide_word: false,
@@ -1078,7 +1110,11 @@ impl WebTextEngine {
                 let newline = c == '\n';
                 let space = single && (c == ' ' || c == '\t');
                 let cjk = wrap::is_cjk(c);
-                if newline || space || cjk || attachment.is_some() {
+                // Isolated, so measuring and drawing can drop exactly this
+                // zero-width atom while a word joiner the text owns stays
+                // in its word.
+                let glue = single && c == '\u{2060}' && padding_glue.binary_search(&at).is_ok();
+                if newline || space || cjk || attachment.is_some() || glue {
                     if let Some(wb) = word_byte.take() {
                         push(out, &s[wb..pos], AtomKind::Text, word_start, at);
                     }
@@ -1094,8 +1130,11 @@ impl WebTextEngine {
                             at + len,
                         );
                         pos = next;
-                    } else if cjk {
+                    } else if cjk || glue {
                         push(out, &s[pos..next], AtomKind::Text, at, at + len);
+                        if glue && let Some(atom) = out.last_mut() {
+                            atom.padding_glue = true;
+                        }
                         pos = next;
                     } else {
                         // A run of spaces is one atom.
@@ -1155,6 +1194,7 @@ impl WebTextEngine {
         text: &AttributedText,
         attachments: &[(u32, AttachmentBox)],
         styles: &[RunStyle],
+        padding_glue: &[u32],
         indent: f32,
     ) -> Option<(Rc<[Atom]>, Option<Base>)> {
         if units.len() < RECENT_MIN_UNITS
@@ -1269,7 +1309,15 @@ impl WebTextEngine {
             .filter(|a| (from..to).contains(&a.0))
             .copied()
             .collect();
-        self.atomize(&mut edited, units, &text.spans, styles, &map, from..to);
+        self.atomize(
+            &mut edited,
+            units,
+            &text.spans,
+            styles,
+            &map,
+            padding_glue,
+            from..to,
+        );
         let new_after = edited.len();
         edited.extend(atoms[old_after..].iter().map(|a| Atom {
             start: moved(a.start),
@@ -1395,6 +1443,7 @@ impl WebTextEngine {
                             text: cluster.into(),
                             style: atom.style,
                             kind: AtomKind::Text,
+                            padding_glue: atom.padding_glue,
                             start: at,
                             end: at + len,
                             in_wide_word: true,
@@ -1442,13 +1491,22 @@ impl WebTextEngine {
                 } else {
                     end.saturating_sub(1)..end.min(atoms.len())
                 };
+                // A run whose baseline is shifted (`verticalAlign` on a
+                // span) moves its box with it, and the line holds it as it
+                // holds an attachment.
+                let mut shifted = false;
                 for atom in &atoms[range] {
                     let s = &p.styles[atom.style as usize];
                     let (h, lead) = s.line();
+                    let shift = match atom.kind {
+                        AtomKind::Attachment(..) => 0.0,
+                        _ => s.style.baseline_shift.0,
+                    };
+                    shifted |= shift != 0.0;
                     height = height.max(h);
-                    above = above.max(lead + s.ascent);
+                    above = above.max(lead + s.ascent + shift);
                     text_above = text_above.max(lead + s.ascent);
-                    below = below.max(h - lead - s.ascent);
+                    below = below.max(h - lead - s.ascent - shift);
                     if let AtomKind::Attachment(_, _, up, down) = atom.kind {
                         above = above.max(up);
                         attachment_above = attachment_above.max(up);
@@ -1457,7 +1515,7 @@ impl WebTextEngine {
                         reaches_below |= down > 0.0;
                     }
                 }
-                if reaches_below || attachment_above > text_above {
+                if reaches_below || attachment_above > text_above || shifted {
                     height = height.max(above + below);
                 }
                 if height == 0.0 && !p.styles.is_empty() {
@@ -1534,7 +1592,8 @@ impl WebTextEngine {
                 descent,
             });
         }
-        let edit = self.edit_of_recent(&units, text, &attachments, &styles, indent);
+        let padding_glue = padding_glue(text);
+        let edit = self.edit_of_recent(&units, text, &attachments, &styles, &padding_glue, indent);
         let (atoms, base) = match edit {
             Some(edit) => edit,
             None => {
@@ -1546,6 +1605,7 @@ impl WebTextEngine {
                     &text.spans,
                     &styles,
                     &attachments,
+                    &padding_glue,
                     0..units.len() as u32,
                 );
                 (atoms.into(), None)
@@ -1752,6 +1812,7 @@ impl TextEngine for WebTextEngine {
                     style: a.style,
                     width: a.width,
                     kind: a.kind,
+                    padding_glue: a.padding_glue,
                     start: a.start,
                     attachment: None,
                     ellipsis: false,
@@ -1827,6 +1888,7 @@ impl TextEngine for WebTextEngine {
                     style,
                     width: ellipsis,
                     kind: AtomKind::Text,
+                    padding_glue: false,
                     start: 0,
                     attachment: None,
                     ellipsis: true,
@@ -1873,6 +1935,7 @@ impl TextEngine for WebTextEngine {
                         style: source.style,
                         width,
                         kind: source.kind,
+                        padding_glue: source.padding_glue,
                         start,
                         attachment: source.attachment,
                         ellipsis: source.ellipsis,
@@ -1906,8 +1969,17 @@ impl TextEngine for WebTextEngine {
                     x: Points(x),
                     width: Points(part.width),
                     background: s.style.background,
-                    ascent: Points(if attachment { 0.0 } else { s.ascent }),
-                    descent: Points(if attachment { 0.0 } else { s.descent }),
+                    // A shifted run's box goes with its glyphs.
+                    ascent: Points(if attachment {
+                        0.0
+                    } else {
+                        s.ascent + s.style.baseline_shift.0
+                    }),
+                    descent: Points(if attachment {
+                        0.0
+                    } else {
+                        s.descent - s.style.baseline_shift.0
+                    }),
                 });
                 if let AtomKind::Attachment(_, top, ..) = part.kind
                     && let Some(slot) = part.attachment.and_then(|i| attachments.get_mut(i))
@@ -1934,6 +2006,13 @@ impl TextEngine for WebTextEngine {
                     part.start,
                     part.ellipsis,
                 );
+                if part.padding_glue {
+                    // Its sides cannot merge into one run: their offsets
+                    // are not contiguous in the run's text without it.
+                    merge = false;
+                    merge_level = None;
+                    continue;
+                }
                 if let AtomKind::Attachment(..) = part.kind {
                     hit_parts.push(HitPart {
                         x,
@@ -1966,7 +2045,7 @@ impl TextEngine for WebTextEngine {
                                 .then_some(line.height),
                             x,
                             rtl: positioned.level.is_rtl(),
-                            y: baseline - s.ascent,
+                            y: baseline - s.ascent - s.style.baseline_shift.0,
                             text: text.to_string(),
                             style,
                             start: (!ellipsis).then_some(start),

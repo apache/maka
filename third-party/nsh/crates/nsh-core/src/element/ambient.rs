@@ -101,6 +101,7 @@ struct EnvSignals {
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
     dark: Memo<bool>,
+    accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
@@ -149,6 +150,7 @@ impl EnvSignals {
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
                 dark: part!(dark),
+                accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
@@ -405,6 +407,15 @@ pub fn dark() -> bool {
 pub fn color(color: impl Into<AdaptiveColor>) -> Hsla {
     let color = color.into();
     if dark() { color.dark } else { color.light }
+}
+
+/// The accent color the user chose in the system's settings, in a shade
+/// for each appearance (reactive; TS: `accentColor()`, the shade of the
+/// appearance shown). `None` where the system has none (iOS, the terminal)
+/// or does not say (a browser without the `AccentColor` system color), so
+/// an app falls back to its own: `accent_color().unwrap_or(theme().ring)`.
+pub fn accent_color() -> Option<AdaptiveColor> {
+    env(|e| e.accent_color)
 }
 
 /// The user's text size relative to the default (TS: `fontScale()`).
@@ -1469,6 +1480,16 @@ pub fn set_color_scheme(appearance: Appearance) {
     act(Action::Appearance(appearance));
 }
 
+/// Shows the app's text at `scale` times its size whatever the user's text
+/// size (TS: `setFontScale`): [`font_scale`] reads it and every text that
+/// allows font scaling is laid out again, as when the user changes the
+/// setting, until `None` follows the user's again. It holds over an
+/// embedding app's text size too. A scale that is not finite and positive
+/// counts as `None`.
+pub fn set_font_scale(scale: Option<f32>) {
+    act(Action::FontScale(scale));
+}
+
 /// Draws the bar of every scroll view and list whose `scrollbar` is `true`
 /// with the built-in bar `source` makes of `theme` (the UI set's, which
 /// `source` gets back: [`BuiltInScrollbar::app_theme`](super::BuiltInScrollbar::app_theme)),
@@ -1607,10 +1628,12 @@ pub fn set_timeout(delay: Duration, f: impl FnOnce() + 'static) -> Spawned<()> {
 pub fn set_interval(period: Duration, f: impl Fn() + 'static) -> Spawned<()> {
     let owner = Owner::current();
     spawn(async move {
-        let mut next = crate::time::now() + period;
-        loop {
-            timer_until(next).await;
-            next = (next + period).max(crate::time::now());
+        let mut next = crate::time::now().checked_add(period);
+        while let Some(at) = next {
+            timer_until(at).await;
+            next = at
+                .checked_add(period)
+                .map(|next| next.max(crate::time::now()));
             owner.run(&f);
         }
     })
@@ -1628,13 +1651,20 @@ pub fn request_animation_frame(f: impl FnOnce(Instant) + 'static) -> Spawned<()>
 
 /// Waits `delay` (in a task; TS: what `setTimeout` waits for).
 pub fn timer(delay: Duration) -> Delay {
-    timer_until(crate::time::now() + delay)
+    // A duration no instant of this platform can hold never comes due.
+    let at = crate::time::now().checked_add(delay);
+    Delay {
+        at,
+        timer: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        elsewhere: None,
+    }
 }
 
 /// Waits until `at` (in a task).
 pub fn timer_until(at: Instant) -> Delay {
     Delay {
-        at,
+        at: Some(at),
         timer: None,
         #[cfg(not(target_arch = "wasm32"))]
         elsewhere: None,
@@ -1647,7 +1677,7 @@ pub fn timer_until(at: Instant) -> Delay {
 /// thread (in [`background`]), it is tokio's.
 #[derive(Debug)]
 pub struct Delay {
-    at: Instant,
+    at: Option<Instant>,
     /// Its timer in the core, which dropping the delay takes back (a task
     /// cancelled before its time).
     timer: Option<task::TimerKey>,
@@ -1666,7 +1696,10 @@ impl Future for Delay {
         if let Some(sleep) = &mut self.elsewhere {
             return sleep.as_mut().poll(cx);
         }
-        if crate::time::now() >= self.at {
+        let Some(at) = self.at else {
+            return std::task::Poll::Pending;
+        };
+        if crate::time::now() >= at {
             // Its timer goes too if it has not fired yet (the task was
             // polled for something else).
             self.timer = None;
@@ -1678,12 +1711,11 @@ impl Future for Delay {
         }
         match super::reactive::try_with_data(|d| d.ambient.executor.clone()).flatten() {
             Some(executor) => {
-                self.timer = Some(executor.add_timer(self.at, cx.waker().clone()));
+                self.timer = Some(executor.add_timer(at, cx.waker().clone()));
                 std::task::Poll::Pending
             }
             #[cfg(not(target_arch = "wasm32"))]
             None => {
-                let at = self.at;
                 let sleep = self
                     .elsewhere
                     .insert(Box::pin(tokio::time::sleep_until(at.into())));
@@ -2044,8 +2076,9 @@ impl super::ElementRef {
     ///
     /// It listens while the current owner lives, to whatever element
     /// carries the ref, and runs at the end of the commit round the focus
-    /// moved in (what it changes goes out in the same batch). The focus is
-    /// what the platform reports: an input's, or a view's that Tab or
+    /// moved in (what it changes goes out in the same batch). For one
+    /// focus move, watches for the elements it left run before the ones
+    /// it enters. The focus is what the platform reports: an input's, or a view's that Tab or
     /// `focus()` reached where the keyboard moves between views (macOS,
     /// the web).
     pub fn on_focus_in(&self, listener: impl Fn() + 'static) {
@@ -2145,6 +2178,43 @@ pub fn watch_order(
         }
     });
     super::OrderWatch::new(dirty)
+}
+
+/// Watches where the element `target` names is while the current owner
+/// lives: `handler` hears what [`super::ElementRef::measure`] would answer
+/// (its frame in its parent and its place in its root view, scroll offsets
+/// applied, transforms not) and the size of that root view (a window's
+/// content, a modal, the surface) from the same layout, when the element
+/// is first laid out and whenever any of them changes, also when only an
+/// ancestor moved it. A view whose look depends on where it sits in its
+/// window (`nsh-base`'s `TitleBar`, keeping clear of the window controls)
+/// follows its place this way, in the batch that moves it: `on_layout`
+/// hears only its frame in its parent, a `measure()` started from it
+/// answers after the batch went out, and the window's reported state may
+/// arrive before or after the layout of its new size.
+///
+/// `target` is asked again whenever the core looks (untracked), so a ref
+/// set later in the same render is found when its element is mounted;
+/// while it names no laid out element, nothing is heard. The core looks at
+/// the end of every commit round, walking up the element's ancestors; the
+/// handler runs there, and what it changes goes out in the same batch.
+#[doc(hidden)]
+pub fn watch_measure(
+    target: impl Fn() -> Option<NodeId> + 'static,
+    handler: impl Fn(&crate::Measurement, Size<Points>) + 'static,
+) {
+    let owner = Owner::current();
+    let handler =
+        Rc::new(move |m: &crate::Measurement, root: Size<Points>| owner.run(|| handler(m, root)));
+    let watches = executor().watches.clone();
+    let id = watches.borrow_mut().add_measure(Rc::new(target), handler);
+    let weak = Rc::downgrade(&watches);
+    cleanup(move || {
+        if let Some(watches) = weak.upgrade() {
+            let removed = watches.borrow_mut().remove_measure(id);
+            drop(removed);
+        }
+    });
 }
 
 fn add_watch(target: Rc<dyn Fn() -> Option<NodeId>>, handler: super::watch::ScrollHandler) {
@@ -2284,7 +2354,10 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
 }
 
 /// What the user last gave the surface input with (TS: `inputModality()`):
-/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone
+/// nor a shortcut (held with Command, Control or Alt, as a browser's
+/// `:focus-visible` ignores them: Cmd+C after selecting with the mouse
+/// leaves `Pointer`),
 /// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
 /// down, `None` before either. It is the input `focus-visible:` follows.
 /// Reading it in a binding subscribes it, and it changes only when the
@@ -2398,5 +2471,34 @@ mod tests {
             text_measurer()
         };
         assert_eq!(measure("16px sans-serif", "选择 text"), px(7.0));
+    }
+
+    #[test]
+    fn a_timer_no_instant_can_hold_stays_pending() {
+        let mut delay = Box::pin(timer(Duration::MAX));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(delay.as_mut().poll(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn an_interval_no_instant_can_hold_exits_without_leaking() {
+        let runtime = Runtime::default();
+        let executor = Rc::new(Executor::default());
+        runtime.set_services(executor.clone());
+        let _entered = runtime.enter();
+        let runs = Rc::new(Cell::new(0));
+        let interval_runs = runs.clone();
+        let spawned = set_interval(Duration::MAX, move || {
+            interval_runs.set(interval_runs.get() + 1);
+        });
+
+        assert!(executor.poll_ready());
+        assert_eq!(executor.task_count(), 0);
+        assert_eq!(executor.next_timer(), None);
+        assert!(executor.take_failures().is_empty());
+        assert!(executor.take_actions().is_empty());
+        assert_eq!(runs.get(), 0);
+        drop(spawned);
     }
 }

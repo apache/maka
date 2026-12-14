@@ -2564,6 +2564,134 @@ fn the_apps_appearance_overrides_the_systems() {
     assert_eq!(background(&later), Some(nsh_core::Color(0xffff_ffff)));
 }
 
+const ACCENT: &str = r#"import { accentColor, mount, setColorScheme, Text } from "nsh";
+
+setTimeout(() => setColorScheme("light"), 20);
+
+mount(() => <Text>{`accent ${accentColor()}`}</Text>);
+"#;
+
+#[test]
+fn the_accent_color_is_the_shade_of_the_appearance_shown() {
+    let accent = Environment {
+        accent_color: Some(nsh_core::element::AdaptiveColor::rgb(0x005fb8, 0x60cdff)),
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_with(ACCENT, accent, None, Some(r#"{ "appearance": "dark" }"#));
+    // The app's dark appearance over the system's light, then light again.
+    let first = until(&rx, |b| shows(b, "accent #60CDFF"));
+    assert!(
+        first.iter().any(|b| shows(b, "accent #60CDFF")),
+        "{first:?}"
+    );
+    let later = until(&rx, |b| shows(b, "accent #005FB8"));
+    assert!(
+        later.iter().any(|b| shows(b, "accent #005FB8")),
+        "{later:?}"
+    );
+    // A system without one.
+    let (_engine, rx) = start_with(ACCENT, Environment::default(), None, None);
+    let none = until(&rx, |b| shows(b, "accent null"));
+    assert!(none.iter().any(|b| shows(b, "accent null")), "{none:?}");
+}
+
+const FONT_SCALE: &str = r#"import { colorScheme, fontScale, mount, setFontScale, signal, Text, View } from "nsh";
+
+const refused = [0, -1, NaN, Infinity, 1e300, "large", null].map((scale) => {
+  try {
+    setFontScale(scale as number);
+    return "taken";
+  } catch (e) {
+    return (e as Error).name;
+  }
+});
+const steps = [1.3, "system"] as const;
+const step = signal(0);
+
+mount(() => (
+  <View
+    onPress={() => {
+      setFontScale(steps[step()]);
+      step.set(step() + 1);
+    }}
+  >
+    <Text>{`scale ${fontScale()} ${colorScheme()}`}</Text>
+    <Text>Sample</Text>
+    <Text>{`refused ${refused.join(" ")}`}</Text>
+  </View>
+));
+"#;
+
+/// The app's text size holds whatever the platform reports until it
+/// follows the system's again.
+#[test]
+fn the_apps_font_scale_overrides_the_systems() {
+    let (engine, rx) = start(FONT_SCALE);
+    // The size `Sample` was last laid out at.
+    let sample = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Text { text, .. } if text.text == "Sample" => {
+                    Some(text.spans[0].style.font_size.0)
+                }
+                _ => None,
+            })
+    };
+    let first = until(&rx, |b| shows(b, "scale 1 light"));
+    assert!(first.iter().any(|b| shows(b, "scale 1 light")), "{first:?}");
+    let refused = "refused TypeError TypeError TypeError TypeError TypeError TypeError TypeError";
+    assert!(first.iter().any(|b| shows(b, refused)), "{first:?}");
+    let size = sample(&first).expect("Sample laid out");
+    let press = first
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the press target");
+
+    // `setFontScale(1.3)`: `fontScale()` and the text follow at once.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let larger = until(&rx, |b| shows(b, "scale 1.3 light"));
+    assert!(
+        larger.iter().any(|b| shows(b, "scale 1.3 light")),
+        "{larger:?}"
+    );
+    let scaled = sample(&larger).expect("Sample laid out again");
+    assert!((scaled - size * 1.3).abs() < 0.01, "{size} -> {scaled}");
+
+    // The system's text size changes: the app's holds.
+    engine.control().set_environment(Environment {
+        font_scale: 2.0,
+        color_scheme: nsh_core::platform::ColorScheme::Dark,
+        ..Environment::default()
+    });
+    let held = until(&rx, |b| shows(b, "scale 1.3 dark"));
+    assert!(held.iter().any(|b| shows(b, "scale 1.3 dark")), "{held:?}");
+    assert!(
+        sample(&held).is_none_or(|s| s == scaled),
+        "{scaled} -> {:?}",
+        sample(&held)
+    );
+
+    // `setFontScale("system")`: the system's again.
+    engine
+        .control()
+        .dispatch_event(press, EventKind::Press, EventPayload::None);
+    let system = until(&rx, |b| shows(b, "scale 2 dark"));
+    assert!(
+        system.iter().any(|b| shows(b, "scale 2 dark")),
+        "{system:?}"
+    );
+    assert_eq!(sample(&system), Some(size * 2.0));
+}
+
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";
 
 mount(() => (
@@ -2838,6 +2966,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     let quit = MenuAction {
         id: 0,
@@ -2850,6 +2979,7 @@ fn menus_reach_the_platform_and_call_back() {
         icon: None,
         symbol: None,
         destructive: false,
+        subtitle: None,
     };
     assert_eq!(
         &*menu,
@@ -6326,6 +6456,7 @@ fn a_base_progress_shows_the_apps_value_in_its_indicator() {
         max: Some(100.0),
         now,
         text: None,
+        ..Default::default()
     };
     let width = |batches: &[MountBatch]| frame_of(batches, indicator).map(|f| f.size.width.0);
 
@@ -6469,6 +6600,7 @@ fn a_base_slider_moves_the_nearer_thumb_and_tells_screen_readers_each_value() {
         max: Some(max),
         now: Some(now),
         text: Some(format!("{now}").into()),
+        ..Default::default()
     };
     assert_eq!(
         props_of(first, start_thumb).accessibility.value,
@@ -7429,6 +7561,7 @@ fn a_base_number_input_steps_its_field_and_refuses_text_that_is_no_number() {
         max: Some(10.0),
         now: Some(now),
         text: Some(format!("{now}").into()),
+        ..Default::default()
     };
     assert_eq!(props.accessibility.value, Some(value(2.0)));
     let text_of = |batches: &[MountBatch]| {
@@ -9993,8 +10126,27 @@ fn base_plot_sankey_moves_to_new_flows() {
             )
         })
     };
-    let (_engine, rx) = start(BASE_PLOT_SANKEY_UPDATE);
-    let mut all = until(&rx, |b| shows(b, "late"));
+    // On a manual clock: the first layouts are drawn before the app's 50 ms
+    // timer switches the flows, however slow the machine is.
+    let mut config = app_config(BASE_PLOT_SANKEY_UPDATE, Environment::default(), None, None);
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let advance = |ms: u64| {
+        let (done, moved) = crossbeam_channel::bounded(1);
+        engine
+            .control()
+            .advance_clock(Duration::from_millis(ms), move || {
+                let _ = done.send(());
+            });
+        moved.recv_timeout(Duration::from_secs(10)).unwrap();
+    };
+    advance(20);
+    let mut all = until(&rx, |_| false);
+    assert!(!all.iter().any(|b| shows(b, "late")), "not switched yet");
+    advance(40);
+    all.extend(until(&rx, |b| shows(b, "late")));
+    advance(300);
     all.extend(until(&rx, |_| false));
     assert!(all.iter().any(updates), "the flows move over the update");
     let switched = all.iter().position(|b| shows(b, "late")).unwrap();
@@ -13447,4 +13599,60 @@ fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
         }
     }
     assert_eq!(last, "log hold|button|after");
+}
+
+const BASE_BUTTON_FOCUS: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <Button testID="save" onFocusIn={() => note("in")} onFocusOut={() => note("out")}>
+        <Text>Save</Text>
+      </Button>
+      <View testID="c" focusable style={{ height: 20 }} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's host hears `onFocusIn` / `onFocusOut` as a view
+/// does: the app acts on the keyboard focus reaching the control itself.
+#[test]
+fn a_component_host_hears_the_focus_come_in_and_leave() {
+    let (engine, rx) = start(BASE_BUTTON_FOCUS);
+    let first = until(&rx, |b| shows(b, "log "));
+    let id = |wanted: &str| -> nsh_core::NodeId {
+        first
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (save, c) = (id("save"), id("c"));
+    let control = engine.control();
+    control.set_states(save, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(save, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in")).last().unwrap(),
+        "log in"
+    ));
+    control.set_states(save, 0);
+    control.dispatch_event(save, EventKind::Blur, EventPayload::None);
+    control.set_states(c, nsh_core::tailwind::state::FOCUSED);
+    control.dispatch_event(c, EventKind::Focus, EventPayload::None);
+    assert!(shows(
+        until(&rx, |b| shows(b, "log in|out")).last().unwrap(),
+        "log in|out"
+    ));
 }

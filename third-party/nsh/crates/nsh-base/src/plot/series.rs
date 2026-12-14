@@ -11,7 +11,11 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{Axis, PlotContext, ValueScale, scale::extent};
+use super::{
+    Axis, PlotContext, ValueScale,
+    line::{self, Curve},
+    scale::extent,
+};
 
 /// A mark the plot knows: the extent of its values and the axis they go
 /// along, its points, where its hover dot is and the app's classes and
@@ -254,6 +258,20 @@ impl Series {
             low_values,
             scale,
         }
+    }
+
+    /// The edges a mark draws through its points (and a band's bottom
+    /// edge) as `curve` connects them, as fine as the screen shows them
+    /// ([`line::edges`]); the points stay whole for the hover and the dots.
+    /// At the places of the new domain while a scale moves to it: the move's
+    /// transform carries them.
+    pub(super) fn edges(&self, curve: Prop<Curve>) -> Memo<line::Edges> {
+        let (points, lows) = (self.points, self.lows);
+        let columns = computed(super::columns_per_point);
+        computed(move || {
+            let (curve, columns) = (curve.get(), columns.get());
+            points.with(|ps| lows.with(|ls| line::edges(ps, ls, curve, columns)))
+        })
     }
 
     /// Adds the series to `plot` while the mark lives: its values, its

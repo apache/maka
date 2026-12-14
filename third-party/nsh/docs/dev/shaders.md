@@ -177,8 +177,10 @@ pass between them.
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is
-  skipped. `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts
-  over a running one). Where the device is not Metal's, frames are read back.
+  skipped. A resized view keeps showing its previous size's IOSurface until the new size collects a frame (matching the
+  Windows shared-texture path and read-back frames), so live resizes do not clear the layer while the new size renders.
+  `frame()` stays empty; `set_input_from_frame` copies the frame shown on the GPU (a transition that starts over a
+  running one). Where the device is not Metal's, frames are read back.
 - **Frames on shared textures (Windows).** Where the renderer is on Direct3D 12, the backend calls `show_on_surfaces(true)`: a view renders into one of
   three Direct3D 12 textures of its frame's size (`shader_surfaces_windows.rs`, in a shared heap, simultaneous access,
   wrapped for wgpu with `wgpu-hal`'s `texture_from_raw`) instead of reading pixels back. `surface()` gives the
@@ -302,6 +304,23 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   follows calls, so a helper of any name counts and one `shade` never calls does not); a program that reads none
   takes upstream's two bind group layouts, one that reads any the two with the pictures
   (`nsh_engine::shader::layout_index`). The web reads the pictures' sampler uniforms from `GlslProgram::pictures`.
+- **Shared backdrops.** A backdrop is a picture per reader, so N glass controls pictured N times. Where the
+  platform pictures by rendering the window's tree, readers whose backdrops are due in the same frame share one
+  picture of their union and each takes its part, with the pixels its own picture would have:
+  - macOS (`share_backdrops`): readers of one root at one scale, grouped near each other (`layer_reach::cluster`:
+    each area starts on a whole pixel of the union, which covers at most `SHARE_SLACK` (2) times their pixels), each
+    kept only when the layers only the others leave out (`over_reader`) draw nothing in its area
+    (`layer_reach::keep_shareable`, `reaches`; unsure: it takes its own). One `renderInContext:` of the root
+    without all their left-out layers, culled to the union; each part hashed and given as `take_pictures` gives it.
+  - iOS (`Shaders::share_backdrops`): the same groups, the backdrop being the window with the reader at opacity 0:
+    kept when no other reader's tree reaches its area; their layers go to opacity 0 together for one render of the
+    window, which iOS renders whole for every backdrop.
+  - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
+    (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
+    at a reader, its picture is copied out of the union, and painting stops once the set is empty. A reader whose box meets another
+    shader's that draws this frame, such as one inside it, paints its own in its turn, so it has what that one drew.
+  - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
+    they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
   (wgpu refuses a uniform struct whose size is no multiple of 16 where the device lacks
   `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`, as GLES on an arm64 Android emulator does). The vertex stage maps the target
@@ -452,7 +471,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
   frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
-  observer on the root for every backdrop shader.
+  observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
+  (`shareBackdrops`, "Shared backdrops" above).
 - **Transitions.** `["sht"]` comes first in its batch: the children as they show (or, when one is running, what it
   draws) become `sample_from` and the shader draws over them at once; the children painted after the batch are
   `sample_to`, and `nsh.progress` runs from 0 to 1 over the duration on animation frames. At the end the canvas is

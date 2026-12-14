@@ -545,6 +545,26 @@ pub(crate) fn visible_container(surface: &Surface) -> Option<Retained<NSView>> {
         .map(|w| w.container.clone())
 }
 
+/// How far a hidden title bar reaches down `container` (a container of
+/// [`visible_container`] or the main window's), in points: the strip where
+/// a press drags the window (`input::window_drag`). Zero under the
+/// system's title bar.
+#[cfg(feature = "dev")]
+pub(crate) fn title_bar_top(surface: &Surface, container: &NSView) -> f64 {
+    if let Ok(windows) = surface.windows.try_borrow()
+        && let Some(w) = windows
+            .values()
+            .find(|w| std::ptr::eq(&*w.container, container))
+    {
+        return f64::from(
+            crate::chrome::title_bar_area(&w.held.title_bar, &w.window)
+                .top
+                .0,
+        );
+    }
+    f64::from(surface.environment.get().title_bar.top.0)
+}
+
 /// The state of window `id` (the main window's for the root) as it is now;
 /// `None` when no such window is open.
 #[cfg(feature = "dev")]
@@ -1585,7 +1605,18 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
             .styleMask()
             .contains(NSWindowStyleMask::NonactivatingPanel);
     let take = focus || (activates && keyboard_in_inactive_panel(&app));
-    activation(in_front(&app), in_background(surface.mtm), activates, take).apply(&app);
+    let active = in_front(&app);
+    // A window shown during a launch Launch Services owns does not ask;
+    // `focus()` still takes the keyboard.
+    let launching = launch_left_to_system(active) && !take;
+    activation(
+        active,
+        in_background(surface.mtm) || launching,
+        activates,
+        take,
+    )
+    .apply(&app);
+    end_launch();
     if key && can_become_key {
         if direct {
             window.deminiaturize(None);
@@ -1639,6 +1670,9 @@ impl Activation {
     }
 }
 
+/// `background`: the app never activates, or (a window shown, not focused)
+/// Launch Services still owns whether it comes front
+/// ([`launch_left_to_system`]).
 fn activation(active: bool, background: bool, activates: bool, focus: bool) -> Activation {
     if active || background || !activates {
         Activation::None
@@ -2254,6 +2288,87 @@ fn in_background(mtm: MainThreadMarker) -> bool {
                 == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
         })
     })
+}
+
+thread_local! {
+    /// Whether Launch Services launched the app and its launch is still
+    /// going ([`launch_left_to_system`]), once known.
+    static LAUNCH_PENDING: Cell<Option<bool>> = const { Cell::new(None) };
+    /// When the app noted its launch ([`note_launch`]).
+    static LAUNCHED_AT: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// How long a launch lasts at most ([`launch_left_to_system`]): an app
+/// whose launch shows its first window within it, a TSX app's included.
+const LAUNCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a window shown now leaves it to Launch Services whether the app
+/// comes front (`active`: it is in front now). Launch Services brings an app
+/// it launches front itself, unless the launch asked it not to (`open -g`,
+/// a background relaunch after an update): asking to activate as the first
+/// window shows would override that whenever macOS grants it (#5491). The
+/// windows the launch shows do not ask. An app run straight from a process
+/// (`nsh run`, `cargo run`, a test) is not launched by Launch Services:
+/// nothing brings it front but its own ask.
+///
+/// The launch ends once the app is in front, after the run loop turn its
+/// first window showed in ([`end_launch`]), or [`LAUNCH_WINDOW`] after it
+/// started: a window shown later (`show()` from a tray press hours on)
+/// asks as before.
+pub(crate) fn launch_left_to_system(active: bool) -> bool {
+    // An embedded `AppView` never ran `run_app`: its launch starts now.
+    note_launch();
+    LAUNCH_PENDING.with(|pending| {
+        let launched = pending.get().unwrap_or(false);
+        let elapsed = LAUNCHED_AT.with(|at| at.get().map(|at| at.elapsed()));
+        let left = launch_still_pending(launched, active, elapsed.unwrap_or_default());
+        pending.set(Some(left));
+        left
+    })
+}
+
+/// Notes how the app was launched, before anything can reparent it (a
+/// runner that exits leaves the app to launchd).
+pub(crate) fn note_launch() {
+    LAUNCH_PENDING.with(|pending| {
+        if pending.get().is_none() {
+            pending.set(Some(launched_by_launch_services()));
+            LAUNCHED_AT.with(|at| at.set(Some(std::time::Instant::now())));
+        }
+    });
+}
+
+/// The launch's windows showed: it ends after this run loop turn, so the
+/// other windows of the same batch show as the first did.
+pub(crate) fn end_launch() {
+    if LAUNCH_PENDING.with(|pending| pending.get() == Some(true)) {
+        DispatchQueue::main()
+            .exec_async(|| LAUNCH_PENDING.with(|pending| pending.set(Some(false))));
+    }
+}
+
+/// The app became active (or resigned): a launch it came front from is
+/// over ([`launch_left_to_system`]).
+pub(crate) fn activity_changed(mtm: MainThreadMarker) {
+    if LAUNCH_PENDING.with(|pending| pending.get() == Some(true)) {
+        // `isActive` alone: AppKit's panel caveat ([`in_front`]) does not
+        // matter to whether the app has been active.
+        launch_left_to_system(NSApplication::sharedApplication(mtm).isActive());
+    }
+}
+
+/// A launch stays pending while the app was launched by Launch Services,
+/// has not been in front, and started less than [`LAUNCH_WINDOW`] ago.
+fn launch_still_pending(launched: bool, active: bool, elapsed: std::time::Duration) -> bool {
+    launched && !active && elapsed < LAUNCH_WINDOW
+}
+
+/// Whether Launch Services launched the app (Finder, the Dock, `open`, a
+/// login item): launchd is its parent. A process that starts the app itself
+/// is its parent instead.
+fn launched_by_launch_services() -> bool {
+    // SAFETY: getppid has no preconditions.
+    unsafe { libc::getppid() == 1 }
 }
 
 /// The app was given an activation policy: it runs in the background when
@@ -3218,6 +3333,21 @@ mod tests {
             assert_eq!(activation(false, true, true, focus), Activation::None);
             assert_eq!(activation(false, false, false, focus), Activation::None);
         }
+    }
+
+    #[test]
+    fn a_launch_services_launch_is_pending_until_the_app_is_in_front_or_later() {
+        // Launched by Launch Services (`open -g` included), not in front
+        // yet: a window shown leaves activating to Launch Services.
+        let now = std::time::Duration::ZERO;
+        assert!(launch_still_pending(true, false, now));
+        // In front once: windows ask as before.
+        assert!(!launch_still_pending(true, true, now));
+        // Long after the launch (a tray press's `show()`): it asks.
+        assert!(!launch_still_pending(true, false, LAUNCH_WINDOW));
+        // Started by another process (`nsh run`, a test): nothing brings
+        // it front but its own ask.
+        assert!(!launch_still_pending(false, false, now));
     }
 
     #[test]

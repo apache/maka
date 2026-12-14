@@ -1,0 +1,375 @@
+use super::*;
+use crate::{
+    geometry::{Size, bounds},
+    ops::{EventMask, ROOT_ID},
+};
+
+fn frame(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
+    bounds(
+        Point {
+            x: Points(x),
+            y: Points(y),
+        },
+        Size {
+            width: Points(w),
+            height: Points(h),
+        },
+    )
+}
+
+fn create(id: NodeId, kind: ViewKind) -> MountItem {
+    MountItem::Create { id, kind }
+}
+
+fn insert(parent: NodeId, child: NodeId, before: Option<NodeId>) -> MountItem {
+    MountItem::Insert {
+        parent,
+        child,
+        before,
+    }
+}
+
+fn place(id: NodeId, x: f32, y: f32) -> MountItem {
+    MountItem::Frame {
+        id,
+        frame: frame(x, y, 10.0, 10.0),
+    }
+}
+
+fn run(f: &mut Flattener, items: Vec<MountItem>) -> Vec<MountItem> {
+    let mut batch = MountBatch { items };
+    f.rewrite(&mut batch);
+    batch.items
+}
+
+/// A compact form of the rewritten items, to compare against.
+fn show(items: &[MountItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| match i {
+            MountItem::Create { id, .. } => format!("create {id}"),
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => match before {
+                Some(b) => format!("insert {child} in {parent} below {b}"),
+                None => format!("insert {child} in {parent}"),
+            },
+            MountItem::Remove { id } => format!("remove {id}"),
+            MountItem::Delete { id } => format!("delete {id}"),
+            MountItem::Frame { id, frame } => {
+                format!("frame {id} {} {}", frame.origin.x.0, frame.origin.y.0)
+            }
+            MountItem::Events { id, .. } => format!("events {id}"),
+            MountItem::TreeOrder(order) => format!("order {order:?}"),
+            _ => "other".into(),
+        })
+        .collect()
+}
+
+/// Root ← 2 (View, real: under the root) ← 3 (flat) ← 4, 5 (Text).
+fn mount_row(f: &mut Flattener) -> Vec<String> {
+    show(&run(
+        f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::Text),
+            create(5, ViewKind::Text),
+            // Bottom-up, as the core mounts a new subtree.
+            insert(3, 4, None),
+            insert(3, 5, None),
+            insert(2, 3, None),
+            insert(ROOT_ID, 2, None),
+            place(2, 0.0, 0.0),
+            place(3, 20.0, 30.0),
+            place(4, 1.0, 2.0),
+            place(5, 3.0, 4.0),
+        ],
+    ))
+}
+
+#[test]
+fn layout_only_node_gets_no_view_and_children_go_to_the_host_at_its_offset() {
+    let mut f = Flattener::new();
+    assert_eq!(
+        mount_row(&mut f),
+        [
+            "create 2",
+            "create 4",
+            "create 5",
+            "insert 4 in 2",
+            "insert 5 in 2",
+            "insert 2 in 1",
+            "frame 2 0 0",
+            "frame 4 21 32",
+            "frame 5 23 34",
+        ]
+    );
+    assert!(f.is_flat(3));
+    assert!(!f.is_flat(2));
+}
+
+#[test]
+fn a_flat_node_moving_re_places_its_views() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    assert_eq!(
+        show(&run(&mut f, vec![place(3, 0.0, 100.0)])),
+        ["frame 4 1 102", "frame 5 3 104"]
+    );
+    // A size change alone moves nothing.
+    assert_eq!(
+        show(&run(
+            &mut f,
+            vec![MountItem::Frame {
+                id: 3,
+                frame: frame(0.0, 100.0, 50.0, 50.0),
+            }]
+        )),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn anything_beyond_a_frame_keeps_a_new_node_real() {
+    let mut f = Flattener::new();
+    let out = show(&run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            MountItem::Events {
+                id: 3,
+                events: EventMask::default(),
+            },
+            insert(2, 3, None),
+            insert(ROOT_ID, 2, None),
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 2",
+            "create 3",
+            "events 3",
+            "insert 3 in 2",
+            "insert 2 in 1"
+        ]
+    );
+    assert!(!f.is_flat(3));
+}
+
+#[test]
+fn direct_children_of_unknown_or_non_view_parents_stay_real() {
+    let mut f = Flattener::new();
+    run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::Scroll),
+            create(4, ViewKind::View),
+            insert(ROOT_ID, 2, None),
+            insert(2, 3, None),
+            insert(3, 4, None),
+        ],
+    );
+    assert!(!f.is_flat(2));
+    assert!(!f.is_flat(4));
+}
+
+#[test]
+fn a_later_style_promotes_the_flat_node_in_place() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let out = show(&run(
+        &mut f,
+        vec![MountItem::Events {
+            id: 3,
+            events: EventMask::default(),
+        }],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "events 3",
+        ]
+    );
+    assert!(!f.is_flat(3));
+}
+
+#[test]
+fn inserts_keep_tree_order_among_the_hosts_views() {
+    // 2 (real) ← [6 (Text), 3 (flat) ← [4, 5], 7 (Text)].
+    let mut f = Flattener::new();
+    run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::Text),
+            create(6, ViewKind::Text),
+            create(7, ViewKind::Text),
+            insert(ROOT_ID, 2, None),
+            insert(2, 6, None),
+            insert(2, 3, None),
+            insert(2, 7, None),
+            insert(3, 4, None),
+        ],
+    );
+    assert!(f.is_flat(3));
+    // A new last child of the flat node goes below 7, the next real view.
+    let out = show(&run(
+        &mut f,
+        vec![create(5, ViewKind::Text), insert(3, 5, None)],
+    ));
+    assert_eq!(out, ["create 5", "insert 5 in 2 below 7"]);
+    // Before 4: below 4.
+    let out = show(&run(
+        &mut f,
+        vec![create(8, ViewKind::Text), insert(3, 8, Some(4))],
+    ));
+    assert_eq!(out, ["create 8", "insert 8 in 2 below 4"]);
+}
+
+#[test]
+fn removing_and_deleting_a_flat_node_handles_its_views() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    assert_eq!(
+        show(&run(&mut f, vec![MountItem::Remove { id: 3 }])),
+        ["remove 4", "remove 5"]
+    );
+    // Back in, at the same offset.
+    assert_eq!(
+        show(&run(&mut f, vec![insert(2, 3, None)])),
+        ["insert 4 in 2", "insert 5 in 2"]
+    );
+    assert_eq!(
+        show(&run(
+            &mut f,
+            vec![
+                MountItem::Delete { id: 4 },
+                MountItem::Delete { id: 5 },
+                MountItem::Delete { id: 3 },
+            ]
+        )),
+        ["delete 4", "delete 5"]
+    );
+    assert!(!f.is_flat(3));
+}
+
+#[test]
+fn moving_a_flat_node_under_a_non_view_promotes_it() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let out = show(&run(
+        &mut f,
+        vec![
+            create(9, ViewKind::Scroll),
+            insert(2, 9, None),
+            insert(9, 3, None),
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 9",
+            "insert 9 in 2",
+            "create 3",
+            "insert 3 in 2 below 9",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "insert 3 in 9",
+        ]
+    );
+}
+
+#[test]
+fn nested_flat_nodes_sum_their_offsets() {
+    let mut f = Flattener::new();
+    let out = show(&run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::View),
+            create(5, ViewKind::Text),
+            insert(ROOT_ID, 2, None),
+            insert(2, 3, None),
+            insert(3, 4, None),
+            insert(4, 5, None),
+            place(3, 10.0, 10.0),
+            place(4, 5.0, 5.0),
+            place(5, 1.0, 1.0),
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 2",
+            "create 5",
+            "insert 2 in 1",
+            "insert 5 in 2",
+            "frame 5 16 16"
+        ]
+    );
+    assert_eq!(
+        show(&run(&mut f, vec![MountItem::TreeOrder(vec![2, 3, 4, 5])])),
+        ["order [2, 5]"]
+    );
+}
+
+#[test]
+fn a_flat_node_resolves_to_its_host_at_its_origin() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let (view, at, size) = f.resolve(3);
+    assert_eq!(view, 2);
+    assert_eq!(at.map(|p| (p.x.0, p.y.0)), Some((20.0, 30.0)));
+    assert_eq!(size.map(|s| s.width.0), Some(10.0));
+    assert_eq!(f.resolve(4), (4, None, None));
+}
+
+#[test]
+fn moving_a_view_into_a_detached_flat_node_takes_it_off_screen() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    run(&mut f, vec![MountItem::Remove { id: 3 }]);
+    let out = show(&run(
+        &mut f,
+        vec![create(6, ViewKind::Text), insert(2, 6, None)],
+    ));
+    assert_eq!(out, ["create 6", "insert 6 in 2"]);
+    assert_eq!(show(&run(&mut f, vec![insert(3, 6, None)])), ["remove 6"]);
+}
+
+#[test]
+fn a_released_subtree_deletes_children_before_the_parent() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    assert_eq!(
+        show(&run(
+            &mut f,
+            vec![
+                MountItem::Delete { id: 4 },
+                MountItem::Delete { id: 5 },
+                MountItem::Delete { id: 3 },
+                MountItem::Delete { id: 2 },
+            ]
+        )),
+        ["delete 4", "delete 5", "delete 2"]
+    );
+    assert!(f.nodes.is_empty());
+}

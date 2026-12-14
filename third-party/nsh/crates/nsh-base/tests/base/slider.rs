@@ -17,9 +17,9 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{SliderThumbContext, SliderValue, slider};
+use nsh_base::{Slider, SliderApi, SliderThumb, SliderThumbContext, SliderValue, slider};
 use nsh_core::{
-    EventKind, EventPayload, MountItem, NodeId, PayloadValue, PointerType, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountItem, NodeId, PayloadValue, PointerType, ROOT_ID, Size,
     TouchEvent, TouchPhase, TouchPoint,
     geometry::{Axis, point},
     platform::Os,
@@ -75,7 +75,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         Axis::Horizontal
     };
     let range = props.value.is_range();
+    let control = component_ref::<Slider>();
+    for (key, thumb) in [
+        ("f5", None),
+        ("f6", Some(SliderThumb::Start)),
+        ("f7", Some(SliderThumb::End)),
+    ] {
+        on_key(key, move |_| {
+            control.api::<SliderApi>().unwrap().focus(thumb)
+        });
+    }
     let el = slider()
+        .component_ref(&control)
         .step(5.0)
         .axis(axis)
         .disabled(props.disabled)
@@ -240,6 +251,33 @@ fn a_ranges_thumbs_never_cross_and_part_the_way_the_pointer_goes() {
 }
 
 #[test]
+fn the_ref_focuses_the_only_thumb_without_changing_the_value() {
+    let mut app = start(controlled(40.0));
+    app.press_key("f5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 45").unwrap();
+    assert!(app.shows("Changes 45"));
+    assert!(app.shows("Ends 45"));
+}
+
+#[test]
+fn the_ref_focuses_either_endpoint_even_when_they_coincide() {
+    let mut app = start(controlled((40.0, 40.0)));
+    app.press_key("f7").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 40-45").unwrap();
+    app.press_key("f6").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:Value 35-45").unwrap();
+    // Re-entering without an endpoint follows Tab order.
+    app.press_key("f7").unwrap();
+    app.press_key("f5").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Value 40-45").unwrap();
+    assert!(app.shows("Changes 40-45, 35-45, 40-45"));
+}
+
+#[test]
 fn keys_move_the_focused_thumb_and_each_is_a_whole_change() {
     let mut app = start(controlled((20.0, 60.0)));
     // Tab reaches the start thumb, then the end's.
@@ -335,10 +373,19 @@ fn a_disabled_slider_takes_no_drag_key_or_step() {
         DragOptions::default(),
     )
     .unwrap();
-    // No thumb to Tab to.
+    // Neither Tab nor the ref takes the focus into a disabled slider.
     app.press_key("tab").unwrap();
     app.press_key("right").unwrap();
+    app.clear_commands();
+    app.press_key("f5").unwrap();
+    app.press_key("right").unwrap();
     app.idle(std::time::Duration::from_millis(100)).unwrap();
+    assert!(
+        !app.screen()
+            .commands()
+            .iter()
+            .any(|(_, c)| *c == Command::Focus)
+    );
     assert!(app.shows("Value 40"));
     assert!(app.shows("Changes"));
     assert!(app.shows("Ends"));
@@ -449,6 +496,82 @@ fn a_drag_moves_the_thumb_natively_before_the_app_answers() {
     app.drop_held().unwrap();
     app.wait_for("text:Ends 60").unwrap();
     assert_eq!(sent.lock().unwrap().lefts.last(), Some(&80.0));
+}
+
+#[test]
+fn a_local_rtl_track_places_min_at_the_right_and_left_raises_value() {
+    #[derive(Clone, PartialEq, Props)]
+    struct DirectionProps {
+        rtl: bool,
+    }
+    #[component]
+    fn DirectedSlider(props: DirectionProps) -> impl IntoElement {
+        let value = signal(0.0);
+        view()
+            .test_id("track-container")
+            .w(px(200.0))
+            .direction(if props.rtl {
+                LayoutDirection::Rtl
+            } else {
+                LayoutDirection::Ltr
+            })
+            .child(
+                slider()
+                    .accessibility_label("Volume")
+                    .value(move || SliderValue::Single(value.get()))
+                    .step(5.0)
+                    .track_style(|style| style.w(px(200.0)).h(px(20.0)))
+                    .thumb_style(|style| style.size(px(10.0)))
+                    .on_change(move |next: &SliderValue| {
+                        if let SliderValue::Single(next) = next {
+                            value.set(*next);
+                        }
+                    }),
+            )
+            .child(text(move || format!("Value {}", value.get())))
+    }
+    let mut creates = Vec::new();
+    for rtl in [false, true] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<DirectedSlider>(
+            move || DirectionProps { rtl },
+        ));
+        config.environment.os = Os::MacOs;
+        config.environment.rtl = false;
+        let mut app = Headless::start(config).unwrap();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let observed = batches.clone();
+        app.observe(move |_, batch| {
+            let count = batch
+                .items
+                .iter()
+                .filter(|item| matches!(item, MountItem::Create { .. }))
+                .count();
+            if count > 0 {
+                observed.lock().unwrap().push(count);
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("text:Value 0").unwrap();
+        creates.push(batches.lock().unwrap().clone());
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let track = bounds("id:track-container");
+        assert_eq!(
+            bounds("label:Volume").left(),
+            if rtl { track.right() } else { track.left() }
+        );
+        app.press_key("tab").unwrap();
+        app.press_key(if rtl { "left" } else { "right" }).unwrap();
+        app.wait_for("text:Value 5").unwrap();
+    }
+    assert!(!creates[0].is_empty());
+    assert_eq!(
+        creates[0], creates[1],
+        "mirroring must not mount any view twice"
+    );
+    eprintln!(
+        "Slider creates per mount batch: LTR {:?}, local RTL {:?}",
+        creates[0], creates[1]
+    );
 }
 
 #[test]

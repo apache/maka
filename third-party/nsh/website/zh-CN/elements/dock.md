@@ -200,6 +200,26 @@ let area!: DockAreaRef;
 
 锁定的区域、放大的区域，以及中心区域里旁边没有其他内容的组的最后一个面板，都不能拖动。停靠区的最后一个面板可以拖出：之后停靠区保留 `open` 状态和尺寸，但不占空间，也不再接收拖放，直到用 `addPanel` 再加入面板。
 
+### 把标签页拖出窗口
+
+在桌面平台（macOS、Windows、Linux）上，标签页拖出区域所在的窗口并在窗口外松开时，布局不变，区域报告 `onPanelDropOutside`，带上 `panel` 和指针松开处的屏幕坐标 `screenPoint`（Linux 上为 `null`，GTK 不告诉窗口它在屏幕上的位置）。拆出面板由应用自己完成：用 [`Window.open`](../modules/nsh-desktop.md#windowopen) 打开一个窗口（有 `screenPoint` 时放在那里），在其中的区域显示这个面板，再从当前区域移除它（`removePanel`，和其他离开的面板一样会报告 `onPanelRemove`）。在窗口内松开但没落在任何组上、模态（`Dialog`）中的区域、锁定的区域，以及其他平台，都不报告；全屏窗口在它所在的显示器上没有窗口外的位置。不支持在两个窗口之间拖动，也不支持拖到其他应用。
+
+```tsx
+<DockArea
+  ref={area}
+  layout={layout()}
+  onLayoutChange={(e) => layout.set(e.layout)}
+  onPanelDropOutside={({ panel, screenPoint }) => {
+    Window.open(() => <PanelWindow panel={panel} />, {
+      id: `panel-${panel}`,
+      title: panel,
+      ...(screenPoint ? { defaultPosition: screenPoint } : {}),
+    });
+    area.removePanel(panel);
+  }}
+/>
+```
+
 <a id="docks"></a>
 
 ## 停靠区
@@ -340,6 +360,7 @@ const terminalOpen = signal(true);
 | `onPanelRemove` | `.on_panel_remove(\|panel: &PanelId\| ..)` | `{ panel }`：面板永久离开了区域：被关闭、被移除，或不在新的布局中。移动的面板不会收到它。 |
 | `onZoomChange` | `.on_zoom_change(\|panel: &Option<PanelId>\| ..)` | 一个组放大或还原：`{ panel }`，它显示的面板，或 `null`。 |
 | `onDockOpenChange` | `.on_dock_open_change(\|e: &DockAreaEvent\| ..)`（`DockOpenChange(placement, open)`） | `{ placement, open }`：停靠区显示或隐藏了：完整方式中它布局的 `open` 改变，紧凑方式中它的抽屉或底部面板被显示或收起，或者呈现方式切换了。 |
+| `onPanelDropOutside` | `.on_panel_drop_outside(\|e: &DockAreaEvent\| ..)`（`PanelDropOutside(panel, screen_point)`） | 仅桌面平台：`{ panel, screenPoint }`：标签页在区域所在窗口外松开。布局不变；`screenPoint` 是指针松开处的屏幕坐标（Linux 上为 `null`）。 |
 
 <a id="parts"></a>
 

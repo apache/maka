@@ -423,7 +423,7 @@ impl<M: TextEngine> Core<M> {
         if self.displays_none(scope) {
             return (false, true);
         }
-        let (x, y) = scroll.offset;
+        let (x, y) = scroll.edge_offset();
         let scroll_horizontal = scroll.horizontal;
         // Each reaches ahead of a scroll as far as its next frames take it.
         let ahead = scroll.lead(w, h, LEAD_STEPS);
@@ -920,6 +920,9 @@ impl<M: TextEngine> Core<M> {
         }
         let mut stack = vec![root];
         while let Some(parent) = stack.pop() {
+            // Its children as they are: not those a deferred detach still
+            // lists (released ones among them).
+            self.flush_detached_node(parent);
             let mut next_anchor: Option<Option<usize>> = None;
             let mut i = 0;
             while let Some(&child) = self.nodes[parent as usize].children.get(i) {

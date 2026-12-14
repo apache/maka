@@ -287,6 +287,7 @@ Escape、Option+Left、Cmd+[ 和鼠标的后退键会关闭最新的对话框或
 它单独显示在所有窗口最前面，在得到回答之前接收应用的输入，应用本身照常运行。不超过两个操作的提示框操作排成一行（取消操作在最左边，最后一个普通操作是
 Return 的默认操作）；更多操作以及操作表的操作按顺序竖排，取消操作在最后，没有默认操作；Escape 选择取消操作。
 
+视图的按下样式设置为 `cursor: "grabbing"` 时，鼠标按住后会立即显示闭合手形，指针静止时也一样。
 JS 响应器接管拖动后，指针下方设置了 `cursor: "grabbing"` 的视图可以在鼠标按钮仍按住时显示握手光标。
 拖动结束并移除该视图时，光标会根据指针下方的内容刷新。
 
@@ -305,7 +306,7 @@ VoiceOver 和 UI 自动化工具将 `Table` 和 `Grid` 读取为 `AXTable`，将
 | Return | 在 `Input` 中按 `submitBehavior` 的设定：提交（`onSubmit`）、提交并离开输入框，或换行（多行输入框） |
 | Shift+Return、Option+Return、Ctrl+Return | 在 Return 用于提交的多行输入框中换行 |
 | Tab、Shift+Tab（加 Ctrl 亦可） | 按屏幕顺序切换到下一个 / 上一个输入框或可按压视图，限于最新的对话框内；Option+Tab 在多行输入框中输入制表符 |
-| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余窗口仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
+| Escape | 先取消正在进行的输入法组合；否则在聚焦输入框中，若输入框在对话框内则关闭该对话框，若窗口开启 `closeOnEscape` 则直接返回或关闭窗口，其余情况仅离开输入框；无聚焦输入框时清除文本选区，再关闭最新的对话框或返回 |
 | Option+Left、Cmd+[、鼠标后退键 | 返回（输入框有焦点时不会：此时 Option+Left 移动光标） |
 | Option / Cmd + 方向键（可加 Shift）；Option+Delete、Cmd+Delete；Ctrl+A / E / K | 在输入框中按词和按行移动、选择和删除，与所有 Mac 应用一致 |
 | Cmd+Z、Shift+Cmd+Z、Cmd+X / C / V / A | 撤销、重做、剪切、复制、粘贴、全选（`masked` 输入框拒绝剪切和复制）；Cmd+A / Cmd+C 选择并复制 可选择的文本 |

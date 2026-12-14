@@ -18,6 +18,10 @@ use crate::rich_editor::state::Affinity;
 /// The block id of the document itself (its children's parent).
 pub(crate) const DOC: u64 = 0;
 
+pub(super) const HARD_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
 /// The id of the slot a node view with an editable content slot renders
 /// its content in (a box measured in its block's box).
 pub(crate) fn slot_id(id: u64) -> u64 {
@@ -129,7 +133,6 @@ pub(crate) struct TextGeo {
     /// The text engine's final layout of it (`Text::on_text_layout`),
     /// answering hit testing, caret edges and range boxes directly.
     pub(crate) geometry: Option<TextGeometry>,
-    pub(crate) laid_len: Option<u32>,
 }
 
 /// The geometry of a rendered document.
@@ -637,25 +640,38 @@ impl Geometry {
     }
 
     /// The start or end of the line `pos` shows on.
-    pub(crate) fn line_edge(&self, pos: usize, affinity: Affinity, end: bool) -> Option<usize> {
+    pub(crate) fn line_edge(
+        &self,
+        pos: usize,
+        affinity: Affinity,
+        end: bool,
+    ) -> Option<(usize, Affinity)> {
         let id = self.text_at(pos)?;
         let geo = self.texts.get(&id)?;
         let t = self.text_offset(geo, pos);
-        let line = &geo.lines[line_of(&geo.lines, t, affinity)?];
+        let i = line_of(&geo.lines, t, affinity)?;
+        let line = &geo.lines[i];
         let edge = if end {
-            // A wrapped line's end is the next one's start: before the
-            // space it broke at.
-            let text_end = line.start + line.text.encode_utf16().count() as u32;
-            let trimmed = line.text.trim_end_matches(['\n', ' ']);
-            if line.end < geo.map.len && trimmed.len() < line.text.len() {
-                line.start + trimmed.encode_utf16().count() as u32
+            let text = if let Some(next) = geo.lines.get(i + 1)
+                && line.end == next.start
+            {
+                line.text
+                    .strip_suffix("\r\n")
+                    .or_else(|| line.text.strip_suffix(HARD_BREAKS))
+                    .unwrap_or_else(|| line.text.trim_end_matches(' '))
             } else {
-                text_end.min(line.end)
-            }
+                &line.text
+            };
+            (line.start + text.encode_utf16().count() as u32).min(line.end)
         } else {
             line.start
         };
-        Some(self.start(geo) + geo.map.to_doc(edge))
+        let side = if edge == line.start {
+            Affinity::Downstream
+        } else {
+            Affinity::Upstream
+        };
+        Some((self.start(geo) + geo.map.to_doc(edge), side))
     }
 }
 
@@ -772,6 +788,55 @@ fn line_of(lines: &[TextLine], t: u32, affinity: Affinity) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_edges_stay_on_their_own_line() {
+        use Affinity::{Downstream, Upstream};
+        let line = |start, text: &str| TextLine {
+            start,
+            end: start + text.encode_utf16().count() as u32,
+            text: text.into(),
+            ..Default::default()
+        };
+        for (text, gap, end, side) in [
+            ("\n", 0, 0, Downstream),
+            ("", 1, 0, Downstream),
+            ("😀\r\n", 0, 2, Upstream),
+            ("xy  \n", 0, 4, Upstream),
+            ("   \n", 0, 3, Upstream),
+            ("x\u{2028}", 0, 1, Upstream),
+            ("xy  ", 1, 4, Upstream),
+            ("xy ", 0, 2, Upstream),
+            ("xy", 0, 2, Upstream),
+        ] {
+            let middle = line(3, text);
+            let last = line(middle.end + gap, "b");
+            let len = last.end;
+            let mut geo = Geometry::default();
+            geo.texts.insert(
+                1,
+                TextGeo {
+                    start: 1,
+                    lines: vec![line(0, "xy\n"), middle, last],
+                    map: InlineMap {
+                        runs: vec![Run {
+                            doc: 0,
+                            doc_len: len as usize,
+                            text: 0,
+                            text_len: len,
+                            side: 0,
+                        }],
+                        size: len as usize,
+                        len,
+                    },
+                    ..Default::default()
+                },
+            );
+            let edge = geo.line_edge(4, Downstream, true).unwrap();
+            assert_eq!(edge, (4 + end, side), "{text:?}");
+            assert_eq!(geo.line_edge(edge.0, edge.1, false), Some((4, Downstream)));
+        }
+    }
 
     /// A task item's content holds its blocks after the checkbox: their
     /// frames are in the holder, so the holder's offset is part of where

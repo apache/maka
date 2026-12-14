@@ -44,9 +44,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSPanel, NSResponder, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
+    NSPanel, NSResponder, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
@@ -220,6 +220,10 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
             | NSWindowCollectionBehavior::IgnoresCycle
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
+    // Match the root view's explicit appearance (`setColorScheme`, `nsh.json`),
+    // falling back to the owner window's when the surface follows the system,
+    // so an embedded `AppView`'s popups do not pick up its host app's appearance.
+    panel.setAppearance(panel_appearance(root, owner).as_deref());
     let host = PopupHost::new(mtm, surface.key(), root.id());
     panel.setContentView(Some(&host));
     let popup = Rc::new(Popup {
@@ -233,13 +237,17 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         focused: Cell::new(false),
     });
     // A view of the overlay that has the focus already (focused as it
-    // opened) keeps it in the panel: AppKit hands it over as the panel
-    // shows, which reports no focus again.
+    // opened) keeps it in the panel, which reports no focus again; a text
+    // view editing there keeps its selection.
     let focused = focus_window(owner).firstResponder().and_then(|r| {
         r.downcast::<NSView>()
             .ok()
             .filter(|v| v.isDescendantOf(view.ns()))
     });
+    let selection = focused
+        .as_deref()
+        .and_then(|v| v.downcast_ref::<NSTextView>())
+        .map(|t| t.selectedRange());
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
@@ -250,16 +258,55 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     }
     popup.panel.orderFront(None);
     if let Some(responder) = focused {
+        // A field moved to another window begins editing again there, with
+        // that window's field editor and its whole text selected, and the
+        // field editor it had is left in no window: the focus goes to the
+        // one the panel edits with now.
+        let responder = popup
+            .panel
+            .firstResponder()
+            .and_then(|r| r.downcast::<NSView>().ok())
+            .filter(|v| v.isDescendantOf(view.ns()))
+            .unwrap_or(responder);
         make_first_responder(owner, Some(&responder));
+        if let (Some(range), Some(text)) = (selection, responder.downcast_ref::<NSTextView>()) {
+            text.setSelectedRange(range);
+        }
     }
     REFOCUSING.set(false);
     crate::sight::moved();
 }
 
-/// Whether the focus is moving with an overlay's view into its panel: the
-/// view had it already, and reports no focus again.
+/// Whether AppKit is transferring an overlay's first responder into its
+/// panel. The logical keyboard focus stays on that view during the move.
 pub(crate) fn refocusing() -> bool {
     REFOCUSING.get()
+}
+
+/// The appearance a popup panel takes: its root view's explicit one when
+/// forced, else its owner window's.
+fn panel_appearance(root: &NshView, owner: &NSWindow) -> Option<Retained<NSAppearance>> {
+    root.ns().appearance().or_else(|| owner.appearance())
+}
+
+/// The app's appearance changed (`setColorScheme`, or the host window's
+/// effective appearance under `"system"`): open popups of `surface` follow,
+/// falling back to their owner window's appearance when cleared.
+pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance>) {
+    let key = surface.key();
+    OPEN.with_borrow(|open| {
+        for popup in open.iter().filter(|p| p.surface == key) {
+            let fallback;
+            let target = match appearance {
+                Some(appearance) => Some(appearance),
+                None => {
+                    fallback = popup.owner.appearance();
+                    fallback.as_deref()
+                }
+            };
+            popup.panel.setAppearance(target);
+        }
+    });
 }
 
 fn close(popup: &Rc<Popup>) {

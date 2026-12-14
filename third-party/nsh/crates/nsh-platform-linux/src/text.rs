@@ -2001,6 +2001,7 @@ mod fontconfig {
     unsafe extern "C" {
         pub(super) fn FcInitLoadConfigAndFonts() -> *mut c_void;
         pub(super) fn FcConfigDestroy(config: *mut c_void);
+        pub(super) fn FcConfigReference(config: *mut c_void) -> *mut c_void;
         pub(super) fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> c_int;
         pub(super) fn FcConfigCreate() -> *mut c_void;
         pub(super) fn FcConfigParseAndLoadFromMemory(
@@ -2029,12 +2030,9 @@ mod fontconfig {
     }
 }
 
-/// Give this map a fresh configuration containing the system and app fonts.
-/// Never mutate Fontconfig's current config, or a config already used for
-/// shaping: other engines and Pango's workers can be reading it concurrently.
+/// Give this map the configuration of the system fonts and `files`, shared
+/// by every map given the same files ([`app_font_config`]).
 fn set_font_files(map: &pango::FontMap, files: &[PathBuf]) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-
     let ptr: *mut pango::ffi::PangoFontMap = map.to_glib_none().0;
     // SAFETY: a GType query with no arguments.
     let fc_type = unsafe { fontconfig::pango_fc_font_map_get_type() };
@@ -2045,32 +2043,79 @@ fn set_font_files(map: &pango::FontMap, files: &[PathBuf]) -> Result<(), String>
     if !is_fc {
         return Err("the font map does not use Fontconfig".to_owned());
     }
-    struct Config(*mut c_void);
-    impl Drop for Config {
-        fn drop(&mut self) {
-            // SAFETY: this is our owned reference to a non-null FcConfig.
-            unsafe { fontconfig::FcConfigDestroy(self.0) };
-        }
+    let config = app_font_config(files)?;
+    // SAFETY: `ptr` is a PangoFcFontMap. set_config takes its own reference
+    // and invalidates the map's caches; ours is released on return.
+    unsafe { fontconfig::pango_fc_font_map_set_config(ptr.cast(), config.0) };
+    Ok(())
+}
+
+/// An owned reference to an `FcConfig`.
+struct FontConfig(*mut c_void);
+
+// SAFETY: Fontconfig counts a config's references atomically, and a config
+// in [`APP_FONT_CONFIG`] is never changed, so any thread may hold or read it.
+unsafe impl Send for FontConfig {}
+
+impl Clone for FontConfig {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.0` is a live config we hold a reference to.
+        FontConfig(unsafe { fontconfig::FcConfigReference(self.0) })
     }
+}
+
+impl Drop for FontConfig {
+    fn drop(&mut self) {
+        // SAFETY: releases our reference to a non-null FcConfig.
+        unsafe { fontconfig::FcConfigDestroy(self.0) };
+    }
+}
+
+/// The configuration built last by [`app_font_config`], and the files it
+/// holds besides the system fonts.
+static APP_FONT_CONFIG: Mutex<Option<(Vec<PathBuf>, FontConfig)>> = Mutex::new(None);
+
+/// A configuration of the system fonts and `files`, built once per list of
+/// files and shared by every font map given that list: the engines' maps
+/// and the main thread's. Building one loads the system's whole Fontconfig
+/// setup and scans each app font file, which has no cache (hundreds of
+/// milliseconds for a few variable fonts), so each new engine reuses it.
+/// Neither Fontconfig's current config nor a config a map already uses is
+/// ever changed, as other engines and Pango's workers read them
+/// concurrently; a new font gets a new config.
+fn app_font_config(files: &[PathBuf]) -> Result<FontConfig, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if let Some((built, config)) = &*APP_FONT_CONFIG.lock().unwrap_or_else(|e| e.into_inner())
+        && built == files
+    {
+        return Ok(config.clone());
+    }
+    // Built without the lock: the main thread never waits for an engine's
+    // build. Two threads asking at once may both build; one config is kept.
     // SAFETY: creates an owned config without changing the process's current one.
     let config = unsafe { fontconfig::FcInitLoadConfigAndFonts() };
     if config.is_null() {
         return Err("Fontconfig could not load the system configuration".to_owned());
     }
-    let config = Config(config);
+    let config = FontConfig(config);
     for file in files {
         let path = std::ffi::CString::new(file.as_os_str().as_bytes())
             .map_err(|_| "the font's path has a NUL byte".to_owned())?;
-        // SAFETY: the config is exclusively ours until set_config below, and
+        // SAFETY: the config is ours alone until it is shared below, and
         // the nul-terminated path outlives this synchronous call.
         if unsafe { fontconfig::FcConfigAppFontAddFile(config.0, path.as_ptr()) } == 0 {
             return Err(format!("Fontconfig could not read {}", file.display()));
         }
     }
-    // SAFETY: `ptr` is a PangoFcFontMap. set_config takes its own reference
-    // and invalidates the map's caches; our reference is released on return.
-    unsafe { fontconfig::pango_fc_font_map_set_config(ptr.cast(), config.0) };
-    Ok(())
+    let mut shared = APP_FONT_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    match &*shared {
+        Some((built, kept)) if built == files => return Ok(kept.clone()),
+        // Registered fonts are only added: a longer list is newer.
+        Some((built, _)) if built.len() > files.len() => {}
+        _ => *shared = Some((files.to_vec(), config.clone())),
+    }
+    Ok(config)
 }
 
 /// The file Fontconfig loaded `font` from, if it is a Fontconfig font.
@@ -4264,12 +4309,19 @@ mod tests {
             !config(&engine).is_null(),
             "app fonts must not mutate the global config"
         );
-        assert!(!config(&other).is_null());
-        assert_ne!(
+        assert_eq!(
             config(&engine),
             config(&other),
-            "engines must own separate font configs"
+            "a new engine must reuse the app fonts' config, not load the system's again"
         );
+        // Another list of files gets a config of its own; the one the
+        // engines use is not changed.
+        let shared = config(&engine);
+        let file = font_file(data).unwrap();
+        let more = app_font_config(&[file.clone(), file]).expect("built");
+        assert_ne!(more.0, shared);
+        assert_eq!(config(&engine), shared);
+        assert_eq!(config(&other), shared);
         assert!(engine.register_font(b"not a font").is_err());
         let style = ResolvedTextStyle {
             font_family: Some(nsh_core::FontFamily::new("Pacifico")),

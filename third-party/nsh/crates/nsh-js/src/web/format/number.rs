@@ -9,7 +9,11 @@
 //! where the parts leave [`format`] (`Numbers::write_digits`), so every
 //! caller gets them.
 
-use super::{Part, locale::Numbers};
+use super::{
+    Part,
+    locale::{Numbers, Units, english_units},
+    plural::{self, Category, Operands},
+};
 
 /// What is formatted besides the number.
 #[derive(Clone, Debug, PartialEq)]
@@ -457,6 +461,23 @@ impl Decimal {
         (d, min)
     }
 
+    /// The plural operands of the number as written with at least
+    /// `min_fraction` fraction digits (none when `strip_if_integer` and
+    /// they are all zero).
+    fn operands(&self, min_fraction: usize, strip_if_integer: bool) -> Operands {
+        let (int, frac) = self.split(1, min_fraction);
+        let zero_fraction = frac.bytes().all(|b| b == b'0');
+        Operands {
+            i: int.parse().unwrap_or(u64::MAX),
+            v: if strip_if_integer && zero_fraction {
+                0
+            } else {
+                frac.len()
+            },
+            zero_fraction,
+        }
+    }
+
     /// The integer and fraction digits, with at least `min_fraction`
     /// fraction digits and `min_integer` integer ones.
     fn split(&self, min_integer: u8, min_fraction: usize) -> (String, String) {
@@ -577,53 +598,63 @@ fn spaced_from_digits(c: char) -> bool {
     !sign && !c.is_whitespace()
 }
 
-/// A unit's short, narrow and long forms (singular, plural).
-fn unit_forms(unit: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
-    Some(match unit {
-        "percent" => ("%", "%", "percent", "percent"),
-        "bit" => ("bit", "bit", "bit", "bits"),
-        "byte" => ("byte", "B", "byte", "bytes"),
-        "kilobyte" => ("kB", "kB", "kilobyte", "kilobytes"),
-        "megabyte" => ("MB", "MB", "megabyte", "megabytes"),
-        "gigabyte" => ("GB", "GB", "gigabyte", "gigabytes"),
-        "terabyte" => ("TB", "TB", "terabyte", "terabytes"),
-        "millisecond" => ("ms", "ms", "millisecond", "milliseconds"),
-        "second" => ("sec", "s", "second", "seconds"),
-        "minute" => ("min", "m", "minute", "minutes"),
-        "hour" => ("hr", "h", "hour", "hours"),
-        "day" => ("day", "d", "day", "days"),
-        "week" => ("wk", "w", "week", "weeks"),
-        "month" => ("mth", "m", "month", "months"),
-        "year" => ("yr", "y", "year", "years"),
-        "millimeter" => ("mm", "mm", "millimeter", "millimeters"),
-        "centimeter" => ("cm", "cm", "centimeter", "centimeters"),
-        "meter" => ("m", "m", "meter", "meters"),
-        "kilometer" => ("km", "km", "kilometer", "kilometers"),
-        "inch" => ("in", "″", "inch", "inches"),
-        "foot" => ("ft", "′", "foot", "feet"),
-        "mile" => ("mi", "mi", "mile", "miles"),
-        "gram" => ("g", "g", "gram", "grams"),
-        "kilogram" => ("kg", "kg", "kilogram", "kilograms"),
-        "pound" => ("lb", "lb", "pound", "pounds"),
-        "liter" => ("L", "L", "liter", "liters"),
-        "milliliter" => ("mL", "mL", "milliliter", "milliliters"),
-        "celsius" => ("°C", "°C", "degree Celsius", "degrees Celsius"),
-        "fahrenheit" => ("°F", "°", "degree Fahrenheit", "degrees Fahrenheit"),
-        "degree" => ("deg", "°", "degree", "degrees"),
-        "kilometer-per-hour" => ("km/h", "km/h", "kilometer per hour", "kilometers per hour"),
-        "mile-per-hour" => ("mph", "mph", "mile per hour", "miles per hour"),
-        "meter-per-second" => ("m/s", "m/s", "meter per second", "meters per second"),
-        _ => return None,
-    })
-}
-
 /// Whether `unit` is one this formatter knows (else a `RangeError`).
 pub(crate) fn known_unit(unit: &str) -> bool {
-    unit_forms(unit).is_some()
+    english_units().long.contains_key(unit)
+}
+
+/// `unit`'s pattern for `display` in the language of `numbers`, by the
+/// plural category of the number as written; English's where the
+/// language has none.
+fn unit_pattern<'a>(
+    numbers: &'a Numbers,
+    unit: &str,
+    display: UnitDisplay,
+    operands: Option<Operands>,
+) -> &'a str {
+    let table = |units: &'a Units| match display {
+        UnitDisplay::Long => &units.long,
+        UnitDisplay::Short => &units.short,
+        UnitDisplay::Narrow => &units.narrow,
+    };
+    let Some(forms) = table(&numbers.units)
+        .get(unit)
+        .or_else(|| table(english_units()).get(unit))
+    else {
+        return "{0}";
+    };
+    let category = operands.map_or(Category::Other, |n| {
+        plural::category(&numbers.plural_tag, n)
+    });
+    forms.get(category)
+}
+
+/// A unit pattern's text before or after the number: its spaces as
+/// literals, the rest as the unit (`"{0} km/h"`, `"攝氏 {0} 度"`).
+fn push_unit(parts: &mut Vec<Part>, text: &str) {
+    let core = text.trim_matches(char::is_whitespace);
+    if core.is_empty() {
+        push(parts, "literal", text);
+        return;
+    }
+    let start = text.len() - text.trim_start_matches(char::is_whitespace).len();
+    push(parts, "literal", &text[..start]);
+    push(parts, "unit", core);
+    push(parts, "literal", &text[start + core.len()..]);
 }
 
 /// The parts of `value`, their digits the language's.
 pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> {
+    format_with_operands(value, f, numbers).0
+}
+
+/// The parts of `value` and, for finite numbers, the plural operands of the
+/// rounded digits as written.
+pub(crate) fn format_with_operands(
+    value: &Value,
+    f: &Format,
+    numbers: &Numbers,
+) -> (Vec<Part>, Option<Operands>) {
     let mut parts = Vec::new();
     let (negative, number) = match value {
         Value::Nan => (false, None),
@@ -632,15 +663,19 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> 
     };
     let mut body = Vec::new();
     let mut zero = false;
-    let mut plural = true;
+    let mut operands = None;
     match number {
-        None if matches!(value, Value::Nan) => push(&mut body, "nan", numbers.nan.as_str()),
+        None if matches!(value, Value::Nan) => {
+            // NaN counts as zero for `exceptZero`: it has no sign to show.
+            zero = true;
+            push(&mut body, "nan", numbers.nan.as_str());
+        }
         None => push(&mut body, "infinity", "∞"),
         Some(mut d) => {
             if f.style == Style::Percent && !d.is_zero() {
                 d.point += 2;
             }
-            zero = number_body(&mut body, d, f, numbers, &mut plural);
+            zero = number_body(&mut body, d, f, numbers, &mut operands);
         }
     }
     let sign = match (f.sign, negative, zero) {
@@ -707,41 +742,49 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers) -> Vec<Part> 
             }
         }
         Style::Unit { unit, display } => {
-            let (short, narrow, one, many) = unit_forms(unit).unwrap_or(("", "", "", ""));
-            sign(&mut parts);
-            parts.append(&mut body);
-            match display {
-                UnitDisplay::Narrow => push(&mut parts, "unit", narrow),
-                UnitDisplay::Short if unit == "percent" => push(&mut parts, "unit", short),
-                UnitDisplay::Short => {
-                    push(&mut parts, "literal", " ");
-                    push(&mut parts, "unit", short);
+            if unit == "percent" && *display != UnitDisplay::Long {
+                // A short or narrow percent is written as a percent is, with
+                // the language's percent sign and spacing (`5\u{a0}%`,
+                // Turkish `-%5`), the sign as a `unit` part.
+                sign(&mut parts);
+                if numbers.percent_before {
+                    push_unit(&mut parts, &numbers.percent);
+                    parts.append(&mut body);
+                } else {
+                    parts.append(&mut body);
+                    push_unit(&mut parts, &numbers.percent);
                 }
-                UnitDisplay::Long => {
-                    push(&mut parts, "literal", " ");
-                    push(&mut parts, "unit", if plural { many } else { one });
-                }
+            } else {
+                // Other units keep the pattern's text first (`攝氏 -5 度`,
+                // `yüzde -5`).
+                let pattern = unit_pattern(numbers, unit, *display, operands);
+                let (before, after) = pattern.split_once("{0}").unwrap_or(("", pattern));
+                push_unit(&mut parts, before);
+                sign(&mut parts);
+                parts.append(&mut body);
+                push_unit(&mut parts, after);
             }
         }
     }
     numbers.write_digits(&mut parts);
-    parts
+    (parts, operands)
 }
 
 /// The digits (and exponent or compact suffix) of a finite number into
-/// `parts`; whether it rounded to zero. `plural`: it is not exactly 1.
+/// `parts`; whether it rounded to zero. `operands`: the number as
+/// written, for its plural category.
 fn number_body(
     parts: &mut Vec<Part>,
     d: Decimal,
     f: &Format,
     numbers: &Numbers,
-    plural: &mut bool,
+    operands: &mut Option<Operands>,
 ) -> bool {
     match f.notation {
         Notation::Standard => {
             let (d, min_fraction) = d.rounded(f.rounding);
             digits(parts, &d, min_fraction, f, numbers, f.grouping);
-            *plural = !(d.digits == *b"1" && d.point == 1);
+            *operands = Some(d.operands(min_fraction, f.strip_if_integer));
             d.is_zero()
         }
         Notation::Scientific | Notation::Engineering => {
@@ -774,6 +817,15 @@ fn number_body(
                 (rounded, min_fraction) = scaled.rounded(f.rounding);
             }
             digits(parts, &rounded, min_fraction, f, numbers, Grouping::Off);
+            // Plural rules read the number the notation writes (`2,1E1
+            // час`: 21).
+            *operands = Some(
+                Decimal {
+                    point: rounded.point + exponent,
+                    ..rounded.clone()
+                }
+                .operands(0, true),
+            );
             push(parts, "exponentSeparator", numbers.exponential.as_str());
             if exponent < 0 {
                 push_spaced(parts, "exponentMinusSign", &numbers.minus);
@@ -822,6 +874,17 @@ fn number_body(
                 f.grouping
             };
             digits(parts, &rounded, min_fraction, f, numbers, grouping);
+            // `2 тысячи часов`: plural rules read 2000.
+            let power = unit.map_or(0, |(p, _)| i32::from(p));
+            *operands = Some(if power == 0 {
+                rounded.operands(min_fraction, f.strip_if_integer)
+            } else {
+                Decimal {
+                    point: rounded.point + power,
+                    ..rounded.clone()
+                }
+                .operands(0, true)
+            });
             if let Some((_, suffix)) = unit {
                 push_spaced(parts, "compact", suffix);
             }
@@ -1271,6 +1334,18 @@ mod tests {
         assert_eq!(fmt("en-US", -5.0, &sign(SignDisplay::ExceptZero)), "-5");
         assert_eq!(fmt("en-US", -5.0, &sign(SignDisplay::Never)), "5");
         assert_eq!(fmt("en-US", -0.0, &sign(SignDisplay::Negative)), "0");
+        // NaN has no sign to except, as zero has none (ECMA-402 treats it
+        // as zero for `exceptZero`); `always` still writes one.
+        assert_eq!(
+            fmt("en-US", f64::NAN, &sign(SignDisplay::ExceptZero)),
+            "NaN"
+        );
+        assert_eq!(fmt("en-US", f64::NAN, &sign(SignDisplay::Always)), "+NaN");
+        assert_eq!(fmt("en-US", f64::NAN, &sign(SignDisplay::Negative)), "NaN");
+        assert_eq!(
+            fmt("en-US", f64::INFINITY, &sign(SignDisplay::ExceptZero)),
+            "+∞"
+        );
         assert_eq!(fmt("sv-SE", -5.0, &Format::DEFAULT), "\u{2212}5");
     }
 
@@ -1335,6 +1410,80 @@ mod tests {
             fmt("en-US", 30.0, &unit("percent", UnitDisplay::Short)),
             "30%"
         );
+    }
+
+    /// Units in other languages, as browsers write them (CLDR): each
+    /// language's words and spacing, the pattern picked by its plural
+    /// rules.
+    #[test]
+    fn units_in_the_languages_words() {
+        let unit = |unit: &str, display| {
+            with(|f| {
+                f.style = Style::Unit {
+                    unit: unit.to_owned(),
+                    display,
+                }
+            })
+        };
+        use UnitDisplay::{Long, Narrow, Short};
+        for (tag, name, display, x, expected) in [
+            ("zh-CN", "hour", Long, 1.0, "1小时"),
+            ("zh-CN", "minute", Long, 5.0, "5分钟"),
+            ("zh-CN", "second", Short, 30.0, "30秒"),
+            ("zh-CN", "millisecond", Narrow, 250.0, "250ms"),
+            ("zh-CN", "day", Long, 3.0, "3天"),
+            ("zh-CN", "kilometer-per-hour", Long, 60.0, "每小时60公里"),
+            ("zh-TW", "hour", Long, 2.0, "2 小時"),
+            ("zh-TW", "celsius", Long, -5.0, "攝氏 -5 度"),
+            ("ja-JP", "hour", Long, 1.0, "1 時間"),
+            ("ja-JP", "hour", Narrow, 1.0, "1h"),
+            ("ja-JP", "minute", Narrow, 5.0, "5m"),
+            ("ja-JP", "second", Narrow, 30.0, "30s"),
+            ("ja-JP", "week", Short, 2.0, "2 週間"),
+            ("ja-JP", "year", Long, 3.0, "3 年"),
+            ("de-DE", "hour", Long, 1.0, "1 Stunde"),
+            ("de-DE", "hour", Long, 2.0, "2 Stunden"),
+            ("de-DE", "hour", Long, 1.5, "1,5 Stunden"),
+            ("de-DE", "hour", Short, 2.0, "2 Std."),
+            ("de-DE", "day", Long, 1.0, "1 Tag"),
+            ("de-DE", "day", Long, 4.0, "4 Tage"),
+            ("de-DE", "percent", Short, 5.0, "5\u{a0}%"),
+            ("ru-RU", "percent", Narrow, 5.0, "5\u{a0}%"),
+            ("ru-RU", "hour", Long, 1.0, "1 час"),
+            ("ru-RU", "hour", Long, 2.0, "2 часа"),
+            ("ru-RU", "hour", Long, 5.0, "5 часов"),
+            ("ru-RU", "hour", Long, 21.0, "21 час"),
+            ("ru-RU", "hour", Long, 1.5, "1,5 часа"),
+            ("ru-RU", "minute", Short, 5.0, "5 мин"),
+            ("ru-RU", "day", Long, 11.0, "11 дней"),
+            ("ru-RU", "year", Long, 3.0, "3 года"),
+            ("tr-TR", "percent", Short, -5.0, "-%5"),
+            ("tr-TR", "hour", Narrow, 1.0, "1 sa"),
+            ("tr-TR", "hour", Narrow, 2.0, "2s"),
+            ("fr-FR", "hour", Long, 1.5, "1,5\u{a0}heure"),
+            ("es-ES", "hour", Long, 1.0, "1 hora"),
+            ("en-GB", "meter", Long, 2.0, "2 metres"),
+            ("en-US", "meter", Long, 2.0, "2 meters"),
+        ] {
+            assert_eq!(
+                fmt(tag, x, &unit(name, display)),
+                expected,
+                "{tag} {name} {display:?} {x}"
+            );
+        }
+        // Plural rules read the digits shown: `1.0 hours`, `1,0 hora`.
+        let one_decimal = |name: &str| {
+            with(|f| {
+                f.style = Style::Unit {
+                    unit: name.to_owned(),
+                    display: Long,
+                };
+                f.rounding = Rounding::Fraction { min: 1, max: 1 };
+            })
+        };
+        assert_eq!(fmt("en-US", 1.0, &one_decimal("hour")), "1.0 hours");
+        assert_eq!(fmt("es-ES", 1.0, &one_decimal("hour")), "1,0 hora");
+        assert_eq!(fmt("ru-RU", 1.0, &one_decimal("hour")), "1,0 часа");
     }
 
     /// A currency's default digits are CLDR's, as browsers format them

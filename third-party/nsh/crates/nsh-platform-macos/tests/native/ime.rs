@@ -83,6 +83,7 @@ fn Fields() -> impl IntoElement {
                             .w_full()
                             .h(px(30.0))
                             .focusable(true)
+                            .disabled(move || query.with(|q| q == "@a"))
                             .style_when(
                                 move || query.with(|q| q == "@a"),
                                 |s| s.h(px(40.0)).bg(rgb(0xcccccc)),
@@ -450,7 +451,8 @@ pub(super) fn run() {
     accepts_past_max_length(&window, &root, "accepted");
     accepts_past_max_length(&window, &root, "accepted_area");
 
-    println!("ime: a composition is committed and reported when its input loses the focus");
+    // Disabling a focusable row in an inactive overlay panel must not steal
+    // keyboard focus from the main window's editing input.
     compose(&window, &root, "query", &NSString::from_str("@"));
     assert_eq!(commit(&window, "@"), "@");
     let choice_height = || {
@@ -461,9 +463,11 @@ pub(super) fn run() {
     };
     until("the suggestion", || choice_height() == Some(30.0));
     assert_eq!(commit(&window, "a"), "@a");
-    until("the updated suggestion", || choice_height() == Some(40.0));
+    until("the disabled suggestion", || choice_height() == Some(40.0));
     assert_eq!(editor_text(&window), "@a");
     assert_eq!(commit(&window, "b"), "@ab");
+
+    println!("ime: a composition is committed and reported when its input loses the focus");
     surface.stop();
     window.close();
 }

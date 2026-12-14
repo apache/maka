@@ -109,6 +109,10 @@ UI 集，例如为另一个应用构建的开发宿主）不会收到构建：�
 测试会话会立即应用每个构建：`nsh test` 运行自己的会话；`nsh test --attach` 驱动的宿主会在每一步之前先应用等待中的构建。桌面宿主
 （macOS、Linux、Windows 和 GPUI 后端）会先询问；iOS、Android、Web 和终端宿主仍在构建到达时直接应用。
 
+想让桌面宿主也在构建到达时直接应用，运行时加上 `--auto-reload`（或设置 `NSH_AUTO_RELOAD=1`）：`nsh run --auto-reload`、
+`nsh dev --auto-reload`。这时不再显示提示，修改应用的 Rust 代码也会立即重启应用。它默认关闭；适合快速调整布局，或在提示无法点到时
+作为退路。
+
 ## 修改 Rust 代码
 
 Rust 需要编译：修改应用的 crate，或它以路径依赖的 crate，会重新构建应用。连接着会先询问的宿主时，`nsh run` 在后台构建新代码，

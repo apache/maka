@@ -368,7 +368,9 @@ pub(crate) struct State {
     /// the app, so a busy app passes back a text the user has typed past.
     /// Such a `value` is an echo, not an edit (taking it would undo the
     /// newer keystrokes and type them again where the caret went).
-    pub(crate) unechoed: std::collections::VecDeque<nsh_core::element::SharedString>,
+    /// Kept as `(length, hash)` of each text, so a long burst costs no
+    /// copies of the document.
+    pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
     /// controlled): only then is a `value` in `unechoed` read as an echo.
     pub(crate) echoes: bool,
@@ -734,28 +736,60 @@ impl State {
     // outermost ones.
 
     /// Where folds can start: the app's `foldRanges` when it gives them,
-    /// else the indentation's.
+    /// else the indentation's. Used for whole-file fold operations
+    /// (`foldAll`, `foldLevel`); per-line gutter checks and local fold
+    /// commands use [`Self::can_fold_at`], [`Self::fold_at`], and
+    /// [`Self::fold_for`] without scanning the whole file.
     pub(crate) fn fold_candidates(&mut self) -> &[FoldRange] {
+        if !self.folding {
+            return &[];
+        }
+        if let Some(ranges) = &self.app_folds {
+            return ranges;
+        }
         if self.fold_candidates.is_none() {
-            let ranges = if !self.folding {
-                Vec::new()
-            } else if let Some(ranges) = &self.app_folds {
-                ranges.clone()
-            } else {
-                fold::fold_ranges(&self.buffer, self.options.tab_size)
-            };
+            let ranges = fold::fold_ranges(&self.buffer, self.options.tab_size);
             self.fold_candidates = Some(ranges);
         }
         self.fold_candidates.as_deref().unwrap_or_default()
     }
 
+    /// Whether a fold can start on `line` (O(1) local indentation lookahead
+    /// when using indentation folding; binary search when using `foldRanges`).
+    pub(crate) fn can_fold_at(&self, line: usize) -> bool {
+        if !self.folding {
+            return false;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges.binary_search_by_key(&line, |f| f.start).is_ok(),
+            None => fold::can_fold(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
     /// The fold that can start on `line`.
-    pub(crate) fn fold_at(&mut self, line: usize) -> Option<FoldRange> {
-        let candidates = self.fold_candidates();
-        candidates
-            .binary_search_by_key(&line, |f| f.start)
-            .ok()
-            .map(|i| candidates[i])
+    #[cfg(test)]
+    pub(crate) fn fold_at(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges
+                .binary_search_by_key(&line, |f| f.start)
+                .ok()
+                .map(|i| ranges[i]),
+            None => fold::fold_starting_at(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
+    /// The fold starting on `line`, else the innermost fold containing `line`.
+    fn fold_for(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => fold_set::fold_for(ranges, line),
+            None => fold::fold_for(&self.buffer, line, self.options.tab_size),
+        }
     }
 
     /// The app's fold ranges (`foldRanges`; None: by indentation).
@@ -784,7 +818,7 @@ impl State {
             }
             (None, false) => self.unfold_hiding(line),
             (None, true) => {
-                let Some(range) = fold_set::fold_for(self.fold_candidates(), line) else {
+                let Some(range) = self.fold_for(line) else {
                     return false;
                 };
                 self.add_folds(vec![range])
@@ -796,11 +830,23 @@ impl State {
     /// Folds the fold on `line` (as [`Self::set_fold`] finds it) and every
     /// fold inside it.
     pub(crate) fn fold_recursive(&mut self, line: usize) -> bool {
-        let candidates = self.fold_candidates();
-        let Some(outer) = fold_set::fold_for(candidates, line) else {
+        if !self.folding {
             return false;
+        }
+        let ranges = match &self.app_folds {
+            Some(candidates) => {
+                let Some(outer) = fold_set::fold_for(candidates, line) else {
+                    return false;
+                };
+                fold_set::within(candidates, outer).copied().collect()
+            }
+            None => {
+                let Some(outer) = fold::fold_for(&self.buffer, line, self.options.tab_size) else {
+                    return false;
+                };
+                fold::fold_ranges_in(&self.buffer, outer.start..=outer.end, self.options.tab_size)
+            }
         };
-        let ranges = fold_set::within(candidates, outer).copied().collect();
         self.add_folds(ranges)
     }
 
@@ -810,7 +856,7 @@ impl State {
         let folded = self.folded.iter().find(|f| f.start == line).copied();
         let outer = match folded {
             Some(f) => Some(f),
-            None => fold_set::fold_for(self.fold_candidates(), line),
+            None => self.fold_for(line),
         };
         let Some(outer) = outer else {
             return self.unfold_hiding(line);
@@ -1587,12 +1633,30 @@ impl State {
         row + 1 >= self.display.row_count() || self.display.row(row + 1).first
     }
 
+    /// Whether display row `row` has a fold marker in the gutter (folded or
+    /// foldable), without running selection or diagnostic lookups.
+    pub(crate) fn row_has_fold(&self, row: usize) -> bool {
+        if !self.folding || row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        self.display
+            .folds()
+            .binary_search_by_key(&line, |f| f.start)
+            .is_ok()
+            || self.can_fold_at(line)
+    }
+
     /// What the gutter shows on row `row`.
-    pub(crate) fn gutter_row(&mut self, row: usize) -> GutterRow {
+    pub(crate) fn gutter_row(&self, row: usize) -> GutterRow {
         if row >= self.display.row_count() {
             return GutterRow::default();
         }
-        let info = self.display.row(row).clone();
+        let info = self.display.row(row);
         if !info.first {
             return GutterRow::default();
         }
@@ -1611,16 +1675,19 @@ impl State {
             .is_ok();
         let fold = if folded {
             Some(true)
-        } else if self.folding && self.fold_at(line).is_some() {
+        } else if self.can_fold_at(line) {
             Some(false)
         } else {
             None
         };
-        let severity =
+        let severity = if self.diagnostics.is_empty() {
+            None
+        } else {
             diagnostics::line_severities(&self.diagnostics, &self.buffer, line..line + 1)
                 .into_iter()
                 .next()
-                .map(|(_, s)| s);
+                .map(|(_, s)| s)
+        };
         GutterRow {
             number: Some(line + 1),
             active,
@@ -3632,5 +3699,78 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].block.id.as_ref(), "after");
         assert_eq!(st.content_size().height, px(100.0));
+    }
+
+    #[test]
+    fn rows_content_height_never_measures_widths() {
+        use std::cell::Cell;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        let font = Font {
+            family: "monospace".into(),
+            size: px(13.0),
+            line_height: px(20.0),
+        };
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+            counted.set(counted.get() + 1);
+            px(text.chars().count() as f32 * 8.0)
+        });
+        let mut st = State::new(
+            "fn main() {\n    let x = 1;\n}\n",
+            &crate::editor::language::PLAIN_TEXT,
+            EditOptions::default(),
+            font,
+            measure,
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height must not call widest_row"
+        );
+        insert(&mut st, 0, "x");
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height after edit must not measure"
+        );
+    }
+
+    #[test]
+    fn gutter_and_local_fold_commands_do_not_scan_the_whole_file() {
+        let mut st = state(TEXT);
+        assert!(st.fold_candidates.is_none());
+
+        // Gutter rendering and fold_hit checks use O(1) local lookahead.
+        for row in 0..st.display.row_count() {
+            let g = st.gutter_row(row);
+            assert_eq!(st.row_has_fold(row), g.fold.is_some());
+        }
+        assert!(st.fold_candidates.is_none());
+        assert_eq!(st.gutter_row(0).fold, Some(false));
+        assert_eq!(st.gutter_row(1).fold, Some(false));
+        assert_eq!(st.gutter_row(2).fold, None);
+
+        // Toggling, recursive fold/unfold, and fold_at stay local too.
+        assert_eq!(st.fold_at(0), Some(FoldRange { start: 0, end: 4 }));
+        assert!(st.set_fold(1, Some(true)));
+        assert_eq!(st.gutter_row(st.display.line_row(1)).fold, Some(true));
+        assert!(st.fold_candidates.is_none());
+        assert!(st.fold_recursive(0));
+        assert_eq!(pairs(st.folded()), vec![(0, 4), (1, 2)]);
+        assert!(st.fold_candidates.is_none());
+        assert!(st.unfold_recursive(0));
+        assert!(st.folded().is_empty());
+        assert!(st.fold_candidates.is_none());
+
+        // After an edit, gutter rendering still never populates fold_candidates.
+        insert(&mut st, 0, "// ");
+        for row in 0..st.display.row_count() {
+            let _ = st.gutter_row(row);
+        }
+        assert!(st.fold_candidates.is_none());
     }
 }

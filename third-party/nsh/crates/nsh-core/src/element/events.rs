@@ -547,6 +547,20 @@ pub(crate) fn sheet_detent(p: &EventPayload) -> Option<Cow<'_, crate::SheetDeten
     crate::SheetDetent::from_json(value.get("detent")?).map(Cow::Owned)
 }
 
+/// A page's transition events: `closing`, the page goes rather than comes
+/// (`crate::navigation::transition_payload`; JSON from the web).
+pub(crate) fn transition_closing(p: &EventPayload) -> Option<Cow<'_, bool>> {
+    if let EventPayload::Json(value) = p {
+        return Some(Cow::Owned(
+            value
+                .get("closing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        ));
+    }
+    Some(Cow::Owned(flag(p, "closing")))
+}
+
 /// Events without data.
 pub(crate) fn unit(_: &EventPayload) -> Option<Cow<'_, ()>> {
     Some(Cow::Owned(()))

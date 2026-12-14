@@ -52,6 +52,7 @@ use nsh_core::{
     navigation::{
         Back, Reported, Stack, Tick, Transitions, back_target, dim, innermost, insets_payload,
         modal_in_offset, modal_motion, modal_out_offset, pop_offsets, push_offsets, screen_motion,
+        transition_payload,
     },
 };
 use rustc_hash::FxHashMap;
@@ -105,6 +106,32 @@ fn set_frame(view: &NshView, frame: Bounds<Points>) {
     let changed = std::mem::replace(&mut view.state_mut().frame, frame) != frame;
     if changed {
         view.moved();
+    }
+}
+
+/// Tells the page a [`Motion::Push`] or [`Motion::Pop`] moves that its
+/// transition started or ended (`kind`), when it listens.
+fn page_event(surface: &Surface, motion: &Motion, kind: EventKind) {
+    let (page, closing) = match motion {
+        Motion::Push { entering, .. } => (entering, false),
+        Motion::Pop {
+            leaving: Leaving::View(v),
+            ..
+        } => (v, true),
+        _ => return,
+    };
+    if page.state().events.contains(kind) {
+        surface.event(page.id(), kind, transition_payload(closing));
+    }
+}
+
+/// A page that came or went at once: its transition starts and ends
+/// together.
+fn page_events_at_once(surface: &Surface, page: &NshView, closing: bool) {
+    for kind in [EventKind::TransitionStart, EventKind::TransitionEnd] {
+        if page.state().events.contains(kind) {
+            surface.event(page.id(), kind, transition_payload(closing));
+        }
     }
 }
 
@@ -247,7 +274,7 @@ fn record(surface: &Surface, view: &NshView) -> Option<Picture> {
         let previous = dc.GetTarget().ok();
         dc.SetTarget(&list);
         dc.SetDpi(96.0 * scale, 96.0 * scale);
-        dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd()).as_ref());
+        dc.SetTextRenderingParams(crate::text::rendering_params(surface.hwnd(), scale).as_ref());
         dc.BeginDraw();
         dc.SetTransform(&Matrix3x2::identity());
         let drawn = match DrawCx::new(&gfx, scale, dark, surface.now()) {
@@ -842,6 +869,7 @@ impl Nav {
 
     fn end(&mut self, surface: &Surface, motion: Motion) {
         Self::apply(surface, &motion, 1.0);
+        page_event(surface, &motion, EventKind::TransitionEnd);
         match motion {
             Motion::Push { stack, dim, .. } => {
                 if let Some(dim) = dim {
@@ -923,6 +951,7 @@ impl Nav {
         mut motion: Motion,
         shader: Option<&nsh_core::NavShader>,
     ) {
+        page_event(surface, &motion, EventKind::TransitionStart);
         Self::apply(surface, &motion, 0.0);
         if let Some(shader) = shader {
             motion.add_overlay(surface, shader);
@@ -1029,6 +1058,11 @@ impl Nav {
         // does not (`"none"`: at once).
         let own = screen_motion(animation, reduce_motion(surface));
         if own.is_none() && shader.is_none() {
+            // At once: the page still hears it came or went.
+            let page = if pushing { find(new) } else { find(old) };
+            if let Some(page) = page {
+                page_events_at_once(surface, &page, !pushing);
+            }
             return;
         }
         let fade = own.is_some_and(|(_, fade)| fade);
@@ -1138,7 +1172,11 @@ impl Nav {
                 };
                 self.start(surface, own.map(|(d, _)| d), motion, shader.as_ref());
             }
-            _ => {
+            (_, leaving) => {
+                // At once: the page still hears it went.
+                if let Some(leaving) = &leaving {
+                    page_events_at_once(surface, leaving, true);
+                }
                 self.settle(surface, stack_id);
                 surface.event(top, EventKind::Dismiss, EventPayload::None);
             }
@@ -1662,13 +1700,13 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
         m.host = host;
     }
     nav.order.push(id);
+    nav.presenting.push(id);
     nav.size_modal(surface, id);
     // Animated in at the end of the batch, with the options it brings
     // (until then it does not show).
     if nav.modals[&id].config.animation != ModalAnimation::None {
         set_fade(view, 0.0);
     }
-    nav.presenting.push(id);
 }
 
 /// Where the keyboard focus may go (Tab): the newest modal, else the whole

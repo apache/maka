@@ -68,6 +68,56 @@ impl<E: Event> Scope<E> {
     }
 }
 
+impl super::Input {
+    /// The rich editor's input sink handles text itself and forwards files
+    /// to the app. Only the native input supplies the URLs for a grant.
+    #[doc(hidden)]
+    pub fn __forward_paste<E: Event>(
+        self,
+        scope: Scope<E>,
+        handle: impl Fn(&crate::PasteEvent) -> Option<E> + 'static,
+    ) -> Self {
+        self.on_paste(move |paste: &crate::PasteEvent| {
+            let Some(event) = handle(paste) else { return };
+            if paste.uris.is_empty() {
+                scope.emit(event);
+            } else {
+                let event = FilePasteEvent {
+                    event,
+                    uris: paste.uris.clone(),
+                };
+                super::reactive::emit(scope.host, Box::new(event));
+            }
+        })
+    }
+}
+
+/// Rust listeners receive the original typed event. Only conversion for a
+/// listening JS runtime records the native paste there.
+struct FilePasteEvent<E> {
+    event: E,
+    uris: Vec<String>,
+}
+
+impl<E: Event> super::EventToJs for FilePasteEvent<E> {
+    fn name(&self) -> &'static str {
+        self.event.name()
+    }
+
+    fn data_js<'a>(&self, host: &'a dyn super::JsHost) -> Result<super::JsOwned<'a>, PropError> {
+        // A failed conversion leaves the listener without a payload or a grant.
+        let data = self.event.data_js(host)?;
+        crate::runtime::grant_user_files(&host.system().locals, &self.uris);
+        Ok(data)
+    }
+}
+
+impl<E: Event> AnyEvent for FilePasteEvent<E> {
+    fn as_any(&self) -> &dyn Any {
+        &self.event
+    }
+}
+
 /// The instance of a component that runs once.
 pub(crate) struct OnceInstance<C: Component> {
     /// The props: as set before the view is made, held afterwards.
@@ -93,6 +143,9 @@ struct OnceState {
     /// For a JS host: the view of the component it is placed in, which its
     /// view cannot outlive ([`Self::adopt`]).
     keeper: Owner,
+    /// Where a Rust element of it was built: its view reads what that code
+    /// sees and [`Self::parent`] does not.
+    caller: Owner,
     host: NodeId,
 }
 
@@ -107,6 +160,7 @@ impl<C: Component> OnceInstance<C> {
                 parent: Owner::detached(),
                 lifetime: Owner::detached(),
                 keeper: Owner::detached(),
+                caller: Owner::detached(),
                 host: 0,
             },
             _component: PhantomData,
@@ -133,7 +187,13 @@ impl OnceState {
             return ElNode::empty_view();
         }
         let host = self.host;
-        let (owner, node) = self.parent.run(|| super::create_root(|| make(host)));
+        let caller = self.caller;
+        let (owner, node) = self.parent.run(|| {
+            super::create_root(|| {
+                super::reactive::provide_context_from(caller);
+                make(host)
+            })
+        });
         // Placement can adopt another context, but the creating run owns its
         // lifetime: the view goes with the run, before what the run made
         // (state its view may read), as a component a run makes goes in
@@ -183,10 +243,11 @@ impl OnceState {
         self.parent = parent;
     }
 
-    fn place(&mut self, host: NodeId, parent: Owner) {
+    fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {
         self.host = host;
         self.parent = parent;
         self.lifetime = parent;
+        self.caller = caller;
     }
 }
 
@@ -270,8 +331,8 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         self.state.adopt(parent, keeper);
     }
 
-    fn place(&mut self, host: NodeId, parent: Owner) {
-        self.state.place(host, parent);
+    fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {
+        self.state.place(host, parent, caller);
     }
 }
 

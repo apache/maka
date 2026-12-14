@@ -11,7 +11,7 @@ order: 12.2
 | API | 用途 | 平台 |
 |---|---|---|
 | `TabBar` | 系统标签栏 | iOS、Android |
-| [`Haptics`](#haptics) | 设备触感反馈 | iOS、Android |
+| [`Haptics`](#haptics) | 设备触感反馈 | iOS、Android、macOS |
 | [`AppSettings`](#appsettings) | 系统设置里本应用的页面 | iOS、Android |
 | [`InputAccessoryView`](#inputaccessoryview) | 键盘上方的工具栏 | iOS |
 | [`BackHandler`](#backhandler) | 返回键 | Android |
@@ -413,7 +413,7 @@ fn open_settings_button() -> impl IntoElement {
 
 ## Haptics
 
-在 iOS 和 Android 上可用；在其他平台上，调用会立即返回。
+在 iOS、Android 和 macOS 上可用；在其他平台上，调用会立即返回。
 
 ```ts
 const Haptics: {
@@ -423,13 +423,15 @@ const Haptics: {
 };
 ```
 
-设备在用户的手指下播放触感反馈：选择发生了变化、一个元素发生了碰撞、一个任务结束了。iOS 上由反馈生成器播放（`UISelectionFeedbackGenerator`、`UIImpactFeedbackGenerator`、`UINotificationFeedbackGenerator`）；Android 上由视图的触感反馈播放。设备没有触感硬件，或者用户关闭了触感（Android 的触摸反馈设置、iOS 的系统触感）时，什么都不会播放。
+设备在用户的手指下播放触感反馈：选择发生了变化、一个元素发生了碰撞、一个任务结束了。iOS 上由反馈生成器播放（`UISelectionFeedbackGenerator`、`UIImpactFeedbackGenerator`、`UINotificationFeedbackGenerator`）；Android 上由视图的触感反馈播放；macOS 上由触控板播放（`NSHapticFeedbackManager`）。设备没有触感硬件，或者用户关闭了触感（Android 的触摸反馈设置、iOS 的系统触感、macOS 的“用力点按和触觉反馈”，由系统自行处理）时，什么都不会播放。
 
 | 成员 | Rust | 说明 |
 |---|---|---|
 | `selection()` | `haptic(Haptic::Selection)` | 选择发生了变化：选择器的值、分段、滑块的一个刻度。 |
 | `impact(style)` | `haptic(Haptic::Impact(HapticImpact::Medium))` 等 | 一个元素发生了碰撞；`style` 是它的分量，默认 `"medium"`。 |
 | `notification(kind)` | `haptic(Haptic::Notification(HapticNotification::Success))` 等 | 一个任务成功、产生警告或失败；默认 `"success"`。 |
+
+macOS 上，选择对应对齐反馈（`NSHapticFeedbackPattern.alignment`），成功的通知对应层级变化，其余触感一律是通用轻敲，不区分力度。触控板只在手指放在上面时才会播放，所以由按键或定时器触发的触感没有任何反应。
 
 传入不认识的名称会抛出 `TypeError`。Android 并不是每种触感都有对应的常量，它会播放最接近的一种：成功和失败从 Android 11 起用 `CONFIRM` 和 `REJECT`；警告，以及 Android 11 之前的失败，用长按的触感。
 

@@ -364,3 +364,24 @@ fn file_drag_enter_reports_types_only_and_no_links() {
     assert!(enter_links.links.is_empty());
     assert!(enter_links.page_position.is_none());
 }
+
+#[test]
+fn a_key_event_reports_altgraph_as_the_native_backends_do() {
+    use crate::event::{key_event, key_modifiers};
+
+    // AltGr is Ctrl and Alt with AltGraph: the bits `nsh.js` sends.
+    let altgr = key_event(
+        "@".into(),
+        "KeyQ".into(),
+        key_modifiers(1 | 2 | 16),
+        false,
+        0.0,
+    );
+    assert!(altgr.modifiers.alt_graph && altgr.modifiers.ctrl && altgr.modifiers.alt);
+    let plain = key_event("q".into(), "KeyQ".into(), key_modifiers(4), true, 7.0);
+    assert!(!plain.modifiers.alt_graph && plain.modifiers.shift);
+    assert!(plain.repeat);
+    assert_eq!(&*plain.key, "q");
+    assert_eq!(&*plain.code, "KeyQ");
+    assert_eq!(plain.timestamp, 7.0);
+}

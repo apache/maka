@@ -59,7 +59,10 @@ running TypeScript itself. The options were:
   `typescript` package's optional dependencies. It needs no Node and checks the same as TypeScript 6.
 
 `nsh check` does the last (`crates/nsh-cli/src/check.rs`): it writes `.nsh/types` as every command does, then runs
-`tsc -p <app dir> --noEmit` (arguments after `--` are passed on). The compiler is a pinned release (`TYPESCRIPT`),
+`tsc -p <app dir> --noEmit --incremental --tsBuildInfoFile <app dir>/.nsh/tsc.tsbuildinfo` (arguments after `--` are
+passed on; ones that set `--incremental` or `--tsBuildInfoFile` replace nsh's). The build info records the compiler's
+version and options, so another `tsc` or a changed `tsconfig.json` starts a full check; an unchanged app is re-checked in
+a fraction of the time, and an edit that keeps a file's exported types re-checks that file only. The compiler is a pinned release (`TYPESCRIPT`),
 downloaded from the npm registry's tarball URL the first time (ureq, no npm client), checked against the
 `dist.integrity` (SHA-512) recorded in the source for each host it supports (macOS, Linux and Windows, arm64 and x64; on Windows the compiler is
 `package/lib/tsc.exe`), unpacked into NSH's cache (`NSH_CACHE`, else `~/Library/Caches/nsh` / `$XDG_CACHE_HOME/nsh` /
@@ -161,6 +164,8 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `.attach` file in `dev-sessions/` (mode `0600` on Unix; the user's cache directory elsewhere) while it runs, and gives
   it to the server (`DevServer::set_attach_token`). The file goes when the session ends, unless a later session on the
   port wrote its own.
+- `dev::ignored_dirs` resolves relative `watch.ignore` entries from the directory containing `nsh.json`.
+  Both the source and Rust watchers match paths such as `../shared` against canonical directories.
 - Imported source directories and theme files outside the entry directory are watched too, using the last
   successful bundle's dependencies. The gallery and website demos share `examples/nsh-gallery-ui`; saving one of
   its components or its theme rebuilds the app as saving a file inside the app does. After a successful build,
@@ -358,7 +363,8 @@ the span around them), found by their characters (`text:`, a bare string) and pr
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).
 `Screen::span_style` reads the resolved style of characters a selector names (`id:<testID>` a nested text's test id,
 `text:<text>` where the text reads it), the first character's, including a nested text's background, its resolved line height and letter spacing (points) and the `fontFamily` it was given. `app.spanStyle`
-returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, and `effectiveOpacity` (multiplied through its ancestors); `app.viewStyle` returns it, or null when nothing matches (`TestStep::ViewStyle`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
+returns that style; on a real host the agent's model answers it (`TestStep::SpanStyle`, a `protocol::SpanStyle`). `Screen::view_style` reads a view's last `ViewStyle` mount item: `backgroundColor` (absent when transparent), its own `opacity`, `effectiveOpacity` (multiplied through its ancestors), `cornerRadii`, and `borderWidths` with `borderColors` (each absent when the view has none). The protocol response to `app.viewStyle` also reads the resolved `boxShadow` layers from the same mount item, or returns null when nothing matches (`TestStep::ViewStyle`).
+`Screen::native_component` reads the name (`MountItem::Component`) and last props (`MountItem::ComponentProps`) of the registered native component a view hosts, which `app.nativeProps` returns; `app.nativeEvent` sends it an `EventKind::NativeEvent` (headless only, `Driver::native_event`). `Screen::layout` and `Screen::accessibility` read `layout_nodes()` (bounds, hidden, clipped by an ancestor that clips) and the role, label and state the screen keeps for each view; `app.layout` and `app.accessibility` return them (`TestStep::Layout`, `TestStep::Accessibility`). It is the value the app set, so an animation reads as its end value, and backgrounds a platform paints itself are not in it. A span's test id is listed on its block's text (`AttributedText::test_ids`). Setting the id
 later updates the block's metadata and remounts its existing final layout, including fitted font sizes, without
 preparing or laying out the text again or reporting `onTextLayout`. Empty spans have no first character:
 queries report an error, including bare selectors whose test id matches an empty span. Steps acting on a view are strict, as Playwright's: the matches
@@ -373,7 +379,9 @@ views that report it:
 - `press`: the match or its nearest pressable ancestor gets `PressIn`, `PressOut`, `Press`, at the match's center
   (a press of a text inside a pressable view lands on the text, as a finger does); with `app.press`'s `position` it
   is that point in the view the selector names, in points from its top left corner, checked against what draws over
-  it there as the center is (`Screen::covering`, `Native::covered`); presses of one view within 500 ms count up
+  it there as the center is (`Screen::covering`, `Native::covered`); headless, the press and what covers it go by
+  where the views are drawn, their transforms applied (animated entries at their value now), as the platforms hit
+  test; presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
@@ -414,7 +422,15 @@ views that report it:
   a `MouseLeave` or `Blur` (`Screen::taken_out`), as a removed DOM element: JS may keep a removed view alive
   (a cycle through its ref) after its component is gone;
 - `right_click`, `choose_menu_item`, `close_menu` (`headless/menus.rs`): on a desktop environment the match, or the
-  nearest view around it listening, hears `ContextMenu`; the menu the app then shows (`Menu.popup`,
+  nearest view around it listening, hears `ContextMenu`, picked as the platform picks it. macOS, Windows and Linux
+  walk up to the root of the match's window only (`Screen::right_click_target`, with
+  `nsh_core::input::context_menu_target`): outside the overlays watching presses shown in that window (those a press
+  outside closes: not a `Popover` or `Menu` with `closeOnPressOutside={false}`, whose overlay sets the internal
+  `OverlayProp::PassSecondaryPress` and lets the click go on), the root hears it whether it listens or not, and the
+  click only closes them (`ContextMenuTarget::Dismiss`). The web and a terminal
+  send it to the nearest view listening (`Screen::context_menu_listener`, as `nsh.js`'s `contextMenu`), whose
+  `onContextMenu` the core skips when the click closes an overlay. The context menu the keyboard asks for (Shift+F10
+  on the web and Linux) goes to that view too, as on every platform. The menu the app then shows (`Menu.popup`,
   `DesktopCommand::PopupMenu`) is the model's (`Screen::menu`, read through `menu.rs`: its actions by label, a
   submenu's as `"Share > Mail"`) until it is chosen from (the root hears `Menu` with the action's id, then
   `Menu { closed }`) or closed;
@@ -856,7 +872,8 @@ side holds them, outside the app's clock). While a test holds the clock (`Scene:
 surface times them by the engine's clock meanwhile (`Surface::clock`), and lets them go on from where they stood once
 the hold ends (`Model::take_release`); the other platforms answer `clock.pause` with an error. `open`'s locale, reduced motion and safe area, when it gives them (a
 default value too: `Launch` keeps them optional, so a test's `reducedMotion: false` or zero insets hold on a device
-set otherwise), reach the
+set otherwise), and its text size (`TestEnvironment::font_scale`, 1 unless the test gives one, none
+with `--attach`, so a desktop's text size setting does not change a test's layout), reach the
 host in the test's setup (`TestEnvironment`, `DevServer::set_test_environment`) and its engine pins them
 (`EngineConfig::pinned`, `EnvironmentPins`: applied to every environment the platform reports), and a color scheme
 it gives (light too) is a `TestStep::SetColorScheme` once the app rendered; its clipboard is the
@@ -1277,11 +1294,12 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   another nsh version, a fork of either nshm, any other Rust nshm, the other targets and `--arch x86_64|universal` take
   the builds below. A CLI run from a checkout builds its own host (with `nshm`) unless `NSH_RUNTIME` points at a
   prebuilt one.
-- An app whose Rust is installed nshm only (no `"rust"`, a released nsh) builds in a workspace shared by every app with
+- A target whose Rust comes entirely from installed nshm (no `"rust"`, a released or nightly nsh) builds in a workspace shared by every app with
   the same nshm, `~/.nsh/builds/<fingerprint>` (`shared_workspace`: this nsh, the nshm with their features, `unify`, the
   Apple minimums). Its dev profile is a release build (`opt-level = 3`, no debug assertions or overflow checks,
-  line tables, not incremental), and `nsh run --release` uses that development host too: one build of an nshm. A build no app used for 30 days is removed when a new one starts; the app's
-  own old `.nsh/rust` is removed. All of them build in one target directory (`~/.nsh/target`, `RustApp::target_dir`),
+  line tables, not incremental), and `nsh run --release` uses that development host too. Creating a shared workspace
+  prunes shared builds unused for 30 days. Targets that link a local crate can keep using the app's
+  own `.nsh/rust`. All shared builds use one target directory (`~/.nsh/target`, `RustApp::target_dir`),
   so a new fingerprint reuses the third-party units it shares with an earlier one; what a new nsh rebuilds is
   `nsh-core`'s dependents and the nshm. Each build keeps `inputs.json` (`SharedInputs`), and a new one says which
   input changed since the closest earlier build of the same nshm (nsh, an nshm's version or features, the Apple

@@ -17,7 +17,9 @@ packages (`libgtk-4-dev` on Debian / Ubuntu, `gtk4` on Arch, `gtk4-devel` on Fed
 and, for QuickJS, clang. GStreamer needs no development package: sounds (`sound.rs`, the feature `sound`) load
 `libgstreamer-1.0.so.0` and `libgstapp-1.0.so.0` at run time (`gst.rs`), so an app starts without GStreamer and a
 sound's load then fails naming the library missing; without the feature `sound_off.rs` fails every load as
-`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Off Linux the crates are empty (like the other platform crates off their targets), so check them on
+`not-supported`. Running the sound tests needs GStreamer and its base plug-ins installed. Running the widget tests
+on a virtual display (`xvfb-run`) needs Xvfb (`xvfb` and `xauth` on Debian / Ubuntu, `xorg-server-xvfb` on Arch,
+`xorg-x11-server-Xvfb` on Fedora). Off Linux the crates are empty (like the other platform crates off their targets), so check them on
 Linux:
 
 ```sh
@@ -33,7 +35,8 @@ The Linux binaries are built for the machine itself, so the CLI finds them in `t
 clippy and tests of the Linux crates, the CLI, `nsh-dev` and xtask). The backend's tests that make GTK widgets all run
 on one thread of their own (`gtk_test.rs`: GTK keeps the thread that initialized it as its main thread, and each test
 runs on a thread of its own), in a window where they need GTK to lay out and draw; without a display they do not run,
-and CI runs them on Xvfb.
+and CI runs them on Xvfb. They run on X11 only (Xwayland on a Wayland desktop): a Wayland session without Xwayland
+fails them rather than leaving GTK blocked in a popup's configure, so run them under `xvfb-run -a` there.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS), `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`) and `webview` (web views with WebKitGTK 6.0, the `webkit6`
@@ -48,6 +51,13 @@ web view: WebKitGTK cannot be loaded on demand the way iOS and macOS load WebKit
 it. `cargo xtask dist` builds both with web views when `pkg-config` finds `webkitgtk-6.0`, else without them
 (`--no-default-features`, with a warning), so a distribution made without WebKitGTK's development files still
 works and its runner only needs GTK.
+
+WebKitGTK runs its web and D-Bus proxy processes in a bubblewrap sandbox and ends the whole app (`g_error`, "Failed
+to fully launch dbus-proxy") when bubblewrap cannot set one up, which happens where unprivileged user namespaces are
+restricted (Ubuntu 24.04's AppArmor, `kernel.apparmor_restrict_unprivileged_userns`). Before opening WebKitGTK,
+`native/webkit.rs` runs `bwrap` once as WebKit would (not under `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`, nor in
+Flatpak, Snap or Docker, where WebKit does not use it); when that fails, web views are unavailable and the error log
+carries bubblewrap's reason, as when WebKitGTK is not installed.
 
 ## Architecture
 
@@ -87,8 +97,10 @@ works and its runner only needs GTK.
   it, for the drain after the frame. A resize GTK allocates while the engine's messages are applied (a batch shows a
   window it opened, which GTK sizes as it shows it) does not wait.
 - **Text is typeset on the engine thread** with a Pango font map of the engine's own (Pango objects are not
-  thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a fresh Fontconfig
-  configuration before it is attached to each map; configurations already used by shaping threads stay immutable.
+  thread-safe, and GTK's font map belongs to the main thread). App fonts are loaded into a Fontconfig configuration
+  built once per list of registered files and attached to every map, the engines' and the main thread's: building
+  one loads the system's setup and scans each app font, too slow to repeat for each new engine. A new font gets a
+  new configuration; configurations already used by shaping threads stay immutable.
   The final layout is plain data, per glyph run the font's
   description, glyph ids and positions; the main thread loads the same fonts by description from GTK's font map and
   draws `gsk::TextNode`s where the engine put them. Hinted metrics and rounded positions are off on both sides, so
@@ -104,7 +116,9 @@ works and its runner only needs GTK.
   callback's is now after a batch, which may change what it has left) with one `glib::timeout_add_local_once` timer
   50 ms past it: if no frame ran since it came due, it runs one at GLib's monotonic time (the frame clock's), so
   animations end and report it on time without frames ("Deadlines" in docs/dev/animation.md). Drawing-only work (an
-  endless animation, a JS frame request) waits for the frame clock.
+  endless animation, a JS frame request) waits for the frame clock. The tick callback sits on the clock of a window that
+  shows (`window::tick_root`: the main window's, else one of the app's own), and moves whenever the main window or
+  an app window maps or unmaps, so a frame asked for while no window shows runs once one does.
 - **Embedding**: `AppView` (`app.rs`) is one surface as a widget; `run_app` opens one in a window. `set_ui_sets`
   serves the UI sets beside the runtime's modules (`nsh/base` by default; an app with Rust components of its own passes
   `nsh_base::registry()` and its sets).
@@ -184,8 +198,9 @@ bubble back up. What NSH adds:
   the input method first (`TextView::im_context_filter_keypress`): one that commits a composition submits nothing. A
   single line submits from `gtk::Text`'s `activate`, which GTK emits only after the input method passed on the return.
 - **At the window**, keys nothing focused used: going back (`navigation::key_pressed`: Escape, which cancels an active
-  composition first, then leaves a focused field unless the window enables `closeOnEscape`, in which case it goes back
-  or closes the window; Alt+Left and the Back key, also from a field, which does not use them), scrolling (`scroll.rs`, not
+  composition first, then leaves a focused field unless the field is in the newest dialog, which then goes back (a
+  stack in it pops, else it gets `onRequestClose`, `"cancel"`), as native dialogs close on the first Escape, or the
+  window enables `closeOnEscape`, in which case it goes back or closes the window; Alt+Left and the Back key, also from a field, which does not use them), scrolling (`scroll.rs`, not
   while a field has the focus) and the mouse's back button. A selectable text with a selection takes Ctrl+A / Ctrl+C
   / Escape (`text.rs`), and so does a selectable view with one (`selectable_view.rs`, above); without one Escape goes on.
 - **The app's shortcuts** (`nsh`'s `keymap`, `keymap.rs`): the mounted table becomes a global-scope, capture-phase
@@ -299,7 +314,7 @@ implements `nsh_testing::agent::Native`, each call on the GTK main thread (`Main
   `input::simulate` records where the agent's pointer is (`last_pointer`), and the keyboard scrolls the view under it,
   not under the real one. Keys still reach the app;
 - back is Escape (`navigation::key_pressed` / `window::press_key`), twice when a field has the focus in a window
-  without `closeOnEscape` (the first leaves it);
+  without `closeOnEscape` and the first leaves it (not when it goes to the dialog the field is in);
 - a dialog's button is the `GtkButton` with that label, clicked; closing it without one is its dismissal (a click
   outside the card);
 - a screenshot renders the window's content offscreen at its scale after the next frame is painted

@@ -23,8 +23,28 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
+/// How the harness sizes the view in its container.
+#[derive(Clone, Copy, Default, PartialEq, PropEnum)]
+enum Frame {
+    /// A container of the `height` signal (400), the view filling it.
+    #[default]
+    Fill,
+    /// A container with no height, the view given none.
+    Content,
+    /// As `Content`, with `max-h-96` (384) on the view.
+    Capped,
+    /// A column of 300, the view `flex-1`.
+    FlexOne,
+    /// A column of 300, the view `h-64` (256).
+    Height,
+    /// A row of 300, the view stretched across it.
+    Row,
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
+    /// How the view is sized.
+    frame: Frame,
     /// The first old text.
     old: String,
     /// The first new text.
@@ -47,6 +67,7 @@ struct HarnessProps {
 
 fn texts(old: &str, new: &str) -> HarnessProps {
     HarnessProps {
+        frame: Frame::Fill,
         old: old.into(),
         new: new.into(),
         patch: None,
@@ -166,8 +187,15 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             moved.set(marks_text(list));
             moves.update(|n| *n += 1);
         })
-        .component_ref(&dv)
-        .size_full();
+        .component_ref(&dv);
+    el = match props.frame {
+        Frame::Fill => el.size_full(),
+        Frame::Content => el,
+        Frame::Capped => el.max_h(px(384.0)),
+        Frame::FlexOne => el.flex_1(),
+        Frame::Height => el.h(px(256.0)),
+        Frame::Row => el.w(px(800.0)),
+    };
     if props.custom_header {
         el = el.render_file_header(|file: &DiffFile| text(file.path.clone()));
     }
@@ -188,14 +216,16 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             "…".into()
         }
     };
+    let container = view().test_id("diff").w(px(800.0));
+    let container = match props.frame {
+        Frame::Fill => container.h(move || Length::from(height.get())),
+        Frame::Content | Frame::Capped => container,
+        Frame::FlexOne => container.flex_col().h(px(300.0)),
+        Frame::Height => container.flex_col().h(px(300.0)),
+        Frame::Row => container.flex_row().h(px(300.0)),
+    };
     view()
-        .child(
-            view()
-                .test_id("diff")
-                .w(px(800.0))
-                .h(move || Length::from(height.get()))
-                .child(el),
-        )
+        .child(container.child(el))
         .child(text(move || format!("Old {}", shown(old.get()))))
         .child(text(move || format!("New {}", shown(new.get()))))
         .child(text(move || format!("Changes {}", changes.get())))
@@ -1930,4 +1960,72 @@ fn a_scroll_asked_before_the_first_layout_applies_once_laid_out() {
             "call {call}: the early jump went where the late one does ({expected}), got {y}"
         );
     }
+}
+
+/// Without a height from the app, the view is as tall as its rows plus the
+/// content inset, up to its `max-h-*`, then scrolls: the scroll's viewport
+/// is the view's height.
+#[test]
+fn a_content_sized_view_is_as_tall_as_its_rows_up_to_its_max_height() {
+    // Three rows of 20, the view as tall.
+    let short = HarnessProps {
+        frame: Frame::Capped,
+        ..texts("a\nb\nC", "a\nb\nc")
+    };
+    let mut app = start(short);
+    see(&mut app, "Scrolled 0 0 800 60 60");
+    // Without a `max-h-*` too.
+    let mut app = start(HarnessProps {
+        frame: Frame::Content,
+        ..texts("a\nb\nC", "a\nb\nc")
+    });
+    see(&mut app, "Scrolled 0 0 800 60 60");
+    // 17 rows of 20 fit under 384; every line shown (1200) does not: the
+    // view stops at 384 and its rows scroll.
+    let mut app = start(HarnessProps {
+        frame: Frame::Capped,
+        ..two_far_changes()
+    });
+    see(&mut app, "Scrolled 0 0 800 340 340");
+    app.press("id:expand-all").unwrap();
+    see(&mut app, "Scrolled 0 0 800 1200 384");
+    app.scroll("id:diff", px(100.0)).unwrap();
+    see(&mut app, "Scrolled 0 100 800 1200 384");
+}
+
+/// A height the app gives (`h-64`, `flex-1`, stretching in a row) sizes the
+/// view as it did before: the rows do not.
+#[test]
+fn a_given_height_sizes_the_view_as_before() {
+    for (frame, viewport) in [
+        (Frame::Height, 256),
+        (Frame::FlexOne, 300),
+        (Frame::Row, 300),
+    ] {
+        let mut app = start(HarnessProps {
+            frame,
+            ..two_far_changes()
+        });
+        see(&mut app, &format!("Scrolled 0 0 800 340 {viewport}"));
+        // Taller rows leave it be.
+        app.press("id:expand-all").unwrap();
+        see(&mut app, &format!("Scrolled 0 0 800 1200 {viewport}"));
+    }
+}
+
+/// The content inset is part of the content-sized height: the scroll's
+/// content is its viewport, so there is nothing to scroll.
+#[test]
+fn a_content_sized_view_with_a_content_inset_has_no_stray_scroll_range() {
+    let mut app = start(HarnessProps {
+        frame: Frame::Content,
+        ..texts("a\nb\nC", "a\nb\nc")
+    });
+    see(&mut app, "Scrolled 0 0 800 60 60");
+    // 90 above and 45 below the 60 of rows.
+    app.press("id:pad").unwrap();
+    see(&mut app, "Scrolled 0 0 800 195 195");
+    // A negative inset counts as none.
+    app.press("id:pad-neg").unwrap();
+    see(&mut app, "Scrolled 0 0 800 60 60");
 }

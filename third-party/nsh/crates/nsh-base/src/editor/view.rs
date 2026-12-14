@@ -480,9 +480,8 @@ fn fold_hit(
         let ed = ed.clone();
         computed(move || {
             ed.text_rev.get();
-            ed.marks_rev.get();
             let row = slot.get().1;
-            props.folding.get() && ed.st.borrow_mut().gutter_row(row).fold.is_some()
+            props.folding.get() && ed.st.borrow().row_has_fold(row)
         })
     };
     let row = move || slot.get_untracked().1;
@@ -552,7 +551,7 @@ fn gutter_row(
             ed.sel_rev.get();
             ed.marks_rev.get();
             let row = slot.get().1;
-            ed.st.borrow_mut().gutter_row(row)
+            ed.st.borrow().gutter_row(row)
         })
     };
     let row = move || slot.get_untracked().1;
@@ -736,13 +735,19 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
     })
 }
 
+/// The rows' height read by [`rows_height`]: reads `display.rows_height()`
+/// directly so vertical sizing never triggers a `widest_row()` scan.
+pub(crate) fn rows_content_height(st: &super::state::State) -> Points {
+    st.display.rows_height()
+}
+
 /// The height of the rows' box: every row, and a screen more past the end
 /// when the text scrolls beyond its last line.
 fn rows_height(ed: &Ed) -> Points {
     ed.text_rev.get();
     let (content, lh) = {
         let st = ed.st.borrow();
-        (st.content_size().height, st.line_height())
+        (rows_content_height(&st), st.line_height())
     };
     // An editor growing with its text has no room past it.
     let grows = ed.props.min_rows.get().is_some() || ed.props.max_rows.get().is_some();
@@ -1681,6 +1686,9 @@ fn sink(ed: Ed) -> impl IntoElement {
     let moved = ed.clone();
     input()
         .element_ref(&ed.input)
+        // A stop of Tab even when read-only (a read-only input is none by
+        // default): its text is still there to select and copy.
+        .focusable(true)
         .absolute()
         .left(move || Length::from(at.get().0.x))
         .top(move || Length::from(at.get().0.y))
@@ -1705,6 +1713,11 @@ fn sink(ed: Ed) -> impl IntoElement {
         .multiline(true)
         // The app's scroll bars belong to the text area, not the caret sink.
         .scrollbar(false)
+        // A read-only editor's sink is a read-only input, so the platforms
+        // keep the focus and the selection but raise no soft keyboard
+        // (nsh#5492); the editor's keys are its own bindings, not the
+        // sink's typing.
+        .readonly(props.read_only)
         .auto_focus(props.auto_focus)
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)

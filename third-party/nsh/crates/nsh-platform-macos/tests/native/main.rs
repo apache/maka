@@ -115,6 +115,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod pan_input;
+#[cfg(target_os = "macos")]
 mod popover_input;
 #[cfg(target_os = "macos")]
 mod presenting;
@@ -128,6 +130,8 @@ mod raised_input_tab;
 mod raised_input_unmount;
 #[cfg(target_os = "macos")]
 mod refresh_dismiss;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod reload_prompt;
 #[cfg(target_os = "macos")]
 mod removed_focus;
 #[cfg(target_os = "macos")]
@@ -138,6 +142,10 @@ mod scroll_hover;
 mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
+#[cfg(target_os = "macos")]
+mod scroll_thumb_press;
+#[cfg(target_os = "macos")]
+mod scrollbar_pinning;
 #[cfg(target_os = "macos")]
 mod selection_autoscroll;
 #[cfg(target_os = "macos")]
@@ -150,6 +158,8 @@ mod shake_input;
 mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
+#[cfg(target_os = "macos")]
+mod text_clip;
 #[cfg(target_os = "macos")]
 mod text_view_selection;
 #[cfg(target_os = "macos")]
@@ -229,6 +239,14 @@ fn main() {
             } else if std::env::var_os("NSH_IMPLICIT_QUIT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+            } else if std::env::var_os("NSH_RELOAD_PROMPT_CASE").is_some() {
+                #[cfg(feature = "dev")]
+                reload_prompt::run_case();
+            } else if std::env::var_os("NSH_RELOAD_PROMPT_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                reload_prompt::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("reload_prompt needs --features dev");
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
             } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
@@ -302,6 +320,10 @@ fn main() {
                 input_clip::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
+            } else if std::env::var_os("NSH_SCROLL_THUMB_PRESS_CHECK_ONLY").is_some() {
+                scroll_thumb_press::run();
+            } else if std::env::var_os("NSH_SCROLLBAR_PINNING_CHECK_ONLY").is_some() {
+                scrollbar_pinning::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
@@ -326,6 +348,8 @@ fn main() {
                 scaled_input::run();
             } else if std::env::var_os("NSH_SHAKE_INPUT_CHECK_ONLY").is_some() {
                 shake_input::run();
+            } else if std::env::var_os("NSH_PAN_INPUT_CHECK_ONLY").is_some() {
+                pan_input::run();
             } else if std::env::var_os("NSH_GLASS_OVERLAYS_CHECK_ONLY").is_some() {
                 glass_overlays::run();
             } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
@@ -390,6 +414,10 @@ fn main() {
                 canvas_tiles::run();
             } else if std::env::var_os("NSH_MASK_CORNERS_CHECK_ONLY").is_some() {
                 mask_corners::run();
+            } else if std::env::var_os("NSH_TEXT_CLIP_CHECK_ONLY").is_some() {
+                text_clip::run();
+            } else if std::env::var_os("NSH_TEXT_CLIP_BENCH_ONLY").is_some() {
+                text_clip::bench();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
                 hover_cursor::run();
             } else if std::env::var_os("NSH_WINDOW_BLUR_CHECK_ONLY").is_some() {
@@ -422,6 +450,8 @@ fn main() {
                 window_press::run();
                 window_hover::run();
                 title_bar::run();
+                #[cfg(feature = "dev")]
+                reload_prompt::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();
@@ -436,6 +466,7 @@ fn main() {
                 canvas_bounds::run_scale();
                 canvas_tiles::run();
                 mask_corners::run();
+                text_clip::run();
                 menu_labels::run();
                 menu_lifetime::run();
                 menu_copy::run();
@@ -468,6 +499,8 @@ fn main() {
                 input_line_height::run();
                 input_restyle::run();
                 input_press::run();
+                scroll_thumb_press::run();
+                scrollbar_pinning::run();
                 removed_focus::run();
                 blur_focus::run();
                 focus_selection::run();
@@ -475,6 +508,7 @@ fn main() {
                 fps_collapse::run();
                 scaled_input::run();
                 shake_input::run();
+                pan_input::run();
                 popover_input::run();
                 zoom::run();
                 deleted_scroll::run();

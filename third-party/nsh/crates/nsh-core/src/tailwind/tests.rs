@@ -1909,6 +1909,77 @@ fn groups() {
 }
 
 #[test]
+fn stacked_positional_variants_require_all_positions() {
+    let theme = themed();
+    let opacity_at = |classes: &str, position: u8| {
+        let list = parse(&theme, classes);
+        assert!(
+            list.unknown().is_empty(),
+            "unknown classes: {:?}",
+            list.unknown()
+        );
+        assert_ne!(list.deps() & deps::POSITION, 0, "{classes}");
+        let mut style = Style::default();
+        let mut props = ClassProps::default();
+        let group = |_: &str| 0;
+        let context = Context {
+            env: ClassEnvironment::default(),
+            window: crate::geometry::size_pt(390.0, 844.0),
+            rtl: false,
+            states: 0,
+            position,
+            group: &group,
+        };
+        list.apply(&context, &theme, &mut style, &mut props, |_| {});
+        style.view.opacity
+    };
+
+    // Stacked positional variants nest selectors in Tailwind v4 (AND), so
+    // `first:last:` matches only when the node is both first and last.
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::ODD,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::LAST | position::EVEN,
+        ),
+        1.0
+    );
+    assert_eq!(
+        opacity_at(
+            "opacity-100 first:last:opacity-25",
+            position::FIRST | position::LAST | position::ONLY | position::ODD,
+        ),
+        0.25
+    );
+
+    // Mutually exclusive positional variants never match.
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::EVEN),
+        1.0
+    );
+    assert_eq!(
+        opacity_at("opacity-100 odd:even:opacity-25", position::ODD),
+        1.0
+    );
+
+    // Single positional variants still match when their bit is set.
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::FIRST),
+        0.25
+    );
+    assert_eq!(
+        opacity_at("opacity-100 first:opacity-25", position::LAST),
+        1.0
+    );
+}
+
+#[test]
 fn unknown_classes_are_reported() {
     let theme = themed();
     let list = parse(&theme, "p-4 bg-nope-500 flexx hover:wat antialiased");
@@ -1971,6 +2042,72 @@ fn classes_without_a_native_meaning_are_unknown() {
     let theme =
         Theme::from_json(r#"{"insetShadow": {"": "inset 0 1px 2px rgb(0 0 0 / 0.1)"}}"#).unwrap();
     assert!(parse(&theme, "inset-shadow").unknown().is_empty());
+}
+
+#[test]
+fn negative_arbitrary_tracking() {
+    let s = styled("-tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(-0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(-1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    let s = styled("-tracking-[0.5rem]");
+    assert_eq!(s.text.letter_spacing, Some(px(-8.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Positive arbitrary tracking stays unchanged.
+    let s = styled("tracking-[0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("tracking-[1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negating a negative arbitrary length matches Tailwind v4's `calc(<v> * -1)`.
+    let s = styled("-tracking-[-0.02em]");
+    assert_eq!(s.text.letter_spacing_em, Some(0.02));
+    assert_eq!(s.text.letter_spacing, None);
+
+    let s = styled("-tracking-[-1px]");
+    assert_eq!(s.text.letter_spacing, Some(px(1.0)));
+    assert_eq!(s.text.letter_spacing_em, None);
+
+    // Negated zero values normalize away `-0.0`.
+    let em = styled("-tracking-[0em]").text.letter_spacing_em.unwrap();
+    assert_eq!(em, 0.0);
+    assert!(!em.is_sign_negative());
+
+    let pts = styled("-tracking-[0px]").text.letter_spacing.unwrap();
+    assert_eq!(pts, px(0.0));
+    assert!(!pts.0.is_sign_negative());
+
+    let normal = styled("-tracking-normal").text.letter_spacing_em.unwrap();
+    assert_eq!(normal, 0.0);
+    assert!(!normal.is_sign_negative());
+
+    // Named negative tracking utilities keep working.
+    assert_eq!(
+        styled("-tracking-wide").text.letter_spacing_em,
+        Some(-0.025)
+    );
+    assert_eq!(
+        styled("-tracking-tight").text.letter_spacing_em,
+        Some(0.025)
+    );
+
+    // Non-length keywords and invalid arbitrary values are rejected.
+    let theme = themed();
+    for invalid in ["-tracking-[normal]", "-tracking-[invalid]", "-tracking-[]"] {
+        assert_eq!(
+            parse(&theme, invalid).unknown(),
+            [Box::<str>::from(invalid)].as_slice(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
@@ -2058,6 +2195,117 @@ fn font_tokens_are_tailwinds_sans_and_mono() {
         Some(FontFamily::new("Fira Code"))
     );
     assert_ne!(parse(&theme, "font-sans").deps() & deps::THEME, 0);
+}
+
+/// `rounded-<step>` and `text-<step>` read the numbers `radius-<step>` and
+/// `text-<step>` when the tokens have them, as Tailwind 4's `--radius-*`
+/// and `--text-*`; without them they are the theme's steps, and do not
+/// depend on the tokens.
+#[test]
+fn named_steps_read_their_tokens() {
+    let mut theme = Theme::default();
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("radius", 10.0);
+    theme.set_tokens(&tokens);
+    // `radius` alone (the default theme's) names no step.
+    for class in ["rounded-md", "rounded", "text-sm", "text-sm/6"] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(6.0));
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(4.0));
+    assert_eq!(styled_in(&theme, "text-sm").text.font_size, Some(px(14.0)));
+
+    tokens.set_number("radius-sm", 6.0);
+    tokens.set_number("radius-md", 8.0);
+    tokens.set_number("text-sm", 13.0);
+    // A name that is no step of the scale makes no class.
+    tokens.set_number("radius-card", 20.0);
+    tokens.set_number("text-ui", 15.0);
+    theme.set_tokens(&tokens);
+    assert_eq!(styled_in(&theme, "rounded-md").view.border_radius, px(8.0));
+    // Bare `rounded` and `rounded-t` are `sm`.
+    assert_eq!(styled_in(&theme, "rounded").view.border_radius, px(6.0));
+    let corners = styled_in(&theme, "rounded-t").view.corner_radius;
+    assert_eq!(corners.top_left, Some(px(6.0)));
+    assert_eq!(corners.bottom_left, None);
+    let corners = styled_in(&theme, "rounded-tl-md rounded-b-md")
+        .view
+        .corner_radius;
+    assert_eq!(corners.top_left, Some(px(8.0)));
+    assert_eq!(corners.bottom_right, Some(px(8.0)));
+    // Steps without a token, and the keywords, stay Tailwind's.
+    assert_eq!(styled_in(&theme, "rounded-lg").view.border_radius, px(8.0));
+    assert_eq!(
+        styled_in(&theme, "rounded-none").view.border_radius,
+        px(0.0)
+    );
+    assert!(parse(&theme, "rounded-card").unknown().len() == 1);
+    for class in [
+        "rounded-md",
+        "rounded",
+        "rounded-t",
+        "rounded-tl-md",
+        "text-sm",
+        "text-sm/6",
+    ] {
+        assert_ne!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+    for class in [
+        "rounded-lg",
+        "rounded-full",
+        "rounded-[3px]",
+        "text-base",
+        "text-red-500",
+    ] {
+        assert_eq!(parse(&theme, class).deps() & deps::THEME, 0, "{class}");
+    }
+
+    // The size is the token's; the line height stays the step's multiple,
+    // which a modifier or any `leading-*` still replaces.
+    let s = styled_in(&theme, "text-sm");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height_multiple, Some(1.25 / 0.875));
+    let s = styled_in(&theme, "text-sm/6");
+    assert_eq!(s.text.font_size, Some(px(13.0)));
+    assert_eq!(s.text.line_height, Some(px(24.0)));
+    let s = styled_in(&theme, "leading-tight text-sm");
+    assert_eq!(s.text.line_height_multiple, Some(1.25));
+    assert_eq!(
+        styled_in(&theme, "text-base").text.font_size,
+        Some(px(16.0))
+    );
+
+    // A token wins over `nsh.json` `"tailwind"`'s step of the same name,
+    // which wins over Tailwind's.
+    let mut configured = Theme::from_json(r#"{ "radius": { "md": 20, "lg": 18 } }"#).unwrap();
+    configured.set_tokens(&tokens);
+    assert_eq!(
+        styled_in(&configured, "rounded-md").view.border_radius,
+        px(8.0)
+    );
+    assert_eq!(
+        styled_in(&configured, "rounded-lg").view.border_radius,
+        px(18.0)
+    );
+
+    // A changed value resolves them again, as other classes naming tokens.
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(8.0), Some(px(13.0)))
+    );
+    tokens.set_number("radius-md", 12.0);
+    tokens.set_number("text-sm", 15.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("rounded-md text-sm").0;
+    let s = applied(tailwind.theme(), &list, false);
+    assert_eq!(
+        (s.view.border_radius, s.text.font_size),
+        (px(12.0), Some(px(15.0)))
+    );
 }
 
 /// `classes` applied with `theme`, in light appearance.

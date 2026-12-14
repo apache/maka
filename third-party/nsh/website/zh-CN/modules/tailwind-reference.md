@@ -246,6 +246,7 @@ view()
 | `text-left`、`text-center`、`text-right`、`text-justify` | `textAlign` |
 | `text-start`、`text-end` | `textAlign: "start"` / `"end"`：按布局方向的行首或行尾 |
 | `align-baseline`、`align-text-top`、`align-text-bottom`、`align-middle` | `verticalAlign`（文本中的视图和图片） |
+| `align-sub`、`align-super`、`align-[<长度>]` | `verticalAlign`（让嵌套文本的字符或文本中的视图离开基线） |
 | `uppercase`、`lowercase`、`capitalize`、`normal-case` | `textTransform` |
 | `truncate` | 单行、尾部省略、不换行、`overflow: hidden`（用在视图上时：其中的文本不换行） |
 | `line-clamp-<n>`、`line-clamp-none` | `numberOfLines`（`none` 显示全部行） |
@@ -676,7 +677,7 @@ each(items, |item: &Item| item.id, move |item, index| {
 | `ease` | `{ name: [x1, y1, x2, y2] }` | `ease-*` |
 
 > [!NOTE]
-> Tailwind 主题只影响应用自己的类。应用的设计令牌（shadcn/ui 的颜色、`radius`、字体和应用自己的令牌）是它的主题，即 `nsh.json` 的 `"theme"` 键，Rust 组件用它绘制，见[用 Rust 开发](../docs/rust.md#主题)。类名像 Tailwind 引用 `@theme` 变量那样引用这些令牌（`bg-primary`、`bg-up/30`、`rounded-(--radius)`）：见[主题 token](../docs/tailwind.md#主题-token)。
+> Tailwind 主题只影响应用自己的类。应用的设计令牌（shadcn/ui 的颜色、`radius`、字体和应用自己的令牌）是它的主题，即 `nsh.json` 的 `"theme"` 键，Rust 组件用它绘制，见[用 Rust 开发](../docs/rust.md#主题)。类名像 Tailwind 引用 `@theme` 变量那样引用这些令牌（`bg-primary`、`bg-up/30`、`rounded-(--radius)`），`rounded-*` 和 `text-*` 的档位取它的 `radius-<step>` 和 `text-<step>`：见[主题 token](../docs/tailwind.md#主题-token)。
 
 ## 相关
 

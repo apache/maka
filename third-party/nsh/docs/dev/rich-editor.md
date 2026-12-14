@@ -212,8 +212,9 @@ character it holds is a line of it, and the candidates open where its text ends.
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
-the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
+shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
+further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
 `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
 the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
@@ -257,7 +258,9 @@ menu of a read-only editor offers no Paste. A hardware Return is a bound key too
 reports. A change that replaces sink text (autocorrect, a picked suggestion) reports again. Keys: the view binds, while focused, every keystroke a keymap could use (`keys.rs`)
 and offers each as a `KeyEvent` to the selected node's view, the plugins' `handle_key_down`, the base keymap, then
 copy / cut / select all and the caret movement (graphemes, words, line ends, lines and pages by geometry, keeping the
-goal x, the document's ends). Left or Right onto a selectable inline atom a node view draws selects it as a node
+goal x, the document's ends). A hard line ends after its spaces and before the break (both units of a CRLF).
+On an empty line its end is its start, with downstream affinity, so moving to the end and deleting back to the
+start stays on that line. Left or Right onto a selectable inline atom a node view draws selects it as a node
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
@@ -280,11 +283,16 @@ Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_o
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection (a press inside an inline node view's box
 selects its node without Shift or Mod: `inline_view_at`, after prosemirror-view's `selectClickedLeaf`; an inline
 view's box is the range box the text engine placed its attachment at);
+a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
+prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
+may change the caret's affinity;
 a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
 `data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
-`clipboard_text_parser` (else `slice_from_text`); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
+`clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
+selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
+only the latter); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
 A JS plugin's paste hooks (`RichEditorPlugin.transformPasted` / `handlePaste`; `PluginSpec::__js_hooks` hands them
 to the view) cannot run in the paste event, where JS is not running: when a plugin has one, pastes queue
 (`Rv::pastes`) and one task (`drain_pastes`) takes them in order through the same steps, awaiting each JS hook
@@ -654,6 +662,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `endOfTextblock`, `arrow` / `shift_arrow` check that the cursor is at its textblock's first or last position and
   in the cell's first or last block; the view, which knows visual lines, may call them for Up / Down on the first or
   last line too.
+  Its `handle_paste` is prosemirror-tables' `handlePaste` (`copypaste.rs`, its `pastedCells`, `clipCells` and
+  `insertCells`): cells pasted (a slice of rows or cells, or a table) with the caret in a cell overwrite the cells
+  from that one right and down, the table growing to fit and spanning cells split at the edges, and select them;
+  over a cell selection, the pasted cells (other content as one cell) are repeated or cut to fill it. Without it a
+  slice of cells would go in after the caret's cell, leaving that cell as it was and widening its row.
 - Commands (`commands.rs`), by Tiptap's names in the built-in registry (`table_command_factories`), so every editor
   resolves them: prosemirror-tables' `addColumnBefore` / `After`, `deleteColumn`, `addRowBefore` / `After`,
   `deleteRow` (both refuse to delete every column / row), `mergeCells`, `splitCell` (`split_cell_with_type`),

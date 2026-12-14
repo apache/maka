@@ -16,6 +16,8 @@
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
+- **Programmatic end scrolls**: `scrollToEnd` resolves in the core to the end of the content's zoomed extent plus
+  its trailing inset, clamped at the negative leading inset, and keeps the cross-axis offset.
 - **Scrolling**: `pagingEnabled`, `snapToInterval` / `snapToOffsets` / `snapToAlignment`, `disableIntervalMomentum`,
   `decelerationRate`, `scrollable`, `bounces`, `contentInset`, `scrollbarInset`, `contentOffset`, `keyboardShouldPersistTaps`
   (`never` / `handled` / `always`), `onScroll` (+ `scrollEventThrottle`; at most once per engine turn), `onScrollDragStart` /
@@ -40,7 +42,8 @@
   the content is a touchscreen's way to scroll): it scrolls with the wheel, the touchpad, the keyboard and the
   indicator (a scroll bar), and its drags are the app's (pans, responders, text selection). On Linux, Windows and desktop Web, the indicator shows while scrolling or when the pointer reaches its draggable thumb;
   moving over content leaves its visibility and fade timer unchanged. macOS follows the system's scroll-bar
-  visibility preference (`WhenScrolling` suppresses content-hover reveal). `scrollbar={false}` hides the
+  visibility preference (`WhenScrolling` suppresses content-hover reveal, and a press grabs the overlay thumb only
+  while it shows, so a hidden one never takes clicks from the content under it, #5209). `scrollbar={false}` hides the
   indicator on either axis (the platforms' `scroll::config`; on the web `barShown`, in the desktop idiom): a mouse
   without a horizontal wheel moves a horizontal view with Shift + wheel, with the vertical wheel where nothing
   around it scrolls vertically (`scroll_target`), and with the keys. A notched wheel moves as the platform's (at once
@@ -95,17 +98,19 @@
   below the viewport moves nothing; Rust components: `ListLayout::follow_end`, on their own lists and the lists they place; with
   `animated` (`ListLayout::follow_end_animated`), a step of the end of a quarter viewport or more at once is left to an
   animated scroll to the end, pinned like `scrollToEnd({ animated: true })` so `follow_pin` retargets it as the content
-  goes on growing and the user's drag ends it; smaller steps, and every step while that scroll is in flight, are not
+  goes on growing and the user's drag ends it; smaller steps, a step of the list's own resize (`ListState::resized`: its cells' cross size or its viewport changed, rows reflowing), and every step while that scroll is in flight, are not
   `anchor_end`'s, `ListState::take_animated_end`), `alignment` (`bottom`, GPUI's `ListAlignment::Bottom`: rows in reading order, opens at the end with no scroll command to pin, follows it within `follow_end` or a point's rounding, `ListState::anchor_end`; it waits for an appended last row's measurement the window will reach, so one scroll lands on its real size; short content lies at the bottom, `ListState::leading`), `stickyHeaderIndices` (one column, not inverted) + `stickyHeaderOffset` (where they stick: the core subtracts a number from the sticky ranges, so platforms pin as they do without one; an animated node rides along in `StickyCell::offset`, `ListState::sticky_node`, and the platforms add its value as they pin), `header` /
   `footer` / `empty` / `separator` (a component, called once and untracked, or an element; a signal or memo, as `<If>` and `<Each>` are, is the slot's insert's to track: `slot` in `nsh-js` `list.rs`, `web/browser/list.js`), `contentStyle`
   (padding and gaps, numbers; `alignItems`: `stretch` (default), `flex-start`, `center` or `flex-end` on the cross axis) /
   `contentClass` (`p-*`, `gap-*`, `items-start` / `items-center` / `items-end` / `items-stretch`), `initialScrollAtEnd` (opens at the end before the first frame, keeps it while rows measure, and takes precedence over `initialScrollIndex`; short content stays at the top), `initialScrollIndex`, `onLoadMore` + `loadMoreThreshold`,
-  `onLoadMoreAtStart` + `loadMoreAtStartThreshold` (below), `onViewableItemsChange` +
+  `onLoadMoreAtStart` + `loadMoreAtStartThreshold` (below), `onPrefetch` (below), `onViewableItemsChange` +
   `viewabilityConfig` (`itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
   made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
-  are pinned natively on every scroll (`MountItem::StickyCells`: translate by `clamp(offset + value - start, 0, end - start)`, `value` the cell's animated offset or 0);
+  are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
+origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
+`value` the cell's animated offset or 0);
   cells with an animated offset are pinned again on the animation graph's frames too (the desktops' `Animator::sticky_views`,
   iOS's `apply_animations`, Android's output code 15, the web's `sticky-offset` output), so they follow a moving bar
   while the content stands still;
@@ -131,6 +136,14 @@
   a reply streaming into it, or one whole in view) keeps its top, as rows read from their top: the rows above it stay
   and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
   top) and one the top cuts through grow upwards, keeping the rows under them.
+- **Prefetch** (`ListState::prefetch`, raised by the core for lists that listen): after a window update, the
+  6 rows (`PREFETCH_LOOKAHEAD`) just past the render window in the direction of travel (the sign of
+  `ListState::lead`; towards the end until the user scrolls back) less the rows the last lookahead held, as
+  `onPrefetch({ first, last })` item ranges, at most two (a lookahead grown on both sides). The list keeps only the
+  last lookahead and the count it was taken at: an idle list reports nothing, a row that leaves and comes back is
+  reported again, and a change of the items starts over. The event goes out with the commit's other events, after its
+  batch, so it never delays the frame that scrolled; the core knows nothing of images or text, the app warms them
+  (`Image.prefetch`).
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
   `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
   the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.
@@ -157,8 +170,8 @@
   (`Core::reveal_scrolls`, `core/measure.rs`), innermost first, each from where the ones inside it end up and the
   commit's earlier scroll commands put it (`Core::scrolled_to`) or, before that, where the last `ScrollTo` sent in an
   earlier commit goes until a report shows it applied (`ScrollState::target`, by the platforms' count of applied
-  scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the content widened by
-  `contentInset`: `-inset.leading ..= content + inset.trailing - viewport`); a scroll view already where it would go
+  scrolls), along each scroll view's axis and clamped to the range the platforms scroll over (the zoomed content widened by
+  `contentInset`: `-inset.leading ..= content * zoom + inset.trailing - viewport`); a scroll view already where it would go
   gets none, even at an offset outside that range (insets UIKit adds that the core does not know). `start` / `end` are
   physical along `horizontal` (left / right, RTL too). It walks the frames as `measure()` does: transforms and a `zoomTo`
   not reported yet are not taken into account. Lists are passed through (their offsets are their rows', `scrollToIndex`'s); platforms
@@ -168,15 +181,12 @@
   around it are measured the list follows it (a `ScrollBy`, or a retargeted `ScrollTo` while an animated scroll is in
   flight) until the rows in the viewport are all measured, the user scrolls away or the items change; an animated scroll
   that moves away from its target (farther than anchoring moved the target) once every scroll the core issued is applied
-  was taken over by the user (a wheel, a drag, the scroll bar). Platforms only apply what they get. The End key of the
-  desktops and the web (Command+Down on macOS) takes the same path on a list of its own that is not inverted: the
-  platform starts its key animation to the end it knows and tells the core (`EngineControl::key_scrolled`,
-  `Core::key_scrolled`; the web's `nsh_key_scroll`), which queues an animated `scrollToEnd` in order with the app's
-  commands (a repeat right after one queues nothing), so one press reaches the end through rows never rendered; every
-  other scroll key takes back an End not resolved yet and ends the target followed. A list in its parent's viewport and
-  an inverted one (whose End shows its first items) keep the platform's move alone. The platform reports every scroll
-  key's move, not End alone: Windows, Linux and GPUI from the shared `scroll::key_scroll` (`ScrollHost::key_scrolled`),
-  macOS and the web where they start their own key animation.
+  was taken over by the user (a wheel, a drag, the scroll bar). On native desktops a vertical Home or End key reaches
+  the core through `EngineControl::key_scrolled` before the native offset changes. A distant jump (more than three viewports) mounts
+  its destination and scrolls there in one batch. A plain scroll's edge pin follows its measured extent, including
+  a list in the scroll's viewport. An own list resolves the key in its usual command queue. Nearby moves animate
+  when motion is enabled. On the web the browser moves first and the core follows the end of a non-inverted own
+  list while its rows are measured. Relative keys release a pending document key.
 - **Reading position** (`ListRef.measureScrollPosition()`, `ElementRef::measure_scroll_position`): answered by
   the core at the commit, as `measure()` is, from the list's own row positions (`ListState::scroll_position`,
   `Core::list_scroll_position`): the row the viewport starts in and how far into it, so an app keeps a reading

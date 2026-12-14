@@ -63,6 +63,9 @@
   `NSUserActivity` (`nsh_platform_apple::handoff::Activity`) and hand an activity the system continues to the app as a
   link (`continued_url`, the root's `UrlScheme` event); web pages go to the other device's browser, since the core
   takes no web links. The other native platforms ignore the command.
+- For `android.libraries`, the CLI checks `d8 --help` on the first jar cache miss. When both `--globals-output` and
+  `--globals` are available, it caches each jar's optional `classes.globals` alongside its intermediate dex files.
+  The merge reads each such file once, including on cache hits, so Java records keep their shared support class.
 - Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
   (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
   the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
@@ -304,7 +307,11 @@
   are in the first frame of every app loaded later; the platform's own drawing that reads the environment (alerts)
   follows too. `None` / `nil` / `null` / 0 follows the system's again (its settings are read again). The text
   size scales what allows font scaling (`Core::set_font_scale`): texts, inputs, the components' labels; lengths, `rem`
-  in classes included, stay as they are. The layout direction stays the system's language's.
+  in classes included, stay as they are. The layout direction stays the system's language's. The app's own language
+  and text size (`setLocale`, `setFontScale`; Rust `set_locale`, `set_font_scale`) win over the host's while the app
+  sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
+  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
+  hold through later reports until the app clears them.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's

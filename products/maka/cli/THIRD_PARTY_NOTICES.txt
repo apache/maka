@@ -4156,7 +4156,7 @@ https://crates.io/api/v1/crates/zeroize/1.9.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/zeroize_derive/1.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/zune-core/0.5.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/zune-jpeg/0.5.15/download :: LICENSE-APACHE
-https://github.com/longbridge/nsh#79cdf201c902501d60cb01e786373207c05e33af (adapted; third-party/nsh/crates/nsh-js) :: third_party/llrt-types/LICENSE
+https://github.com/longbridge/nsh#ca5e3ec5a5375f62b813e8cdd7d6c81964353b03 (adapted; third-party/nsh/crates/nsh-js) :: third_party/llrt-types/LICENSE
 https://raw.githubusercontent.com/google/flatbuffers/7e163021e59cca4f8e1e35a7c828b5c6b7915953/LICENSE
 https://raw.githubusercontent.com/libp2p/rust-yamux/cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d/LICENSE-APACHE
 https://www.apache.org/licenses/LICENSE-2.0.txt
@@ -8121,9 +8121,41 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 
+bit-set@0.10.0 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
+
+https://crates.io/api/v1/crates/bit-set/0.10.0/download :: LICENSE-MIT
+
+Copyright (c) 2026 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+================================================================================
+
+bit-set@0.10.0 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
 bit-set@0.11.1 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
 bit-set@0.8.0 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
-bit-set@0.9.1 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
 bit-vec@0.10.2 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
 bit-vec@0.8.0 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
 bit-vec@0.9.1 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
@@ -8141,9 +8173,9 @@ lexical-parse-integer@1.0.6 (MIT/Apache-2.0); authors declared by package: Alex 
 lexical-util@1.0.7 (MIT/Apache-2.0); authors declared by package: Alex Huszagh <ahuszagh@gmail.com>
 minimal-lexical@0.2.1 (MIT/Apache-2.0); authors declared by package: Alex Huszagh <ahuszagh@gmail.com>
 
+https://crates.io/api/v1/crates/bit-set/0.10.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/bit-set/0.11.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/bit-set/0.8.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/bit-set/0.9.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/bit-vec/0.10.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/bit-vec/0.8.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/bit-vec/0.9.1/download :: LICENSE-APACHE
@@ -8378,38 +8410,6 @@ https://crates.io/api/v1/crates/bit-vec/0.8.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/bit-vec/0.9.1/download :: LICENSE-MIT
 
 Copyright (c) 2023 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
-bit-set@0.9.1 (Apache-2.0 OR MIT); authors declared by package: Alexis Beingessner <a.beingessner@gmail.com>
-
-https://crates.io/api/v1/crates/bit-set/0.9.1/download :: LICENSE-MIT
-
-Copyright (c) 2026 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -8972,7 +8972,6 @@ blake3@1.8.7 (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception); authors 
 constant_time_eq@0.4.2 (CC0-1.0 OR MIT-0 OR Apache-2.0); authors declared by package: Cesar Eduardo Barros <cesarb@cesarb.eti.br>
 constant_time_eq@0.6.2 (CC0-1.0 OR MIT-0 OR Apache-2.0); authors declared by package: Cesar Eduardo Barros <cesarb@cesarb.eti.br>
 dunce@1.0.5 (CC0-1.0 OR MIT-0 OR Apache-2.0); authors declared by package: Kornel <kornel@geekhood.net>
-hexf-parse@0.2.1 (CC0-1.0); authors declared by package: Kang Seonghoon <public+rust@mearie.org>
 v8x@149.4.0-rc.4 (MIT OR Apache-2.0); authors declared by package: Divy Srivastava <me@littledivy.com>
 wayland-protocols-plasma@0.3.12 (MIT); authors declared by package: Elinor Berger <elinor@safaradeg.net>
 
@@ -8982,7 +8981,6 @@ https://crates.io/api/v1/crates/constant_time_eq/0.6.2/download :: LICENSE-CC0
 https://crates.io/api/v1/crates/dunce/1.0.5/download :: LICENSE
 https://crates.io/api/v1/crates/v8x/149.4.0-rc.4/download :: vendor/wamr/core/iwasm/libraries/libc-wasi/sandboxed-system-primitives/include/LICENSE
 https://crates.io/api/v1/crates/wayland-protocols-plasma/0.3.12/download :: plasma-wayland-protocols/LICENSES/CC0-1.0.txt
-https://github.com/lifthrasiir/hexf/blob/4225763d744183d720f575ae96d04161b4d08ea0/parse/Cargo.toml ; https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt
 
 Creative Commons Legal Code
 
@@ -18161,7 +18159,8 @@ image-webp@0.2.4 (MIT OR Apache-2.0)
 image@0.25.10 (MIT OR Apache-2.0); authors declared by package: The image-rs Developers
 miniz_oxide@0.8.9 (MIT OR Zlib OR Apache-2.0); authors declared by package: Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com
 miniz_oxide@0.9.1 (MIT OR Zlib OR Apache-2.0); authors declared by package: Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com
-naga@29.0.4 (MIT OR Apache-2.0); authors declared by package: gfx-rs developers
+naga-types@30.0.2 (MIT OR Apache-2.0); authors declared by package: gfx-rs developers
+naga@30.0.2 (MIT OR Apache-2.0); authors declared by package: gfx-rs developers
 normpath@1.5.2 (MIT OR Apache-2.0); authors declared by package: dylni
 num-conv@0.2.2 (MIT OR Apache-2.0); authors declared by package: Jacob Pratt <jacob@jhpratt.dev>
 pdfjs-dist@5.4.624 (Apache-2.0)
@@ -18237,7 +18236,8 @@ https://crates.io/api/v1/crates/half/2.7.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/image/0.25.10/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/miniz_oxide/0.8.9/download :: LICENSE-APACHE.md
 https://crates.io/api/v1/crates/miniz_oxide/0.9.1/download :: LICENSE-APACHE.md
-https://crates.io/api/v1/crates/naga/29.0.4/download :: LICENSE.APACHE
+https://crates.io/api/v1/crates/naga-types/30.0.2/download :: LICENSE.APACHE
+https://crates.io/api/v1/crates/naga/30.0.2/download :: LICENSE.APACHE
 https://crates.io/api/v1/crates/normpath/1.5.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/num-conv/0.2.2/download :: LICENSE-Apache
 https://crates.io/api/v1/crates/pin-project-internal/1.1.13/download :: LICENSE-APACHE
@@ -27007,9 +27007,11 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-naga@29.0.4 (MIT OR Apache-2.0); authors declared by package: gfx-rs developers
+naga-types@30.0.2 (MIT OR Apache-2.0); authors declared by package: gfx-rs developers
+naga@30.0.2 (MIT OR Apache-2.0); authors declared by package: gfx-rs developers
 
-https://crates.io/api/v1/crates/naga/29.0.4/download :: LICENSE.MIT
+https://crates.io/api/v1/crates/naga-types/30.0.2/download :: LICENSE.MIT
+https://crates.io/api/v1/crates/naga/30.0.2/download :: LICENSE.MIT
 
 MIT License
 
@@ -28879,7 +28881,7 @@ nsh-updater@0.9.0 (Apache-2.0)
 
 https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/79cdf201c902501d60cb01e786373207c05e33af/LICENSE-APACHE
-https://raw.githubusercontent.com/longbridge/nsh/d01cd3cce6645391c65a379d6230c2d2e651d55f/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/ca5e3ec5a5375f62b813e8cdd7d6c81964353b03/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/e5dddd00330542ae7f1d0543913ec7e40a168841/LICENSE-APACHE
 

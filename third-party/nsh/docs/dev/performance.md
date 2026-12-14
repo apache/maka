@@ -4,6 +4,113 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+RichEditor code blocks, TableMap, and `Cmd+A` selection hot paths (`nsh-base` `rich_editor/{model/mod,tables/map,view/{controller,render,table}}.rs`, 2026-12-13, Linux x86_64, release, against `1958117d6`):
+
+- **`RichEditor::inline_of` & span reuse (`render.rs`, `model/mod.rs`)**: replaced linear `tokens.iter().find` and
+  `inline.iter().filter` inside the cut loop with O(T + cuts) / O(D log D + cuts) cursor/active-set sweeps; added
+  ASCII fast paths to `utf16_len`, `utf16_to_byte`, `utf16_slice`, and `utf16_tokens`; replaced per-keystroke `pass`
+  incrementing in `text_block` with `SpanKeys` common-prefix/common-suffix keying (preserving `SpanKey::Leaf` for
+  inline leaves) and skipped empty `.app_class`/`.inline_style` reactive bindings on unmarked spans.
+- **`RichEditor` `TableMap` & `Cmd+A` (`tables/map.rs`, `view/table.rs`, `view/controller.rs`)**: cached sorted
+  `rects` and `col_widths` during `TableMap::compute`, making `try_find_cell`/`col_count` O(log C), `cells()` a clone,
+  `column_widths_in` O(W), and `place_cells` lockstep without an intermediate `FxHashMap`; replaced `doc.resolve(pos)`
+  inside `doc.nodes_between` in `focused_blocks_in` (`sync_active_blocks`) with a single recursive walk tracking
+  `depth` and advancing a `by_pos` cursor.
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| `RichEditor::inline_of` 500-line code (4,000 tokens) | 8,479.2 µs | 325.3 µs | 26.1× |
+| `RichEditor::inline_of` 1,000 inline decorations | 795.5 µs | 122.0 µs | 6.5× |
+| `RichEditor` code block keystroke `each` + `commit` (4,000 spans) | 23,662.5 µs (4,000 created) | 2,475.1 µs (1 created) | 9.6× (4,000× spans) |
+| `TableMap` 128×8 `try_find_cell` / `col_count` × 1,024 | 107.4 / 108.2 µs | 8.1 / 7.7 µs | 13.3× / 14.1× |
+| `TableMap` 128×8 `cells()` / `column_widths_in` / `cells_content` | 12.6 / 48.6 / 252.1 µs | 0.5 / <0.1 / 48.2 µs | 25.2× / >1,000× / 5.2× |
+| `TableMap` 128×8 `bench_table_map_keystroke` | 285.5 µs | 190.5 µs | 1.50× |
+| `RichEditor` `Cmd+A` 2,000 paras (`shallowest` / `deepest` / `None`) | 114.7 / 127.9 / 58.1 µs | 25.4 / 25.5 / 30.6 µs | 4.5× / 5.0× / 1.9× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (50 ops, 50 mount items, 15 nodes; first commit 735 µs, first frame 5,025 µs).
+
+Shared typesetting (`nsh-core` `core/mod.rs`, `text.rs`; `nsh-platform-macos` `text.rs`): equal texts in a commit
+share one typesetting state, and a layout's new texts reach CoreText in one `prepare_batch` call. No timing is recorded for
+the batch yet; the counts below are what the tests hold.
+
+- `core::tests::equal_texts_in_a_commit_share_one_typesetting`: a list of 1,000 rows that all say the same prepares one
+  text, not one per row.
+- `core::tests::equal_texts_in_a_batch_share_one_request`: 24 texts of 3 distinct labels in one commit make one batch
+  request, of 3 texts.
+
+Encoded image disk cache (`nsh-core` `image/cache.rs`, 2026-12-10, Apple Silicon, macOS, optimized,
+against `c5b3ab267`). Fresh hits validate, read and check the LRU touch window from the same open
+file, parsing the header once and skipping a second path `stat`. Two-slice vectored writes pass a
+single encoded metadata frame and the encoded body directly to the temporary file. The format and
+eviction policy stay compatible with existing caches.
+
+Medians of nine alternating runs using the cache implementation with local test files and no network
+requests or image decoding:
+
+| Workload | Metric | Before | After |
+|---|---|---:|---:|
+| 10,240 warm hits across 128 images of 46,000 B | Elapsed | 246.09 ms | 124.53 ms |
+| 120 replacements of a 1 MiB image | Elapsed | 26.71 ms | 24.27 ms |
+| Storing one 24 MiB image | Peak process RSS | 50.00 MiB | 25.98 MiB |
+
+Editor direct `rows_height` and incremental `widest_row` (`nsh-base` `editor/{view,display}.rs`, 2026-12-10, Linux
+x86_64, AMD Ryzen 9 7950X, release, against `79cdf201c`):
+
+- `view::rows_height` previously called `st.content_size().height`, discarding `.width` while unconditionally running
+  `display.widest_row()` across all N rows on every edit (including with `soft_wrap` on, and triggering eager
+  measurement of all rows on files with `<= EAGER_ROWS` rows). `rows_height` now reads `st.display.rows_height()`
+  directly.
+- `DisplayMap::edited` and `DisplayMap::relayout_lines` previously cleared `self.widest` unconditionally, forcing an
+  O(N) `widest_row()` scan on the next horizontal width read even when the edited line was not the widest.
+  `splice_widths_and_widest` now keeps `widest` cached in O(edited rows) unless a removed row held the previous maximum
+  and shrank, or the edit drops from `> EAGER_ROWS` into `<= EAGER_ROWS` (requiring eager measurement of remaining
+  unmeasured rows).
+
+`cargo test --release -p nsh-base --lib bench_rows_height_and_widest_200k -- --ignored --nocapture` (200,000-line /
+7.04 MB and 15,000-line / 534 KB Rust corpora; three alternating rounds of saved baseline and optimized binaries,
+min–max across rounds):
+
+| Workload | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `rows_height_cold_15k_eager` (first height query on 15k file) | 2.69–2.70 ms | 10–30 ns | >90,000× |
+| `rows_height_after_edit_soft_wrap_200k` (soft-wrapped 200k file) | 168.17–168.37 µs | 20 ns | 8,417× |
+| `rows_height_after_edit_unwrapped_200k` (unwrapped 200k file) | 37.52–37.70 µs | 20 ns | 1,879× |
+| `rows_height_after_edit_15k_eager` (unwrapped 15k eager file) | 11.99–12.24 µs | 20 ns | 602× |
+| `measure_and_widest_after_edit_200k` (60 visible rows + `content_size().width`) | 37.91–38.06 µs | 370–380 ns | 102× |
+| `edit_and_widest_15k_eager` (edit non-widest line + `content_size().width`) | 31.48–31.92 µs | 19.32–19.99 µs | 1.60× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 618 µs, first frame 4,685 µs). `rows_content_height_never_measures_widths` and
+`edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager` pin the zero-measure and exact incremental
+invariants.
+
+Editor local indentation folding (`nsh-base` `editor/{fold,state,view}.rs`, 2026-12-10, Linux x86_64, AMD Ryzen 9 7950X,
+release, against `79cdf201c`):
+
+- `folding` defaults to `true`, and every edit cleared `fold_candidates`, forcing the next frame's gutter (`gutter_row`
+  / `fold_hit`) to run `fold_ranges(&self.buffer)` across the whole rope, allocate an N-line indentation vector, and
+  sort all fold ranges in O(N log N). `fold::can_fold` now streams directly over rope chunks (`ForwardIndents`) to check
+  only the line and the next non-blank line in O(1) without allocating; `fold_starting_at`, `fold_for`, and
+  `fold_ranges_in` scan only the affected block for local fold commands (`set_fold`, `fold_recursive`,
+  `unfold_recursive`); `fold_hit` reads `State::row_has_fold` without running selection/diagnostic lookups; `gutter_row`
+  skips `diagnostics::line_severities` when diagnostics are empty; and `fold_candidates()` borrows `app_folds` directly
+  without cloning while `fold_ranges()` streams without an N-line indentation vector.
+
+`cargo test --release -p nsh-base --lib bench_local_folding_200k -- --ignored --nocapture` (200,000-line Rust corpus,
+7.04 MB, 36,970 folds; three alternating rounds of saved baseline and optimized binaries, min–max across rounds):
+
+| Workload (200,000 lines) | Before | After | Speedup (median) |
+|---|---:|---:|---:|
+| `gutter_60_rows_after_edit` (60 visible gutter rows after edit) | 7.34–7.48 ms | 15.36–15.46 µs | 481× |
+| `type_and_gutter_top` / `mid` / `end` (edit + 60 gutter rows) | 7.60–7.73 / 7.51–7.60 / 7.36–7.58 ms | 258.23–260.56 / 137.90–139.60 / 21.34–21.57 µs | 29.5× / 54.6× / 348× |
+| `fold_toggle_after_edit` (fold + unfold after edit) | 15.11–15.47 ms | 7.68–7.80 ms | 2.00× |
+| `fold_recursive_after_edit` (recursive fold + unfold after edit) | 15.16–15.42 ms | 7.69–7.79 ms | 1.97× |
+| `fold_ranges_full_200k` (control: `foldAll` / `foldLevel`) | 7.33–7.56 ms | 6.64–6.76 ms | 1.11× |
+
+`nsh test examples/counter/App.tsx --trace` (debug) keeps its exact counts (56 ops, 50 mount items, 15 nodes; first
+commit 601 µs, first frame 4,574 µs). `local_fold_queries_match_full_scan_across_random_and_multichunk_texts` and
+`gutter_and_local_fold_commands_do_not_scan_the_whole_file` pin exact equivalence and zero full-file scans.
+
 macOS footprint, launch latency, idle CPU, and binary size (`nsh-platform-macos`, `nsh-platform-apple`,
 `nsh-engine`, `nsh-core`, `nsh-cli`, `Cargo.toml`, 2026-12-09, Apple M3, macOS 27.2, release, against `93db6ae51`):
 
@@ -49,6 +156,22 @@ list (10,000 and 1,000,000 rows), Rust (`nsh-macos-app` without JS) and packaged
 commit 983 µs, first frame 4,254 µs). `python3 examples/bench/jank/jank.py --runs 3` stays within budget (startup
 432 ms median `[410, 432, 468]`; animation 120 Hz, 0.42 ms p95, 8.33 ms p50/p95 gap; scroll 120 Hz, 1.56 ms p95,
 8.33/8.34 ms p50/p95 gap).
+
+Static subtree templates (`nsh-bundler` `jsx.rs`, `nsh-js` `dom.rs`, `nsh-core` `ops.rs` and `Core::apply`,
+2026-12-09, Apple M3, macOS 27.2, debug `nsh test --trace`, median of 5 runs, against `340f32387`): a static view or
+text subtree is one `template` per module and one `Op::CreateTemplate` per instance, its styles and props decoded once.
+Mount items and nodes are unchanged; the work moves out of JS, and the core clones the decoded styles it used to
+receive freshly decoded.
+
+| App | Ops | Mount items / nodes | JS eval | First commit | First frame |
+|---|---:|---:|---:|---:|---:|
+| `examples/bench/StaticTs.tsx` (200 static cards) | 4,804 → 404 | 4,605 / 1,202 (same) | 12.0 → 4.8 ms | 26.5 → 27.8 ms | 39.5 → 33.7 ms |
+| `examples/counter/App.tsx` | 56 → 50 | 50 / 15 (same) | 3.56 → 3.60 ms | 672 → 688 µs | 5.14 → 5.20 ms |
+| `examples/bench/GridTs.tsx` | 2,415 → 2,413 | 2,218 / 405 (same) | noise | noise | noise |
+| `examples/bench/RowsTs.tsx` | 1,040 (same) | 912 / 217 (same) | 5.16 → 5.17 ms | 13.3 → 13.0 ms | 19.8 → 19.7 ms |
+
+GridTs and RowsTs have almost no static subtrees (their rows are dynamic); on this machine their timings varied by
+50% between runs either way.
 
 Batched Web DOM text measurement (`nsh-platform-web` `src/{ffi.rs,text.rs}`, `web/nsh.js`, 2026-12-09, Linux x86_64,
 AMD Ryzen 9 7950X, `--profile web`, against `9e5cf94dc`):
@@ -661,6 +784,23 @@ rebuild:
 `examples/bench/RowsTs.tsx --trace` (open, scroll 3,000 pt down and back, ten alternating debug runs) keeps 1,344 ops,
 1,453 mount items and 222 nodes; its first commit stays within its run-to-run spread (median 3,370 / 3,382 µs).
 
+List estimate changes in place (`core/list.rs`, 2026-12-10, macOS arm64, release with LTO off and 16 codegen units,
+medians of three alternating runs against the same tree rebuilding): `estimatedItemSize` changing rebuilt the sparse
+row index from every measured item. Offsets of unmeasured rows follow the estimate with nothing stored, and a measured
+row keeps its size, so in a list of one column each stored delta now moves by what the estimate did. Lists with a row
+measured at the old estimate (which has no delta to move) and lists of several columns still rebuild. What scrolling
+reads is the same code (`bench_list_set_estimated`, `bench_list_offset_queries` and `list_costs`; every 11th item
+unmeasured):
+
+| Benchmark | Rows × columns | Before | After |
+|---|---|---:|---:|
+| `set_estimated`, no row measured at the estimate | 65,536 × 1 | 741.9 µs | 39.3 µs |
+| `set_estimated`, some rows measured at it | 65,536 × 1 | 742.3 µs | 744.2 µs |
+| `set_estimated`, no row measured at it | 65,536 × 3 | 2,266.9 µs | 2,285.7 µs |
+| `row_prefix` + `find_row` | 65,536 × 3 | 386.5 ns | 385.8 ns |
+| `row_prefix` + `find_row`, every row at the estimate | 65,536 × 1 | 56.4 ns | 56.4 ns |
+| `list_costs` scroll frame | 100,000 × 1 | 951 ns | 945 ns |
+
 Sibling position classes looked at once per parent (`core/classes.rs`, 2026-11-23, macOS arm64, release, the change on
 `cc19b8b38` against `main` at `2c17143e7`): every child inserted or removed ran `positions_changed` over all of its
 siblings at once (cloning the list and counting them), so mounting N rows with `odd:` or `last:` classes looked at
@@ -1196,6 +1336,27 @@ A separate `nsh test --target macos --release --trace --fps` run of the 800-row 
 median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
 contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
 
+Streaming tables and lists with `streamingCaret` (2026-12-13, macOS arm64, release, LTO off,
+against `a0cb025ec`; `bench_text_view_streaming_phases`, 24-byte updates, 390 × 844): the caret
+used to opt both renderers out of their incremental row/item caches, so every token rendered the
+whole table or list again. The stable table's first row is wider than anything its tail adds, so
+column resizing does not hide the row cache's cost. Totals over the stream / p50 / p95 commit
+times are milliseconds; layouts are misses with cache hits in parentheses.
+
+| Reply | Before | After | Mount items before → after | Layouts before → after |
+|---|---|---|---|---|
+| Stable 400-row table, no caret | 81.1 / 0.19 / 0.28 | 81.9 / 0.19 / 0.29 | 16,771 → 16,771 | 20,372 (148,378) → 20,372 (148,378) |
+| Stable 400-row table, caret | 1,754.0 / 3.21 / 9.83 | 92.0 / 0.21 / 0.32 | 15,652 → 16,890 | 24,211 (3,357,999) → 27,879 (285,032) |
+| 400-item list, no caret | 100.1 / 0.15 / 0.25 | 98.6 / 0.15 / 0.26 | 10,156 → 10,156 | 6,752 (242,573) → 6,752 (242,573) |
+| 400-item list, caret | 873.3 / 1.25 / 2.69 | 107.1 / 0.16 / 0.27 | 11,349 → 11,349 | 10,387 (414,732) → 10,387 (414,732) |
+
+Reconciliation already reused many of the nodes the whole-block render made again, so mount items
+do not measure the wasted renders by themselves (the table's caret case also relaid out fewer wide
+columns before). The regression tests count renders of content in settled rows/items directly; the
+benchmark's commit and component times show the end-to-end cost. With a caret the table is now
+close to its no-caret control rather than 17–35× slower at p50/p95, and the list within
+about 9% rather than 8–10× slower; both no-caret controls are unchanged.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
@@ -1368,6 +1529,13 @@ size, release CLI, headless): the commit taking 50 006 diagnostics and 50 002 de
 resolving them (before: 145 ms, 53 and 52 ms, four rope lookups per position; the gutter's severities and the
 diagnostics at a point scanned every mark).
 
+DiffView hunk updates (2026-12-11, macOS arm64, debug, against `39f2c560d`). In
+`nsh test examples/gallery/App.tsx --trace`, set the viewport to 1000 × 720, open DiffView in Split, wait for syntax
+colors, then press `label:Revert change 1`. The press commits 242 → 213 mount items (40 → 11 text items), with
+30 → 0 more text items while highlighting settles. Both copies of `export default Counter;` keep their position,
+and their two text updates in each of the old batches are gone. The press commit took 20.8 ms in the baseline run
+and 10.0–12.1 ms in three runs with retained highlighting.
+
 Editor highlighting at 200 000 lines (2026-11-08, Linux x86_64, release; `bench_highlight_200k`, ignored, in
 `crates/nsh-base/src/editor/bench.rs`: the repository's Rust and TSX repeated, the controller's passes played as they
 run): the first screen's colors 25 → 2.4 ms in Rust and 259 → 13 ms in TSX (the language's regexes cold: Oniguruma's
@@ -1437,6 +1605,13 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   distance only when it moves and ~2.99 G after (-27%), its CPU time ~2.22 → ~2.04 s; `Mounter.outputs` gets 1000+
   values a frame there (ART allocates the array as a large object), every bound value of the page, moved or not.
   RenderThread is unchanged (~18.2 G).
+- Android, canvases out of sight (Pixel 10 Pro, Android 17, 120 Hz, packaged release gallery, arm64; Stocks → LUMO's
+  detail with its live ticks, a fresh process per round, three rounds of 10 s, `top -H` per thread and `gfxinfo`
+  frames; medians): a canvas whose animated values change out of sight no longer redraws (`Mounter.heldCanvases`).
+  At the top of the page (the trade tape's and depth chart's canvases below the fold) the UI thread ~25.1 → ~19.0%,
+  the process ~118 → ~112%, 121 fps both; scrolled to the bottom (the intraday chart's pulsing ring out of sight) the
+  UI thread ~24.2 → ~17.5%, RenderThread ~48.8 → ~46.3%, the process ~117 → ~107%, ~121 → ~111 fps. What still
+  draws there every frame is in sight: the trade flow's springing bars and the price flashes.
 - Android, going back (Pixel 10 Pro, 120 Hz, dev host, Text → the gallery's index with the back button, `gfxinfo
   framestats` over the 300 ms slide, three runs each): 23 → 33 frames, mean frame time ~35 → ~13 ms, RenderThread
   issue ~12 → ~5.5 ms a frame once the slides move by whole pixels; after a back gesture's release ~13–19 → ~4–5 ms.
@@ -1600,6 +1775,19 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   355ms before).
   The native context records into a Rust list (`nsh-js` `canvas.rs`): the same 17 500 calls take ~1.0–1.1ms
   (~1.7ms in the former JS runtime, measured A/B), and 12 of them plus decoding one commit 21–22ms (61ms).
+- Rows a component takes from JS (`Rows`, `data: T[]`), read once per data set (a stream replaces the whole array on
+  each update): `cargo test --release -p nsh-js --lib bench_rows_decode -- --ignored --nocapture`, best of 10–30 reads,
+  median of five alternating runs (Apple M6 Mac mini, 2026-12-10). The host reads every row in one pass and turns each
+  field name into text once per data set, not once per row; before, each row listed its names as strings and read
+  each field by name again.
+
+  | Rows | `{t, open, close, volume}` before → after | with a string field before → after |
+  |---|---|---|
+  | 1 000 | 149 → 49µs | 203 → 66µs |
+  | 10 000 | 1.51 → 0.49ms | 2.01 → 0.66ms |
+  | 50 000 | — | 10.3 → 3.3ms |
+  | 100 000 | 14.8 → 4.9ms | — |
+
 - Retained SVG paths (`examples/bench/CanvasPaths.tsx`): QuickJS keeps the source of `Path2D(svg)` and parses it on
   first use, sharing the cached geometry across recordings, so a path that is never drawn is never parsed. Apple M6
   (macOS, arm64), dev profile, 2026-12-07, against `4d1f776` (main) and the earlier version of this change that parsed
@@ -1954,6 +2142,32 @@ Priorities for further implementation, with before/after measurements on the sam
 
 Track first-frame and settled RSS, PSS, USS, process-tree memory where appropriate, image-cache costs and page
 identity. Keep fresh storage and equal dimensions across comparisons; retain launch ranges and rendering failures.
+
+## Apple truncated text measurement
+
+`cargo test -p nsh-platform-macos --lib measure_truncated_texts -- --ignored --nocapture --test-threads=1`
+measures prepared texts at 101 varying widths, the median of five sets of 2,000 measures (debug,
+Apple Silicon, macOS 27.2.1, against `368061d77`):
+
+| Text | Before (µs) | After (µs) |
+|---|---:|---:|
+| 1-line Latin label, tail | 5.10 | 5.11 |
+| 1-line Latin label, head | 4.64 | 4.64 |
+| 300 words, 3 lines, tail | 13.82 | 13.18 |
+| 2-line CJK, weight 500 | 9.77 | 9.92 |
+| 2-line CJK, weight 450 | 9.78 | 16.95 |
+| 2-line CJK, weight 900 | — | 17.18 |
+
+The common path still skips making a truncated line: the token's font covers U+2026 and fits the set
+line's metrics. The last two cases need a height adjustment when the Latin ellipsis is taller than the
+CJK fallback. CoreText on this OS takes about 300 µs to create a fresh framesetter when resolving a
+variation-synthesized PingFang fallback (intermediate weights such as 450, and native weight 900);
+`truncated_line_growth` avoids that ~670 µs cost by reusing `Prepared`'s framesetter for the set line,
+reusing already-resolved run fonts in `line_slot` when no omitted source font elevates the line, reading
+line slots from a single `CTFrame`, and lazily boxing a one-entry `Option<Box<TruncationGrowthCache>>`
+(8 bytes inline on untruncated `Prepared`s) keyed by the resolved `CTFont` tuples on uniform-style texts. Standard weights preserve the native UI face at 14 pt medium. The counter's
+headless trace keeps the documented 56 ops, 50 mount items and 15 nodes (789 µs commit, 3,872 µs first
+frame in one run); it does not measure CoreText.
 
 ## Idle collections after text-only commits
 
@@ -2513,6 +2727,76 @@ canvas recorded twice per update, four times with `motion.update`.
 (the press that swaps the rows, the commits and the layout events after it) of the same plot over 10,000 rows with
 a y axis, 100 updates, Mac mini (Apple Silicon): median 1.105 → 0.713 ms, 6 → 3 drawings per update; with
 `motion.update` 1.081 → 0.617 ms, 6.03 → 3 drawings. Mount items per update: 60.6 → 60.6, 76.9 → 76.1.
+
+Lines and areas with more rows than the plot has device pixel columns draw only as finely as the screen shows them;
+the hover and the dots keep every row, and sparser series draw as before. The same benchmark (10,000 rows on a 300 pt
+plot at 1x) then takes 0.606 → 0.231 ms per update, 0.569 → 0.234 ms with `motion.update`. `cargo test --release -p
+nsh-base --test base bench_plot_dense -- --ignored --nocapture` times the update turn of a 256 pt plot on a 2x screen
+with a smooth line and a smooth band, and counts the operations of the drawings it mounts. Mac mini (Apple Silicon),
+medians of seven alternating runs:
+
+| Rows | Update turn | Drawing operations per update |
+| --- | --- | --- |
+| 200 | 0.023 → 0.021 ms | 820 → 820 |
+| 1,000 | 0.093 → 0.078 ms | 4,020 → 4,020 |
+| 10,000 | 0.911 → 0.337 ms | 40,020 → 9,813 |
+| 100,000 | 9.808 → 1.975 ms | 400,020 → 10,860 |
+
+## Canvas drawings from the painter to the platform
+
+A canvas's drawing goes from the painter to the mount batch without being copied on the way: `Op::Draw` carries the
+painter's shared drawing, the core keeps that one, and a new recording is compared with what the canvas shows once
+(and not at all when it is the same drawing), so an unchanged one sends nothing and changes nothing. The only copy
+left is the one the platform gets when the drawing paints with its view's style (`Drawing::painted`), built in one
+pass; the recorded drawing stays as it is for the next change of style. `canvas_draw_tests.rs`
+(`crates/nsh-core/src/core/`) holds that for the painter's and the app's drawings.
+
+`cargo test --release -p nsh-core --lib bench_canvas_redraw -- --ignored --nocapture` times an update of a canvas
+drawing a line painted with its view's color (the press, the element's attributes, `Op::Draw` and the commit), Mac
+mini (Apple Silicon), median of five alternating runs, 1-minute load ~10 (others building):
+
+| Drawing | Before | After |
+| --- | --- | --- |
+| 10,000 ops, another line | 0.087 ms | 0.043 ms |
+| 100,000 ops, another line | 0.917 ms | 0.448 ms |
+| 10,000 ops, the same line again | 0.035 ms | 0.035 ms |
+| 100,000 ops, the same line again | 0.351 ms | 0.359 ms |
+
+One canvas mount item per changed update and none per unchanged one, before and after. The plot update above
+(`bench_plot_update`, same runs): 0.794 → 0.746 ms, with `motion.update` 0.792 → 0.754 ms; 3 drawings and 60.6 /
+76.1 mount items per update both.
+
+## Canvas shadows: falling notes (macOS, Android)
+
+`examples/bench/falling-notes` draws a piano roll's notes on a Canvas every display frame (`roundRect` + `fill`, notes
+of different lengths), with a glow on every note (`shadowBlur = 16`, `shadowColor` = the note's color) or without,
+about 40 notes in view (simple) or 160 (dense): the scene of a third-party comparison with Flutter (December 2026)
+that found Canvas shadows costly. `bench.test.tsx` plays the four modes for 10 s each while `--fps` logs;
+`android_bench.py` reads `gfxinfo`, `/proc/<pid>/stat` and `meminfo` per mode on Android.
+
+macOS (MacBook, Apple M3, 120 Hz, macOS 27.2, `nsh test examples/bench/falling-notes --target macos --release --fps
+-v` with the CLI built at the dev profile, which builds the host at that profile too: the `nsh-*` crates
+unoptimized), 1280 × 800 window, medians of the per-second readings, main at `2fe9976dd`, 1-minute load ~10. The
+host's profile changes the absolute numbers, so compare runs of one profile only:
+
+| Mode | fps | process CPU | memory | main-thread drawing (drain p50) |
+| --- | --- | --- | --- | --- |
+| glow, simple | 119 | 26% | 229 MB | 0.98 ms |
+| glow, dense | 66 | 78% | 256 MB | 13.5 ms |
+| flat, dense | 119 | 31% | 218 MB | 1.12 ms |
+| flat, simple | 119 | 22% | 222 MB | 0.70 ms |
+
+Glow, dense misses half the frames: the shadow cache (`nsh-platform-apple/src/canvas_shadow.rs`) keys each shape's
+exact path, the 160 notes differ in length, and the 128 entries thrash. With every note one length the same run holds
+119 fps at about 45% CPU.
+
+Android (emulator `sdk_gphone64_arm64`, Android 14, 2560 × 1600, host GPU; packaged release): every mode runs at
+34–41 fps with the RenderThread at ~100% of a core, so the emulator measures HWUI's GL forwarding more than the
+canvas; it still shows what the glow leaves behind. After the glow modes, `dumpsys gfxinfo` lists 167.6 MB of
+scratch render targets (3,390 entries) in Skia's GPU cache, against a 196.6 MB budget: `Paint.setShadowLayer` makes
+HWUI blur each shadowed shape in an offscreen render target of its own, a moving shape makes new ones every frame,
+and the cache stays at its budget, churning, even after the glow is turned off. This is the memory (480–550 MB) and
+the dropped frames the comparison reported on devices.
 
 ## Cross-platform baseline sampler (`bench.py`)
 

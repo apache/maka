@@ -205,7 +205,10 @@ pub(crate) fn metainfo(app: &LinuxApp<'_>) -> String {
     }
     let description = store.description.as_deref().unwrap_or(summary);
     out.push_str("  <description>\n");
+    // A listing file saved with Windows line endings separates its
+    // paragraphs with `\r\n\r\n`.
     for paragraph in description
+        .replace("\r\n", "\n")
         .split("\n\n")
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -1074,6 +1077,14 @@ mod tests {
         );
         assert!(xml.contains("<release version=\"1.2.0\" date=\""));
         assert!(xml.contains("<screenshot type=\"default\">"));
+    }
+
+    #[test]
+    fn metainfo_paragraphs_survive_windows_line_endings() {
+        let mut s = store();
+        s.description = Some("First & one.\r\n\r\nSecond\r\nline.".into());
+        let xml = metainfo(&app(&s));
+        assert!(xml.contains("<p>First &amp; one.</p>\n    <p>Second line.</p>"));
     }
 
     #[test]

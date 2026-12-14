@@ -2947,9 +2947,10 @@ fn edit_command(surface: &Surface, input: &InputState, msg: u32, wparam: usize, 
             let (start, end) = input.selection();
             if start != end {
                 let text = input.units();
-                crate::system::set_clipboard_text(&String::from_utf16_lossy(
-                    &text[start as usize..end as usize],
-                ));
+                crate::system::set_clipboard_text(
+                    surface.hwnd(),
+                    &String::from_utf16_lossy(&text[start as usize..end as usize]),
+                );
                 if msg == WM_CUT {
                     input.send(WM_CLEAR, 0, 0);
                 }
@@ -3321,14 +3322,35 @@ fn char_input_now(surface: &Rc<Surface>, text: &str) {
     }
     input.follow(&view);
     let fit = input.fit(&text);
-    uncut(&input, || {
-        for unit in fit.encode_utf16() {
-            input.send(WM_CHAR, unit as usize, 1);
-        }
-    });
+    uncut(&input, || type_text(&input, fit));
     let changed = process(surface, &view, &input);
     if changed {
         key_press(surface, &view, key_of(fit));
+    }
+}
+
+/// Sends typed `text` to RichEdit: what the field's ANSI run covers (up to
+/// U+00FF) as character messages, as the keyboard types it, and the rest
+/// as a replacement of the selection.
+/// RichEdit binds a font only to text it inserts as a whole: a character
+/// message stays in the run at the caret, the field's ANSI run in its
+/// Latin face, and Chinese there draws as boxes (#5631), while the same
+/// text pasted (or committed by an IME) gets a face with its glyphs.
+fn type_text(input: &InputState, text: &str) {
+    let ansi = |c: char| (c as u32) <= 0xFF;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let latin = rest.find(|c: char| !ansi(c)).unwrap_or(rest.len());
+        for c in rest[..latin].chars() {
+            input.send(WM_CHAR, c as usize, 1);
+        }
+        rest = &rest[latin..];
+        let other = rest.find(ansi).unwrap_or(rest.len());
+        if other > 0 {
+            let wide: Vec<u16> = rest[..other].encode_utf16().chain(Some(0)).collect();
+            input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        }
+        rest = &rest[other..];
     }
 }
 
@@ -5831,6 +5853,70 @@ mod tests {
         assert_ne!(b & TXTBIT_USEPASSWORD, 0);
         assert_ne!(b & TXTBIT_READONLY, 0);
         assert_ne!(b & TXTBIT_D2DDWRITE, 0);
+    }
+
+    /// Chinese typed as character messages (`WM_CHAR`, no IME) is bound to
+    /// a font that has its glyphs, as pasted text is, not left in the
+    /// field's ANSI Latin run where it draws as boxes (#5631).
+    #[test]
+    fn typed_chinese_gets_a_font_with_its_glyphs() {
+        use nsh_core::MountItem;
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        let surface = Surface::new(Default::default());
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 31,
+                kind: nsh_core::ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 31,
+                before: None,
+            },
+            MountItem::Input {
+                id: 31,
+                config: Box::default(),
+            },
+            MountItem::InputContent {
+                id: 31,
+                content: Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(31).unwrap();
+        let input = input_of(&view).unwrap();
+        focus(&view);
+        let format_at = |pos: usize| -> (u8, String) {
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            let face = &cf.Base.szFaceName;
+            let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
+            (cf.Base.bCharSet.0, String::from_utf16_lossy(&face[..len]))
+        };
+        char_input(&surface, "a诊断");
+        let latin = format_at(0);
+        let typed = format_at(1);
+        input.send(EM_SETSEL, 3, 3);
+        replace_selection(&input, "信");
+        let pasted = format_at(3);
+        eprintln!("#5631 latin={latin:?} typed={typed:?} pasted={pasted:?}");
+        assert_eq!(input.text(), "a诊断信");
+        assert_eq!(typed, pasted, "typed Chinese has the pasted text's font");
+        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
     }
 
     /// A selection JS sets with a value the field drops as stale (the user

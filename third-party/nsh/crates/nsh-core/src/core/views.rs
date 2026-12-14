@@ -793,7 +793,7 @@ impl<M: TextEngine> Core<M> {
             .count();
         let mut children = state.children;
         let before = self.components.release_generation;
-        let (out, placeholder) = if stay == children.len() && stay == elements.len() {
+        let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
             // What a run made goes with it unapplied once a later run
@@ -850,7 +850,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(at) = placeholder {
             inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, state.anchor));
         }
-        self.place_filled(&out, &mut inst, state.anchor, place);
+        self.place_filled(&mut out, &mut inst, state.anchor, place);
         // In place: from the last, each before the next, from the anchor.
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
@@ -1110,7 +1110,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(at) = placeholder_at {
                 inst.children_at = place(self.anchor_after(&out[at + 1..], &inst, tail_anchor));
             }
-            self.place_filled(&out, &mut inst, tail_anchor, place);
+            self.place_filled(&mut out, &mut inst, tail_anchor, place);
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
             for e in &out {
                 match e.part {

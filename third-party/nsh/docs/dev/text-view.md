@@ -80,8 +80,10 @@ colored with the theme's tokens; the app restyles each part over it.
   `tableHeaderCell` take them).
 - **The caret slot** (`streamingCaret`, `streaming_caret`, `Option<Slot>`) is placed inline at the end of the last text of the last block
   (descending into quotes, lists and custom nodes' content; after the code of a code block; a table's last cell), else
-  on a line of its own after the last block (a rule, a render function's content), so it follows the text as it
-  streams.
+  on a line of its own after the last block (a rule, a render function's content, an image-only list item or table
+  cell), so it follows the text as it streams. Incremental streaming tables and lists keep their row and item caches
+  with a caret: the current tail cell or item owns it, a row that stops being the tail releases it, and a tail with no
+  text at its end uses the same after-block fallback as the general renderer.
 - **Static functions** (`#[module] impl TextView`, synchronous): `TextView.parse(markdown, options?, extensions?)`,
   `TextView.parseHtml(html, extensions?)` and `TextView.plainText(document)` (`Document::plain_text`: what copying a
   whole reply gives); in Rust the same associated functions. The document types stay under `nsh_base::text_view`
@@ -433,7 +435,8 @@ module, which has everything.
   as at 40 KB), and compares the kept blocks by pointer. What still grows with the document is the pass over its
   blocks: a pointer copied and compared per block in the document's and the rows' memos, then `Each`'s own pass over
   its rows and the commit (`nsh-core`), about 1.2 µs a block in all (0.8 ms an update at 640 blocks).
-  Eligible streaming tables also reuse parsed and mounted rows. Replaced text, containers and MDX are parsed whole on
+  Eligible streaming tables and lists also reuse parsed and mounted rows/items, with or without a streaming caret.
+  Replaced text, containers and MDX are parsed whole on
   each change, a text with definitions around the change (`Edit`); with plugins each change reads the text from its
   start, in parts when it is long. Baselines: `performance.md` "`TextView` streaming".
 - A long text given at once is read in parts ("Reading only what can change"), with plugins too: 1.9 MB of short

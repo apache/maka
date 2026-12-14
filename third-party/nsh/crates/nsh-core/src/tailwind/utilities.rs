@@ -1967,10 +1967,13 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
         "text-justify" => sets(K::TextAlign, "justify"),
         "text-start" => sets(K::TextAlign, "start"),
         "text-end" => sets(K::TextAlign, "end"),
-        // `vertical-align` of views and images inside a text (`align-top`,
-        // `align-bottom`, `align-sub` and `align-super` are the line box's
-        // or the baseline's, which NSH does not place by).
+        // `vertical-align` of views and images inside a text, and of the
+        // baselines of nested texts (`align-sub`, `align-super`;
+        // `align-top` and `align-bottom` are the line box's, which NSH
+        // does not place by).
         "align-baseline" => sets(K::VerticalAlign, "baseline"),
+        "align-sub" => sets(K::VerticalAlign, "sub"),
+        "align-super" => sets(K::VerticalAlign, "super"),
         "align-text-top" => sets(K::VerticalAlign, "text-top"),
         "align-text-bottom" => sets(K::VerticalAlign, "text-bottom"),
         "align-middle" => sets(K::VerticalAlign, "middle"),
@@ -2532,18 +2535,33 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("text", text),
     ("tracking", |t, v, n| {
-        let em = match t.tracking.get(v) {
-            Some(em) => *em,
-            None => {
-                let a = arbitrary(v)?;
-                return one(arb(K::LetterSpacing, &a)?);
+        // Normalize `-0.0` to `0.0` so negated zero tracking hashes identically
+        // to positive zero in text layout keys.
+        let negate = |x: f32| if x == 0.0 { 0.0 } else { -x };
+        if let Some(&em) = t.tracking.get(v) {
+            let em = if n { negate(em) } else { em };
+            return one(Decl::Set(
+                K::LetterSpacing,
+                PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(em))),
+            ));
+        }
+        let a = arbitrary(v)?;
+        let decl = arb(K::LetterSpacing, &a)?;
+        if !n {
+            return one(decl);
+        }
+        // Tailwind v4 negates arbitrary tracking via `calc(<value> * -1)`,
+        // which is only valid for lengths, never keywords like `normal`.
+        let value = match decl {
+            Decl::Set(K::LetterSpacing, PropertyValue::LetterSpacing(Some(p), None)) => {
+                PropertyValue::LetterSpacing(Some(px(negate(p.0))), None)
             }
+            Decl::Set(K::LetterSpacing, PropertyValue::LetterSpacing(None, Some(e))) => {
+                PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(negate(e.0))))
+            }
+            _ => return None,
         };
-        let em = if n { -em } else { em };
-        one(Decl::Set(
-            K::LetterSpacing,
-            PropertyValue::LetterSpacing(None, Some(ordered_float::OrderedFloat(em))),
-        ))
+        one(Decl::Set(K::LetterSpacing, value))
     }),
     ("leading", |t, v, _| one(line_height(t, v)?)),
     ("indent", |t, v, n| {
@@ -2562,6 +2580,14 @@ static PREFIXES: &[(&str, Handler)] = &[
         one(spacing(K::TextIndent, t, v, false, false)?)
     }),
     ("line-clamp", |_, v, _| one(clamp(int(v)? as u32))),
+    // `align-[4px]`, `align-[-20%]`: a baseline shift (`verticalAlign`'s
+    // lengths); the keywords are classes of their own.
+    ("align", |_, v, n| {
+        if n {
+            return None;
+        }
+        one(arb(K::VerticalAlign, &arbitrary(v)?)?)
+    }),
     ("decoration", |t, v, _| {
         if let Some(n) = int(v) {
             return one(setn(K::TextDecorationThickness, n));
@@ -3234,11 +3260,47 @@ fn radius(theme: &Theme, v: &str, keys: &[StyleKey]) -> Option<Vec<Decl>> {
         "none" => 0.0,
         "full" => 9999.0,
         v => match theme.radius.get(v) {
-            Some(r) => *r,
+            Some(r) => theme.tokens().step("radius", v).unwrap_or(*r),
             None => class_length(theme, &arbitrary(v)?)?,
         },
     };
     Some(keys.iter().map(|k| setn(*k, r)).collect())
+}
+
+/// The sides and corners of `rounded-<side>-<step>`.
+const RADIUS_SIDES: [&str; 14] = [
+    "t", "r", "b", "l", "s", "e", "tl", "tr", "br", "bl", "ss", "se", "ee", "es",
+];
+
+/// Whether `utility` (parsed) is a named step whose value a design token
+/// gives (`rounded-md`, `rounded-t-md` and `rounded`, which is `sm`, by
+/// `radius-<step>`; `text-sm` and `text-sm/6` by `text-sm`): its rule
+/// depends on the tokens, as one naming them does.
+pub(crate) fn reads_token(theme: &Theme, utility: &str) -> bool {
+    let tokens = theme.tokens();
+    if !tokens.has_steps() {
+        return false;
+    }
+    if let Some(v) = utility.strip_prefix("text-") {
+        let base = v.split_once('/').map_or(v, |(b, _)| b);
+        return theme.text.contains_key(base) && tokens.step("text", base).is_some();
+    }
+    let step = if utility == "rounded" {
+        "sm"
+    } else if let Some(rest) = utility.strip_prefix("rounded-") {
+        match rest.split_once('-') {
+            _ if RADIUS_SIDES.contains(&rest) => "sm",
+            Some((side, step))
+                if RADIUS_SIDES.contains(&side) && theme.radius.contains_key(step) =>
+            {
+                step
+            }
+            _ => rest,
+        }
+    } else {
+        return false;
+    };
+    theme.radius.contains_key(step) && tokens.step("radius", step).is_some()
 }
 
 fn border(theme: &Theme, v: &str, widths: &[StyleKey], colors: &[StyleKey]) -> Option<Vec<Decl>> {
@@ -3317,6 +3379,10 @@ fn text(theme: &Theme, v: &str, _neg: bool) -> Option<Vec<Decl>> {
     };
     let line_height = || line_height(theme, line?);
     if let Some(&(size, multiple)) = theme.text.get(base) {
+        // A `text-<step>` token sets the size only: the line height stays
+        // the step's multiple, as in CSS when `--text-sm` is set and
+        // `--text-sm--line-height` (a ratio by default) is not.
+        let size = theme.tokens().step("text", base).unwrap_or(size);
         let mut out = vec![setn(K::FontSize, size)];
         match line {
             Some(_) => out.push(line_height()?),

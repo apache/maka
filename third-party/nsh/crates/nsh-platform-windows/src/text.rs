@@ -68,8 +68,9 @@ use windows::{
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
                 DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
-                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -96,6 +97,8 @@ use crate::{
     render::{DrawCx, rect_f},
     view::{NshView, ViewState},
 };
+
+mod grown;
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
 /// line: any constant works, since lines are stacked again from their
@@ -757,6 +760,7 @@ impl Run {
 }
 
 /// One line of a final layout.
+#[derive(Clone)]
 struct Line {
     info: TextLine,
     /// Its runs in [`WinLayout::runs`].
@@ -764,6 +768,7 @@ struct Line {
 }
 
 /// An attachment as placed in a final layout.
+#[derive(Clone, Copy)]
 struct Inline {
     /// Its placeholder (UTF-16 offset).
     index: u32,
@@ -788,7 +793,7 @@ struct Stop {
 /// A final layout: plain data, drawn on the main thread.
 #[derive(Default)]
 pub(crate) struct WinLayout {
-    runs: Vec<Run>,
+    runs: Vec<Arc<Run>>,
     lines: Vec<Line>,
     attachments: Vec<Option<(f32, f32)>>,
     /// The attachments placed, to hit test lines that hold them (the text
@@ -1497,6 +1502,9 @@ pub struct Prepared {
     attributed: Box<AttributedText>,
     /// The base style's size (lines without runs).
     base_size: f32,
+    /// The paragraphs before this text, kept typeset: it is the tail of a
+    /// text that grew ([`grown`]).
+    grown: Option<Rc<grown::Grown>>,
 }
 
 impl Prepared {
@@ -1514,7 +1522,6 @@ impl Prepared {
             .unwrap_or(laid)
     }
 
-    #[cfg(test)]
     fn has_dwrite(&self) -> bool {
         self.transient.dwrite.borrow().is_some()
     }
@@ -1551,6 +1558,8 @@ pub struct DWriteTextEngine {
     /// compare against it instead of the wall clock, so the bounded-cache
     /// test is deterministic on slow runners. `None` outside tests.
     hot_reflow_clock: Cell<Option<Instant>>,
+    /// The recent texts that grew, the latest first ([`grown`]).
+    grown: RefCell<Vec<Rc<grown::Grown>>>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -1658,16 +1667,20 @@ impl DWriteTextEngine {
             custom: RefCell::new((u64::MAX, None)),
             hot_reflow: RefCell::default(),
             hot_reflow_clock: Cell::new(None),
+            grown: RefCell::default(),
         }
     }
 
     fn sweep_hot_reflow(&self) {
+        // A pinned test clock also drives the sweep: touches stamp the
+        // pinned instant, so judging them against the wall clock would
+        // expire early entries once a slow loop outlasts the TTL.
+        let now = || self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
         if !self.hot_reflow.borrow().ring.is_empty() {
-            // A pinned test clock also drives the sweep: touches stamp the
-            // pinned instant, so judging them against the wall clock would
-            // expire early entries once a slow loop outlasts the TTL.
-            let now = self.hot_reflow_clock.get().unwrap_or_else(Instant::now);
-            self.hot_reflow.borrow_mut().sweep_expired(now);
+            self.hot_reflow.borrow_mut().sweep_expired(now());
+        }
+        if !self.grown.borrow().is_empty() {
+            self.sweep_grown(now());
         }
     }
 
@@ -2114,6 +2127,29 @@ impl DWriteTextEngine {
         (ascent, descent)
     }
 
+    /// The heights of the boxes of `lines`, the first lines of `p`'s
+    /// configured layout.
+    fn line_heights<'a>(
+        p: &'a Prepared,
+        lines: &'a [DWRITE_LINE_METRICS],
+    ) -> impl Iterator<Item = f32> + 'a {
+        let mut start = 0;
+        lines.iter().map(move |l| {
+            let end = start + l.length;
+            let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
+            start = end;
+            a + d
+        })
+    }
+
+    /// The metrics of a configured layout.
+    fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: a COM call with a local out value.
+        let _ = unsafe { layout.GetMetrics(&mut m) };
+        m
+    }
+
     /// The width of the first `shown` lines of `p`'s configured layout,
     /// the last one `extra` wider.
     fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
@@ -2474,13 +2510,31 @@ impl DWriteTextEngine {
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        let Some(grown) = &p.grown else {
+            return TextLayout(Arc::new(self.lay_out(p, size, policy, (0, 0.0))));
+        };
+        let mut out = WinLayout::default();
+        let at = self.lay_out_pieces(grown, size.width.0, &mut out);
+        out.append(&self.lay_out(p, size, policy, at));
+        TextLayout(Arc::new(out))
+    }
+
+    /// `p` laid out at `size`, its offsets and y starting from `from` (a
+    /// grown text's pieces and tail start where those before them end).
+    fn lay_out(
+        &self,
+        p: &Prepared,
+        size: Size<Points>,
+        policy: ReleasePolicy,
+        from: (u32, f32),
+    ) -> WinLayout {
         if !self.ensure_dwrite(p) {
-            return TextLayout(Arc::new(WinLayout::default()));
+            return WinLayout::default();
         }
         let out = {
             let dwrite = p.transient.dwrite.borrow();
             let Some(dw) = dwrite.as_ref() else {
-                return TextLayout(Arc::new(WinLayout::default()));
+                return WinLayout::default();
             };
             let layout = &dw.layout;
             let shown = self.configure_layout(p, layout, Some(size.width.0));
@@ -2538,7 +2592,7 @@ impl DWriteTextEngine {
             // original text.
             let mut tops = Vec::with_capacity(shown);
             let mut origins = Vec::with_capacity(shown);
-            let mut y = 0.0;
+            let mut y = from.1;
             let mut start = 0;
             for l in &metrics {
                 let end = start + l.length;
@@ -2547,7 +2601,10 @@ impl DWriteTextEngine {
                 let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
                 // A line ends before its line break, as Pango's.
                 tops.push((start, end - l.newlineLength, y, a, d));
-                origins.push((p.orig(start), p.orig(end - l.newlineLength)));
+                origins.push((
+                    p.orig(start) + from.0,
+                    p.orig(end - l.newlineLength) + from.0,
+                ));
                 y += a + d;
                 start = end;
             }
@@ -2695,10 +2752,13 @@ impl DWriteTextEngine {
                     }
                     ink
                 };
-                let indices: Box<[u32]> = if drawn_map.is_empty() {
+                let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
                     raw.indices.into()
                 } else {
-                    raw.indices.iter().map(|&i| drawn_orig(i)).collect()
+                    raw.indices
+                        .iter()
+                        .map(|&i| drawn_orig(i) + from.0)
+                        .collect()
                 };
                 runs.push((
                     line,
@@ -2733,7 +2793,7 @@ impl DWriteTextEngine {
                 if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
                     out.attachments[n] = Some((x, top + ascent - a.top));
                     out.inline.push(Inline {
-                        index: a.index,
+                        index: a.index + from.0,
                         x,
                         width: a.width,
                     });
@@ -2758,7 +2818,7 @@ impl DWriteTextEngine {
                         em = run.font.size;
                         cap_x = Some(run.font.cap_x);
                     }
-                    out.runs.push(run);
+                    out.runs.push(Arc::new(run));
                 }
                 for (i, o) in objects.iter().enumerate() {
                     if let Some((line, x)) = o
@@ -2823,7 +2883,7 @@ impl DWriteTextEngine {
                 }
             }
         }
-        TextLayout(Arc::new(out))
+        out
     }
 }
 
@@ -2839,6 +2899,17 @@ impl DWriteTextEngine {
     /// The text as `prepare`, with the first line of every paragraph
     /// `indent` in from its leading edge (`textIndent`).
     fn prepare_options(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
+    ) -> Prepared {
+        self.prepare_grown(t, alignments, indent)
+            .unwrap_or_else(|| self.prepare_alone(t, alignments, indent))
+    }
+
+    /// The text as [`Self::prepare_options`], typeset as one.
+    fn prepare_alone(
         &self,
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
@@ -2939,6 +3010,7 @@ impl DWriteTextEngine {
             cut,
             attributed: Box::new(t.clone()),
             base_size: root_strut.font_size.0,
+            grown: None,
         }
     }
 }
@@ -2980,6 +3052,12 @@ impl TextEngine for DWriteTextEngine {
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
         p.pending_measure_width.set(max_width.map(width_bits));
+        // A grown text's lines stack on from its pieces', as when typeset whole.
+        let mut height = 0.0;
+        let pieces = p
+            .grown
+            .as_ref()
+            .map(|grown| self.measure_pieces(grown, max_width, &mut height));
         if !self.ensure_dwrite(p) {
             return Size::new(px(0.0), px(0.0));
         }
@@ -2989,15 +3067,10 @@ impl TextEngine for DWriteTextEngine {
         };
         let layout = &dw.layout;
         let shown = self.configure_layout(p, layout, max_width);
-        let mut height = 0.0;
-        let mut start = 0;
         let total = {
             let lines = p.transient.lines.borrow();
-            for l in &lines[..shown] {
-                let end = start + l.length;
-                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
-                height += a + d;
-                start = end;
+            for h in Self::line_heights(p, &lines[..shown]) {
+                height += h;
             }
             lines.len()
         };
@@ -3009,10 +3082,14 @@ impl TextEngine for DWriteTextEngine {
             };
             Self::lines_width(p, layout, shown, extra)
         } else {
-            let mut m = DWRITE_TEXT_METRICS::default();
-            // SAFETY: a COM call with a local out value.
-            let _ = unsafe { layout.GetMetrics(&mut m) };
-            m.widthIncludingTrailingWhitespace
+            let m = Self::metrics(layout);
+            // DirectWrite's width spans all lines, trailing whitespace as aligned.
+            match pieces {
+                Some((left, right)) => {
+                    right.max(m.left + m.widthIncludingTrailingWhitespace) - left.min(m.left)
+                }
+                None => m.widthIncludingTrailingWhitespace,
+            }
         };
         if let Some(max) = max_width
             && !p.no_wrap
@@ -3180,12 +3257,11 @@ const MIN_TEXT_GAMMA: f32 = 2.0;
 const MIN_TEXT_CONTRAST: f32 = 1.0;
 
 thread_local! {
-    /// Cached DirectWrite rendering params per monitor handle (`HMONITOR` as
-    /// `isize`, or `0` for the default monitor). Kept thread-local so COM
-    /// references release on the UI thread exit rather than inside
-    /// `ExitProcess`, and cleared on `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`,
-    /// and device loss.
-    static RENDERING_PARAMS: RefCell<FxHashMap<isize, IDWriteRenderingParams>> =
+    /// Cached DirectWrite rendering params per `(HMONITOR as isize, symmetric)`.
+    /// Kept thread-local so COM references release on the UI thread exit rather
+    /// than inside `ExitProcess`, and cleared on `WM_SETTINGCHANGE`,
+    /// `WM_DISPLAYCHANGE`, and device loss.
+    static RENDERING_PARAMS: RefCell<FxHashMap<(isize, bool), IDWriteRenderingParams>> =
         RefCell::new(FxHashMap::default());
     /// Bumped whenever [`invalidate_rendering_params`] clears the cache so
     /// command-list caches (such as canvas recordings) know to re-record.
@@ -3228,22 +3304,25 @@ fn font_smoothing_enabled() -> bool {
     !ok || enabled.as_bool()
 }
 
-/// DirectWrite rendering params for the monitor displaying `hwnd` (or the
-/// default params when `hwnd` is invalid).
+/// DirectWrite rendering params for the monitor displaying `hwnd` at `scale`
+/// pixels per point (or the default params when `hwnd` is invalid).
 ///
 /// Starts from the monitor's ClearType Tuner settings (preserving gamma,
 /// contrast, grid-fit mode, and aliased mode when font smoothing is
-/// disabled), switches smoothed text to symmetric antialiasing
-/// (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`) so curves and CJK strokes are
-/// antialiased on both axes at 1x and 1.5x DPI, and applies minimum gamma and
-/// contrast floors matching Chromium/Skia.
+/// disabled) and applies minimum gamma and contrast floors matching
+/// Chromium/Skia. At HiDPI (`scale > 1.0`, i.e. 125% and above), smoothed
+/// text uses symmetric antialiasing (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`)
+/// so curves and strokes stay smooth on both axes; at 100% DPI (`scale <= 1.0`),
+/// it leaves the mode as `DWRITE_RENDERING_MODE_DEFAULT` so DirectWrite follows
+/// each font's `gasp` table and keeps horizontal CJK/Latin strokes on crisp
+/// 1 px rows at small UI sizes.
 ///
 /// Text is grayscale-antialiased (ClearType level `0`, flat pixel geometry),
 /// as Windows 11's own title bars and WinUI text: subpixel ClearType leaves
 /// blue and red fringes on light text over dark backgrounds, and would differ
 /// from text drawn where ClearType has no background (translucent layers,
 /// canvas recordings), which is grayscale anyway.
-pub(crate) fn rendering_params(hwnd: HWND) -> Option<IDWriteRenderingParams> {
+pub(crate) fn rendering_params(hwnd: HWND, scale: f32) -> Option<IDWriteRenderingParams> {
     let monitor = if hwnd.is_invalid() {
         HMONITOR::default()
     } else {
@@ -3251,18 +3330,19 @@ pub(crate) fn rendering_params(hwnd: HWND) -> Option<IDWriteRenderingParams> {
         // monitor handle (or null when unavailable).
         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
     };
-    let key = monitor.0 as isize;
+    let symmetric = scale > 1.01;
+    let key = (monitor.0 as isize, symmetric);
     if let Some(cached) = RENDERING_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
         return Some(cached);
     }
-    let params = build_rendering_params(monitor)?;
+    let params = build_rendering_params(monitor, symmetric)?;
     RENDERING_PARAMS.with_borrow_mut(|m| {
         m.insert(key, params.clone());
     });
     Some(params)
 }
 
-fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
+fn build_rendering_params(monitor: HMONITOR, symmetric: bool) -> Option<IDWriteRenderingParams> {
     let factory = crate::gfx::dwrite();
     // SAFETY: COM calls on the live free-threaded DirectWrite factory.
     unsafe {
@@ -3287,8 +3367,10 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
         let rendering_mode =
             if base_mode == DWRITE_RENDERING_MODE_ALIASED || !font_smoothing_enabled() {
                 DWRITE_RENDERING_MODE_ALIASED
-            } else {
+            } else if symmetric {
                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+            } else {
+                DWRITE_RENDERING_MODE_DEFAULT
             };
         let custom = factory
             .CreateCustomRenderingParams(
@@ -3399,6 +3481,23 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    /// Snaps a local X coordinate to the nearest whole device pixel when the
+    /// current world transform is axis-aligned (no rotation or shear).
+    ///
+    /// Under grayscale antialiasing without ClearType subpixel precision, a
+    /// fractional line origin (from flexbox centering, padding, or fractional
+    /// DPI) shifts integer-advance glyphs onto half-pixel boundaries and splits
+    /// 1 px vertical stems into 2 px gray double-bars.
+    fn snap_x(&self, x: f32) -> f32 {
+        let t = &self.transform;
+        if t.M12.abs() < 1e-5 && t.M21.abs() < 1e-5 && t.M11.abs() > 1e-5 {
+            let dev_x = (t.M11 * x + t.M31) * self.scale;
+            (dev_x.round() / self.scale - t.M31) / t.M11
+        } else {
+            x
+        }
+    }
+
     /// Snaps a local Y coordinate to the nearest whole device pixel when the
     /// current world transform is axis-aligned (no rotation or shear).
     ///
@@ -3481,99 +3580,114 @@ impl Painter<'_> {
                 .get(span_at(&text.spans, index))
                 .map_or(&default, |s| &s.style)
         };
-        for run in &layout.runs {
-            let baseline = self.snap_y(oy + run.baseline);
-            let rtl = run.rtl();
-            let n = run.glyphs.len();
-            if let (Some(layers), None) = (&run.layers, over) {
-                let s = style(run.indices.first().copied().unwrap_or(0));
-                let draw_layers = |s: &ResolvedTextStyle| {
-                    for l in layers.iter() {
-                        self.glyphs(
-                            &l.face.0,
-                            l.size,
-                            &l.glyphs,
-                            &l.advances,
-                            &l.offsets,
-                            run.bidi,
-                            ox + run.x + l.dx,
-                            baseline + l.dy,
-                            l.color.unwrap_or(s.color),
+        for line in &layout.lines {
+            // Shift the whole line by one sub-pixel delta so its left edge
+            // lands on a whole device pixel without disturbing spacing between
+            // adjacent runs on the same line (font fallbacks, weight changes,
+            // or inline spans).
+            let line_left = ox + line.info.x.0;
+            let line_ox = ox + (self.snap_x(line_left) - line_left);
+            for run in &layout.runs[line.runs.clone()] {
+                let baseline = self.snap_y(oy + run.baseline);
+                let rtl = run.rtl();
+                let n = run.glyphs.len();
+                if let (Some(layers), None) = (&run.layers, over) {
+                    let s = style(run.indices.first().copied().unwrap_or(0));
+                    let draw_layers = |s: &ResolvedTextStyle| {
+                        for l in layers.iter() {
+                            self.glyphs(
+                                &l.face.0,
+                                l.size,
+                                &l.glyphs,
+                                &l.advances,
+                                &l.offsets,
+                                run.bidi,
+                                line_ox + run.x + l.dx,
+                                baseline + l.dy,
+                                l.color.unwrap_or(s.color),
+                            );
+                        }
+                    };
+                    let hidden = |i: usize| style(run.indices[i]).hidden;
+                    if !text.has_hidden() || !(0..n).any(hidden) {
+                        draw_layers(s);
+                        self.decorate(
+                            s,
+                            &run.font,
+                            line_ox + run.left(),
+                            run.width(),
+                            baseline,
+                            None,
                         );
+                        continue;
                     }
-                };
-                let hidden = |i: usize| style(run.indices[i]).hidden;
-                if !text.has_hidden() || !(0..n).any(hidden) {
-                    draw_layers(s);
-                    self.decorate(s, &run.font, ox + run.left(), run.width(), baseline, None);
+                    // Hidden runs draw nothing, and a color layer's glyphs (in
+                    // the font's own colors) do not map back to the run's: each
+                    // shown piece of the run is drawn clipped to its extent.
+                    let mut pen = 0.0;
+                    let mut i = 0;
+                    while i < n {
+                        let h = hidden(i);
+                        let mut j = i + 1;
+                        while j < n && hidden(j) == h {
+                            j += 1;
+                        }
+                        let w: f32 = run.advances[i..j].iter().sum();
+                        let left = if rtl { run.x - pen - w } else { run.x + pen };
+                        if !h {
+                            let s = style(run.indices[i]);
+                            let size = run.font.size;
+                            let clip = rect_f(line_ox + left, baseline - 2.0 * size, w, 4.0 * size);
+                            // SAFETY: COM calls between BeginDraw and EndDraw,
+                            // the clip popped after the layers are drawn.
+                            unsafe {
+                                self.dc
+                                    .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED)
+                            };
+                            draw_layers(s);
+                            // SAFETY: as above.
+                            unsafe { self.dc.PopAxisAlignedClip() };
+                            self.decorate(s, &run.font, line_ox + left, w, baseline, None);
+                        }
+                        pen += w;
+                        i = j;
+                    }
                     continue;
                 }
-                // Hidden runs draw nothing, and a color layer's glyphs (in
-                // the font's own colors) do not map back to the run's: each
-                // shown piece of the run is drawn clipped to its extent.
                 let mut pen = 0.0;
                 let mut i = 0;
                 while i < n {
-                    let h = hidden(i);
+                    let span = span_at(&text.spans, run.indices[i]);
                     let mut j = i + 1;
-                    while j < n && hidden(j) == h {
+                    while j < n && span_at(&text.spans, run.indices[j]) == span {
                         j += 1;
                     }
+                    let s = text.spans.get(span).map_or(&default, |s| &s.style);
                     let w: f32 = run.advances[i..j].iter().sum();
-                    let left = if rtl { run.x - pen - w } else { run.x + pen };
-                    if !h {
-                        let s = style(run.indices[i]);
-                        let size = run.font.size;
-                        let clip = rect_f(ox + left, baseline - 2.0 * size, w, 4.0 * size);
-                        // SAFETY: COM calls between BeginDraw and EndDraw,
-                        // the clip popped after the layers are drawn.
-                        unsafe {
-                            self.dc
-                                .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED)
-                        };
-                        draw_layers(s);
-                        // SAFETY: as above.
-                        unsafe { self.dc.PopAxisAlignedClip() };
-                        self.decorate(s, &run.font, ox + left, w, baseline, None);
+                    let origin = if rtl { run.x - pen } else { run.x + pen };
+                    if s.hidden {
+                        // Nothing of a hidden run is drawn, in a shadow's or an
+                        // animated color either.
+                        pen += w;
+                        i = j;
+                        continue;
                     }
+                    self.glyphs(
+                        &run.font.face.0,
+                        run.font.size,
+                        &run.glyphs[i..j],
+                        &run.advances[i..j],
+                        &run.offsets[i..j],
+                        run.bidi,
+                        line_ox + origin,
+                        baseline,
+                        over.unwrap_or(s.color),
+                    );
+                    let left = if rtl { origin - w } else { origin };
+                    self.decorate(s, &run.font, line_ox + left, w, baseline, over);
                     pen += w;
                     i = j;
                 }
-                continue;
-            }
-            let mut pen = 0.0;
-            let mut i = 0;
-            while i < n {
-                let span = span_at(&text.spans, run.indices[i]);
-                let mut j = i + 1;
-                while j < n && span_at(&text.spans, run.indices[j]) == span {
-                    j += 1;
-                }
-                let s = text.spans.get(span).map_or(&default, |s| &s.style);
-                let w: f32 = run.advances[i..j].iter().sum();
-                let origin = if rtl { run.x - pen } else { run.x + pen };
-                if s.hidden {
-                    // Nothing of a hidden run is drawn, in a shadow's or an
-                    // animated color either.
-                    pen += w;
-                    i = j;
-                    continue;
-                }
-                self.glyphs(
-                    &run.font.face.0,
-                    run.font.size,
-                    &run.glyphs[i..j],
-                    &run.advances[i..j],
-                    &run.offsets[i..j],
-                    run.bidi,
-                    ox + origin,
-                    baseline,
-                    over.unwrap_or(s.color),
-                );
-                let left = if rtl { origin - w } else { origin };
-                self.decorate(s, &run.font, ox + left, w, baseline, over);
-                pen += w;
-                i = j;
             }
         }
     }
@@ -4008,13 +4122,6 @@ pub(crate) fn clear_selected() {
     }
 }
 
-pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
-    SELECTED.with_borrow(|s| {
-        s.as_ref()
-            .is_some_and(|(key, v)| *key == surface.key() && v.attached())
-    })
-}
-
 pub(crate) fn clear_surface(surface: &crate::surface::Surface) {
     let selected = SELECTED.with_borrow(|s| {
         s.as_ref()
@@ -4220,6 +4327,7 @@ pub(crate) fn context_menu(surface: &Rc<crate::surface::Surface>, view: &NshView
     use crate::chrome::LocalItem;
     let selected = selected_text(view).is_some_and(|t| !t.is_empty());
     let (copy, all) = (view.clone(), view.clone());
+    let owner = surface.hwnd();
     crate::chrome::popup_actions(
         surface,
         vec![
@@ -4229,7 +4337,7 @@ pub(crate) fn context_menu(surface: &Rc<crate::surface::Surface>, view: &NshView
                 enabled: selected,
                 action: Rc::new(move |_| {
                     if let Some(text) = selected_text(&copy) {
-                        crate::system::set_clipboard_text(&text);
+                        crate::system::set_clipboard_text(owner, &text);
                     }
                 }),
             },
@@ -4252,6 +4360,14 @@ fn selected_text(view: &NshView) -> Option<String> {
     let (a, b) = view_selection(view)?.range.get()?;
     let state = view.state();
     Some(state.text.as_ref()?.text.copied_text(a..b)).filter(|t| !t.is_empty())
+}
+
+/// True when a text of `surface` has a selection, which [`key`] copies.
+pub(crate) fn has_selection(surface: &crate::surface::Surface) -> bool {
+    SELECTED.with_borrow(|s| {
+        s.as_ref()
+            .is_some_and(|(key, v)| *key == surface.key() && v.attached())
+    })
 }
 
 /// Keys for the text selection (Ctrl+C, Ctrl+A, Escape); true when
@@ -4278,7 +4394,7 @@ pub(crate) fn key(
     match event.vk {
         VK_C | VK_INSERT if ctrl => {
             if let Some(text) = selected_text(&view) {
-                crate::system::set_clipboard_text(&text);
+                crate::system::set_clipboard_text(surface.hwnd(), &text);
             }
         }
         VK_A if ctrl => {
@@ -5842,36 +5958,55 @@ mod tests {
     }
 
     #[test]
-    fn rendering_params_use_grayscale_symmetric_antialiasing_and_floors() {
+    fn rendering_params_use_grayscale_antialiasing_scale_modes_and_floors() {
         let factory = crate::gfx::dwrite();
         // SAFETY: COM calls on the live DirectWrite factory.
         let base = unsafe { factory.CreateRenderingParams() }.unwrap();
-        let params = rendering_params(HWND::default()).expect("rendering params");
+        let aliased = unsafe { base.GetRenderingMode() } == DWRITE_RENDERING_MODE_ALIASED
+            || !font_smoothing_enabled();
+
+        let params_1x = rendering_params(HWND::default(), 1.0).expect("1x rendering params");
+        let params_hidpi = rendering_params(HWND::default(), 1.25).expect("1.25x rendering params");
         // SAFETY: COM calls on live rendering params objects.
         unsafe {
-            assert!(params.GetGamma() >= MIN_TEXT_GAMMA);
-            assert!(params.GetEnhancedContrast() >= MIN_TEXT_CONTRAST);
-            let p1: IDWriteRenderingParams1 = params.cast().unwrap();
-            assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
-            assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
-            assert_eq!(params.GetClearTypeLevel(), 0.0);
-            let expected_mode = if base.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED
-                || !font_smoothing_enabled()
-            {
-                DWRITE_RENDERING_MODE_ALIASED
-            } else {
-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
-            };
-            assert_eq!(params.GetRenderingMode(), expected_mode);
+            for (params, expected_mode) in [
+                (
+                    &params_1x,
+                    if aliased {
+                        DWRITE_RENDERING_MODE_ALIASED
+                    } else {
+                        DWRITE_RENDERING_MODE_DEFAULT
+                    },
+                ),
+                (
+                    &params_hidpi,
+                    if aliased {
+                        DWRITE_RENDERING_MODE_ALIASED
+                    } else {
+                        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+                    },
+                ),
+            ] {
+                assert!(params.GetGamma() >= MIN_TEXT_GAMMA);
+                assert!(params.GetEnhancedContrast() >= MIN_TEXT_CONTRAST);
+                let p1: IDWriteRenderingParams1 = params.cast().unwrap();
+                assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
+                assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
+                assert_eq!(params.GetClearTypeLevel(), 0.0);
+                assert_eq!(params.GetRenderingMode(), expected_mode);
+            }
         }
-        // Cached on repeat calls; rebuilt after invalidation.
-        let again = rendering_params(HWND::default()).unwrap();
-        assert_eq!(params.as_raw(), again.as_raw());
+        assert_ne!(params_1x.as_raw(), params_hidpi.as_raw());
+        // Cached on repeat calls per scale tier; rebuilt after invalidation.
+        let again_1x = rendering_params(HWND::default(), 1.0).unwrap();
+        assert_eq!(params_1x.as_raw(), again_1x.as_raw());
+        let again_hidpi = rendering_params(HWND::default(), 1.5).unwrap();
+        assert_eq!(params_hidpi.as_raw(), again_hidpi.as_raw());
         let gen_before = rendering_params_generation();
         invalidate_rendering_params();
         assert_ne!(rendering_params_generation(), gen_before);
-        let rebuilt = rendering_params(HWND::default()).unwrap();
-        assert_ne!(params.as_raw(), rebuilt.as_raw());
+        let rebuilt = rendering_params(HWND::default(), 1.0).unwrap();
+        assert_ne!(params_1x.as_raw(), rebuilt.as_raw());
     }
 
     #[test]
@@ -5918,6 +6053,20 @@ mod tests {
                 (dev_y - dev_y.round()).abs() < 1e-4,
                 "scale={scale} m32={m32} y={y}: dev_y={dev_y}"
             );
+            let x_painter = Painter {
+                transform: Matrix3x2 {
+                    M31: m32,
+                    M32: 0.0,
+                    ..transform
+                },
+                ..painter
+            };
+            let snapped_x = x_painter.snap_x(y);
+            let dev_x = (snapped_x + m32) * scale;
+            assert!(
+                (dev_x - dev_x.round()).abs() < 1e-4,
+                "scale={scale} m31={m32} x={y}: dev_x={dev_x}"
+            );
         }
         let rotated = Painter {
             dc: &gfx.dc,
@@ -5928,25 +6077,27 @@ mod tests {
                 M12: 0.5,
                 M21: -0.5,
                 M22: 0.866,
-                M31: 0.0,
+                M31: 0.3,
                 M32: 0.3,
             },
             scale: 1.5,
             px: 1.0 / 1.5,
         };
+        assert_eq!(rotated.snap_x(12.345), 12.345);
         assert_eq!(rotated.snap_y(12.345), 12.345);
 
-        // End-to-end draw at 1.0x and 1.5x: two fractional view Y offsets that
-        // round to the same device row produce identical pixels.
+        // End-to-end draw at 1.0x and 1.5x: two fractional view X or Y offsets
+        // that round to the same device pixel produce identical pixels.
         let engine = engine();
         let t = Arc::new(text(&[("Hamburgefonstiv 0123456789", plain(14.0))]));
         let (_, layout) = layout_of(&engine, &t, None);
         let l = layout.downcast::<WinLayout>().unwrap();
         let baseline = l.runs[0].baseline;
+        let line_x = l.lines[0].info.x.0;
         for scale in [1.0f32, 1.5] {
             let w_px = (220.0 * scale).round() as u32;
             let h_px = (40.0 * scale).round() as u32;
-            let render_at = |m32: f32| -> Vec<u8> {
+            let render_at = |m31: f32, m32: f32| -> Vec<u8> {
                 let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
                         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -5975,14 +6126,14 @@ mod tests {
                     gfx.dc.SetTarget(&bmp);
                     gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
                     gfx.dc
-                        .SetTextRenderingParams(rendering_params(HWND::default()).as_ref());
+                        .SetTextRenderingParams(rendering_params(HWND::default(), scale).as_ref());
                     gfx.dc.BeginDraw();
                     let transform = Matrix3x2 {
                         M11: 1.0,
                         M12: 0.0,
                         M21: 0.0,
                         M22: 1.0,
-                        M31: 8.0,
+                        M31: m31,
                         M32: m32,
                     };
                     gfx.dc.SetTransform(&transform);
@@ -6034,14 +6185,19 @@ mod tests {
                     pixels
                 }
             };
-            // Choose an exact integer device baseline and perturb by ±0.2 device
-            // pixels: both must snap to the same device row and yield identical pixels.
+            // Choose an exact integer device origin and perturb X or Y by ±0.2
+            // device pixels: all must snap to the same pixel and yield identical pixels.
+            let exact_m31 = (8.0f32 / scale) - line_x;
             let exact_m32 = (20.0f32 / scale) - baseline;
-            let a = render_at(exact_m32);
-            let b = render_at(exact_m32 + 0.2 / scale);
-            let c = render_at(exact_m32 - 0.2 / scale);
-            assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
-            assert_eq!(a, c, "scale={scale} -0.2px should snap identically");
+            let a = render_at(exact_m31, exact_m32);
+            let b = render_at(exact_m31, exact_m32 + 0.2 / scale);
+            let c = render_at(exact_m31, exact_m32 - 0.2 / scale);
+            let dx_pos = render_at(exact_m31 + 0.2 / scale, exact_m32);
+            let dx_neg = render_at(exact_m31 - 0.2 / scale, exact_m32);
+            assert_eq!(a, b, "scale={scale} +0.2px Y should snap identically");
+            assert_eq!(a, c, "scale={scale} -0.2px Y should snap identically");
+            assert_eq!(a, dx_pos, "scale={scale} +0.2px X should snap identically");
+            assert_eq!(a, dx_neg, "scale={scale} -0.2px X should snap identically");
         }
     }
 

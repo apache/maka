@@ -1298,6 +1298,7 @@ mod tests {
             max: Some(10.0),
             now: Some(3.0),
             text: Some("3 of 10".into()),
+            ..Default::default()
         };
         let slider = Accessibility {
             role: Role::Adjustable,

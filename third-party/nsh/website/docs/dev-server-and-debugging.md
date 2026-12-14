@@ -123,6 +123,11 @@ Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh
 that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
 host still apply each build as it comes.
 
+To have the desktop hosts apply each build as it comes too, run with `--auto-reload` (or set `NSH_AUTO_RELOAD=1`):
+`nsh run --auto-reload`, `nsh dev --auto-reload`. There is no prompt then, and a change to the app's Rust code restarts
+the app at once. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
+reached.
+
 ## Rust edits
 
 Rust is compiled: a change to an app's crate, or to a crate it depends on by path, builds the app again. While a host

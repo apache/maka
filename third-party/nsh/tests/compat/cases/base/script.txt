@@ -512,12 +512,35 @@ covers [props] NavPage.headerStyle
 covers [props] NavPage.headerClass
 covers [events] NavPage.onBackPress
 covers [events] NavPage.onDismiss
+# base-nav-transition
+tap id:case-base-nav-transition
+# The headless runtime runs no motion: the events are reported as a
+# platform does, the page's transition reaching the core.
+expect List page
+expect Heard: none
+tap text:Open detail
+expect Detail page
+listens id:detail onTransitionStart
+listens id:detail onTransitionEnd
+listens id:detail onGestureCancel
+event text:"Detail page" onTransitionStart closing=false
+expect Heard: start false
+event text:"Detail page" onTransitionEnd closing=false
+expect Heard: end false
+# A back gesture starts, and the user lets it go: the page stays.
+event text:"Detail page" onTransitionStart closing=true
+expect Heard: start true
+event text:"Detail page" onGestureCancel closing=true
+expect Heard: cancel true
+covers [events] onTransitionStart
+covers [events] onTransitionEnd
+covers [events] onGestureCancel
 # base-nav-header-items
 tap id:case-base-nav-header-items
 # iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
-# with a menu and a symbol with a title; other platforms keep showing
-# `headerLeft` / `headerRight`. The steps check the page's own texts and the
-# fallbacks. nsh-compat does not report a screen's header buttons yet (as for
+# with a menu, a symbol with a title and badges (a text, a dot); other
+# platforms keep showing `headerLeft` / `headerRight`. The steps check the
+# page's own texts and the fallbacks. nsh-compat does not report a screen's header buttons yet (as for
 # `headerRightSymbol`), so the iOS items are not claimed here; the core and
 # engine tests cover the items and their handlers.
 expect Log: none
@@ -1188,6 +1211,8 @@ tap id:case-base-switch
 # The switch role and its value for screen readers, on the switch alone;
 # the track (2 + 20 + 2 wide, a margin of 8) puts the label at 32.
 expect Changes: 0
+# The app's mark inside the thumb, shown by the value it owns.
+expect Thumb: off
 prop id:wifi role switch
 prop id:wifi accessibilityState checked=false
 nostyle id:wifi backgroundColor
@@ -1198,6 +1223,7 @@ listens id:wifi onPress
 # `checked:` of the track (12 on the left) and thumb (30 wide).
 tap text:Wi-Fi
 expect Changes: 1
+expect Thumb: on
 prop id:wifi accessibilityState checked=true
 style id:wifi backgroundColor #00ff00ff
 frame text:Wi-Fi 52 4 39 16
@@ -1251,6 +1277,7 @@ covers [props] Switch.trackClass
 covers [props] Switch.trackStyle
 covers [props] Switch.thumbClass
 covers [props] Switch.thumbStyle
+covers [props] Switch.thumb
 covers [events] onChange
 # base-checkbox
 tap id:case-base-checkbox
@@ -2355,6 +2382,11 @@ absent Green
 tap id:tags
 expect Confirmed: green
 absent TagFooter
+# The ref's `focus()`: the focus it gives is the app's, not a tap's, so
+# on a phone the list stays closed.
+tap id:focus-one
+wait 50
+absent Red
 # Without `multiple`, typing in the input opens the list, and a choice
 # replaces the value and closes it.
 type id:one-input re
@@ -4419,6 +4451,30 @@ style id:themed borderRadius 10
 style id:themed-calc borderRadius 5
 covers [nsh] setTheme
 
+# base-token-steps
+# `rounded-<step>` and `text-<step>` read the theme's `radius-<step>` and
+# `text-<step>`; without them, Tailwind's steps.
+tap id:case-base-token-steps
+expect A step's size
+style id:step-md borderRadius 6
+style id:step-bare borderRadius 4
+style id:step-top borderTopLeftRadius 6
+style id:step-lg borderRadius 8
+style id:step-text fontSize 14
+style id:step-text-line fontSize 14
+# A theme that sets them (shadcn's, from `radius`): the steps it names
+# follow, the others stay Tailwind's.
+tap id:set-steps
+style id:step-md borderRadius 8
+style id:step-bare borderRadius 6
+style id:step-top borderTopLeftRadius 8
+style id:step-lg borderRadius 8
+style id:step-text fontSize 13
+style id:step-text-line fontSize 13
+tap id:unset-steps
+style id:step-md borderRadius 6
+style id:step-text fontSize 14
+
 # base-resizable
 tap id:case-base-resizable
 # The sidebar starts at its `size`, the main panel takes the rest; the
@@ -4969,6 +5025,9 @@ expect BETA
 # The files, and their changes counted across them.
 tap id:files
 expect Files: a.ts@0 b.ts@1 hunks 0:0 1:1
+# A line's file and its number in that file, from either side; none past the last.
+tap id:line-info
+expect Line info: 1:1 0:2 null
 # The app's header collapses its file through the ref, reported.
 tap id:file-0
 expect Toggled: a.ts true
@@ -5391,6 +5450,7 @@ expect HTML: <details><summary>More</summary><div><p>Inside</p></div></details>
 expect Open: true
 expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
+expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor
@@ -5707,6 +5767,9 @@ covers [props] Terminal.scrollback
 # base-diff-props
 tap id:case-base-diff-props
 expect Stats +1 -1 1
+# Counted without a view: B and c added, b deleted, one change; with whitespace ignored, none.
+expect Counted +2 -1 1
+expect Counted without whitespace +0 -0 0
 # Classic signs, in the app's class and style; no line numbers.
 expect +
 style text:+ color #00ff00ff
@@ -5929,3 +5992,11 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-text-view-search
+tap id:case-base-text-view-search
+# The plain text the ranges are of: the filler paragraph (40 times 34
+# UTF-16 units, less its last space), a blank line, then "The ".
+expect Needle at: 1365
+expect Called: none
+tap id:reveal
+expect Called: revealRange

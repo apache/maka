@@ -19,7 +19,7 @@ use quick_xml::{
     name::ResolveResult,
 };
 
-use super::{Apk, MIN_SDK, xml_attribute};
+use super::{Apk, xml_attribute};
 
 const ANDROID: &str = "http://schemas.android.com/apk/res/android";
 const TOOLS: &str = "http://schemas.android.com/tools";
@@ -298,11 +298,13 @@ const CLASSES: &[&str] = &[
 ];
 
 /// The manifest `root` of the library `from`, checked and resolved: what
-/// it adds to the app's. Attributes of its `<application>` other than a
+/// it adds to the app's, which runs on API level `min_sdk` and later
+/// ([`Apk::min_sdk`]). Attributes of its `<application>` other than a
 /// class of its own are left out, with a warning.
 pub(super) fn resolve(
     root: &Element,
     from: &str,
+    min_sdk: u32,
     placeholders: &Placeholders<'_>,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<Parts> {
@@ -324,10 +326,11 @@ pub(super) fn resolve(
                 let level: u32 = min.parse().map_err(|_| {
                     anyhow::anyhow!("{from}: its minSdkVersion `{min}` is no API level")
                 })?;
-                if level > MIN_SDK {
+                if level > min_sdk {
                     bail!(
                         "{from} runs on Android API level {level} and later (its minSdkVersion), \
-                         NSH apps on {MIN_SDK}: list a version of it for API level {MIN_SDK}"
+                         the app on {min_sdk}: set nsh.json `android.minSdk` to {level}, or list \
+                         a version of it for API level {min_sdk}"
                     );
                 }
             }
@@ -690,7 +693,7 @@ pub(super) fn additions(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::MIN_SDK, *};
 
     const FROM: &str = "push.aar (nsh.json `android.libraries`)";
 
@@ -713,12 +716,17 @@ mod tests {
     /// The parts of a library manifest with `body`, written as the app's
     /// manifest has them, or the error.
     fn parts(body: &str) -> Result<(String, String, String, Vec<String>), String> {
+        parts_on(MIN_SDK, body)
+    }
+
+    /// [`parts`] for an app that runs on API level `min_sdk` and later.
+    fn parts_on(min_sdk: u32, body: &str) -> Result<(String, String, String, Vec<String>), String> {
         let values = placeholders();
         let placeholders = Placeholders::new("com.example.app", Some(&values));
         let root = parse(&manifest(body)).map_err(|e| e.to_string())?;
         let mut warnings = Vec::new();
-        let parts =
-            resolve(&root, FROM, &placeholders, &mut warnings).map_err(|e| e.to_string())?;
+        let parts = resolve(&root, FROM, min_sdk, &placeholders, &mut warnings)
+            .map_err(|e| e.to_string())?;
         let write = |elements: &[Element], indent: usize| {
             let mut out = String::new();
             for element in elements {
@@ -839,7 +847,8 @@ mod tests {
             ),
             (
                 r#"<uses-sdk android:minSdkVersion="28" />"#,
-                "runs on Android API level 28 and later (its minSdkVersion), NSH apps on 26",
+                "runs on Android API level 28 and later (its minSdkVersion), the app on 26: \
+                 set nsh.json `android.minSdk` to 28, or list a version of it for API level 26",
             ),
             (
                 r#"<instrumentation android:name="x.Runner" android:targetPackage="x" />"#,
@@ -865,6 +874,7 @@ mod tests {
         let error = resolve(
             &root,
             FROM,
+            MIN_SDK,
             &Placeholders::new("a", Some(&BTreeMap::new())),
             &mut Vec::new(),
         )
@@ -873,6 +883,31 @@ mod tests {
         assert!(error.contains("is no manifest"), "{error}");
         assert!(parse("<manifest><application></manifest>").is_err());
         assert!(parse("<manifest>text</manifest>").is_err());
+    }
+
+    #[test]
+    fn a_library_may_need_up_to_the_apps_minimum_api_level() {
+        let uses_sdk = |level: u32| format!(r#"<uses-sdk android:minSdkVersion="{level}" />"#);
+        // An app that raises its minimum (`android.minSdk`) takes libraries
+        // up to that level; `<uses-sdk>` itself adds nothing to its manifest.
+        for level in [21, 26, 28] {
+            let (top, queries, application, warnings) = parts_on(28, &uses_sdk(level)).unwrap();
+            assert_eq!(
+                (top.as_str(), queries.as_str(), application.as_str()),
+                ("", "", ""),
+                "{level}"
+            );
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        let error = parts_on(28, &uses_sdk(29)).unwrap_err();
+        assert!(
+            error.starts_with(FROM)
+                && error.contains(
+                    "runs on Android API level 29 and later (its minSdkVersion), the app on 28: \
+                     set nsh.json `android.minSdk` to 29"
+                ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1152,6 +1187,8 @@ mod tests {
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::super::DEFAULT_TARGET_SDK,
+            min_sdk: MIN_SDK,
+            screen_orientation: None,
             activity: "com.example.Main",
             dev: false,
             cleartext: false,

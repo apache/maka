@@ -398,16 +398,21 @@ fn shared_split(exports: &[String]) -> (Vec<&str>, Vec<&str>) {
 /// chunk loads later is lazy ([`GatePlan::lazy`]).
 ///
 /// A Rust app's runtime splits off the gates it loads on demand
-/// ([`rust_on_demand`]) whatever the plan, and leaves out those the app
-/// never needs, with the code only they reach ([`prune::unused_gates`]),
-/// rather than publishing side modules no page loads.
+/// ([`rust_on_demand`], and the parts of its own UI sets whose component
+/// it makes only by name, [`GatePlan::app_parts`]) whatever the plan, and
+/// leaves out those the app never needs, with the code only they reach
+/// ([`prune::unused_gates`]), rather than publishing side modules no page
+/// loads. A part of its own sets whose component it also makes by type
+/// ([`prune::made_by_type`]) stays in the main module, which has its code
+/// anyway, and registers before the app starts.
 fn app_split<'a>(
     built: &Built,
     plan: &GatePlan,
     linkable: &[u8],
     exports: &'a [String],
 ) -> anyhow::Result<(Vec<&'a str>, Vec<&'a str>)> {
-    let rust_part = |name: &str| built.rust_root && rust_on_demand(name);
+    let app_part = |name: &str| plan.app_parts.iter().any(|g| g == name);
+    let rust_part = |name: &str| built.rust_root && (rust_on_demand(name) || app_part(name));
     let mut keep: Vec<&str> = exports
         .iter()
         .map(String::as_str)
@@ -420,7 +425,24 @@ fn app_split<'a>(
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
     if built.rust_root {
-        let unused = prune::unused_gates(linkable)?;
+        let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
+        let kept = prune::made_by_type(linkable, &keep, &app_parts)?;
+        if !kept.by_type.is_empty() {
+            ui::debug(format!(
+                "web runtime: kept the parts of the app's UI sets it makes by type: {}",
+                kept.by_type.join(", ")
+            ));
+        }
+        if !kept.no_make.is_empty() {
+            ui::debug(format!(
+                "web runtime: kept the parts of the app's UI sets whose gate reaches no component's make (no make found): {}",
+                kept.no_make.join(", ")
+            ));
+        }
+        lazy.retain(|g| !kept.contains(g));
+        keep.extend(app_parts.iter().copied().filter(|g| kept.contains(g)));
+        let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
+        let unused = prune::unused_gates(linkable, &app_parts)?;
         if !unused.is_empty() {
             ui::debug(format!(
                 "web runtime: left out the gates the app does not need: {}",
@@ -429,6 +451,13 @@ fn app_split<'a>(
             let used = |name: &&str| !unused.iter().any(|u| u == name);
             keep.retain(used);
             lazy.retain(used);
+        }
+        let on_demand: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
+        if !on_demand.is_empty() {
+            ui::debug(format!(
+                "web runtime: loads the parts of the app's UI sets it makes by name on demand: {}",
+                on_demand.join(", ")
+            ));
         }
     }
     if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
@@ -503,6 +532,26 @@ const EMOJI_GATE: &str = "nsh_part_emoji_picker";
 /// (naga) loads when the app first shows one.
 fn rust_on_demand(name: &str) -> bool {
     name.starts_with("nsh_part_") || name == SHADER_GATE
+}
+
+/// The gates of the parts of a Rust app's own UI sets (`app_sets`, as its
+/// description has them) its runtime may load on demand, as
+/// [`rust_on_demand`]'s: a part per component a set registers in a
+/// statement of its own (`#[native_module]`), loaded the first time the
+/// app makes the component by name. A part for the set as a whole
+/// (`__set`: setups, tokens, submodules) is not among them: it registers
+/// before the app starts. Which of them the app makes by type, and keeps
+/// in its main module, the runtime's code tells ([`app_split`]).
+fn rust_on_demand_parts(app_sets: &[AppSet]) -> Vec<String> {
+    app_sets
+        .iter()
+        .flat_map(|set| {
+            set.parts
+                .iter()
+                .filter(|part| !part.set_level)
+                .map(|part| ui_set_part_gate(&set.specifier, &part.name))
+        })
+        .collect()
 }
 
 /// Shaders: the core's compiler of their sources and their translation to
@@ -932,6 +981,9 @@ struct GatePlan {
     /// side module the runtime asks for with the first such font, unless
     /// `main` has it ([`GatePlan::place_woff`]).
     woff_later: bool,
+    /// A Rust app's runtime: the gates of the parts of its own UI sets it
+    /// may load on demand ([`rust_on_demand_parts`]).
+    app_parts: Vec<String>,
 }
 
 /// Components of one of an app's UI sets that every import of the set
@@ -1135,6 +1187,11 @@ impl GatePlan {
                 unmatched,
                 kept_with_set: kept_with_set(&uses, app_sets),
                 woff_later: false,
+                app_parts: if built.rust_root {
+                    rust_on_demand_parts(app_sets)
+                } else {
+                    Vec::new()
+                },
             };
             plan.place_woff(built, &uses, app_sets, false);
             return plan;
@@ -1214,6 +1271,11 @@ impl GatePlan {
             unmatched,
             kept_with_set,
             woff_later: false,
+            app_parts: if built.rust_root {
+                rust_on_demand_parts(app_sets)
+            } else {
+                Vec::new()
+            },
         };
         plan.place_woff(built, &every, app_sets, true);
         plan
@@ -1280,12 +1342,17 @@ impl GatePlan {
     /// of those `published`, which the page loads before the app starts.
     /// None but in a shared runtime, whose main module has no gate, and
     /// none in a Rust app's runtime (`rust_root`): the gates it splits off
-    /// ([`rust_on_demand`]) load when the app first makes a component of
-    /// their part by name or first shows a shader.
+    /// ([`rust_on_demand`], [`GatePlan::app_parts`]) load when the app
+    /// first makes a component of their part by name or first shows a
+    /// shader.
     fn entry_sides(&self, published: &BTreeSet<String>, rust_root: bool) -> Vec<String> {
         self.main
             .iter()
-            .filter(|gate| published.contains(*gate) && !(rust_root && rust_on_demand(gate)))
+            .filter(|gate| {
+                published.contains(*gate)
+                    && !(rust_root
+                        && (rust_on_demand(gate) || self.app_parts.iter().any(|g| g == *gate)))
+            })
             .cloned()
             .collect()
     }
@@ -2582,10 +2649,14 @@ mod tests {
 
     #[test]
     fn a_rust_app_loads_a_part_when_it_first_makes_one_of_its_components() {
-        let marker = nsh_core::element::__private::BY_NAME_MARKER;
-        let wasm = prune::tests::module_named(
+        let marker = nsh_core::element::__private::TYPE_ID_MARKER;
+        // The gate registers the component the entry makes by name.
+        let wasm = prune::tests::module_linking(
             "nsh_part_plot",
-            &format!("nsh_core::element::component::{marker}"),
+            "a",
+            &format!("nsh_core::element::component::{marker}::<nsh_base::Plot>"),
+            true,
+            true,
         );
         let exports = prune::exports(&wasm).unwrap();
         let built = crate::build::rust_root();
@@ -2604,6 +2675,61 @@ mod tests {
             plan.entry_sides(&published, false),
             ["nsh_part_plot", SHADER_GATE]
         );
+    }
+
+    /// A Rust app's own set `app/ui` in parts: `__set`, then `Editor`.
+    fn rust_app_set() -> AppSet {
+        AppSet {
+            specifier: "app/ui".to_owned(),
+            parts: vec![set_level_part("__set", &[]), part("Editor", &["Editor"])],
+            ..AppSet::default()
+        }
+    }
+
+    #[test]
+    fn a_rust_app_may_load_the_parts_of_its_own_sets_on_demand() {
+        let set = rust_app_set();
+        // `__set` registers for the set as a whole: always before the start.
+        assert_eq!(
+            rust_on_demand_parts(std::slice::from_ref(&set)),
+            ["nsh_ui_set_app_ui__Editor"]
+        );
+        let built = crate::build::rust_root();
+        let plan = GatePlan::with_sets(&built, std::slice::from_ref(&set));
+        assert_eq!(plan.app_parts, ["nsh_ui_set_app_ui__Editor"]);
+        // Every gate is the entry's, as for `nsh/base`'s parts, and the
+        // part's side module waits for its first use.
+        assert!(plan.main.iter().any(|g| g == "nsh_ui_set_app_ui__Editor"));
+        let published = BTreeSet::from(["nsh_ui_set_app_ui__Editor".to_owned()]);
+        assert!(plan.entry_sides(&published, true).is_empty());
+        // A TSX app links the parts it imports: none is on demand.
+        let mut tsx = crate::build::rust_root();
+        tsx.rust_root = false;
+        assert!(GatePlan::with_sets(&tsx, &[set]).app_parts.is_empty());
+    }
+
+    #[test]
+    fn a_rust_app_keeps_the_parts_of_its_own_sets_it_makes_by_type() {
+        let gate = "nsh_ui_set_app_ui__Editor";
+        let make = format!(
+            "nsh_core::element::component::{}::<app::Editor>",
+            nsh_core::element::__private::MAKE_MARKER
+        );
+        let built = crate::build::rust_root();
+        let plan = GatePlan::with_sets(&built, &[rust_app_set()]);
+        // The root makes the component by type: its code is the main
+        // module's, and so is the gate, which registers it before the start.
+        let wasm = prune::tests::module_linking(gate, "a", &make, true, true);
+        let exports = prune::exports(&wasm).unwrap();
+        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a", gate]);
+        assert!(lazy.is_empty());
+        // Nothing makes it by type, nor anything by name: left out.
+        let wasm = prune::tests::module_linking(gate, "a", &make, true, false);
+        let exports = prune::exports(&wasm).unwrap();
+        let (keep, lazy) = app_split(&built, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a"]);
+        assert!(lazy.is_empty());
     }
 
     #[test]

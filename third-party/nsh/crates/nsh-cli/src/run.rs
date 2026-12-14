@@ -342,7 +342,7 @@ pub(crate) fn run(
             // overrides it (a host run for one of the app's windows can
             // name itself).
             let entry = entry.canonicalize()?;
-            let config = crate::package::read_config(&entry).unwrap_or_default();
+            let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
             let (app_name, id) = crate::package::name_and_id(&entry, &config);
             let name = window.name.unwrap_or(&app_name);
             let host = match &sign {
@@ -365,7 +365,7 @@ pub(crate) fn run(
             command
                 .args(&args)
                 .args(["--app-id", &crate::package::app_id(entry)?])
-                .args(crate::windows::host_args(entry, &work))
+                .args(crate::windows::host_args(entry, &work)?)
                 .args(window.args());
             run_local(&session, &mut command, "the Windows host")
         }
@@ -448,6 +448,52 @@ fn dev_desktop_entry(id: &str, exec: &Path) {
 
 const DEV_DESKTOP_MARK: &str = "X-NSH-Development=true";
 
+/// `arg` as the program of an `Exec` line. The line is split into words at
+/// spaces and expanded for `%` codes, so a path with a space (or a quote,
+/// a `$`, a `%`...) is quoted as the Desktop Entry Specification says,
+/// whose escapes of a backslash apply twice: once for the string value, once
+/// for the quoted argument.
+fn exec_argument(arg: &str) -> String {
+    const RESERVED: &[char] = &[
+        ' ', '\t', '\n', '\r', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#',
+        '(', ')', '`', '%',
+    ];
+    if !arg.is_empty() && !arg.contains(RESERVED) {
+        return arg.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    for c in arg.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '%' => quoted.push_str("%%"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    desktop_entry_string(&quoted)
+}
+
+fn desktop_entry_string(value: &str) -> String {
+    let start = value.len() - value.trim_start_matches(' ').len();
+    let end = value.trim_end_matches(' ').len().max(start);
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in value.char_indices() {
+        let edge = i < start || i >= end;
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' ' if edge => out.push_str("\\s"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
     let path = dir.join(format!("{id}.desktop"));
     if let Ok(existing) = fs::read_to_string(&path)
@@ -457,7 +503,7 @@ fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<
     }
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName={id}\nExec={}\nStartupWMClass={id}\nTerminal=false\nNoDisplay=true\n{DEV_DESKTOP_MARK}\n",
-        exec.display()
+        exec_argument(&exec.to_string_lossy())
     );
     if fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
         return Ok(());
@@ -914,7 +960,7 @@ fn run_android(
     let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
     let session = DevSession::start(entry, listen, release, limits, app_id.as_deref())?;
     let abis = android::dev_abis(&sdk, &serial)?;
-    let runtime = crate::runtime::android(true, &abis)?;
+    let runtime = crate::runtime::android(true, true, &abis)?;
     install_android_host(
         &sdk,
         &serial,
@@ -926,7 +972,10 @@ fn run_android(
             libraries: &config.android.libraries,
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
+            min_sdk: config.android.min_sdk()?,
+            screen_orientation: config.android.screen_orientation()?,
             schemes: &config.schemes,
+            uses_cleartext_traffic: config.android.uses_cleartext_traffic,
         }),
     )?;
     // The device reaches the dev server on its own 127.0.0.1 through
@@ -960,10 +1009,90 @@ pub(crate) struct AndroidHostConfig<'a> {
     /// `nsh.json` `android.targetSdk`: the host compiles against it when it
     /// is newer than its own.
     pub(crate) target_sdk: u32,
+    /// `nsh.json` `android.minSdk`: the host runs on the API levels the
+    /// app does, so the app's Java libraries that need a later Android than
+    /// the runtime's minimum go in as they do in its package.
+    pub(crate) min_sdk: u32,
+    /// `nsh.json` `android.screenOrientation`: the orientation declared on
+    /// the host's `<activity>` (`android:screenOrientation`).
+    pub(crate) screen_orientation: Option<&'a str>,
     /// `nsh.json` `schemes`: the host opens for their links, as the
     /// packaged app does, so a flow that comes back through one (a sign-in
     /// redirect) reaches the app in development too.
     pub(crate) schemes: &'a [String],
+    /// `nsh.json` `android.usesCleartextTraffic`: when false (the default),
+    /// the host allows plain HTTP only to `127.0.0.1` for the dev server;
+    /// when true, it sets `android:usesCleartextTraffic="true"` as the
+    /// packaged app does.
+    pub(crate) uses_cleartext_traffic: bool,
+}
+
+/// Whether the Android development host allows cleartext HTTP to any host
+/// (`android:usesCleartextTraffic="true"`). Without an app config (the shared
+/// test host, which connects only to `127.0.0.1` via `adb reverse`) or when
+/// `nsh.json` leaves `android.usesCleartextTraffic` false, cleartext is
+/// limited to `127.0.0.1`.
+fn android_host_cleartext(app: Option<&AndroidHostConfig<'_>>) -> bool {
+    app.is_some_and(|app| app.uses_cleartext_traffic)
+}
+
+/// The build stamp for the Android development host APK: changes whenever the
+/// runtime, crate metadata, Java libraries, or host-affecting `nsh.json`
+/// settings change.
+fn android_host_version(
+    mut version: String,
+    meta: &crate::module_meta::ModuleMeta,
+    libraries: &[crate::android::Library],
+    app: Option<&AndroidHostConfig<'_>>,
+) -> String {
+    let package = app.map_or(BUNDLE_ID, |app| app.package);
+    if package != BUNDLE_ID {
+        version.push_str(&format!("\npackage {package}"));
+    }
+    for line in meta
+        .android_permissions
+        .iter()
+        .chain(&meta.android_queries)
+        .chain(&meta.android_application)
+    {
+        version.push('\n');
+        version.push_str(line);
+    }
+    for library in libraries {
+        let sha256 = crate::android::file_sha256(&library.path).unwrap_or_default();
+        version.push_str(&format!("\n{} {sha256}", library.path.display()));
+        if let Some(owner) = &library.owner {
+            version.push_str(&format!(" ({owner})"));
+        }
+    }
+    let target_sdk = app.map_or(crate::android::DEFAULT_TARGET_SDK, |app| {
+        app.target_sdk.max(crate::android::DEFAULT_TARGET_SDK)
+    });
+    if target_sdk != crate::android::DEFAULT_TARGET_SDK {
+        version.push_str(&format!("\ntargetSdk {target_sdk}"));
+    }
+    let min_sdk = app.map_or(crate::android::MIN_SDK, |app| app.min_sdk);
+    if min_sdk != crate::android::MIN_SDK {
+        version.push_str(&format!("\nminSdk {min_sdk}"));
+    }
+    if let Some(orientation) = app.and_then(|app| app.screen_orientation) {
+        version.push_str(&format!("\nscreenOrientation {orientation}"));
+    }
+    for (name, value) in app.map(|app| app.placeholders).into_iter().flatten() {
+        version.push_str(&format!("\n${{{name}}}={value}"));
+    }
+    let schemes = app.map_or(&[][..], |app| app.schemes);
+    if !schemes.is_empty() {
+        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
+    }
+    // Always recorded so toggling `android.usesCleartextTraffic` and upgrading
+    // from an older dev host without this line both rebuild the APK.
+    version.push_str(if android_host_cleartext(app) {
+        "\ncleartext any"
+    } else {
+        "\ncleartext loopback"
+    });
+    version
 }
 
 /// Builds the Android development host (when its runtime changed) into
@@ -995,19 +1124,6 @@ pub(crate) fn install_android_host(
         "aarch64-linux-android",
         crate::module_meta::Platform::Android,
     );
-    let mut version = runtime_version(runtime, abis)?;
-    if package != BUNDLE_ID {
-        version.push_str(&format!("\npackage {package}"));
-    }
-    for line in meta
-        .android_permissions
-        .iter()
-        .chain(&meta.android_queries)
-        .chain(&meta.android_application)
-    {
-        version.push('\n');
-        version.push_str(line);
-    }
     // A library's contents, not its time: a rebuilt jar that is the same
     // keeps the host. Their order and crates settle which of two AARs'
     // resources of one name the host takes.
@@ -1017,30 +1133,20 @@ pub(crate) fn install_android_host(
             libraries.push(library.clone());
         }
     }
-    for library in &libraries {
-        let sha256 = android::file_sha256(&library.path).unwrap_or_default();
-        version.push_str(&format!("\n{} {sha256}", library.path.display()));
-        if let Some(owner) = &library.owner {
-            version.push_str(&format!(" ({owner})"));
-        }
-    }
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
     let target_sdk = app.map_or(android::DEFAULT_TARGET_SDK, |app| {
         app.target_sdk.max(android::DEFAULT_TARGET_SDK)
     });
-    if target_sdk != android::DEFAULT_TARGET_SDK {
-        version.push_str(&format!("\ntargetSdk {target_sdk}"));
-    }
+    // The oldest API level it runs on: the app's (no higher than the level
+    // it targets, so no higher than the host's either).
+    let min_sdk = app.map_or(android::MIN_SDK, |app| app.min_sdk);
+    let screen_orientation = app.and_then(|app| app.screen_orientation);
     let placeholders = app.map(|app| app.placeholders);
-    for (name, value) in placeholders.into_iter().flatten() {
-        version.push_str(&format!("\n${{{name}}}={value}"));
-    }
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
-    if !schemes.is_empty() {
-        version.push_str(&format!("\nschemes {}", schemes.join(" ")));
-    }
+    let cleartext = android_host_cleartext(app);
+    let version = android_host_version(runtime_version(runtime, abis)?, &meta, &libraries, app);
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1053,9 +1159,11 @@ pub(crate) fn install_android_host(
                 version_name: "0.1.0",
                 version_code: 1,
                 target_sdk,
+                min_sdk,
+                screen_orientation,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
-                cleartext: true,
+                cleartext,
                 backup: true,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
@@ -1824,6 +1932,187 @@ fn info_plist(target: Target) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn desktop_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        let blank = |c: char| c.is_ascii_whitespace();
+        let mut group = "";
+        let mut found = None;
+        for line in text.lines() {
+            let line = line.trim_matches(blank);
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                group = name;
+            } else if group == "Desktop Entry"
+                && let Some((k, value)) = line.split_once('=')
+                && k.trim_end_matches(blank) == key
+            {
+                found = Some(value.trim_start_matches(blank));
+            }
+        }
+        found
+    }
+
+    fn keyfile_unescape(value: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c.is_control() {
+                return Err(format!("a raw control character {c:?} in the string value"));
+            }
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    return Err(format!("invalid string escape sequence \\{other}"));
+                }
+                None => return Err("a string escape at the end of the value".to_owned()),
+            }
+        }
+        Ok(out)
+    }
+
+    fn reserved_outside_quotes(c: char) -> bool {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '\n'
+                | '"'
+                | '\''
+                | '\\'
+                | '>'
+                | '<'
+                | '~'
+                | '|'
+                | '&'
+                | ';'
+                | '$'
+                | '*'
+                | '?'
+                | '#'
+                | '('
+                | ')'
+                | '`'
+        )
+    }
+
+    fn split_exec(exec: &str) -> Result<Vec<String>, String> {
+        let chars: Vec<char> = exec.chars().collect();
+        let mut arguments = Vec::new();
+        let mut at = 0;
+        while at < chars.len() {
+            while at < chars.len() && chars[at] == ' ' {
+                at += 1;
+            }
+            if at == chars.len() {
+                break;
+            }
+            if chars[at] == '"' {
+                at += 1;
+                let mut argument = String::new();
+                loop {
+                    if at == chars.len() {
+                        return Err("a quoted argument is not closed".to_owned());
+                    }
+                    match chars[at] {
+                        '"' => {
+                            at += 1;
+                            break;
+                        }
+                        '\\' => {
+                            at += 1;
+                            if at == chars.len() {
+                                return Err("a quoted argument ends in an escape".to_owned());
+                            }
+                            if !matches!(chars[at], '"' | '`' | '$' | '\\') {
+                                return Err(format!(
+                                    "invalid quoted-argument escape \\{}",
+                                    chars[at]
+                                ));
+                            }
+                            argument.push(chars[at]);
+                            at += 1;
+                        }
+                        '`' | '$' => {
+                            return Err(format!(
+                                "an unescaped character {:?} in a quoted argument",
+                                chars[at]
+                            ));
+                        }
+                        c => {
+                            argument.push(c);
+                            at += 1;
+                        }
+                    }
+                }
+                if at < chars.len() && chars[at] != ' ' {
+                    return Err("a quoted argument is not quoted in whole".to_owned());
+                }
+                arguments.push(argument);
+            } else {
+                let mut argument = String::new();
+                while at < chars.len() && chars[at] != ' ' {
+                    if reserved_outside_quotes(chars[at]) {
+                        return Err(format!(
+                            "a reserved character {:?} outside a quoted argument",
+                            chars[at]
+                        ));
+                    }
+                    argument.push(chars[at]);
+                    at += 1;
+                }
+                arguments.push(argument);
+            }
+        }
+        if arguments.is_empty() {
+            return Err("the Exec key has no command line".to_owned());
+        }
+        Ok(arguments)
+    }
+
+    fn expand_field_codes(arguments: Vec<String>) -> Result<Vec<String>, String> {
+        arguments
+            .into_iter()
+            .map(|argument| {
+                let mut out = String::new();
+                let mut chars = argument.chars();
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    match chars.next() {
+                        Some('%') => out.push('%'),
+                        Some(code) => return Err(format!("unexpected field code %{code}")),
+                        None => return Err("a field code at the end of an argument".to_owned()),
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+
+    fn exec_arguments(text: &str) -> Result<Vec<String>, String> {
+        let value = desktop_value(text, "Exec").ok_or("the Exec key is missing")?;
+        let value = keyfile_unescape(value)?;
+        expand_field_codes(split_exec(&value)?)
+    }
+
+    fn exec_program(text: &str) -> Result<String, String> {
+        let arguments = exec_arguments(text)?;
+        if arguments.len() != 1 {
+            return Err(format!("the Exec key has {} arguments", arguments.len()));
+        }
+        Ok(arguments.into_iter().next().unwrap())
+    }
+
     /// `nsh run --sign` signs a copy of the host, once per build of it
     /// and identity: a run that changed nothing starts the host it signed
     /// last time, and the host itself (an installed runtime) is untouched.
@@ -1924,6 +2213,85 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[Desktop Entry]\nName=A\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exec_argument_applies_string_escaping_after_quoting() {
+        assert_eq!(super::exec_argument("/x/host"), "/x/host");
+        assert_eq!(
+            super::exec_argument("/home/a b/target/debug/host"),
+            "\"/home/a b/target/debug/host\""
+        );
+        assert_eq!(super::exec_argument("/a/$x%y"), r#""/a/\\$x%%y""#);
+        assert_eq!(super::exec_argument("/a/`x"), r#""/a/\\`x""#);
+        assert_eq!(super::exec_argument("/a/\"x"), r#""/a/\\"x""#);
+        assert_eq!(super::exec_argument("/a\\b c"), r#""/a\\\\b c""#);
+        assert_eq!(super::exec_argument("/a\nb"), r#""/a\nb""#);
+        assert_eq!(super::exec_argument("/a\rb"), r#""/a\rb""#);
+        assert_eq!(super::exec_argument("/a\tb"), r#""/a\tb""#);
+        assert_eq!(super::exec_argument(""), "\"\"");
+    }
+
+    #[test]
+    fn dev_desktop_entries_round_trip_exec_in_two_passes() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let programs = [
+            "/x/host",
+            "/home/a b/target/debug/host",
+            "/a/$x%y",
+            "/a\\b c",
+            "/opt/my \"b\" `x` $x 100%/a\\b/app",
+            "/a\nb",
+            "/a\rb",
+            "/a\tb",
+            "/a'b",
+            "/a ><~|&;*?#() b",
+            "/a/100%/app",
+            " /app",
+            "/app ",
+            "/a/b=c",
+            r"/a\nb",
+            "/opt/日本語 テスト/host",
+            "",
+        ];
+        let mut failures = Vec::new();
+        for program in programs {
+            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new(program))
+                .unwrap();
+            let path = dir.join("com.example.a.desktop");
+            let written = std::fs::read_to_string(&path).unwrap();
+            let raw = desktop_value(&written, "Exec")
+                .unwrap_or("<missing>")
+                .to_owned();
+            match exec_program(&written) {
+                Ok(parsed) if parsed == program => {}
+                Ok(parsed) => failures.push(format!(
+                    "{program:?} encoded as {raw:?} but read back as {parsed:?}"
+                )),
+                Err(error) => {
+                    failures.push(format!("{program:?} encoded as {raw:?}: {error}"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn dev_desktop_entry_quotes_a_host_path_with_a_space() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-dev-desktop-quote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::write_dev_desktop_entry(
+            &dir,
+            "com.example.a",
+            std::path::Path::new("/my apps/host"),
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(dir.join("com.example.a.desktop")).unwrap();
+        assert!(written.contains("\nExec=\"/my apps/host\"\n"), "{written}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2700,5 +3068,84 @@ mod tests {
         assert!(!saw_entitlements_after.get());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn android_dev_host_stamp_tracks_cleartext_policy() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let config = |uses_cleartext_traffic: bool| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            screen_orientation: None,
+            schemes: &[],
+            uses_cleartext_traffic,
+        };
+        let loopback_cfg = config(false);
+        let any_cfg = config(true);
+
+        assert!(!super::android_host_cleartext(None));
+        assert!(!super::android_host_cleartext(Some(&loopback_cfg)));
+        assert!(super::android_host_cleartext(Some(&any_cfg)));
+
+        let base = "classes.dex:100:1";
+        let shared_stamp = super::android_host_version(base.to_owned(), &meta, &[], None);
+        let loopback_stamp =
+            super::android_host_version(base.to_owned(), &meta, &[], Some(&loopback_cfg));
+        let any_stamp = super::android_host_version(base.to_owned(), &meta, &[], Some(&any_cfg));
+
+        assert_eq!(shared_stamp, loopback_stamp);
+        assert_ne!(loopback_stamp, any_stamp);
+        // Both differ from an older stamp that recorded no cleartext policy,
+        // so upgrading from an older dev host rebuilds the APK.
+        assert_ne!(loopback_stamp, base);
+        assert_ne!(any_stamp, base);
+    }
+
+    #[test]
+    fn android_host_stamp_changes_with_screen_orientation() {
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let host = |screen_orientation| super::AndroidHostConfig {
+            package: super::BUNDLE_ID,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            screen_orientation,
+            schemes: &[],
+            uses_cleartext_traffic: false,
+        };
+        let shared = super::android_host_version("runtime-v1".to_owned(), &meta, &[], None);
+        let unset =
+            super::android_host_version("runtime-v1".to_owned(), &meta, &[], Some(&host(None)));
+        assert_eq!(unset, shared);
+        assert!(!unset.contains("screenOrientation"), "{unset}");
+
+        let landscape = super::android_host_version(
+            "runtime-v1".to_owned(),
+            &meta,
+            &[],
+            Some(&host(Some("landscape"))),
+        );
+        let sensor_landscape = super::android_host_version(
+            "runtime-v1".to_owned(),
+            &meta,
+            &[],
+            Some(&host(Some("sensorLandscape"))),
+        );
+        assert_ne!(landscape, unset);
+        assert_ne!(landscape, sensor_landscape);
+        assert!(
+            landscape.contains("\nscreenOrientation landscape\n"),
+            "{landscape}"
+        );
+        assert!(
+            sensor_landscape.contains("\nscreenOrientation sensorLandscape\n"),
+            "{sensor_landscape}"
+        );
     }
 }

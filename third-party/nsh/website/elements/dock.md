@@ -235,6 +235,33 @@ vertical bar), in the theme's `ring` color, and the content is not tinted. It mo
 
 A locked area, a zoomed one, and the center's last panel when nothing sits beside its group drag nothing. A dock's last panel can be dragged out: the dock keeps its `open` state and size but takes no room (and is no drop target) until a panel is added to it again with `addPanel`.
 
+### Tearing a tab off
+
+On the desktops (macOS, Windows, Linux), a tab dragged out of the area's window and released there changes nothing in
+the layout and reports `onPanelDropOutside` with the `panel` and the `screenPoint` where the pointer lifted (`null` on
+Linux, where GTK does not tell a window where it is on screen). The app tears the panel off itself: it opens a window
+with [`Window.open`](../modules/nsh-desktop.md#windowopen), placed at `screenPoint` when there is one, shows the panel in
+an area there and removes it from this one (`removePanel`, which reports `onPanelRemove` as for any panel that leaves).
+A release inside the window that lands on no group, an area in a modal (a `Dialog`), a locked area and the other
+platforms report nothing; a full-screen window leaves no room outside it on its display. A drag between two windows,
+or out to another app, is not supported.
+
+```tsx
+<DockArea
+  ref={area}
+  layout={layout()}
+  onLayoutChange={(e) => layout.set(e.layout)}
+  onPanelDropOutside={({ panel, screenPoint }) => {
+    Window.open(() => <PanelWindow panel={panel} />, {
+      id: `panel-${panel}`,
+      title: panel,
+      ...(screenPoint ? { defaultPosition: screenPoint } : {}),
+    });
+    area.removePanel(panel);
+  }}
+/>
+```
+
 ## Docks
 
 A dock opens and closes without losing its panels or its size: closing it keeps its tree, and opening it shows the
@@ -329,7 +356,8 @@ pane becomes a bottom sheet:
   a panel of another group makes that group the one shown.
 - The left and right docks are drawers over the center from their edge, as wide as the dock, and the bottom dock is a
   sheet as tall as the dock. One shows at a time, when the app presents it (`toggleDock`, `setDockOpen`, which
-  dismiss the other); it slides in and out, and a press on its backdrop, Escape or back dismiss it. Entering the
+  dismiss the other); it slides in and out inside the area's own frame (a narrow pane beside a sidebar leaves the
+  sidebar alone), and a press on its backdrop, Escape or back dismiss it. Entering the
   compact presentation shows none.
 - A tab dragged (a finger after a long press, a pointer at once) moves within the tab bar to reorder it.
 
@@ -399,6 +427,7 @@ rest of the area.
 | `onPanelRemove` | `.on_panel_remove(\|panel: &PanelId\| ..)` | `{ panel }`: a panel left the area for good: closed, removed, or missing from a new layout. A panel that moves never hears it. |
 | `onZoomChange` | `.on_zoom_change(\|panel: &Option<PanelId>\| ..)` | A group zoomed in or out: `{ panel }`, the panel it displays, or `null`. |
 | `onDockOpenChange` | `.on_dock_open_change(\|e: &DockAreaEvent\| ..)` (`DockOpenChange(placement, open)`) | `{ placement, open }`: a dock showed or hid: its layout `open` changed in the full presentation, its drawer or sheet was shown or dismissed in the compact one, or the presentation switched. |
+| `onPanelDropOutside` | `.on_panel_drop_outside(\|e: &DockAreaEvent\| ..)` (`PanelDropOutside(panel, screen_point)`) | Desktops only: `{ panel, screenPoint }`: a tab was released outside the area's window. The layout does not change; `screenPoint` is where the pointer lifted, in screen coordinates (`null` on Linux). |
 
 ## Parts
 

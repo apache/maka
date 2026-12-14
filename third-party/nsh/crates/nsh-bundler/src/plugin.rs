@@ -66,6 +66,10 @@ pub(crate) struct NshPlugin {
     /// A split bundle: dynamic imports of chunks call the runtime's chunk
     /// loader (`split.rs`).
     pub(crate) split: bool,
+    /// What the `asset:/` URLs of the files it ships start with after the
+    /// scheme: empty for an app, `ext/<id>/` for an extension, whose files
+    /// the runtime serves under its own directory.
+    pub(crate) asset_prefix: String,
 }
 
 /// The `"tailwind"`, `"theme"`, `"appearance"` and `"statusBar"` of the
@@ -249,24 +253,54 @@ fn css_animates(css: &str) -> bool {
         }
         piece.split_once(':').is_some_and(|(property, value)| {
             let property = property.trim().trim_start_matches("-webkit-");
-            matches!(property, "animation" | "animation-name") && value.trim() != "none"
+            // `none !important` (a reduced-motion rule) still plays nothing.
+            let value = match value.rsplit_once('!') {
+                Some((value, flag)) if flag.trim() == "important" => value,
+                _ => value,
+            }
+            .trim();
+            matches!(property, "animation" | "animation-name") && value != "none"
         })
     })
 }
 
-/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name.
+/// The density number in an `@<n>x` suffix, as `nsh_core` reads it:
+/// ASCII digits with at most one decimal point (digits on both sides of
+/// it), a positive finite `f32` whose division of the largest bitmap
+/// dimension stays finite. Signs, exponents, hexadecimal numbers,
+/// whitespace and the floating-point names are no density.
+fn parse_density(text: &str) -> Option<f32> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let decimal = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !decimal {
+        return None;
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0 && (u32::MAX as f32 / *n).is_finite())
+}
+
+/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name; 1
+/// when the suffix is not one under the core's rule (a size divided by 0 or
+/// a tiny number is infinite).
 fn density(path: &Path) -> f64 {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     match stem.rsplit_once('@').and_then(|(_, d)| d.strip_suffix('x')) {
-        Some(d) => d.parse().unwrap_or(1.0),
+        Some(d) => parse_density(d).map(f64::from).unwrap_or(1.0),
         None => 1.0,
     }
 }
 
-/// Whether the file name says its density (`logo@2x.png`, `logo@1x.png`).
+/// Whether the file name says its density (`logo@2x.png`, `logo@1x.png`),
+/// under the same rule as [`density`].
 fn has_density(path: &Path) -> bool {
     let stem = path
         .file_stem()
@@ -274,7 +308,7 @@ fn has_density(path: &Path) -> bool {
         .unwrap_or_default();
     stem.rsplit_once('@')
         .and_then(|(_, d)| d.strip_suffix('x'))
-        .is_some_and(|d| d.parse::<f64>().is_ok())
+        .is_some_and(|d| parse_density(d).is_some())
 }
 
 /// `path` from `base` (`../shared/logo.png`), `/`-separated, for messages;
@@ -483,13 +517,18 @@ impl NshPlugin {
         Ok(name)
     }
 
+    /// The `asset:/` URL of the shipped file `name` ([`NshPlugin::ship`]).
+    fn asset_url(&self, name: &str) -> String {
+        format!("asset:/{}{name}", self.asset_prefix)
+    }
+
     /// A module whose default export is the `asset:/` URL of `path`, which
     /// ships with the app.
     fn url_module(&self, path: &Path) -> anyhow::Result<HookLoadOutput> {
         let name = self.ship(path)?;
         let code = format!(
             "import {{ assetUrl }} from \"nsh:rt\";\nexport default assetUrl({:?}, import.meta.assetBase);",
-            format!("asset:/{name}")
+            self.asset_url(&name)
         );
         Ok(HookLoadOutput {
             code: code.into(),
@@ -720,7 +759,7 @@ impl Plugin for NshPlugin {
             let name = self.ship(path)?;
             let code = format!(
                 "import {{ font, assetUrl }} from \"nsh:rt\";\nexport default font(assetUrl({uri:?}, import.meta.assetBase), {family:?});",
-                uri = format!("asset:/{name}"),
+                uri = self.asset_url(&name),
             );
             return Ok(Some(HookLoadOutput {
                 code: code.into(),
@@ -774,7 +813,7 @@ impl Plugin for NshPlugin {
             self.ship(variant)?;
         }
         let scales: Vec<f32> = variants.iter().map(|(s, _)| *s).collect();
-        let code = image_module(&format!("asset:/{name}"), (w, h), &scales);
+        let code = image_module(&self.asset_url(&name), (w, h), &scales);
         Ok(Some(HookLoadOutput {
             code: code.into(),
             module_type: Some(ModuleType::Js),
@@ -1248,6 +1287,102 @@ mod tests {
     }
 
     #[test]
+    fn density_suffixes_use_one_strict_decimal_rule() {
+        for (suffix, want) in [
+            ("0.5", 0.5),
+            ("1.5", 1.5),
+            ("2", 2.0),
+            ("2.5", 2.5),
+            ("3", 3.0),
+        ] {
+            let name = format!("logo@{suffix}x.png");
+            let path = Path::new(&name);
+            assert_eq!(density(path), want);
+            assert!(has_density(path), "@{suffix}x");
+        }
+        for suffix in [
+            "",
+            ".",
+            ".5",
+            "2.",
+            "0",
+            "-2",
+            "+2",
+            "nan",
+            "inf",
+            "infinity",
+            "1e40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "1..2",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            let name = format!("logo@{suffix}x.png");
+            let path = Path::new(&name);
+            assert_eq!(density(path), 1.0, "@{suffix}x");
+            assert!(!has_density(path), "@{suffix}x");
+        }
+    }
+
+    /// A file name's `@<n>x` is a density only under the strict decimal rule
+    /// the core reads it by; else the image is sized at its pixels. Dividing
+    /// by 0 wrote `width: inf` into the image module.
+    #[test]
+    fn a_density_suffix_that_is_not_positive_leaves_the_size_in_pixels() {
+        for suffix in [
+            "0",
+            "-2",
+            "+2",
+            "inf",
+            "infinity",
+            "nan",
+            "1e40",
+            "1e-40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            let file = format!("flag@{suffix}x.png");
+            let dir = app("badscale", &file, &[(&file, (40, 30))]);
+            let bundle = bundled(&dir);
+            let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                code.contains("size: { width: 40, height: 30 }"),
+                "{file}: {}",
+                bundle.code
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_invalid_density_suffix_does_not_hide_density_variants() {
+        let dir = app(
+            "invalid-suffix-variants",
+            "flag@infx.png",
+            &[("flag@infx.png", (40, 30)), ("flag@infx@2x.png", (80, 60))],
+        );
+        let bundle = bundled(&dir);
+        let code = bundle.code.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            code.contains("size: { width: 40, height: 30 }"),
+            "{}",
+            bundle.code
+        );
+        assert!(code.contains("scales: [1, 2]"), "{}", bundle.code);
+        assert_eq!(
+            assets(&bundle),
+            ["img/flag@infx.png", "img/flag@infx@2x.png"]
+        );
+    }
+
+    #[test]
     fn variant_probe_leaves_an_nx_import_as_it_was() {
         let dir = app(
             "suffixed",
@@ -1425,6 +1560,8 @@ mod tests {
             r#"<rect class="animation" width="5" height="5" style="fill: red"/>"#,
             r#"<rect id="animate" width="5" height="5"/>"#,
             r#"<rect width="5" height="5" style="animation: none"/>"#,
+            "<style>@media (prefers-reduced-motion: reduce) { rect { animation: none !important } }</style>",
+            r#"<rect width="5" height="5" style="animation-name: NONE ! important"/>"#,
         ] {
             assert!(warnings(still).is_empty(), "{still}");
         }

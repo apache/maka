@@ -17,7 +17,8 @@ demo: guide-device
 | `window()` | `windowSize()`（`nsh`） | surface 的宽和高，单位为点。 |
 | `horizontal_size_class()`、`vertical_size_class()` | `horizontalSizeClass()`、`verticalSizeClass()`（`nsh`） | 窗口在每个方向上的空间是紧凑（`compact`）还是充裕（`regular`）（[尺寸类别](#尺寸类别)）。 |
 | `dark()` | `colorScheme()`（`nsh`） | 深色或浅色：系统的外观，或应用自己设置的外观（`set_color_scheme`、`setColorScheme`）。 |
-| `font_scale()` | `fontScale()`（`nsh`） | 用户偏好的文字大小相对于默认值的比例（1 为默认）。 |
+| `accent_color()` | `accentColor()`（`nsh`） | 用户在系统设置中选择的强调色，没有时为空（[`accentColor`](../modules/nsh.md#accentcolor)）。 |
+| `font_scale()` | `fontScale()`（`nsh`） | 用户偏好的文字大小相对于默认值的比例（1 为默认），或应用自己设置的文字大小（`set_font_scale`、`setFontScale`）。 |
 | `safe_area()` | `safeArea()`（`nsh`） | surface 中未被系统 UI 遮挡的 inset：上、右、下、左。 |
 | `cx.insets()` | `safeAreaInsets()`（`nsh`） | 调用组件渲染位置（页面、对话框）的 inset。 |
 | `keyboard_height()`、`keyboard_duration()` | `keyboardFrame()`（`nsh`） | 软键盘的高度和动画时长。 |
@@ -235,6 +236,40 @@ text("Today")
 
 文字大小缩放的是文字：所有允许字体缩放的 `<Text>` 和 `<Input>`，以及平台的提示框和 toast。长度保持原样：间距、宽高、圆角、边框和图片，无论写成点数还是类名（`p-4`、`rounded-lg`、`w-[2rem]`）。按内容决定大小的盒子会随文字一起变大。
 
+`set_font_scale(Some(1.3))`（TSX：`nsh` 中的 `setFontScale(1.3)`）让应用的文字使用自己的大小，用于应用内的文字大小设置。桌面应用就靠它提供这项设置：在 macOS 上，不设置它时 `fontScale()` 始终为 1。设置后 `font_scale()` 立即读到新值，所有允许字体缩放的文字重新排版，和用户修改系统设置时一样。系统设置变化时它保持不变，也优先于[宿主应用](#在嵌入它的应用中)设置的文字大小；`None`（`"system"`）恢复跟随它们。在 TSX 中，传入的值不是大于 0 的有限数时会抛出 `TypeError`。这个设置只在应用运行期间有效：要记住用户的选择，就把它存起来，启动时再设置一次。
+
+```tsx tabs
+import { signal, Text, View } from "nsh";
+import { setFontScale } from "nsh";
+
+const large = signal(false);
+
+<View onPress={() => { large.set(!large()); setFontScale(large() ? 1.3 : "system"); }} role="button" class="rounded-lg px-4 py-2 bg-neutral-200 dark:bg-neutral-800">
+  <Text class="text-neutral-900 dark:text-neutral-50">{large() ? "Default text size" : "Larger text"}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+let large = signal(false);
+
+view()
+    .on_press(move || {
+        large.set(!large.get());
+        set_font_scale(large.get().then_some(1.3));
+    })
+    .role(AccessibilityRole::Button)
+    .rounded_lg()
+    .px_4()
+    .py_2()
+    .bg(AdaptiveColor::rgb(0xe5e5e5, 0x262626))
+    .child(
+        text(move || if large.get() { "Default text size" } else { "Larger text" })
+            .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
+    )
+```
+
 ## 语言和地区
 
 `locale()` 是用户的区域设置，形式为 BCP 47 标签（Rust 中为 `locale().as_str()`）。在 TSX 中，`Intl` 默认按它格式化数字和日期，所以 `new Intl.NumberFormat().format(1234.5)` 在 `en-US` 下得到 `1,234.5`，在 `de-DE` 下得到 `1.234,5`。读取它的地方会在它变化时更新。
@@ -356,7 +391,7 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 ## 在嵌入它的应用中
 
-嵌入在原生应用中的 NSH 应用，会跟随宿主应用自己设置的语言和文字大小：嵌入 API 设置的语言和文字大小（Rust 中 [GPUI](./gpui.md)、[macOS](./macos.md)、[Linux](./linux.md) 和 [Windows](./windows.md) 的 `AppView::set_locale` 和 `set_font_scale`，[iOS](./ios.md) 上 Swift 的 `locale` 和 `fontScale`，[Android](./android.md) 上 Java 的 `setLocale` 和 `setFontScale`）代替系统的语言和文字大小。`locale()`、`localeSettings()` 的偏好语言（宿主应用的语言排在最前）、`Intl`、`fontScale()` 和文字会立即跟随，就像跟随系统设置的变化一样；宿主清除设置后恢复为系统的值。原生应用允许用户选择自己的语言或文字大小时使用它们。
+嵌入在原生应用中的 NSH 应用，会跟随宿主应用自己设置的语言和文字大小：嵌入 API 设置的语言和文字大小（Rust 中 [GPUI](./gpui.md)、[macOS](./macos.md)、[Linux](./linux.md) 和 [Windows](./windows.md) 的 `AppView::set_locale` 和 `set_font_scale`，[iOS](./ios.md) 上 Swift 的 `locale` 和 `fontScale`，[Android](./android.md) 上 Java 的 `setLocale` 和 `setFontScale`）代替系统的语言和文字大小。`locale()`、`localeSettings()` 的偏好语言（宿主应用的语言排在最前）、`Intl`、`fontScale()` 和文字会立即跟随，就像跟随系统设置的变化一样；宿主清除设置后恢复为系统的值。原生应用允许用户选择自己的语言或文字大小时使用它们。应用自己设置的语言和文字大小（`setLocale`、`setFontScale`）优先于宿主应用的设置。
 
 ## 在后台
 
@@ -555,8 +590,8 @@ let haptics_supported = os() == Os::Ios || (os() == Os::Android && os_version().
 `fontScale()` 跟随桌面的文字缩放，`pixelRatio()` 跟随显示器的缩放比例（包括小数缩放）。
 
 在 [macOS](./macos.md)（AppKit 后端）上，`platform.os` 为 `"macos"`，界面风格为 `"desktop"`，
-`platform.version` 为 macOS 的版本号。安全区域和键盘高度为 0，`colorScheme()` 实时跟随系统外观，`fontScale()` 为 1，
-`pixelRatio()` 为显示器的缩放比例（backing scale）。
+`platform.version` 为 macOS 的版本号。安全区域和键盘高度为 0，`colorScheme()` 实时跟随系统外观，`fontScale()` 为 1
+（除非应用设置了自己的文字大小，见[文字大小](#文字大小)），`pixelRatio()` 为显示器的缩放比例（backing scale）。
 
 在 [Windows](./windows.md) 上，`platform.os` 为 `"windows"`，界面风格为 `"desktop"`，`platform.version` 为 `"10.0"`，Windows 11
 上也是如此（Windows 沿用了这个版本号）。安全区域和键盘高度为 0，`colorScheme()` 实时跟随“设置 > 个性化 > 颜色”，`fontScale()`

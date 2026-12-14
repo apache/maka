@@ -3203,7 +3203,7 @@ pub trait Styled: Sized {
     /// Apple's Liquid Glass behind the element (`glassEffect`; iOS 26 and
     /// macOS 26), its `backdropFilter` elsewhere. Pass
     /// `GlassEffect::Regular.interactive()` for glass that reacts to presses
-    /// on macOS 27 and later (`"regular interactive"`).
+    /// on iOS 26 and macOS 27 and later (`"regular interactive"`).
     fn glass_effect(mut self, glass: impl Into<crate::Glass>) -> Self {
         self.style().value(
             StyleKey::GlassEffect,
@@ -3632,6 +3632,17 @@ pub trait Styled: Sized {
         self.style().bind_value(fit, |s, fit: crate::ResizeMode| {
             s.value(StyleKey::ObjectFit, PropertyValue::ObjectFit(Some(fit)));
         });
+        self
+    }
+
+    /// How an image's pixels are scaled (CSS's `image-rendering`):
+    /// [`crate::ImageRendering::Pixelated`] keeps them sharp squares when
+    /// enlarged (pixel art, sprite sheets).
+    fn image_rendering(mut self, rendering: crate::ImageRendering) -> Self {
+        self.style().value(
+            StyleKey::ImageRendering,
+            PropertyValue::Bool(rendering.is_pixelated()),
+        );
         self
     }
 
@@ -4393,6 +4404,26 @@ pub trait Styled: Sized {
         self.style().value(
             StyleKey::VerticalAlign,
             PropertyValue::VerticalAlign(crate::VerticalAlign::Middle),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline lowered to a subscript's (`align-sub`):
+    /// on a nested text, its characters (`<sub>`).
+    fn align_sub(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Sub),
+        );
+        self
+    }
+
+    /// Inside a text, its baseline raised to a superscript's
+    /// (`align-super`): on a nested text, its characters (`<sup>`).
+    fn align_super(mut self) -> Self {
+        self.style().value(
+            StyleKey::VerticalAlign,
+            PropertyValue::VerticalAlign(crate::VerticalAlign::Super),
         );
         self
     }
@@ -5296,6 +5327,8 @@ mod tests {
         same(s().align_text_top(), "align-text-top");
         same(s().align_text_bottom(), "align-text-bottom");
         same(s().align_middle(), "align-middle");
+        same(s().align_sub(), "align-sub");
+        same(s().align_super(), "align-super");
         same(s().text_pretty(), "text-pretty");
         same(s().whitespace_nowrap(), "whitespace-nowrap");
         same(s().whitespace_normal(), "whitespace-normal");

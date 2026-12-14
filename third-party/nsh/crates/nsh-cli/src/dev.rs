@@ -57,6 +57,23 @@ pub(crate) struct DevSession {
     /// The token `nsh test --attach` drives the session's hosts with, kept
     /// where that command finds it while the session runs.
     _attach: Option<crate::dev_port::AttachFile>,
+    /// The extension packages run on top of the app (`nsh run
+    /// --extension`), by entry, and the API the app offers them.
+    extensions: Vec<PathBuf>,
+    extension_api: Option<nsh_package::ApiVersion>,
+    /// The extensions the hosts run: one that changes reloads the app, as
+    /// a module cannot be unloaded and its `activate` ran.
+    published_extensions: std::cell::RefCell<Vec<nsh_dev::protocol::DevExtension>>,
+}
+
+/// `nsh run --auto-reload` / `nsh dev --auto-reload`: hosts apply each
+/// build as it comes instead of offering "Update ready · Reload".
+static AUTO_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes development sessions started from now on reload their hosts
+/// on every build ([`DevServer::set_auto_reload`]).
+pub(crate) fn set_auto_reload(on: bool) {
+    AUTO_RELOAD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Where a dev server listens.
@@ -100,14 +117,13 @@ impl DevSession {
         // entry (`"entry"`); its assets are named from it.
         let app_dir = nsh_bundler::app_dir::app_dir_of(&entry);
         // What its `"watch"` leaves out of the watcher.
-        let watch_ignored = crate::package::read_config(&entry)
-            .ok()
-            .map(|config| ignored_dirs(&config.watch.ignore, &app_dir))
-            .unwrap_or_default();
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
+        let watch_ignored = ignored_dirs(&config.watch.ignore, &app_dir);
         let server = start_server(listen, &app_dir, devices.clone())?;
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
         server.install_commands(install_commands(&app_dir));
         server.set_limits(limits.map(|l| l.to_string()));
+        server.set_auto_reload(AUTO_RELOAD.load(std::sync::atomic::Ordering::Relaxed));
         // `nsh test --attach` drives the hosts that take its steps, from this
         // machine, with the token only this user reads.
         let attach = match crate::dev_port::AttachFile::new(server.local_addr().port()) {
@@ -125,6 +141,18 @@ impl DevSession {
         // Browsers too, when there is a web runtime to serve (`nsh run
         // --target web` builds it in a checkout).
         let rust_root = crate::rust_app::is_root(&entry);
+        let extensions = crate::extension::dev_entries();
+        let extension_api = if extensions.is_empty() {
+            None
+        } else {
+            let config = crate::package::read_config(&entry)?;
+            match crate::updater::extension_api(&config)? {
+                Some(api) => Some(api),
+                None => anyhow::bail!(
+                    "--extension: the app declares no extension API (nsh.json \"extensions\": {{ \"api\" }})"
+                ),
+            }
+        };
         if let Ok(Some(runtime)) = crate::runtime::web(crate::runtime::WebKind::Dev, false) {
             let (page, files) =
                 crate::web::with_page_host(crate::web::dev_host(&runtime, rust_root)?, &entry)?;
@@ -145,6 +173,9 @@ impl DevSession {
             build_failed: Cell::new(false),
             rust_root,
             _attach: attach,
+            extensions,
+            extension_api,
+            published_extensions: Default::default(),
         };
         session.rebuild();
         // A Rust app's hosts that connect (the terminal's) run the root
@@ -373,7 +404,14 @@ impl DevSession {
             return;
         }
         self.server.building();
+        let Some((extensions, extension_files)) = self.build_extensions() else {
+            return;
+        };
+        // Another extension build: the app starts again with it.
+        let extensions_changed = *self.published_extensions.borrow() != extensions;
         let id = || {
+            // The build has already read the manifest; this id is for the
+            // app info the server carries, so a race here stays best-effort.
             self.app_id
                 .clone()
                 .or_else(|| crate::package::app_id(&self.entry).ok())
@@ -382,10 +420,17 @@ impl DevSession {
             match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
-                    self.watch_files
-                        .replace(built.watch_files.iter().cloned().collect());
+                    self.watch_files.replace(
+                        built
+                            .watch_files
+                            .iter()
+                            .chain(&extension_files)
+                            .cloned()
+                            .collect(),
+                    );
                     self.serve_assets(&built);
                     let capabilities = built.capabilities_json();
+                    self.published_extensions.replace(extensions.clone());
                     let summary =
                         self.summary(built.code.len(), built.bytecode.len(), built.elapsed);
                     self.server.publish(
@@ -398,6 +443,7 @@ impl DevSession {
                             id: id(),
                             window: crate::package::window_json(&self.entry),
                             application: crate::package::application_json(&self.entry),
+                            extensions,
                         },
                         None,
                         built.ui_sets,
@@ -414,15 +460,23 @@ impl DevSession {
                 // The compiled `<WebView>` passes the tag `webview` to
                 // `element` (`nsh_bundler::NativeUse::web_view`).
                 self.note_web_view(built.code.contains("webview"));
-                self.watch_files
-                    .replace(built.watch_files.iter().cloned().collect());
+                self.watch_files.replace(
+                    built
+                        .watch_files
+                        .iter()
+                        .chain(&extension_files)
+                        .cloned()
+                        .collect(),
+                );
                 self.serve_assets(&built);
                 // Other capabilities: the app starts again under them.
                 let patch = self
                     .hot
                     .borrow()
                     .as_ref()
-                    .filter(|previous| previous.capabilities == hot.capabilities)
+                    .filter(|previous| {
+                        previous.capabilities == hot.capabilities && !extensions_changed
+                    })
                     .map(|previous| hot.patch(previous));
                 let patch = match patch {
                     Some(nsh_bundler::HotPatch::Update { code, source_map }) => {
@@ -446,6 +500,7 @@ impl DevSession {
                         id: id(),
                         window: crate::package::window_json(&self.entry),
                         application: crate::package::application_json(&self.entry),
+                        extensions: extensions.clone(),
                     },
                     patch,
                     built.ui_sets,
@@ -454,6 +509,7 @@ impl DevSession {
                 // Hosts may run its update even when its bytecode did not
                 // compile: the next update is computed from it.
                 *self.hot.borrow_mut() = Some(hot);
+                self.published_extensions.replace(extensions);
                 match published {
                     Ok(()) => {
                         let summary = self.summary(code, bytecode, start.elapsed());
@@ -466,11 +522,42 @@ impl DevSession {
         }
     }
 
+    /// Builds the session's extensions for the API the app offers and
+    /// serves their files: what the hosts run, and the files their builds
+    /// read. `None` when one failed (reported to the hosts).
+    fn build_extensions(&self) -> Option<(Vec<nsh_dev::protocol::DevExtension>, Vec<PathBuf>)> {
+        let mut extensions = Vec::new();
+        let mut files = Vec::new();
+        for entry in &self.extensions {
+            let api = self
+                .extension_api
+                .expect("an app with extensions offers an API");
+            match crate::extension::compile_dev(entry, api) {
+                Ok(built) => {
+                    self.server.serve_files(built.assets);
+                    files.extend(built.watch_files);
+                    extensions.push(built.extension);
+                }
+                Err(err) => {
+                    self.build_failed.set(true);
+                    let plain = err.plain.clone();
+                    ui::report(&err.into_error(entry));
+                    self.server.publish_error(plain);
+                    return None;
+                }
+            }
+        }
+        extensions.sort_by(|a, b| a.id.cmp(&b.id));
+        Some((extensions, files))
+    }
+
     /// Tells a Rust app's Linux development host whether the app may make
     /// a web view: by its bundle (`bundle`), or as `nsh.json` keeps
     /// `webview` ([`crate::rust_app::set_dev_bundle_web_view`]).
     fn note_web_view(&self, bundle: bool) {
         let kept = || {
+            // The build has already read the manifest; this only keeps the
+            // host's earlier webview decision in step with it when it can.
             crate::package::read_config(&self.entry)
                 .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
         };
@@ -718,9 +805,9 @@ fn rust_changed_until(
     false
 }
 
-/// Normalizes an event path so deletions and renames match canonical entries in
-/// `watch_files` even when the leaf path no longer exists on disk.
-fn normalize_event_path(path: &Path) -> PathBuf {
+/// Match canonical watcher paths even when an ignored directory does not
+/// exist yet or an event reports a file that was deleted or renamed.
+fn normalize_watch_path(path: &Path) -> PathBuf {
     if let Ok(canonical) = dunce::canonicalize(path) {
         return canonical;
     }
@@ -744,10 +831,22 @@ fn normalize_event_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn is_excluded_path(path: &Path, root: &Path, ignored: &[PathBuf]) -> bool {
+fn is_excluded_path(path: &Path, src_dir: &Path, app_dir: &Path, ignored: &[PathBuf]) -> bool {
+    // Inside the app, the generated `.nsh` and installed `node_modules` are
+    // not its sources. The directories the app itself lives in are not
+    // judged: an app kept below one of that name still rebuilds. Only what
+    // follows the prefix `path` shares with the app directory is judged, so
+    // `../shared` next to the app counts as source, while `node_modules/pkg`
+    // of a project above the app stays excluded.
+    let shared = path
+        .components()
+        .zip(app_dir.components())
+        .take_while(|(a, b)| a == b)
+        .count();
     path.components()
+        .skip(shared)
         .any(|c| c.as_os_str() == ".nsh" || c.as_os_str() == "node_modules")
-        || in_nested_checkout(root, path)
+        || in_nested_checkout(src_dir, path)
         || ignored.iter().any(|dir| path.starts_with(dir))
 }
 
@@ -789,8 +888,10 @@ fn should_rebuild(
 ) -> bool {
     let filter_by_inputs = !build_failed && !watch_files.is_empty();
     event.paths.iter().any(|raw| {
-        let path = normalize_event_path(raw);
-        if is_excluded_path(raw, src_dir, ignored) || is_excluded_path(&path, src_dir, ignored) {
+        let path = normalize_watch_path(raw);
+        if is_excluded_path(raw, src_dir, app_dir, ignored)
+            || is_excluded_path(&path, src_dir, app_dir, ignored)
+        {
             return false;
         }
         if is_app_config(&path, src_dir, app_dir)
@@ -809,7 +910,8 @@ fn should_rebuild(
 }
 
 /// The absolute directories `ignore` names (`nsh.json`'s `"watch.ignore"`):
-/// entries are relative to `dir`, absolute ones as they are.
+/// resolve relative entries against `dir` so `../shared` matches the
+/// canonical paths of imported modules and local Rust dependencies.
 pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
     ignore
         .iter()
@@ -818,7 +920,7 @@ pub(crate) fn ignored_dirs(ignore: &[String], dir: &Path) -> Vec<PathBuf> {
             if path.is_absolute() {
                 path.to_path_buf()
             } else {
-                dir.join(path)
+                normalize_watch_path(&dir.join(path))
             }
         })
         .collect()
@@ -996,6 +1098,36 @@ mod tests {
     }
 
     #[test]
+    fn invalid_json_syntax_starts_a_session_but_unreadable_config_does_not() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-bad-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount, Text } from 'nsh'; mount(() => <Text />);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
+        assert!(session.build_failed.get());
+        drop(session);
+
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = super::DevSession::start(&entry, on_network(0), false, None, None)
+            .err()
+            .expect("an unreadable config fails");
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_file(dir.join("nsh.json")).unwrap();
+        std::fs::create_dir(dir.join("nsh.json")).unwrap();
+        let error = super::DevSession::start(&entry, on_network(0), false, None, None)
+            .err()
+            .expect("an unreadable config fails");
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn occupied_port_fails_without_moving_or_stopping_the_listener() {
         let taken = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
@@ -1084,7 +1216,9 @@ mod tests {
             event::{DataChange, ModifyKind},
         };
 
-        let dir = std::env::temp_dir().join(format!("nsh-nested-{}", std::process::id()));
+        let dir = dunce::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("nsh-nested-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let nested = dir.join(".worktrees/feature");
         std::fs::create_dir_all(nested.join("src")).unwrap();
@@ -1179,6 +1313,87 @@ mod tests {
             false,
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Removes its directory when dropped, so a failing assertion leaves
+    /// nothing behind.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn watch_ignore_resolves_siblings_of_the_app() {
+        let root = TempDir(
+            std::env::temp_dir().join(format!("nsh-ignore-sibling-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(root.0.join("app")).unwrap();
+        std::fs::create_dir_all(root.0.join("shared")).unwrap();
+        let root_dir = dunce::canonicalize(&root.0).unwrap();
+        let app = root_dir.join("app");
+        let ignored = super::ignored_dirs(&["../shared".into(), "../generated/types".into()], &app);
+
+        assert_eq!(
+            ignored,
+            [root_dir.join("shared"), root_dir.join("generated/types")]
+        );
+    }
+
+    /// Only `.nsh` and `node_modules` inside the app are left out, not those
+    /// in the path of the directory the app is kept in, with the entry in
+    /// the app directory or in a subdirectory of it (`"entry"`).
+    #[test]
+    fn an_app_below_a_nsh_or_node_modules_directory_still_rebuilds() {
+        use notify::{
+            Event, EventKind,
+            event::{DataChange, ModifyKind},
+        };
+
+        let saved = |path: std::path::PathBuf| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        let no_ignored: Vec<std::path::PathBuf> = Vec::new();
+        let no_watch_files = std::collections::HashSet::new();
+        for kept_in in [".nsh", "node_modules"] {
+            for entry_dir in ["", "app"] {
+                let kept = TempDir(std::env::temp_dir().join(format!(
+                    "nsh-kept-below-{}-{}-{}",
+                    std::process::id(),
+                    kept_in.trim_start_matches('.'),
+                    if entry_dir.is_empty() {
+                        "root"
+                    } else {
+                        entry_dir
+                    }
+                )));
+                let app = kept.0.join(kept_in).join("proj");
+                std::fs::create_dir_all(app.join(entry_dir)).unwrap();
+                std::fs::create_dir_all(kept.0.join(kept_in).join("shared")).unwrap();
+                let app = dunce::canonicalize(&app).unwrap();
+                let src = app.join(entry_dir);
+                let shared = app.parent().unwrap().join("shared");
+                let rebuilds = |path: std::path::PathBuf| {
+                    super::should_rebuild(
+                        &saved(path),
+                        &src,
+                        &app,
+                        &no_ignored,
+                        &no_watch_files,
+                        false,
+                    )
+                };
+                let case = format!("{kept_in} entry_dir={entry_dir:?}");
+                assert!(rebuilds(src.join("App.tsx")), "{case}");
+                assert!(rebuilds(app.join("lib/x.ts")), "{case}");
+                assert!(rebuilds(app.join("nsh.json")), "{case}");
+                assert!(rebuilds(shared.join("util.ts")), "{case}");
+                assert!(!rebuilds(app.join(".nsh/types/index.ts")), "{case}");
+                assert!(!rebuilds(app.join("node_modules/pkg/index.js")), "{case}");
+            }
+        }
     }
 
     #[test]

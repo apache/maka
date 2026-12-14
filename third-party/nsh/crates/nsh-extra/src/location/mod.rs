@@ -157,6 +157,15 @@ impl LocationRequest {
     }
 }
 
+/// When a read that waits `timeout` from `now` gives up; `None` when that
+/// is beyond what the monotonic clock holds, which no read outlasts. Adding
+/// the duration unchecked panics there: a duration holds more seconds than
+/// an `Instant` does.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn deadline(now: std::time::Instant, timeout: Option<Duration>) -> Option<std::time::Instant> {
+    now.checked_add(timeout?)
+}
+
 /// A position the device reported.
 ///
 /// What the device does not know is `None` (TS `null`, as the DOM's), never
@@ -798,8 +807,13 @@ mod js {
     fn millis(name: &str, value: Option<f64>) -> Result<Option<Duration>, JsError> {
         match value {
             None => Ok(None),
+            // A duration holds fewer seconds than a finite number does.
             Some(value) if value.is_finite() && value > 0.0 => {
-                Ok(Some(Duration::from_secs_f64(value / 1000.0)))
+                Duration::try_from_secs_f64(value / 1000.0)
+                    .map(Some)
+                    .map_err(|_| {
+                        JsError::Range(format!("`{name}` is too long a time, {value} milliseconds"))
+                    })
             }
             Some(value) => Err(JsError::Range(format!(
                 "`{name}` must be a positive number of milliseconds, not {value}"

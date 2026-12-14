@@ -154,8 +154,13 @@ go elsewhere under these rules rather than into them.
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
-  `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
+  `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).
+  Rust's counterpart to `setFontScale` is `element::set_font_scale(Option<f32>)` in the prelude.
+  Both JS runtimes call that same function. `None` follows the system or embedding app again.
+  The user's accent is `accentColor()`, CSS's `AccentColor` system color as a value (React Native has it only as
+  `PlatformColor` names, one per platform); Rust's `accent_color()` gives both shades as an `AdaptiveColor`, as
+  theme colors are.
 - **Parts**: a component's own `class` / `style` style its main part; every other part gets `<part>Class` /
   `<part>Style`, named after `gpui-base`'s part (`Dialog::backdrop` / `Dialog::popup`; `gpui-component`
   `Settings::header_style`). The part name never repeats the component (`contentStyle`, not `contentContainerStyle`:
@@ -373,6 +378,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **NavPage** | | | |
 | `headerShown` | `headerVisible` (default `true`) | States | `header` is the page's slot; as `headerBackVisible`, which stays |
 | **TextView** (`nsh/base`) | | | |
+| (none in GPUI Kit; the `Editor`'s `search`) | `searchMatches: TextViewRange[]` (UTF-16 offsets into `TextView.plainText`), `currentSearchMatch: number \| null`, parts `searchMatch` / `currentSearchMatch`, ref `revealRange(range)` | `Editor`'s `searchMatch` / `currentSearchMatch` parts and amber; `text_view/search.rs` | The Editor's words, so a find looks and reads alike in both. Ranges rather than a query: a reader's find spans many views (a conversation's messages), so the app finds and numbers the matches and each view draws its own. UTF-16 because JS strings index so and core text spans are UTF-16. `revealRange` as AppKit's `NSTextView.scrollRangeToVisible(_:)` and `Editor.revealPosition`: a range of the text, not a search-only method, so it serves a find and any other jump; centered; it waits a frame, since setting `currentSearchMatch` re-makes the blocks it moves between |
 | `onLinkPress(url)` | `onLinkPress({ url })` | Payloads | |
 | `caret` (a slot: the streaming reply's caret) | `streamingCaret` | States | Input's boolean `caret` is the part's switch; `cursor` is a style key. Rust `streaming_caret` |
 | `codeBlockScrollIndicator`, `tableScrollIndicator` | `codeBlockScrollbar`, `tableScrollbar` (default `true`) | States | As `scrollbar`. Rust `code_block_scrollbar`, `table_scrollbar` |
@@ -575,6 +581,7 @@ and `Input`'s React Native names follow the rules as well.
 | (new, an NSH addition) | Escape and back close it (`"cancel"`); a press outside closes it on the desktops too; the keyboard focus opens and holds nothing, as in `gpui-base` | Radix's hover card (`DismissableLayer`) | The card follows the pointer only, as `gpui-base`'s does: a focus that a click gave the trigger (a press handler's `focus()`, a menu giving the focus back as it closes) would otherwise keep it open after the pointer left. What a keyboard user needs goes where the focus can reach it, not only in the card. The card takes no focus of its own and traps none; the trigger keeps its own role |
 | **Switch** (`nsh/base`) | | | |
 | `SwitchTrack`, `SwitchThumb` (components the app nests in `Switch`, each given `checked`) | `trackClass` / `trackStyle`, `thumbClass` / `thumbStyle` of `Switch` | `switch.rs` `SwitchTrack`, `SwitchThumb`; `Dialog::backdrop` / `Dialog::popup` → `backdropClass` | Parts, as Dialog's: `Switch` renders the track, the thumb inside it, then its children, and shows its `checked` and `disabled` to them (`Interactive::project_checked` / `project_disabled`), so the app passes the value once and only the switch is an accessibility element |
+| (new, an NSH addition) the content of the thumb: Material 3's handle icon | `thumb` slot of `Switch`, as `Checkbox`'s `indicator` | `switch.rs`; `checkbox.rs` | The mark that travels with the thumb; `Switch` places it inside the thumb part and shows its `checked` and `disabled` to it, as for the part itself |
 | `SwitchTrackStyles` / `SwitchThumbStyles` `checked`, `disabled` | `checked:` / `disabled:` in `trackClass` / `thumbClass`; Rust `.checked(..)` / `.disabled_style(..)` in `track_style` / `thumb_style` | `SwitchStyles::checked` → `checkedStyle` | A part takes one class and one style; their state variants are its states |
 | `Switch::tab_index`, `tab_stop`, `track_focus` | (left out) | | The keyboard focus follows the view tree, as `Button`'s does |
 | (new) | `hitSlop: number \| Partial<Edges>`; Rust `.hit_slop(..)` | the host prop `hitSlop` (every view's), passed to the switch's view (the track and thumb inside it take none of their own); `Button`'s `hitSlop` | Neither `gpui-base`'s nor `gpui-component`'s `Switch` has one, as with `Button`: GPUI hit-tests a pointer against the bounds, which a mouse needs. A finger needs more around a small target (a switch with no label), so it is the host prop's name, type and meaning, with no new concept |
@@ -684,6 +691,7 @@ and `Input`'s React Native names follow the rules as well.
 | `accessibility_label` | `accessibilityLabel` (a range's end thumb) and `startAccessibilityLabel` (its start, default `accessibilityLabel`) | `slider.rs:484`, `SliderThumb::start` (`:824`) | A range has two elements to name, and NSH has no built-in strings |
 | Increment / decrement: `set_value(end ± step)` (a range collapses to one value, no event) | the thumb's step, snapped, `onChange` and `onChangeEnd` | `slider.rs:528-547` | Each thumb steps itself, and the app hears it |
 | (no keyboard) | each thumb a Tab stop; Right / Up and Left / Down a step, Page Up / Page Down a tenth of the range (on its scale; a step at least), Home / End as far as the thumb goes; each key `onChange` and `onChangeEnd` | WAI-ARIA APG slider pattern | `gpui-base` has none; `nsh-base` owns the behavior since NSH has no styled layer |
+| (no keyboard) | the ref's `focus(thumb?)` (`SliderApi`) | `NumberInput`'s `focus()`, `SliderThumbContext.start` | The default follows Tab order. A range also accepts `"start"` or `"end"` in value order, including on a right-to-left track. |
 | A thumb drag puts the thumb under the pointer | the thumb moves by the pointer's offset | `slider.rs:869-883` | No jump of up to half a thumb when it is grabbed off its center |
 | Two thumbs at one value: the dragged one is held by the other (`set_start` / `set_end`) | a drag that starts on them moves the one that can go the pointer's way, and keeps it (it stops at the other) | `slider.rs:106-120`, `:375-379` | They never stick together |
 | `gpui-component`'s thumb ring (a spring on hover and press) | `hover:`, `active:` (while dragged), `focus:` on `thumbClass`; `group-*` from the track | `gpui-component` `slider.rs:14-82` | The look and its motion are the app's (`transition-*`, `motion-reduce:`); `gpui-base` has none |
@@ -1023,6 +1031,17 @@ and `Input`'s React Native names follow the rules as well.
 | `gpui-component` `AvatarGroup::limit` (default 3), `child` / `children` | `limit` (default 3), the children | `avatar/avatar_group.rs` | Avatars past the limit stay out of the tree (`children_each`), not only out of the render |
 | `gpui-component` `AvatarGroup::ellipsis()` (a "⋯" avatar) | not followed: slot `overflow`, parts `overflowClass` / `overflowStyle`, `overflowAccessibilityLabel`; `total` (new) | `avatar/avatar_group.rs` | `ellipsis` is a flag after which the group draws a "⋯" avatar of its own; here the group draws nothing, so the flag becomes the app's content, and that content is the count of the people not shown ("+5", what avatar groups show: shadcn's, Material's, GitHub's), which a prop named `ellipsis` would misname. `overflow` names the part by what it stands for, whatever the app writes in it ("⋯" included). Screen readers read its content, or `overflowAccessibilityLabel` ("5 more people") in its place, the app's words as every string; `total` lets a long list pass only the avatars shown |
 | `gpui-component` `AvatarGroup`'s `flex_row_reverse` and negative margin | the app's `class` on the group and the avatars | `avatar/avatar_group.rs` | The overlap and stacking order are look; the group sets no direction |
+
+## Page transitions
+
+`"shared"` is one more value of a page's `animation`, rather than a prop of its own: how a page comes and goes has
+one name. It takes no key, as the views say which they are with `sharedElement`. `onTransitionStart` is UIKit's
+`navigationController(_:willShow:animated:)`, the first hook a push or a pop reaches. `onTransitionEnd` and
+`onGestureCancel` are the completion of the transition coordinator's `animateAlongsideTransition(_:completion:)`,
+which tells them apart by its context's `isCancelled`, as the iOS backend does. `didShow` does not fire for a swipe
+the user cancels, so it cannot end the transition. React Navigation's `transitionStart`, `transitionEnd` and
+`gestureCancel` are a second reference. The events are on the page, with `closing` as their payload names it;
+`onDismiss` keeps meaning the route is gone.
 
 ## Test drag timing
 

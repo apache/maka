@@ -73,7 +73,10 @@ pub struct Theme {
 /// variable (`bg-(--primary)`, `rounded-(--radius-lg)`,
 /// `text-(length:--font-size)`, `font-(family-name:--font-mono)`). The
 /// fonts `font-sans` and `font-mono` are what `font-sans` and `font-mono`
-/// set, as `--font-sans` and `--font-mono` are in Tailwind.
+/// set, as `--font-sans` and `--font-mono` are in Tailwind, and the numbers
+/// `radius-<step>` and `text-<step>` are the radius of `rounded-<step>` and
+/// the font size of `text-<step>`, as `--radius-*` and `--text-*` are, for
+/// the steps the Tailwind theme has ([`ClassTokens::step`]).
 ///
 /// Classes naming them are parsed with each appearance's values (one rule
 /// per appearance when they differ), so applying them costs what a palette
@@ -84,6 +87,9 @@ pub(crate) struct ClassTokens {
     colors: FxHashMap<Box<str>, AdaptiveColor>,
     numbers: FxHashMap<Box<str>, f32>,
     fonts: FxHashMap<Box<str>, Arc<str>>,
+    /// Whether a number is named `radius-*` or `text-*`, which may give a
+    /// step its value: without one, no step reads the tokens.
+    steps: bool,
 }
 
 static DEFAULT_TOKENS: LazyLock<Arc<ClassTokens>> =
@@ -92,11 +98,36 @@ static DEFAULT_TOKENS: LazyLock<Arc<ClassTokens>> =
 impl ClassTokens {
     /// The names classes give `theme`'s tokens.
     pub(crate) fn new(theme: &crate::element::Tokens) -> Self {
+        let numbers: FxHashMap<Box<str>, f32> =
+            theme.numbers().map(|(k, n)| (k.into(), n)).collect();
         ClassTokens {
             colors: theme.colors().map(|(k, c)| (k.into(), c)).collect(),
-            numbers: theme.numbers().map(|(k, n)| (k.into(), n)).collect(),
+            steps: numbers
+                .keys()
+                .any(|k| k.starts_with("radius-") || k.starts_with("text-")),
+            numbers,
             fonts: theme.fonts().map(|(k, f)| (k.into(), f.clone())).collect(),
         }
+    }
+
+    /// Whether some number may give a step its value ([`Self::step`]).
+    pub(crate) fn has_steps(&self) -> bool {
+        self.steps
+    }
+
+    /// The number `<scale>-<step>` (`radius-md`, `text-sm`): the value of a
+    /// named step of the Tailwind theme's scale, as Tailwind 4's
+    /// `--radius-md` is what `rounded-md` sets. It wins over the step of
+    /// the theme (Tailwind's, or `nsh.json` `"tailwind"`'s).
+    pub(crate) fn step(&self, scale: &str, step: &str) -> Option<f32> {
+        if !self.steps {
+            return None;
+        }
+        let mut name = String::with_capacity(scale.len() + 1 + step.len());
+        name.push_str(scale);
+        name.push('-');
+        name.push_str(step);
+        self.numbers.get(name.as_str()).copied()
     }
 
     /// The names of the colors, the numbers and the fonts.

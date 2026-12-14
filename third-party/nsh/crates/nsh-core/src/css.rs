@@ -323,10 +323,13 @@ fn oklab(args: &str, polar: bool) -> Option<Color> {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
         };
-        let h = angle(c[2])
-            .or_else(|| number(c[2]))
-            .unwrap_or(0.0)
-            .to_radians();
+        // `none` is a missing component, which CSS Color 4 reads as 0.
+        let h = if c[2].eq_ignore_ascii_case("none") {
+            0.0
+        } else {
+            angle(c[2]).or_else(|| number(c[2]))?
+        }
+        .to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
         let axis = |s: &str| -> Option<f32> {
@@ -963,9 +966,10 @@ fn spread_positions(stops: &mut [ColorStop]) {
         Some(DefiniteLength::Fraction(f)) => Some(f.0),
         _ => None,
     };
-    if stops
-        .iter()
-        .any(|s| s.position.is_some() && fraction(s).is_none())
+    if stops.is_empty()
+        || stops
+            .iter()
+            .any(|s| s.position.is_some() && fraction(s).is_none())
     {
         return;
     }
@@ -976,8 +980,13 @@ fn spread_positions(stops: &mut [ColorStop]) {
     if stops[n - 1].position.is_none() {
         stops[n - 1].position = Some(percentage(1.0).into());
     }
-    let mut max = 0.0f32;
-    let mut i = 0;
+    // CSS Images 4 §3.4.3 Step 2 clamps each stop to the largest preceding
+    // stop, not 0%, so seed `max` from the first stop rather than 0.0.
+    // The guard and Step 1 above guarantee `stops[0]` is a `Fraction`.
+    let Some(mut max) = fraction(&stops[0]) else {
+        return;
+    };
+    let mut i = 1;
     while i < n {
         let Some(p) = fraction(&stops[i]) else {
             // A run of unplaced stops up to the next placed one.
@@ -1499,6 +1508,21 @@ mod tests {
         assert_eq!(color("nope"), None);
     }
 
+    #[test]
+    fn oklch_rejects_an_invalid_hue() {
+        for bad in [
+            "oklch(0.7 0.1 banana)",
+            "oklch(0.7 0.1 30foo)",
+            "oklch(0.7 0.1 45%)",
+        ] {
+            assert_eq!(color(bad), None, "{bad}");
+        }
+        assert!(color("oklch(0.7 0.1 0.5turn)").is_some());
+        assert_eq!(color("oklch(0.7 0.1 none)"), color("oklch(0.7 0.1 0)"));
+        assert_eq!(color("oklch(0.7 0.1 NONE)"), color("oklch(0.7 0.1 0)"));
+        assert!(color("oklch(0.7 0.1 none)").is_some());
+    }
+
     /// Whether two packed colors differ by at most one step per channel:
     /// mixes of polar colors go through 8-bit inputs and `f32` math.
     fn near(a: Option<Color>, b: Option<Color>) -> bool {
@@ -1768,6 +1792,90 @@ mod tests {
         assert!(gradient("conic-gradient(red 10px, blue)").is_none());
         assert!(gradient("linear-gradient(red 90deg, blue)").is_none());
         assert!(gradient("linear-gradient(red 0 10px 20px, blue)").is_none());
+    }
+
+    #[test]
+    fn gradient_negative_stop_fixup() {
+        let fraction = |f: f32| DefiniteLength::from(percentage(f));
+        let red = color("red").unwrap();
+        let yellow = color("yellow").unwrap();
+        let blue = color("blue").unwrap();
+
+        // CSS Images 4 §3.4.3: a negative first stop stays negative and an
+        // unplaced stop between -50% and 50% lands at 0%, not 25%.
+        let g = gradient("linear-gradient(in oklab, red -50%, yellow, blue 50%)").unwrap();
+        assert_eq!(g.stops[0].color, red);
+        assert_eq!(g.stops[0].position, Some(fraction(-0.5)));
+        let mid = g.stops.iter().find(|s| s.color == yellow).unwrap();
+        assert_eq!(mid.position, Some(fraction(0.0)));
+        let last = g.stops.last().unwrap();
+        assert_eq!(last.color, blue);
+        assert_eq!(last.position, Some(fraction(0.5)));
+        let pos: Vec<f32> = g
+            .stops
+            .iter()
+            .map(|s| match s.position {
+                Some(DefiniteLength::Fraction(f)) => f.0,
+                other => panic!("expected fraction stop, got {other:?}"),
+            })
+            .collect();
+        assert!(pos.iter().all(|p| p.is_finite()));
+        assert!(pos.windows(2).all(|w| w[0] <= w[1]));
+
+        // Step 2 clamps a decreasing negative stop to the preceding stop (-20%),
+        // not to 0%.
+        let g = gradient("linear-gradient(in oklab, red -20%, blue -50%)").unwrap();
+        assert_eq!(
+            g.stops,
+            [
+                ColorStop {
+                    color: red,
+                    position: Some(fraction(-0.2)),
+                },
+                ColorStop {
+                    color: blue,
+                    position: Some(fraction(-0.2)),
+                },
+            ]
+        );
+
+        // Unplaced stop between two negative stops stays negative (-30%).
+        let g = gradient("linear-gradient(in oklab, red -50%, yellow, blue -10%)").unwrap();
+        assert_eq!(g.stops[0].position, Some(fraction(-0.5)));
+        let Some(DefiniteLength::Fraction(mid_pos)) =
+            g.stops.iter().find(|s| s.color == yellow).unwrap().position
+        else {
+            panic!("expected fraction midpoint");
+        };
+        assert!((mid_pos.0 - (-0.3)).abs() < 1e-6, "got {}", mid_pos.0);
+        assert_eq!(g.stops.last().unwrap().position, Some(fraction(-0.1)));
+
+        // Regression guard: omitted first/last stops still default to 0% / 100%,
+        // and a negative stop after an omitted first stop clamps to 0%.
+        let g = gradient("linear-gradient(in oklab, red, yellow, blue)").unwrap();
+        assert_eq!(g.stops[0].position, Some(fraction(0.0)));
+        assert_eq!(
+            g.stops.iter().find(|s| s.color == yellow).unwrap().position,
+            Some(fraction(0.5))
+        );
+        assert_eq!(g.stops.last().unwrap().position, Some(fraction(1.0)));
+
+        let g = gradient("linear-gradient(in oklab, red, yellow -50%, blue)").unwrap();
+        assert_eq!(g.stops[0].color, red);
+        assert_eq!(g.stops[0].position, Some(fraction(0.0)));
+        assert_eq!(g.stops[1].color, yellow);
+        assert_eq!(g.stops[1].position, Some(fraction(0.0)));
+        assert_eq!(g.stops.last().unwrap().color, blue);
+        assert_eq!(g.stops.last().unwrap().position, Some(fraction(1.0)));
+
+        // Mixed absolute lengths bypass `spread_positions` without leaking non-finite values.
+        let g = gradient("linear-gradient(in oklab, red -20px, yellow, blue 50px)").unwrap();
+        assert_eq!(g.stops[0].position, Some(DefiniteLength::from(px(-20.0))));
+        assert_eq!(g.stops[1].position, None);
+        assert_eq!(g.stops[2].position, Some(DefiniteLength::from(px(50.0))));
+
+        // Direct empty-slice guard on `spread_positions`.
+        spread_positions(&mut []);
     }
 
     #[test]

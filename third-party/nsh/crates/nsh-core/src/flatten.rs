@@ -1,0 +1,511 @@
+//! Mounting without a native view for nodes that only position children.
+//!
+//! A plain container that draws nothing, takes no events and sets nothing
+//! but its frame still costs a backend one native view: created, inserted,
+//! placed and recorded in the first frame's display list. [`Flattener`]
+//! rewrites a [`MountBatch`] so such nodes ("flat" nodes) get no view at all:
+//! their children are inserted into the nearest real ancestor (the "host")
+//! at the summed offset of the flat nodes between them, in tree order.
+//!
+//! A node is flat when it is created as [`ViewKind::View`], is first
+//! inserted under another `View` (real or flat), and the batch that creates
+//! it has no item about it other than `Create`, `Insert`, `Remove`,
+//! `Delete`, `Frame` and `TreeOrder`. Anything else about a flat node in a
+//! later batch (a style, events, props, a command, a move under a parent
+//! that is not a `View`) promotes it first: its view is created and put in
+//! its place, and its real descendants move under it. Promotion is one way.
+//!
+//! Hit testing needs nothing: a flat node has no handlers, so a press falls
+//! through to the host as it did through the container. Nodes created while
+//! a layout animation for insertions is active stay real, so they animate as
+//! one view.
+//!
+//! The batch the core produced is the logical tree; only the platform sees
+//! the rewritten one. Design and measurements: longbridge/nsh-docs
+//! `dev/android.md`, "Fewer views".
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    geometry::{Bounds, Point, Points, Size},
+    mount::{MountBatch, MountItem, ViewKind},
+    ops::NodeId,
+};
+
+#[derive(Debug)]
+struct Node {
+    kind: ViewKind,
+    flat: bool,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+    frame: Option<Bounds<Points>>,
+}
+
+/// Keeps the logical tree of one root's views and rewrites its batches so
+/// layout-only nodes get no native view (module docs).
+#[derive(Debug, Default)]
+pub struct Flattener {
+    nodes: HashMap<NodeId, Node>,
+    /// The frame last sent for a real view, in its host's coordinates.
+    sent: HashMap<NodeId, Bounds<Points>>,
+}
+
+impl Flattener {
+    /// A flattener that knows no views yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether `id` is mounted without a native view.
+    pub fn is_flat(&self, id: NodeId) -> bool {
+        self.nodes.get(&id).is_some_and(|n| n.flat)
+    }
+
+    /// The node whose view stands for `id`, for lookups by node id outside
+    /// batches (an anchor, bounds): `id` itself when it has a view; for a
+    /// flat node its host, with the node's origin in the host and its size.
+    pub fn resolve(&self, id: NodeId) -> (NodeId, Option<Point<Points>>, Option<Size<Points>>) {
+        let Some(node) = self.nodes.get(&id).filter(|n| n.flat) else {
+            return (id, None, None);
+        };
+        let Some(parent) = node.parent else {
+            return (id, None, None);
+        };
+        let host = self.host(parent);
+        let offset = self.offset(id);
+        let frame = node.frame.unwrap_or_default();
+        let at = Point {
+            x: Points(offset.x.0 + frame.origin.x.0),
+            y: Points(offset.y.0 + frame.origin.y.0),
+        };
+        (host, Some(at), Some(frame.size))
+    }
+
+    /// Rewrite `batch` in place for the platform.
+    pub fn rewrite(&mut self, batch: &mut MountBatch) {
+        let flat = self.choose(&batch.items);
+        // A released subtree's children need not leave their parent's list
+        // one by one (quadratic for a large one): the parent goes too.
+        let deleting: HashSet<NodeId> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Delete { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let items = std::mem::take(&mut batch.items);
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            self.apply(item, &flat, &deleting, &mut out);
+        }
+        batch.items = out;
+    }
+
+    /// The nodes this batch creates that can be flat.
+    fn choose(&self, items: &[MountItem]) -> HashSet<NodeId> {
+        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
+        let mut disqualified: HashSet<NodeId> = HashSet::new();
+        let mut candidates: HashSet<NodeId> = HashSet::new();
+        let mut inserted: HashSet<NodeId> = HashSet::new();
+        let mut animating_inserts = false;
+        for item in items {
+            match item {
+                MountItem::Create { id, kind } => {
+                    kinds.insert(*id, *kind);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    if !inserted.insert(*child) || !kinds.contains_key(child) {
+                        continue;
+                    }
+                    let parent_kind = kinds
+                        .get(parent)
+                        .copied()
+                        .or_else(|| self.nodes.get(parent).map(|n| n.kind));
+                    if kinds[child] == ViewKind::View
+                        && parent_kind == Some(ViewKind::View)
+                        && !animating_inserts
+                    {
+                        candidates.insert(*child);
+                    }
+                }
+                MountItem::LayoutAnimation(animation) => {
+                    animating_inserts = animation.create.is_some();
+                }
+                MountItem::Remove { .. }
+                | MountItem::Delete { .. }
+                | MountItem::Frame { .. }
+                | MountItem::TreeOrder(_) => {}
+                other => {
+                    if let Some(id) = subject(other) {
+                        disqualified.insert(id);
+                    }
+                }
+            }
+        }
+        candidates.retain(|id| !disqualified.contains(id));
+        candidates
+    }
+
+    fn apply(
+        &mut self,
+        item: MountItem,
+        flat: &HashSet<NodeId>,
+        deleting: &HashSet<NodeId>,
+        out: &mut Vec<MountItem>,
+    ) {
+        match item {
+            MountItem::Create { id, kind } => {
+                let is_flat = flat.contains(&id);
+                self.nodes.insert(
+                    id,
+                    Node {
+                        kind,
+                        flat: is_flat,
+                        parent: None,
+                        children: Vec::new(),
+                        frame: None,
+                    },
+                );
+                self.sent.remove(&id);
+                if !is_flat {
+                    out.push(MountItem::Create { id, kind });
+                }
+            }
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => self.insert(parent, child, before, out),
+            MountItem::Remove { id } => {
+                self.detach(id);
+                self.remove_views(id, out);
+            }
+            MountItem::Delete { id } => {
+                let parent = self.nodes.get(&id).and_then(|n| n.parent);
+                if parent.is_some_and(|p| deleting.contains(&p)) {
+                    if let Some(n) = self.nodes.get_mut(&id) {
+                        n.parent = None;
+                    }
+                } else {
+                    self.detach(id);
+                }
+                self.sent.remove(&id);
+                if let Some(node) = self.nodes.remove(&id) {
+                    for child in node.children {
+                        if let Some(c) = self.nodes.get_mut(&child) {
+                            c.parent = None;
+                        }
+                    }
+                    if node.flat {
+                        return;
+                    }
+                }
+                out.push(MountItem::Delete { id });
+            }
+            MountItem::Frame { id, frame } => {
+                let Some(node) = self.nodes.get_mut(&id) else {
+                    out.push(MountItem::Frame { id, frame });
+                    return;
+                };
+                let moved = node.frame.map(|f| f.origin) != Some(frame.origin);
+                node.frame = Some(frame);
+                if node.flat {
+                    if moved {
+                        for d in self.real_descendants(id) {
+                            self.sync_frame(d, false, out);
+                        }
+                    }
+                } else {
+                    self.sync_frame(id, true, out);
+                }
+            }
+            MountItem::TreeOrder(mut order) => {
+                order.retain(|id| !self.is_flat(*id));
+                out.push(MountItem::TreeOrder(order));
+            }
+            other => {
+                if let Some(id) = subject(&other)
+                    && self.is_flat(id)
+                {
+                    self.promote(id, out);
+                }
+                out.push(other);
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        before: Option<NodeId>,
+        out: &mut Vec<MountItem>,
+    ) {
+        let parent_is_view = self.nodes.get(&parent).map(|n| n.kind) == Some(ViewKind::View);
+        if self.is_flat(child) && !parent_is_view {
+            self.promote(child, out);
+        }
+        let was_attached = self.nodes.get(&child).is_some_and(|c| c.parent.is_some());
+        self.detach(child);
+        if let Some(c) = self.nodes.get_mut(&child) {
+            c.parent = Some(parent);
+        }
+        let Some(p) = self.nodes.get_mut(&parent) else {
+            // A parent this flattener never saw created (the root, a
+            // window's views): it and the child are real, as sent.
+            out.push(MountItem::Insert {
+                parent,
+                child,
+                before,
+            });
+            return;
+        };
+        let at = before
+            .and_then(|b| p.children.iter().position(|c| *c == b))
+            .unwrap_or(p.children.len());
+        p.children.insert(at, child);
+        let host = self.host(parent);
+        if self.is_flat(host) {
+            // Under a flat subtree not in the tree yet: its views go in when
+            // it does, and leave where they were until then.
+            if was_attached {
+                self.remove_views(child, out);
+            }
+            return;
+        }
+        // Between real views the core's sibling is already the right one.
+        let below = if host == parent && before.is_none_or(|b| !self.is_flat(b)) {
+            before
+        } else {
+            self.next_real_after(child, host)
+        };
+        let views = if self.is_flat(child) {
+            self.real_descendants(child)
+        } else {
+            vec![child]
+        };
+        for view in views {
+            out.push(MountItem::Insert {
+                parent: host,
+                child: view,
+                before: below,
+            });
+            self.sync_frame(view, false, out);
+        }
+    }
+
+    /// Detach `id` from its logical parent's children.
+    fn detach(&mut self, id: NodeId) {
+        let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else {
+            return;
+        };
+        if let Some(p) = self.nodes.get_mut(&parent)
+            && let Some(at) = p.children.iter().rposition(|c| *c == id)
+        {
+            p.children.remove(at);
+        }
+    }
+
+    fn remove_views(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
+        if self.is_flat(id) {
+            for view in self.real_descendants(id) {
+                out.push(MountItem::Remove { id: view });
+            }
+        } else {
+            out.push(MountItem::Remove { id });
+        }
+    }
+
+    /// Give flat `id` its view: create it where it is and move its real
+    /// descendants under it.
+    fn promote(&mut self, id: NodeId, out: &mut Vec<MountItem>) {
+        let moved = self.real_descendants(id);
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        node.flat = false;
+        let kind = node.kind;
+        let parent = node.parent;
+        out.push(MountItem::Create { id, kind });
+        if let Some(parent) = parent {
+            let host = self.host(parent);
+            if !self.is_flat(host) {
+                let below = self.next_real_after(id, host);
+                out.push(MountItem::Insert {
+                    parent: host,
+                    child: id,
+                    before: below,
+                });
+            }
+        }
+        self.sync_frame(id, false, out);
+        for view in moved {
+            out.push(MountItem::Insert {
+                parent: id,
+                child: view,
+                before: None,
+            });
+            self.sync_frame(view, false, out);
+        }
+    }
+
+    /// The nearest real node at or above `id` (`id` itself when unknown).
+    fn host(&self, mut id: NodeId) -> NodeId {
+        while let Some(node) = self.nodes.get(&id) {
+            match node.parent {
+                Some(parent) if node.flat => id = parent,
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// The offset of `id`'s frame origin in its host: the summed origins of
+    /// the flat nodes between them.
+    fn offset(&self, id: NodeId) -> Point<Points> {
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut at = self.nodes.get(&id).and_then(|n| n.parent);
+        while let Some(p) = at {
+            let Some(node) = self.nodes.get(&p) else {
+                break;
+            };
+            if !node.flat {
+                break;
+            }
+            if let Some(f) = node.frame {
+                x += f.origin.x.0;
+                y += f.origin.y.0;
+            }
+            at = node.parent;
+        }
+        Point {
+            x: Points(x),
+            y: Points(y),
+        }
+    }
+
+    /// Send real `id`'s frame in its host's coordinates (unless already sent,
+    /// or `force`).
+    fn sync_frame(&mut self, id: NodeId, force: bool, out: &mut Vec<MountItem>) {
+        let Some(frame) = self.nodes.get(&id).and_then(|n| n.frame) else {
+            return;
+        };
+        let offset = self.offset(id);
+        let placed = Bounds {
+            origin: Point {
+                x: Points(frame.origin.x.0 + offset.x.0),
+                y: Points(frame.origin.y.0 + offset.y.0),
+            },
+            size: frame.size,
+        };
+        if !force && self.sent.get(&id) == Some(&placed) {
+            return;
+        }
+        self.sent.insert(id, placed);
+        out.push(MountItem::Frame { id, frame: placed });
+    }
+
+    /// The topmost real nodes inside flat `id`, in tree order.
+    fn real_descendants(&self, id: NodeId) -> Vec<NodeId> {
+        let mut views = Vec::new();
+        if let Some(node) = self.nodes.get(&id) {
+            for child in &node.children {
+                self.collect_real(*child, &mut views);
+            }
+        }
+        views
+    }
+
+    fn collect_real(&self, id: NodeId, views: &mut Vec<NodeId>) {
+        match self.nodes.get(&id) {
+            Some(node) if node.flat => {
+                for child in &node.children {
+                    self.collect_real(*child, views);
+                }
+            }
+            _ => views.push(id),
+        }
+    }
+
+    fn first_real(&self, id: NodeId) -> Option<NodeId> {
+        match self.nodes.get(&id) {
+            Some(node) if node.flat => node.children.iter().find_map(|c| self.first_real(*c)),
+            _ => Some(id),
+        }
+    }
+
+    /// The first real view after `id`'s subtree among `host`'s views, the
+    /// sibling to insert `id`'s views below (`None`: on top).
+    fn next_real_after(&self, mut id: NodeId, host: NodeId) -> Option<NodeId> {
+        loop {
+            let parent = self.nodes.get(&id)?.parent?;
+            let siblings = &self.nodes.get(&parent)?.children;
+            // From the end: the usual case is a child just appended.
+            let at = siblings.iter().rposition(|c| *c == id)?;
+            if let Some(found) = siblings[at + 1..].iter().find_map(|s| self.first_real(*s)) {
+                return Some(found);
+            }
+            if parent == host {
+                return None;
+            }
+            id = parent;
+        }
+    }
+}
+
+/// The view an item is about, for the items that name one.
+fn subject(item: &MountItem) -> Option<NodeId> {
+    use MountItem as M;
+    Some(match item {
+        M::Create { id, .. }
+        | M::TrackStates { id, .. }
+        | M::ProjectStates { id, .. }
+        | M::Remove { id }
+        | M::Delete { id }
+        | M::Frame { id, .. }
+        | M::Overflow { id, .. }
+        | M::ViewStyle { id, .. }
+        | M::Text { id, .. }
+        | M::Events { id, .. }
+        | M::Image { id, .. }
+        | M::ScrollConfig { id, .. }
+        | M::ScrollContent { id, .. }
+        | M::ScrollBy { id, .. }
+        | M::StickyCells { id, .. }
+        | M::ScrollBehavior { id, .. }
+        | M::Refreshing { id, .. }
+        | M::Canvas { id, .. }
+        | M::Shader { id, .. }
+        | M::GpuView { id, .. }
+        | M::ShaderTransition { id, .. }
+        | M::NavShader { id, .. }
+        | M::ShaderInput { id }
+        | M::AnimationBindings { id, .. }
+        | M::Gestures { id, .. }
+        | M::ViewProps { id, .. }
+        | M::AccessibilityLabel { id, .. }
+        | M::Input { id, .. }
+        | M::InputValue { id, .. }
+        | M::InputContent { id, .. }
+        | M::ScreenConfig { id, .. }
+        | M::NativeProps { id, .. }
+        | M::ModalConfig { id, .. }
+        | M::Component { id, .. }
+        | M::ComponentPropSlots { id, .. }
+        | M::ComponentProps { id, .. }
+        | M::Command { id, .. } => *id,
+        M::Insert { child, .. } => *child,
+        M::TreeOrder(_)
+        | M::LayoutDirection { .. }
+        | M::Appearance { .. }
+        | M::Keymap(_)
+        | M::LayoutAnimation(_)
+        | M::Animation(_) => return None,
+    })
+}
+
+#[cfg(test)]
+#[path = "flatten_tests.rs"]
+mod tests;

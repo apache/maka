@@ -11,7 +11,7 @@ order: 12.2
 | API | What it is | Platforms |
 |---|---|---|
 | `TabBar` | The system's tab bar | iOS, Android |
-| [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android |
+| [`Haptics`](#haptics) | The device's haptic feedback | iOS, Android, macOS |
 | [`AppSettings`](#appsettings) | The app's page in the system's settings | iOS, Android |
 | [`InputAccessoryView`](#inputaccessoryview) | A bar over the keyboard | iOS |
 | [`BackHandler`](#backhandler) | The back button | Android |
@@ -446,7 +446,7 @@ fn open_settings_button() -> impl IntoElement {
 
 ## Haptics
 
-On iOS and Android; elsewhere its calls return at once.
+On iOS, Android and macOS; elsewhere its calls return at once.
 
 ```ts
 const Haptics: {
@@ -456,13 +456,15 @@ const Haptics: {
 };
 ```
 
-The device plays a haptic under the user's finger: a selection that changed, an element that collided, a task that ended. On iOS it is a feedback generator's (`UISelectionFeedbackGenerator`, `UIImpactFeedbackGenerator`, `UINotificationFeedbackGenerator`); on Android, the view's haptic feedback. Nothing plays on a device without haptics, nor when the user turned them off (Android's touch feedback setting, iOS's system haptics).
+The device plays a haptic under the user's finger: a selection that changed, an element that collided, a task that ended. On iOS it is a feedback generator's (`UISelectionFeedbackGenerator`, `UIImpactFeedbackGenerator`, `UINotificationFeedbackGenerator`); on Android, the view's haptic feedback; on macOS, the trackpad's (`NSHapticFeedbackManager`). Nothing plays on a device without haptics, nor when the user turned them off (Android's touch feedback setting, iOS's system haptics, macOS's "Force Click and haptic feedback", which the system applies itself).
 
 | Member | Rust | Description |
 |---|---|---|
 | `selection()` | `haptic(Haptic::Selection)` | A selection changed: a picker's value, a segment, a slider's step. |
 | `impact(style)` | `haptic(Haptic::Impact(HapticImpact::Medium))`, ... | An element collided; `style` is its weight, `"medium"` by default. |
 | `notification(kind)` | `haptic(Haptic::Notification(HapticNotification::Success))`, ... | A task succeeded, produced a warning or failed; `"success"` by default. |
+
+On macOS a selection is the alignment tick (`NSHapticFeedbackPattern.alignment`), a successful notification is the level change, and every other haptic is the generic tap, whatever its weight. The trackpad plays only while a finger rests on it, so a haptic from a key press or a timer is silent.
 
 A name it does not know throws a `TypeError`. Android has no constant for every haptic: it plays the closest one (`CONFIRM` and `REJECT` for success and error, from Android 11; a long press for a warning and, before Android 11, for an error).
 

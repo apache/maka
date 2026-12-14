@@ -495,20 +495,25 @@ fn text_scale() -> f32 {
     }
 }
 
+/// Sizes the grid to `frame`. A box with no room for one cell (a tab out of
+/// the layout is laid out at nothing, a dock before its first layout at a
+/// sliver) is no size to fit: the terminal keeps the grid it has, so hiding
+/// it never shrinks the screen to one cell and resizes the program, and
+/// showing it again needs no replay of the output.
 fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height: Points) {
-    if frame.size.width.0 <= 0.0
-        || frame.size.height.0 <= 0.0
-        || cell_width.0 <= 0.0
+    if cell_width.0 <= 0.0
         || line_height.0 <= 0.0
+        || frame.size.width < cell_width
+        || frame.size.height < line_height
     {
         return;
     }
     let cols = (frame.size.width.0 / cell_width.0)
         .floor()
-        .clamp(1.0, u16::MAX as f32) as u16;
+        .min(u16::MAX as f32) as u16;
     let rows = (frame.size.height.0 / line_height.0)
         .floor()
-        .clamp(1.0, u16::MAX as f32) as u16;
+        .min(u16::MAX as f32) as u16;
     term.resize(TerminalSize::new(cols, rows));
 }
 
@@ -654,81 +659,44 @@ fn row(
         let cursor = emu.cursor()?;
         (at.index() == first_screen + cursor.row as usize).then_some(cursor.col)
     });
-    let backgrounds = line;
     view()
         .h(move || Length::from(lh.get()))
         .justify_center()
-        // The cells' backgrounds fill the whole row, as a terminal's do
-        // (a span's background would only cover the glyphs' ink).
-        .child(dynamic(move || {
-            let cw = cell_width.get();
-            let mut col = 0usize;
-            let mut boxes = Vec::new();
-            for run in backgrounds.get().runs {
-                let cols = text_width(&run.text);
-                if let (_, Some(bg)) = colors(run.style) {
-                    boxes.push(
-                        view()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(Length::from(cw * col as f32))
-                            .w(Length::from(cw * cols as f32))
-                            .bg(bg)
-                            .into_element(),
-                    );
-                }
-                col += cols;
-            }
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .pointer_events(PointerEvents::None)
-                .children(boxes)
-        }))
-        // The text, placed by cell as the backgrounds and the cursor are:
-        // a font's own advances drift off the grid (a wide character's is
-        // rarely two cells, and the text engine spaces CJK from Latin), so
-        // the line is drawn as segments, each at its column. One selection
-        // runs across them, and a copy gives the line whole.
+        // The line's cells, made again when the line changes, straight in
+        // the row (no layer of their own: a row of a busy terminal is made
+        // again on every write, so each node here is work per update).
+        // First the cells' backgrounds, which fill the whole row as a
+        // terminal's do (a span's background would only cover the glyphs'
+        // ink), then the text, placed by cell as the backgrounds and the
+        // cursor are: a font's own advances drift off the grid (a wide
+        // character's is rarely two cells, and the text engine spaces CJK
+        // from Latin), so the line is drawn as segments, each at its
+        // column. One selection runs across them, and a copy gives the
+        // line whole.
         .child(dynamic(move || {
             let cw = cell_width.get().0;
             let font = font.get();
             let line = line.get();
+            let mut cells = backgrounds(&line, cw);
             let parts = segments(&line, cw, |g| advance(&font, g));
             if parts.is_empty() {
                 // An empty line keeps its empty text: a blank line stays in
                 // a copy.
-                return text("").select_text().into_element();
+                cells.push(text("").select_text().into_element());
+                return cells;
             }
-            view()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .justify_center()
-                .children(
-                    parts
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, part)| {
-                            text("")
-                                .select_text()
-                                .whitespace_nowrap()
-                                .when(i > 0, |t| t.continues_text(true))
-                                .absolute()
-                                .left(px(part.x))
-                                .when(part.spacing != 0.0, |t| t.letter_spacing(px(part.spacing)))
-                                .children(part.runs.into_iter().map(run_view).collect::<Vec<_>>())
-                                .into_element()
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .into_element()
+            cells.extend(parts.into_iter().enumerate().map(|(i, part)| {
+                let (x, spacing) = (part.x, part.spacing);
+                segment_view(part.runs)
+                    .select_text()
+                    .whitespace_nowrap()
+                    .when(i > 0, |t| t.continues_text(true))
+                    .absolute()
+                    .left(px(x))
+                    .when(spacing != 0.0, |t| t.letter_spacing(px(spacing)))
+                    .into_element()
+            }));
+            cells
         }))
         // What an input method is composing, over the cells from the cursor
         // on, underlined as platforms mark it, on the theme's background.
@@ -901,9 +869,44 @@ fn colors(s: TerminalStyle) -> (Option<AdaptiveColor>, Option<AdaptiveColor>) {
     )
 }
 
-fn run_view(run: TerminalRun) -> AnyElement {
-    let s = run.style;
-    let mut el = text(run.text);
+/// The cells' backgrounds in `line`, `cell` points wide: a box under each
+/// run with a background of its own, none for the others.
+fn backgrounds(line: &TerminalLine, cell: f32) -> Vec<AnyElement> {
+    let mut col = 0usize;
+    let mut boxes = Vec::new();
+    for run in &line.runs {
+        let cols = text_width(&run.text);
+        if let (_, Some(bg)) = colors(run.style) {
+            boxes.push(
+                view()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(cell * col as f32))
+                    .w(px(cell * cols as f32))
+                    .bg(bg)
+                    .pointer_events(PointerEvents::None)
+                    .into_element(),
+            );
+        }
+        col += cols;
+    }
+    boxes
+}
+
+/// A segment's text: its runs as spans, or a lone run's text and style on
+/// the text itself (a node fewer). A dim or hidden lone run stays a span,
+/// so its opacity is its glyphs' and not a selection's over them.
+fn segment_view(mut runs: Vec<TerminalRun>) -> Text {
+    if runs.len() == 1 && !runs[0].style.dim && !runs[0].style.hidden {
+        let run = runs.pop().expect("one run");
+        return styled(text(run.text), run.style);
+    }
+    text("").children(runs.into_iter().map(run_view).collect::<Vec<_>>())
+}
+
+/// `el` in a run's style: its colors, weight, slant and lines.
+fn styled(mut el: Text, s: TerminalStyle) -> Text {
     if let (Some(fg), _) = colors(s) {
         el = el.text_color(fg);
     }
@@ -919,6 +922,12 @@ fn run_view(run: TerminalRun) -> AnyElement {
     if s.strikethrough {
         el = el.line_through();
     }
+    el
+}
+
+fn run_view(run: TerminalRun) -> AnyElement {
+    let s = run.style;
+    let mut el = styled(text(run.text), s);
     if s.dim || s.hidden {
         el = el.opacity(if s.hidden { 0.0 } else { 0.6 });
     }

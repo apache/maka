@@ -87,8 +87,12 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
-    element::{Renderer, Style},
-    geometry::{Axis, Bounds, Point, Points, Size},
+    element::{
+        Renderer, Style,
+        desktop::{WindowRef, current_window},
+        watch_measure,
+    },
+    geometry::{Axis, Bounds, Edges, Point, Points, Size},
     prelude::*,
 };
 
@@ -404,6 +408,16 @@ pub enum DockAreaEvent {
     /// event alone.
     #[args(placement, open)]
     DockOpenChange(DockPlacement, bool),
+    /// Desktop only (macOS, Windows, Linux): a tab was dragged out of the
+    /// area's window and released there, outside it. The layout does not
+    /// change: to tear the panel off, open a window (`Window.open`, placed
+    /// at `screen_point` when there is one) and move the panel into an
+    /// area there. `screen_point` is where the pointer lifted, in screen
+    /// coordinates (`Window.open`'s `defaultPosition`); `None` where the platform
+    /// does not tell a window where it is on screen (Linux). An area in a
+    /// modal (a `Dialog`) reports nothing.
+    #[args(panel, screen_point)]
+    PanelDropOutside(PanelId, Option<Point<Points>>),
 }
 
 /// The methods of a [`DockArea`]'s ref.
@@ -576,9 +590,32 @@ pub fn DockArea(props: DockAreaProps, cx: Scope<DockAreaEvent>) -> impl IntoElem
 /// (`SplitView`), so the slots it places in the panels are its own.
 pub(crate) fn area_view(a: AreaCx) -> View {
     a.watch();
+    super::tab_group::cancel_drag_on_escape(a);
+    let me = element_ref();
+    // Where it is in its root view, in the batch that moves it (also when
+    // a container around it moved it without changing its frame).
+    watch_measure(
+        move || me.node(),
+        move |m: &Measurement, root: Size<Points>| {
+            a.root.replace(root);
+            // A terminal sizes the area by its content (a row or two), not
+            // its parent: the drawers keep the window's edges there, or the
+            // sheet would sit above the area's top, off the screen.
+            if crate::terminal::is_terminal() {
+                return;
+            }
+            a.insets.set(Edges {
+                top: m.page.y,
+                right: root.width - (m.page.x + m.frame.size.width),
+                bottom: root.height - (m.page.y + m.frame.size.height),
+                left: m.page.x,
+            });
+        },
+    );
     // Its size is its parent's: what it holds never makes it bigger (no
     // minimum from its content), and what does not fit is clipped.
     view()
+        .element_ref(&me)
         .relative()
         .flex_row()
         .overflow_hidden()
@@ -658,6 +695,32 @@ pub(crate) struct DockDrag {
 /// `nsh/base` that renders the area in its own view (`SplitView`).
 pub(crate) type AreaEmit = Rc<dyn Fn(DockAreaEvent)>;
 
+/// Per-column min/max size constraints for components built on [`AreaCx`]
+/// (`SplitView`). Plain `DockArea` leaves bounds unset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SizeBounds {
+    pub(crate) min: Points,
+    pub(crate) max: Option<Points>,
+}
+
+impl Default for SizeBounds {
+    fn default() -> Self {
+        Self {
+            min: PANEL_MIN_SIZE,
+            max: None,
+        }
+    }
+}
+
+/// Optional per-column bounds for [`AreaCx`]: the left dock, and the center
+/// split's child that holds only the named panel. The owner names the panel,
+/// so the area knows nothing of what its panels are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AreaBounds {
+    pub(crate) left: SizeBounds,
+    pub(crate) center_panel: Option<(&'static str, SizeBounds)>,
+}
+
 /// What the area's views and listeners share (`Copy`: handles).
 #[derive(Clone, Copy)]
 pub(crate) struct AreaCx {
@@ -683,6 +746,11 @@ pub(crate) struct AreaCx {
     pub(crate) presented: Signal<Option<DockPlacement>>,
     /// The area's size.
     size: Signal<Size<Points>>,
+    /// How far the area's edges are from those of its root view (the
+    /// window's content, a modal, the surface): what the compact
+    /// presentation's drawers and backdrops, laid out against the root
+    /// view, keep inside the area by. Zero until it is laid out.
+    pub(crate) insets: Signal<Edges<Points>>,
     dock_drag: Signal<Option<DockDrag>>,
     /// Bumped each time the drop indicator's or the insertion line's
     /// overlay is first laid out (a commit after it opened): the key of the
@@ -690,6 +758,15 @@ pub(crate) struct AreaCx {
     pub(crate) indicator_shown: Signal<u32>,
     /// The last edit of a controlled area, until the app passes a layout.
     pending: Stored<Option<Area>>,
+    /// The size of the area's root view (the window's content, a modal),
+    /// whose coordinates a drag's pointer is in: a release past it is
+    /// outside the window. Zero until it is laid out.
+    pub(crate) root: Stored<Size<Points>>,
+    /// The window the area renders in, kept while rendering: where a tab
+    /// released outside it lands on screen.
+    window: Stored<WindowRef>,
+    /// Optional per-column min/max bounds (`SplitView`).
+    bounds: Option<Memo<AreaBounds>>,
 }
 
 impl AreaCx {
@@ -700,8 +777,26 @@ impl AreaCx {
         emit: impl Fn(DockAreaEvent) + 'static,
         resizable: bool,
     ) -> Self {
+        Self::with_bounds(props, emit, resizable, None)
+    }
+
+    /// Like [`Self::new`], with reactive min/max bounds for the left dock
+    /// and `"content"` split column (`SplitView`).
+    pub(crate) fn with_bounds(
+        props: DockAreaProps,
+        emit: impl Fn(DockAreaEvent) + 'static,
+        resizable: bool,
+        bounds: Option<Memo<AreaBounds>>,
+    ) -> Self {
+        let dock_min = move |placement: DockPlacement| match (bounds, placement) {
+            (Some(b), DockPlacement::Left) => b.get().left.min,
+            _ => PANEL_MIN_SIZE,
+        };
         let own = signal(untracked(|| {
-            Area::from_layout(&props.default_layout.get().unwrap_or_default())
+            Area::from_layout_with_dock_min(
+                &props.default_layout.get().unwrap_or_default(),
+                dock_min,
+            )
         }));
         // The last layout the app passed, as the area read it: ids and all.
         let passed = stored(None::<DockAreaLayout>);
@@ -713,7 +808,7 @@ impl AreaCx {
                     Some(prior) => layout.keeping_ids_of(&prior),
                     None => layout,
                 };
-                let area = Area::from_layout(&layout);
+                let area = Area::from_layout_with_dock_min(&layout, dock_min);
                 passed.replace(Some(area.to_layout()));
                 area
             }
@@ -748,14 +843,52 @@ impl AreaCx {
             current: signal(None),
             presented: signal(None),
             size,
+            insets: signal(Edges::default()),
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
+            root: stored(Size::default()),
+            window: stored(current_window()),
+            bounds,
         }
     }
 
+    /// Where `pointer` (in the root view's coordinates) is on screen: the
+    /// window's content origin plus it. `None` where the platform does not
+    /// tell a window its position (Linux: GTK on Wayland, and GTK 4 on X11
+    /// too, reports its content at the origin) or the window has not
+    /// reported its state yet.
+    pub(crate) fn screen_point(self, pointer: Point<Points>) -> Option<Point<Points>> {
+        if !matches!(
+            os(),
+            nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Windows
+        ) {
+            return None;
+        }
+        let state = self.window.with(|w| untracked(|| w.state()))?;
+        Some(state.content_bounds.origin + pointer)
+    }
+
+    /// The size of the area's window's content, as the window last
+    /// reported it; `None` before it has.
+    pub(crate) fn window_content_size(self) -> Option<Size<Points>> {
+        let state = self.window.with(|w| untracked(|| w.state()))?;
+        Some(state.content_bounds.size)
+    }
+
+    fn dock_bounds(self, placement: DockPlacement) -> SizeBounds {
+        match (self.bounds, placement) {
+            (Some(bounds), DockPlacement::Left) => bounds.get().left,
+            _ => SizeBounds::default(),
+        }
+    }
+
+    fn center_panel_bounds(self) -> Option<(&'static str, SizeBounds)> {
+        self.bounds.and_then(|bounds| bounds.get().center_panel)
+    }
+
     /// Reports `event` to whoever renders the area.
-    fn emit(self, event: DockAreaEvent) {
+    pub(crate) fn emit(self, event: DockAreaEvent) {
         // Called outside the stored value's borrow: a listener may reach the
         // area again.
         let emit = self.emit.get();
@@ -1160,6 +1293,8 @@ pub(crate) fn node_view(a: AreaCx, node: NodeId) -> AnyElement {
 struct Slot {
     node: NodeId,
     size: Option<Points>,
+    min_size: Points,
+    max_size: Option<Points>,
     /// It takes the room the others leave.
     grows: bool,
     visible: bool,
@@ -1175,19 +1310,29 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
         let Some(Shape::Split(split)) = shape else {
             return Vec::new();
         };
+        let center_panel = a.center_panel_bounds();
         let mut slots: Vec<Slot> = split
             .children
             .iter()
             .zip(&split.sizes)
-            .map(|(&child, &size)| Slot {
-                node: child,
-                size,
-                grows: false,
-                visible: a.area.with(|area| {
-                    area.panels_under(child)
-                        .iter()
-                        .any(|panel| a.visible(panel))
-                }),
+            .map(|(&child, &size)| {
+                let (visible, bounds) = a.area.with(|area| {
+                    let panels = area.panels_under(child);
+                    let visible = panels.iter().any(|panel| a.visible(panel));
+                    let bounds = match (center_panel, panels.as_slice()) {
+                        (Some((id, bounds)), [panel]) if panel.as_str() == id => bounds,
+                        _ => SizeBounds::default(),
+                    };
+                    (visible, bounds)
+                });
+                Slot {
+                    node: child,
+                    size,
+                    min_size: bounds.min,
+                    max_size: bounds.max,
+                    grows: false,
+                    visible,
+                }
             })
             .collect();
         // The last shown slot takes what the others leave, whatever its
@@ -1235,6 +1380,10 @@ fn split_view(a: AreaCx, node: NodeId) -> AnyElement {
                 let child = slot.get_untracked().node;
                 resizable_panel()
                     .size(move || slot.with(|s| s.size.filter(|_| !s.grows)))
+                    .min_size(move || {
+                        slot.with(|s| if s.grows { PANEL_MIN_SIZE } else { s.min_size })
+                    })
+                    .max_size(move || slot.with(|s| s.max_size.filter(|_| !s.grows)))
                     .visible(move || slot.get().visible)
                     .child(node_view(a, child))
             },
@@ -1406,10 +1555,12 @@ fn dock_sizing(a: AreaCx, placement: DockPlacement) -> DockSizing {
             })
         })
         .unwrap_or(Points::ZERO);
+    let bounds = a.dock_bounds(placement);
     DockSizing::new(placement)
         .with_area_width(size.width)
         .with_area_height(size.height)
         .with_opposite_dock_size(opposite)
+        .with_size_bounds(bounds.min, bounds.max)
 }
 
 /// The size the dock at `placement` shows at for its `size` (tracked):
@@ -1439,7 +1590,8 @@ fn collapsible(a: AreaCx, placement: DockPlacement) -> bool {
 /// range, or (a collapsible one) following the pointer below its minimum,
 /// towards closing.
 fn shown_dock_size(a: AreaCx, placement: DockPlacement, raw: Points) -> Points {
-    if raw < PANEL_MIN_SIZE && collapsible(a, placement) {
+    let min = a.dock_bounds(placement).min;
+    if raw < min && collapsible(a, placement) {
         return raw.max(Points::ZERO);
     }
     dock_sizing(a, placement).clamp(raw)
@@ -1449,12 +1601,13 @@ fn shown_dock_size(a: AreaCx, placement: DockPlacement, raw: Points) -> Points {
 /// nearer closed than its minimum closes (keeping its size for when it
 /// opens), otherwise it takes the size within its range.
 fn end_dock_drag(a: AreaCx, placement: DockPlacement, raw: Points) {
-    if collapsible(a, placement) && raw < PANEL_MIN_SIZE * 0.5 {
+    let min = a.dock_bounds(placement).min;
+    if collapsible(a, placement) && raw < min * 0.5 {
         a.edit(|area| area.set_dock_open(placement, false));
         return;
     }
     let size = dock_sizing(a, placement).clamp(raw);
-    a.edit(|area| area.set_dock_size(placement, size));
+    a.edit(|area| area.set_dock_size_with_min(placement, size, min));
 }
 
 // --- The drag preview -------------------------------------------------------

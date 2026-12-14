@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `79cdf201c902501d60cb01e786373207c05e33af`.
+synchronized through revision `ca5e3ec5a5375f62b813e8cdd7d6c81964353b03`.
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -135,8 +135,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   fall-through and read-only hidden input (#4225), conceal/replacement
   decorations (#4217), popup `close_on_escape` (#4108), Android read-only
   soft-keyboard suppression (#4560), browser DOM `IdTable` / generational
-  `Rows` reclamation (#4463), and reactive memo/effect throw fixes (#4459,
-  #4460, #4464, #4470). Declined upstream `Image.retainPrevious` (#4200) is
+  `Rows` reclamation (#4463), reactive memo/effect throw fixes (#4459,
+  #4460, #4464, #4470), macOS IME prefix preservation after clearing editor
+  input (#5767), and macOS active-focus-window control focus release (#5768).
+  Declined upstream `Image.retainPrevious` (#4200) is
   removed; Maka's `LiveImage` uses double-`<Image>` A/B slots instead.
   Retained local extensions include `reactive.rs` `parent()` slot-reuse cycle
   guard, `nsh-updater` `Staged::scratch_dir()`, video `captureFrame`, global
@@ -173,26 +175,16 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not
-  drop the bar update. Includes upstream `longbridge/nsh#5502`
-  (`b0962015ec229f011320d14948799df9f161f2f9`), which finds the stack's own
-  hidden `UITabBar` during `collect_tab_bars` while continuing to skip hidden
-  containers.
-- **iOS interactive Liquid Glass:** includes upstream `longbridge/nsh#5326`
-  (`7183348247db189fdea6a0bf491f6b78f6a63c58`) across `decor.rs`, `visual.rs`,
-  `native_view.rs`, and `nsh-engine` platform tests so interactive glass
-  surfaces route touches into UIKit's glass container and respond to presses.
+  drop the bar update. (Earlier backports `#5502`, `#5326`, and `#5316` are
+  now part of the synced upstream baseline `ca5e3ec5a`, including Android
+  `CoverDecode.java`.)
 - **iOS image decoding:** ImageIO selects a bounded single-frame raster size
   and uses a 64 MiB decoded-frame budget. Animations that don't fit show their
   first frame rather than accumulating all frames in memory. Once a native zoom
   settles, inline images re-decode from their mounted bytes at the zoomed pixel
   size, within the same bounds, without another download or app load event.
   Natural-size decodes keep Canvas crop coordinates intact when the raster
-  fits the byte budget, even past the view-sized long-edge limit. Only the
-  iOS portion of `longbridge/nsh#5316`
-  (`ebbda0fb238076454bfb9f7d04c685616632d09d`) is backported; Android files
-  are intentionally omitted. Changes to `image.rs`, `mount.rs`, and
-  `canvas/offscreen.rs` ensure cover-resized rasters decode large enough to
-  fill their view and include cover dimensions in their cache key.
+  fits the byte budget, even past the view-sized long-edge limit.
 
 ## Maintenance and verification
 

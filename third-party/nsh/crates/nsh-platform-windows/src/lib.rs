@@ -44,6 +44,7 @@ mod fps;
 mod geom;
 mod gfx;
 mod global_shortcut;
+mod gpu_view;
 mod image;
 mod input;
 mod keyboard;

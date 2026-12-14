@@ -110,7 +110,7 @@ use super::{
 use crate::text_view::{
     Parser,
     common::Slugger,
-    document::{Block, ColumnAlign, Document, Footnote, Table, TableCell},
+    document::{Block, ColumnAlign, Document, Footnote, ListItem, Table, TableCell},
     extension::ConversionId,
 };
 
@@ -121,8 +121,13 @@ use crate::text_view::{
 pub(crate) struct SharedBlock(Arc<Block>);
 
 impl SharedBlock {
-    fn new(block: Block) -> Self {
+    pub(crate) fn new(block: Block) -> Self {
         Self(Arc::new(block))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.0, &b.0)
     }
 }
 
@@ -412,6 +417,8 @@ struct Prefix {
     code: Option<CodePrefix>,
     /// A cached fenced block proved not to be the strict tail block.
     code_failed: bool,
+    /// Items of the open tight list that a later item closed.
+    list: Option<ListPrefix>,
 }
 
 impl Incremental {
@@ -832,6 +839,277 @@ impl TablePrefix {
             rows,
         })
     }
+}
+
+/// The items of a tight list that is the whole tail, closed by the start
+/// of a later item, so that a list growing at its end is parsed from its
+/// last item on and not from its first.
+///
+/// An item ends where a line at column 0 starts the next item of the same
+/// list: that line closes all that is open in the item before it (code,
+/// HTML, a nested list, a quote: what they hold is indented, and the line
+/// is not), it interrupts the item's paragraph, and no later line reaches
+/// back into it. What ties the items of a list together is what the strict
+/// shape below excludes:
+///
+/// - a blank line anywhere makes the list loose, every item of it: a list
+///   with one is read whole;
+/// - a line that is not indented to the item's content and does not start
+///   an item (a lazy line, or the end of the list) is read whole, as are
+///   tabs before the text of a line (columns);
+/// - a heading in an item takes an anchor that depends on the headings
+///   before it;
+/// - a definition anywhere has the whole text read already (`may_define`);
+/// - `$`, the private markers and entities of them, as for tables.
+///
+/// The parser still decides what each line is: the items before the last
+/// item's line are kept only when the parse of the text from the list's
+/// start or from the last kept item gives one list with an item for every
+/// such line. Only lines the streaming repair left as written are kept.
+struct ListPrefix {
+    /// The list's text up to the start of the line of its last item.
+    source: String,
+    marker: ListMarker,
+    ordered: bool,
+    start: u32,
+    /// The items before that line.
+    items: Vec<ListItem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMarker {
+    /// `-`, `*` or `+`.
+    Bullet(u8),
+    /// `.` or `)` after the number.
+    Ordered(u8),
+}
+
+impl ListMarker {
+    /// The marker of the item `line` starts at column 0, and where the
+    /// item's content starts: one space after the marker, then text that is
+    /// not a rule.
+    fn read(line: &str) -> Option<(Self, usize)> {
+        let bytes = line.as_bytes();
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (marker, width) = match (digits, bytes.first()?) {
+            (0, &c @ (b'-' | b'*' | b'+')) => (Self::Bullet(c), 1),
+            (1..=9, _) => match bytes.get(digits)? {
+                &c @ (b'.' | b')') => (Self::Ordered(c), digits + 1),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let content = line.get(width + 1..)?;
+        if bytes.get(width) != Some(&b' ')
+            || content.starts_with([' ', '\t'])
+            || is_blank_line(content)
+            || content
+                .bytes()
+                .all(|b| matches!(b, b'-' | b'*' | b'_' | b' ' | b'\t' | b'\n'))
+        {
+            return None;
+        }
+        Some((marker, width + 1))
+    }
+}
+
+impl ListPrefix {
+    /// `source` read as one tight list, with its items before the line of
+    /// the last one kept. `None` when the general parser must read it.
+    fn parse(
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        unchanged: usize,
+    ) -> Option<(Block, Self)> {
+        let first = source.split_inclusive('\n').next()?;
+        let (marker, _) = ListMarker::read(first)?;
+        let starts = Self::shape(source, marker)?;
+        let last = *starts.last()?;
+        if last > unchanged {
+            return None;
+        }
+        let (ordered, start, loose, items) =
+            Self::parse_items(parser, conversion, source, &starts)?;
+        let kept = starts.len() - 1;
+        let cache = Self {
+            source: source[..last].to_owned(),
+            marker,
+            ordered,
+            start,
+            items: items[..kept].to_vec(),
+        };
+        let list = Block::List {
+            ordered,
+            start,
+            loose,
+            items,
+        };
+        Some((list, cache))
+    }
+
+    /// The list grown to `source`, its kept items reused: the text from the
+    /// last kept item's line on is parsed alone.
+    fn append(
+        &mut self,
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        unchanged: usize,
+    ) -> Option<Block> {
+        if self.source.len() > unchanged {
+            return None;
+        }
+        let suffix = source.strip_prefix(self.source.as_str())?;
+        let starts = Self::shape(suffix, self.marker)?;
+        let (ordered, _, loose, parsed) = Self::parse_items(parser, conversion, suffix, &starts)?;
+        if ordered != self.ordered {
+            return None;
+        }
+        let last = *starts.last()?;
+        let kept = starts.len() - 1;
+        let mut items = Vec::with_capacity(self.items.len() + parsed.len());
+        items.extend_from_slice(&self.items);
+        items.extend_from_slice(&parsed);
+        if kept > 0 && self.source.len() + last <= unchanged {
+            self.items.extend(parsed.into_iter().take(kept));
+            self.source.push_str(&suffix[..last]);
+        }
+        Some(Block::List {
+            ordered,
+            start: self.start,
+            loose,
+            items,
+        })
+    }
+
+    /// Where the lines of `source` that start an item with `marker` start,
+    /// from its first line, which must be one, to its last line that has
+    /// ended; `None` when a line that has ended is outside the shape (the
+    /// type's documentation). The line that has not ended is the parser's.
+    fn shape(source: &str, marker: ListMarker) -> Option<Vec<usize>> {
+        if !TablePrefix::local(source) {
+            return None;
+        }
+        let mut starts = Vec::new();
+        let mut content = 0;
+        let mut at = 0;
+        for line in source.split_inclusive('\n') {
+            let here = at;
+            at += line.len();
+            if !line.ends_with('\n') {
+                break;
+            }
+            let rest = match ListMarker::read(line) {
+                Some((m, width)) if m == marker => {
+                    starts.push(here);
+                    content = width;
+                    &line[width..]
+                }
+                Some(_) => return None,
+                None => {
+                    let indent = line.bytes().take_while(|&b| b == b' ').count();
+                    if starts.is_empty() || indent < content || is_blank_line(line) {
+                        return None;
+                    }
+                    &line[indent..]
+                }
+            };
+            if Self::heading(rest) {
+                return None;
+            }
+        }
+        (!starts.is_empty()).then_some(starts)
+    }
+
+    /// Whether `line`, the content of an item's line, may hold a heading
+    /// (inside the quotes and items it starts), or a tab before its text.
+    fn heading(line: &str) -> bool {
+        let mut rest = line;
+        loop {
+            if rest.starts_with('\t') {
+                return true;
+            }
+            let trimmed = rest.trim_start_matches(' ');
+            if trimmed.starts_with('\t') {
+                return true;
+            }
+            if let Some(quoted) = trimmed.strip_prefix('>') {
+                rest = quoted;
+            } else if let Some(marked) = list_marker(trimmed) {
+                rest = marked;
+            } else {
+                return trimmed.starts_with('#');
+            }
+        }
+    }
+
+    /// `source` parsed as one list with an item for each line of `starts`
+    /// (and perhaps one for the line that has not ended).
+    fn parse_items(
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+        starts: &[usize],
+    ) -> Option<(bool, u32, bool, Vec<ListItem>)> {
+        let tree = tree(parser, super::Source::original(source), false);
+        let nodes = tree.root.children()?.as_slice();
+        let [Node::List(list)] = nodes else {
+            return None;
+        };
+        // Every line found to start an item starts one, at its first
+        // column. Lines, not offsets: the parse may insert private markers.
+        let (mut line, mut from) = (1, 0);
+        let numbers = starts.iter().map(|&at| {
+            line += source[from..at].bytes().filter(|&b| b == b'\n').count();
+            from = at;
+            line
+        });
+        let lines = list
+            .children
+            .iter()
+            .map(|item| item.position().map(|p| (p.start.line, p.start.column)))
+            .collect::<Option<Vec<_>>>()?;
+        if lines.len() < starts.len() || !numbers.zip(&lines).all(|(n, &l)| l == (n, 1)) {
+            return None;
+        }
+        let mut converter = Converter::new(
+            parser,
+            &tree.source,
+            std::slice::from_ref(&tree),
+            false,
+            conversion,
+        );
+        let mut blocks = Vec::new();
+        converter.blocks_into(nodes, &mut blocks);
+        match blocks.pop() {
+            Some(Block::List {
+                ordered,
+                start,
+                loose: false,
+                items,
+            }) if blocks.is_empty()
+                && items.len() == lines.len()
+                && !items.iter().any(|item| has_heading(&item.children)) =>
+            {
+                Some((ordered, start, false, items))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether `blocks` hold a heading at any depth, however it was written
+/// (`#`, an underline, HTML): its anchor depends on the headings before it.
+fn has_heading(blocks: &[Block]) -> bool {
+    blocks.iter().any(|block| match block {
+        Block::Heading { .. } => true,
+        Block::List { items, .. } => items.iter().any(|item| has_heading(&item.children)),
+        Block::Blockquote { children, .. } | Block::Details { children, .. } => {
+            has_heading(children)
+        }
+        _ => false,
+    })
 }
 
 /// The opening line of a fenced code block, read with the strict shape the
@@ -1415,6 +1693,21 @@ impl Prefix {
             if open && let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
                 self.table = Some(cache);
                 return Some(Read::Open(vec![Block::Table(table)], Vec::new()));
+            }
+            if open {
+                let mut cached_list = self.list.take();
+                if let Some(cache) = &mut cached_list
+                    && let Some(list) = cache.append(parser, conversion, &source, unchanged)
+                {
+                    self.list = cached_list;
+                    return Some(Read::Open(vec![list], Vec::new()));
+                }
+                if let Some((list, cache)) =
+                    ListPrefix::parse(parser, conversion, &source, unchanged)
+                {
+                    self.list = Some(cache);
+                    return Some(Read::Open(vec![list], Vec::new()));
+                }
             }
         }
         let mut tree = tree(parser, source, first);
@@ -2427,6 +2720,120 @@ mod tests {
             }
         }
         source
+    }
+
+    /// Lists that a stream grows item by item: every prefix, in steps that
+    /// cut lines and markers anywhere, read as one parse reads it.
+    #[test]
+    fn growing_lists_match_whole_parses() {
+        let items = |n: usize, item: &dyn Fn(usize) -> String| {
+            let mut text = String::from("Intro.\n\n");
+            for i in 0..n {
+                text.push_str(&item(i));
+            }
+            text
+        };
+        let sources = [
+            items(40, &|i| {
+                format!("- `item_{i}`: calls `foo()` then **bar**\n")
+            }),
+            items(30, &|i| format!("{}. step {i} with *emphasis\n", i + 3)),
+            items(30, &|i| format!("{}) step {i}\n", i + 1)),
+            items(20, &|i| {
+                format!("* a {i}\n  continued line {i}\n  - nested {i}\n    - deeper\n")
+            }),
+            items(20, &|i| {
+                format!("+ [{}] task {i}\n", if i % 2 == 0 { " " } else { "x" })
+            }),
+            items(12, &|i| {
+                format!("- code {i}\n  ```rust\n  let a = {i};\n  ```\n")
+            }),
+            items(12, &|i| {
+                format!("- quote {i}\n  > quoted\n  > # head {i}\n")
+            }),
+            items(12, &|i| format!("- lazy {i}\ncontinues here\n")),
+            items(12, &|i| format!("- spaced {i}\n\n")),
+            items(12, &|i| {
+                format!("- {i} https://example.com/{i} and www.example.org\n")
+            }),
+            items(12, &|i| format!("- 中文 **重点：**{i}，下一句\n")),
+            items(12, &|i| format!("- a {i}\n* b {i}\n")),
+            items(12, &|i| format!("- a {i}\n- - -\n- ---\n")),
+            items(12, &|i| format!("- <div>html {i}\n  </div>\n- `open {i}\n")),
+            items(12, &|i| format!("- a {i}\n-\n- b\n")),
+            items(12, &|i| format!("- # heading {i}\n- text\n")),
+            items(12, &|i| format!("- a\n  ---\n- a {i}\n  ===\n")),
+            items(12, &|i| format!("- <h2>a</h2>\n- b {i}\n  > a\n  > ---\n")),
+            String::from("# a\n\n") + &items(12, &|i| format!("- a\n  ---\n- b {i}\n")),
+            items(12, &|i| format!("- $x_{i}$ math\n")),
+            items(12, &|i| format!("- a {i}\n\tb\n")),
+            items(12, &|i| format!("- [link {i}][r]\n")) + "\n[r]: /x\n",
+            items(12, &|i| format!("- item {i}\n")) + "\nAfter the list.\n\n- again\n",
+            items(12, &|i| format!("- item {i}\n")) + "```\ncode\n```\n",
+            items(12, &|i| format!("- item {i}\n")) + "# Heading\n",
+        ];
+        for streaming in [true, false] {
+            let p = parser(streaming);
+            for source in &sources {
+                for step in [1, 5, 23] {
+                    grow_whole(&p, source, step);
+                }
+            }
+        }
+    }
+
+    /// The parse of a 400-item list streamed 24 bytes at a time, its own
+    /// cost alone: the mean of the first and the last tenth of the updates.
+    /// `cargo test --release -p nsh-base --lib bench_list_stream_parse --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_list_stream_parse() {
+        let p = parser(true);
+        let mut source = String::from("Intro.\n\n");
+        for n in 0..400 {
+            source.push_str(&format!("- `item_{n}`: calls `foo()` then `bar()`\n"));
+        }
+        let mut read = Incremental::default();
+        let mut times = Vec::new();
+        let mut end = 0;
+        while end < source.len() {
+            end = (end + 24).min(source.len());
+            let text = shared(&source[..end]);
+            let start = std::time::Instant::now();
+            std::hint::black_box(read.parse(&p, &text));
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let tenth = times.len() / 10;
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        println!(
+            "{} updates, total {:.1} ms, mean first/last tenth {:.3} / {:.3} ms",
+            times.len(),
+            times.iter().sum::<f64>(),
+            mean(&times[..tenth]),
+            mean(&times[times.len() - tenth..])
+        );
+    }
+
+    /// A long tight list keeps the items a later item closed.
+    #[test]
+    fn growing_lists_keep_closed_items() {
+        let p = parser(true);
+        let shapes: [&dyn Fn(usize) -> String; 4] = [
+            &|i| format!("- `item_{i}`: calls `foo()`\n"),
+            &|i| format!("{}. step {i} at https://example.com/{i}\n", i + 1),
+            &|i| format!("* a {i}\n  more\n  - nested {i}\n"),
+            &|i| format!("- code {i}\n  ```\n  x\n  ```\n"),
+        ];
+        for item in shapes {
+            let mut source = String::from("Intro.\n\n");
+            for i in 0..50 {
+                source.push_str(&item(i));
+            }
+            let read = grow_whole(&p, &source, 7);
+            let kept = read.prefix.list.as_ref().map_or(0, |l| l.items.len());
+            assert_eq!(kept, 49, "{source}");
+        }
     }
 
     #[test]

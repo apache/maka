@@ -782,11 +782,7 @@ fn request_paint(window: &AppWindow) {
     if !crate::window::is_paintable(window.hwnd) {
         return;
     }
-    // New damage: a window not waiting on a retry gets the whole budget again
-    // (device loss elsewhere takes `device_lost`, which keeps it).
-    if !window.retry_armed.get() {
-        window.retry_count.set(0);
-    }
+    crate::surface::refill_retry_budget(&window.retry_count, &window.retry_armed);
     request_paint_keep_budget(window);
 }
 
@@ -1439,7 +1435,7 @@ pub(crate) fn handle(
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
-            if !crate::window::is_full_screen(hwnd) {
+            if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: plain call on this window.
@@ -2550,6 +2546,31 @@ mod tests {
         assert!(!visible, "Hide processed during drain must not show window");
     }
 
+    /// A settings change reads the system again: `pixelRatio()` stays the
+    /// scale of the window the app shows, not the hidden host window's
+    /// (#5849).
+    #[test]
+    fn a_settings_change_keeps_the_app_windows_pixel_ratio() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = open_test_window(surface, 7, None);
+        let window = get(surface, 7).unwrap();
+        let host = crate::window::dpi(app.hwnd()) as f32 / 96.0;
+        let scale = host * 1.5;
+        window
+            .reported
+            .set(Some(Size::new(Points(800.0), Points(600.0))));
+        window.scale.set(scale);
+        surface.window_environment();
+        assert_eq!(surface.environment.get().pixel_ratio, scale);
+        crate::system::host_environment_changed(surface);
+        let after = surface.environment.get().pixel_ratio;
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert_eq!(after, scale, "the host window's scale is {host}");
+    }
+
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {
         use nsh_core::{
             Command, MountItem,
@@ -2868,6 +2889,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         });
         let menu = MenuItem::Submenu {
             label: label.into(),
@@ -3401,44 +3423,31 @@ mod tests {
         assert!(surface.swap.borrow().is_some());
         assert!(sec.swap.borrow().is_some());
 
+        // A window recovered once it shows a frame of a swap chain made on a
+        // device newer than `since`. Not by the swap chain's address: the new
+        // one can get the address of the one the device loss released.
+        let recovered = |swap: &RefCell<Option<crate::gfx::SwapChain>>, since: u64| {
+            swap.borrow()
+                .as_ref()
+                .is_some_and(|s| s.generation() != since && s.shows_a_frame())
+        };
+
         // 1. Device loss during `ResizeBuffers` on the main window resets `gfx`
         // and recovers both main and secondary windows.
         let gen_before = crate::gfx::generation();
-        let main_ptr_before = surface.swap.borrow().as_ref().unwrap().raw_ptr();
-        let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
         surface.invalidate();
         crate::gfx::fail_next_resize(DXGI_ERROR_DEVICE_REMOVED);
         surface.paint();
         assert_ne!(crate::gfx::generation(), gen_before);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (surface
-            .swap
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.raw_ptr() == main_ptr_before || !s.shows_a_frame())
-            || sec
-                .swap
-                .borrow()
-                .as_ref()
-                .is_none_or(|s| s.raw_ptr() == sec_ptr_before || !s.shows_a_frame()))
+        while (!recovered(&surface.swap, gen_before) || !recovered(&sec.swap, gen_before))
             && std::time::Instant::now() < deadline
         {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(
-            surface
-                .swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != main_ptr_before && s.shows_a_frame())
-        );
-        assert!(
-            sec.swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != sec_ptr_before && s.shows_a_frame())
-        );
+        assert!(recovered(&surface.swap, gen_before));
+        assert!(recovered(&sec.swap, gen_before));
 
         // 2. Device loss during `GetBuffer` (`target()`) on secondary AppWindow
         // also resets `gfx` and recovers both windows.
@@ -3454,27 +3463,15 @@ mod tests {
         };
         wait_ready();
         let gen_before = crate::gfx::generation();
-        let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
         crate::gfx::fail_next_target(DXGI_ERROR_DEVICE_REMOVED);
         paint(surface, &sec);
         assert_ne!(crate::gfx::generation(), gen_before);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while sec
-            .swap
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.raw_ptr() == sec_ptr_before || !s.shows_a_frame())
-            && std::time::Instant::now() < deadline
-        {
+        while !recovered(&sec.swap, gen_before) && std::time::Instant::now() < deadline {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(
-            sec.swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != sec_ptr_before && s.shows_a_frame())
-        );
+        assert!(recovered(&sec.swap, gen_before));
 
         close_all(surface);
         // SAFETY: destroying the test app host window.
@@ -3535,22 +3532,45 @@ mod tests {
         // others, which must not refill their retry budgets.
         crate::gfx::fail_every_target(Some(DXGI_ERROR_DEVICE_REMOVED));
         let gen_start = crate::gfx::generation();
+        let (refilled_start, by_loss_start) = crate::surface::budgets_refilled();
         surface.invalidate();
-        pump_for(6_000);
-        let gen_settled = crate::gfx::generation();
-        pump_for(1_500);
-        let gen_after = crate::gfx::generation();
+        // Retries have stopped once no device is lost for well over the
+        // longest retry delay.
+        let longest = crate::surface::RETRY_DELAYS_MS.iter().max().copied();
+        let quiet = std::time::Duration::from_millis(2 * u64::from(longest.unwrap_or(0)) + 1_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut last_gen = gen_start;
+        let mut last_loss = std::time::Instant::now();
+        while last_loss.elapsed() < quiet {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retries must stop once budgets are spent"
+            );
+            pump_for(10);
+            if crate::gfx::generation() != last_gen {
+                last_gen = crate::gfx::generation();
+                last_loss = std::time::Instant::now();
+            }
+        }
+        let losses = last_gen.wrapping_sub(gen_start);
+        let (refilled, by_loss) = crate::surface::budgets_refilled();
+        let refilled = u64::from(refilled - refilled_start);
         let budget = crate::surface::RETRY_DELAYS_MS.len() as u64;
         eprintln!(
-            "device losses: {} while failing, {} after settling (budget {budget} per window)",
-            gen_settled.wrapping_sub(gen_start),
-            gen_after.wrapping_sub(gen_settled)
+            "device losses: {losses}, spent budgets refilled by new damage: {refilled} \
+             (budget {budget} per window)"
         );
         assert_eq!(
-            gen_after, gen_settled,
-            "retries must stop once budgets are spent"
+            by_loss, by_loss_start,
+            "a device loss must not refill another window's retry budget"
         );
-        assert!(gen_settled.wrapping_sub(gen_start) <= 3 * (budget + 1) + 3);
+        // A budget is spent by `budget + 1` failed draws: `budget` retries
+        // after the first. Only new damage gives a spent budget back, and
+        // the test cannot keep it all away: the tests on other threads open,
+        // activate and close windows, which can activate or deactivate these
+        // (`WM_ACTIVATEAPP`), and the app's lifecycle changing draws every
+        // window again.
+        assert!(losses <= (budget + 1) * (3 + refilled));
         for w in [&sec, &third] {
             assert!(!w.retry_armed.get());
             assert!(crate::surface::retry_exhausted(&w.retry_count));

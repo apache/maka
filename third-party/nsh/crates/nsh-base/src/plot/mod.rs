@@ -498,10 +498,8 @@ struct PlotContext {
     band_axis: Memo<Option<Axis>>,
     /// The colors of the marks' categories and of the cells' values.
     color_scale: Prop<Option<ColorScale>>,
-    /// The categories outside `color_scale`'s domain the marks have met,
-    /// in order, and the scale they were met for (d3's implicit domain:
-    /// they keep their colors while the scale stays).
-    met: Stored<(Option<OrdinalScale>, Vec<SharedString>)>,
+    /// Explicit and implicit color positions stay with this plot while the scale stays.
+    ordinal: Stored<scale::OrdinalColors>,
     /// Its cells, which name the bands' categories and whose values the
     /// ramps of `color_scale` spread over.
     cells: Signal<Vec<CellEntry>>,
@@ -688,13 +686,24 @@ impl PlotContext {
         y: Option<ValueScale>,
         trace: impl FnOnce(Painter) -> Painter,
     ) -> Painter {
+        let mut p = p;
+        match self.moves(&mut p, x, y) {
+            Some(matrix) => trace(p.save().op(CanvasOp::Transform(matrix))).restore(),
+            None => trace(p),
+        }
+    }
+
+    /// The transform of the moves of the scales a mark places along (x if
+    /// `x`, the y scale `y` names), as numbers of `p`'s drawing: one matrix
+    /// the mark's shapes all record through, rather than nodes of the
+    /// graph per place. `None` while neither moves.
+    fn moves(&self, p: &mut Painter, x: bool, y: Option<ValueScale>) -> Option<[Num; 6]> {
         let y_tween = self.y_tween_of(y.unwrap_or_default());
         let x = x && self.x_tween.moving.get();
         let y = y.is_some() && y_tween.moving.get();
         if !(x || y) {
-            return trace(p);
+            return None;
         }
-        let mut p = p.save();
         let mut along = |tween: Tween, moving: bool| match moving {
             true => {
                 let (scale, offset) = tween.transform();
@@ -704,22 +713,20 @@ impl PlotContext {
         };
         let ((sx, ox), (sy, oy)) = (along(self.x_tween, x), along(y_tween, y));
         let none = Num::Const(0.0);
-        let p = p.op(CanvasOp::Transform([sx, none, none, sy, ox, oy]));
-        trace(p).restore()
+        Some([sx, none, none, sy, ox, oy])
     }
 
     /// The colors `colorScale` gives `categories` (`None`: the plot has no
     /// scale), a category met first taking the next color (d3's implicit
     /// domain).
     fn colors(&self, categories: &[SharedString]) -> Option<std::sync::Arc<[Option<Hsla>]>> {
-        let scale = self.color_scale.with(|s| s.as_ref()?.ordinal().cloned())?;
-        Some(self.met.with(|(of, met)| {
-            if of.as_ref() != Some(&scale) {
-                *of = Some(scale.clone());
-                met.clear();
-            }
-            categories.iter().map(|c| scale.color(met, c)).collect()
-        }))
+        self.color_scale.with(|s| {
+            let scale = s.as_ref()?.ordinal()?;
+            Some(
+                self.ordinal
+                    .with(|ordinal| ordinal.colors(scale, categories)),
+            )
+        })
     }
 
     /// The colors a ramp of `colorScale` (`sequential`, `diverging`) gives
@@ -1057,7 +1064,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         },
         band_axis,
         color_scale: props.color_scale,
-        met: stored((None, Vec::new())),
+        ordinal: stored(scale::OrdinalColors::default()),
         cells,
         x_categories,
         y_categories,
@@ -1289,6 +1296,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                 max: v.max.map(|n| n as f32),
                 now: v.now.map(|n| n as f32),
                 text: v.text.map(|t| std::sync::Arc::from(&*t)),
+                ..Default::default()
             })
         })
         .map(|root| match actions {
@@ -1753,26 +1761,15 @@ fn layer() -> View {
 /// nothing outside itself. Strokes up to twice this wide draw whole.
 const STROKE_ROOM: f32 = 8.0;
 
-/// How far what a mark traces through `points` reaches past the plot's
-/// top and bottom edges (`height` apart): a smooth curve swings past its
-/// highest and lowest points, never past its control points.
-fn reach(points: &[Point<Points>], curve: Curve, height: f32) -> f32 {
-    let mut over = 0.0_f32;
-    let mut take = |y: f32| over = over.max(-y).max(y - height);
-    for q in points {
-        take(q.y.0);
+/// The columns along x a mark's drawing shows apart per point: the
+/// screen's device pixels, or in a terminal the braille dots a canvas is
+/// drawn in (2 across a Cell).
+fn columns_per_point() -> f32 {
+    if crate::terminal::is_terminal() {
+        2.0 / crate::terminal::cell_width().0.max(f32::MIN_POSITIVE)
+    } else {
+        pixel_ratio()
     }
-    if curve == Curve::Natural {
-        let n = points.len();
-        for i in 0..n.saturating_sub(1) {
-            let p0 = points[i.saturating_sub(1)];
-            let (p1, p2) = (points[i], points[i + 1]);
-            let p3 = points[(i + 2).min(n - 1)];
-            take(p1.y.0 + (p2.y.0 - p0.y.0) / 6.0);
-            take(p2.y.0 - (p3.y.0 - p1.y.0) / 6.0);
-        }
-    }
-    over
 }
 
 /// A mark's canvas: the plot's area and `bleed()` points around it (half
@@ -1874,7 +1871,7 @@ mod tests {
 
     use nsh_core::geometry::{point, px};
 
-    use super::{Curve, nearest_row, reach, sorted_places};
+    use super::{Curve, line, nearest_row, sorted_places};
 
     /// [`nearest_row`] as a scan of the rows finds it: the first row of
     /// the least distance.
@@ -1995,13 +1992,18 @@ mod tests {
                 .map(|(i, y)| point(px(i as f32 * 10.0), px(*y)))
                 .collect::<Vec<_>>()
         };
-        let rise = pts(&[100.0, 50.0, 0.0, 0.0]);
-        assert_eq!(reach(&rise, Curve::Linear, 100.0), 0.0);
-        assert_eq!(reach(&rise, Curve::StepAfter, 100.0), 0.0);
-        let swing = reach(&rise, Curve::Natural, 100.0);
+        let reach = |ys: &[f32], curve| {
+            line::edges(&pts(ys).into(), &Vec::new().into(), curve, 1.0)
+                .top
+                .reach(100.0)
+        };
+        let rise = [100.0, 50.0, 0.0, 0.0];
+        assert_eq!(reach(&rise, Curve::Linear), 0.0);
+        assert_eq!(reach(&rise, Curve::StepAfter), 0.0);
+        let swing = reach(&rise, Curve::Natural);
         assert!((swing - 50.0 / 6.0).abs() < 1e-4, "{swing}");
         // Points outside the plot (a domain narrower than the data) count.
-        assert_eq!(reach(&pts(&[-5.0, 50.0]), Curve::Linear, 100.0), 5.0);
-        assert_eq!(reach(&pts(&[]), Curve::Natural, 100.0), 0.0);
+        assert_eq!(reach(&[-5.0, 50.0], Curve::Linear), 5.0);
+        assert_eq!(reach(&[], Curve::Natural), 0.0);
     }
 }

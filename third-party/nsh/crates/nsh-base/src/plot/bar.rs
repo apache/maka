@@ -688,14 +688,25 @@ pub fn Bar(props: BarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         row_opacity(plot, inactive.get(), g.across, bar.center, g.step)
     };
     // Records the bars, each its own path, growing while the plot appears
-    // and moving with the value axis's domain (its corners kept round).
+    // and moving with the value axis's domain. Square bars record their
+    // boxes through the move's one transform, as a line its points (the
+    // path keeps its points once the transform is undone, so what fills it
+    // is not moved); round corners would stretch with it, so a rounded
+    // bar's box moves on nodes of its own.
     let draw = move |mut p: Painter, fill: &dyn Fn(Painter, &BarRect) -> Painter| {
         let Some(g) = geometry.get() else { return p };
         let appearing = plot.appearing.get();
         let tween = plot.tween_of(g.axis);
-        let moving = tween.moving.get();
         let corners = radii.get().corners().map(|r| Num::Const(r.0));
         let square = corners.iter().all(|r| *r == Num::Const(0.0));
+        let (matrix, moving) = match square {
+            true => {
+                let along_x = g.axis == Axis::X;
+                let y = (!along_x).then(|| scale.get());
+                (plot.moves(&mut p, along_x, y), false)
+            }
+            false => (None, tween.moving.get()),
+        };
         for bar in &g.bars {
             if let Some(alpha) = opacity(&g, bar) {
                 p = p.global_alpha(&alpha);
@@ -719,10 +730,19 @@ pub fn Bar(props: BarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 true => [at, start, length, thick],
                 false => [start, at, thick, length],
             };
-            p = p.begin_path().op(CanvasOp::Path(match square {
+            let path = CanvasOp::Path(match square {
                 true => PathOp::Rect(rect),
                 false => PathOp::RoundRect(rect, corners),
-            }));
+            });
+            p = match matrix {
+                Some(matrix) => p
+                    .begin_path()
+                    .save()
+                    .op(CanvasOp::Transform(matrix))
+                    .op(path)
+                    .restore(),
+                None => p.begin_path().op(path),
+            };
             p = fill(p, bar);
         }
         p

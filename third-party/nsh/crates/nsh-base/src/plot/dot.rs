@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use nsh_core::{
     SvgPaint,
+    canvas::{CanvasOp, Num},
     element::{
         JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, RowAccessor, RowText, Style, TsTypes,
     },
@@ -516,15 +517,21 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 .get()
                 .map(|o| 1.0 - o.0.clamp(0.0, 1.0))
                 .filter(|d| *d > 0.0 && plot.interactive.get());
-            let y_tween = plot.y_tween_of(scale.get());
-            let (x_moving, y_moving) = (plot.x_tween.moving.get(), y_tween.moving.get());
-            let shown = |tween: super::tween::Tween, moving: bool, at: Var| match moving {
-                true => {
-                    let (scale, offset) = tween.transform();
-                    at.mul(&Var::Node(scale)).add(&Var::Node(offset))
-                }
-                false => at,
-            };
+            // While a domain moves, each dot records its circle through
+            // the move's one transform, about its center undone again
+            // (`1 / scale` of each axis, shared by the dots), so its center
+            // moves with the scales and its circle stays round and its
+            // size: no node of the graph per dot.
+            let matrix = plot.moves(&mut p, true, Some(scale.get()));
+            let moves = matrix.map(|matrix| {
+                let y_tween = plot.y_tween_of(scale.get());
+                let mut unscale = |tween: super::tween::Tween| match tween.moving.get() {
+                    true => p.num(&tween.unscale()),
+                    false => Num::Const(1.0),
+                };
+                let (ux, uy) = (unscale(plot.x_tween), unscale(y_tween));
+                (matrix, ux, uy)
+            });
             // The dots in the order they draw: those at rest (bigger
             // first), then those of rows that are gone, shrinking away.
             let to_rows = by_row(&to_at);
@@ -537,7 +544,7 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     (None, None) => continue,
                     (Some((_, q)), target) => {
                         let q = Var::Node(**q);
-                        let lerp = |a: f32, b: f32| Var::Const(b - a).mul(&q).add(&Var::Const(a));
+                        let lerp = |a: f32, b: f32| Var::between(a, b, &q);
                         let was = from_rows
                             .as_ref()
                             .and_then(|f| f.get(row).copied().flatten());
@@ -553,10 +560,6 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     true => radius.mul(&Var::Node(grown(plot, row, len, stagger.get()))),
                     false => radius,
                 };
-                let (x, y) = (
-                    shown(plot.x_tween, x_moving, x),
-                    shown(y_tween, y_moving, y),
-                );
                 if let Some(dim) = dim {
                     // `1 - fade * dim` away from the hovered row.
                     let c = row as f32;
@@ -567,11 +570,21 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                     let color = colors.get(row).copied().flatten();
                     p = p.fill_style_from_view(series::paint_of(color, SvgPaint::CurrentColor));
                 }
-                p = p
-                    .begin_path()
-                    .arc(&x, &y, &radius, 0.0, std::f32::consts::TAU)
-                    .fill()
-                    .stroke();
+                let tau = std::f32::consts::TAU;
+                p = match moves {
+                    // The path keeps its points once the transform is
+                    // undone: the stroke is not scaled.
+                    Some((matrix, ux, uy)) => p
+                        .begin_path()
+                        .save()
+                        .op(CanvasOp::Transform(matrix))
+                        .translate(&x, &y)
+                        .op(CanvasOp::Scale(ux, uy))
+                        .arc(0.0, 0.0, &radius, 0.0, tau)
+                        .restore(),
+                    None => p.begin_path().arc(&x, &y, &radius, 0.0, tau),
+                };
+                p = p.fill().stroke();
             }
             p
         },

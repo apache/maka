@@ -17,7 +17,8 @@ In Rust the accessors are functions of `nsh_core::prelude`; in TSX they come fro
 | `window()` | `windowSize()` (`nsh`) | The surface's width and height, in points. |
 | `horizontal_size_class()`, `vertical_size_class()` | `horizontalSizeClass()`, `verticalSizeClass()` (`nsh`) | Whether the window has little room (`compact`) or plenty (`regular`) along each axis ([Size classes](#size-classes)). |
 | `dark()` | `colorScheme()` (`nsh`) | Dark or light: the system's, or the app's own (`set_color_scheme`, `setColorScheme`). |
-| `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default). |
+| `accent_color()` | `accentColor()` (`nsh`) | The accent color the user chose in the system's settings, or none ([`accentColor`](../modules/nsh.md#accentcolor)). |
+| `font_scale()` | `fontScale()` (`nsh`) | The user's preferred text size relative to the default (1 is the default), or the app's own (`set_font_scale`, `setFontScale`). |
 | `safe_area()` | `safeArea()` (`nsh`) | Insets of the surface not covered by system UI: top, right, bottom, left. |
 | `cx.insets()` | `safeAreaInsets()` (`nsh`) | The insets where the calling component renders (a page, a dialog). |
 | `keyboard_height()`, `keyboard_duration()` | `keyboardFrame()` (`nsh`) | The software keyboard's height and animation duration. |
@@ -235,6 +236,40 @@ Read `font_scale()` to adapt layout that does not follow text automatically, suc
 
 The text size scales text: every text and input that allows font scaling, and the platform's alerts and toasts. Lengths keep their size: spacing, widths and heights, corner radii, borders and images, in points or in classes (`p-4`, `rounded-lg`, `w-[2rem]`). Boxes sized by their content grow with their text.
 
+`set_font_scale(Some(1.3))` (TSX: `setFontScale(1.3)` from `nsh`) shows the app's text at a size of its own, for a text size setting in the app. It is how a desktop app offers one: on macOS, `fontScale()` is otherwise always 1. `font_scale()` reads it at once and every text that allows font scaling is laid out again, as when the user changes the system's setting. It holds when the system's setting changes and over an [embedding app's](#in-an-embedding-app) text size; `None` (`"system"`) follows them again. A scale that is not a finite number above 0 throws a `TypeError` in TSX. The app sets it while it runs: to keep the user's choice, store it and set it again at launch.
+
+```tsx tabs
+import { signal, Text, View } from "nsh";
+import { setFontScale } from "nsh";
+
+const large = signal(false);
+
+<View onPress={() => { large.set(!large()); setFontScale(large() ? 1.3 : "system"); }} role="button" class="rounded-lg px-4 py-2 bg-neutral-200 dark:bg-neutral-800">
+  <Text class="text-neutral-900 dark:text-neutral-50">{large() ? "Default text size" : "Larger text"}</Text>
+</View>
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+let large = signal(false);
+
+view()
+    .on_press(move || {
+        large.set(!large.get());
+        set_font_scale(large.get().then_some(1.3));
+    })
+    .role(AccessibilityRole::Button)
+    .rounded_lg()
+    .px_4()
+    .py_2()
+    .bg(AdaptiveColor::rgb(0xe5e5e5, 0x262626))
+    .child(
+        text(move || if large.get() { "Default text size" } else { "Larger text" })
+            .text_color(AdaptiveColor::rgb(0x171717, 0xfafafa)),
+    )
+```
+
 ## Language and region
 
 `locale()` is the user's locale, as a BCP 47 tag (`locale().as_str()` in Rust). In TSX, `Intl` formats numbers and dates for it by default, so `new Intl.NumberFormat().format(1234.5)` gives `1,234.5` in `en-US` and `1.234,5` in `de-DE`. What reads it updates when it changes.
@@ -368,7 +403,7 @@ text(move || format!("Times in {}", locale_settings().time_zone))
 
 ## In an embedding app
 
-An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own.
+An app shown inside a native app follows that app's own settings when it sets them: the embedding APIs' locale and text size (`AppView::set_locale` and `set_font_scale` in Rust on [GPUI](./gpui.md), [macOS](./macos.md), [Linux](./linux.md) and [Windows](./windows.md), `locale` and `fontScale` in Swift on [iOS](./ios.md), `setLocale` and `setFontScale` in Java on [Android](./android.md)) stand in for the system's language and text size. `locale()`, `localeSettings()`'s languages (the embedding app's language first), `Intl`, `fontScale()` and text follow them at once, as they follow a system change, and the system's come back when the embedding app clears them. Use them when the native app lets its users choose a language or a text size of its own. The app's own language and text size (`setLocale`, `setFontScale`) win over the embedding app's while the app sets them.
 
 ## In the background
 
@@ -569,7 +604,8 @@ area and the keyboard height are 0, `colorScheme()` follows the desktop's settin
 
 On [macOS](./macos.md) (the AppKit backend), `platform.os` is `"macos"`, the idiom `"desktop"` and
 `platform.version` the macOS version. The safe area and the keyboard height are 0, `colorScheme()` follows the
-system's appearance live, `fontScale()` is 1 and `pixelRatio()` the display's backing scale.
+system's appearance live, `fontScale()` is 1 unless the app sets its own ([Text size](#text-size)) and `pixelRatio()`
+the display's backing scale.
 
 On [Windows](./windows.md), `platform.os` is `"windows"`, the idiom `"desktop"` and `platform.version` `"10.0"`, on
 Windows 11 too (Windows kept the version number). The safe area and the keyboard height are 0, `colorScheme()` follows

@@ -50,7 +50,11 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
 }
 
 fn start_composition(close_on_end: bool) -> (Headless, EditorSession) {
-    let editor = session(paragraphs(&["Seed"]));
+    start_composition_in(&["Seed"], close_on_end)
+}
+
+fn start_composition_in(texts: &[&str], close_on_end: bool) -> (Headless, EditorSession) {
+    let editor = session(paragraphs(texts));
     let shown = editor.clone();
     let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root_with::<
         CompositionProbe,
@@ -169,4 +173,103 @@ fn a_composition_over_the_word_before_the_caret_draws_it_once() {
     compose(&mut app, false, "");
     see(&mut app, &doc("Release notesx"));
     see(&mut app, "Sel 15-15");
+}
+
+/// Whether the editor's sink was told to end its input method's
+/// composition.
+fn commit_sent(app: &Headless) -> bool {
+    app.screen()
+        .commands()
+        .iter()
+        .any(|(_, c)| *c == nsh_core::Command::CommitComposition)
+}
+
+/// A composer's Send reads the document and clears it (or sets the next
+/// draft) while an input method still composes in the editor (#5431): the
+/// composition ends there, and what it composed is not typed into the new
+/// content when the input method's own end comes after: neither where the
+/// platform already holds the composed text in the sink (macOS, iOS,
+/// Android), nor where it reports it as an edit only as it commits (an
+/// input method on Linux that commits on reset).
+#[test]
+fn an_app_change_ends_the_composition_without_carrying_it_into_the_new_content() {
+    // Cleared, then set to the next draft.
+    for expected in ["", "Draft"] {
+        for held_in_sink in [true, false] {
+            let (mut app, editor) = start_composition(false);
+            app.clear_commands();
+            compose(&mut app, true, "にほん");
+            if held_in_sink {
+                sink_text(&mut app, "にほん");
+            }
+            see(&mut app, "Transitions [true]");
+            assert!(editor.composing());
+            let mut tr = editor.state().tr();
+            if expected.is_empty() {
+                tr.delete(1, 5).unwrap();
+            } else {
+                tr.insert_text(expected, Some(1), Some(5));
+            }
+            editor.dispatch(tr).unwrap();
+            see(&mut app, "Transitions [true, false]");
+            assert!(commit_sent(&app), "the sink's composition is committed");
+            assert!(!editor.composing());
+            // The input method's own end of it, after the app's change.
+            sink_text(&mut app, "にほん");
+            compose(&mut app, false, "");
+            assert_eq!(doc_text(editor.state().doc()), expected);
+            see(&mut app, "Transitions [true, false]");
+            // The next message starts clean.
+            compose(&mut app, true, "か");
+            sink_text(&mut app, "か");
+            compose(&mut app, false, "");
+            see(&mut app, "Transitions [true, false, true, false]");
+            let text = doc_text(editor.state().doc());
+            assert_eq!(text.matches('か').count(), 1, "{text}");
+            assert_eq!(text.replace('か', ""), expected);
+        }
+    }
+}
+
+/// A change the app makes away from the composition (another block)
+/// leaves it going: it commits as the user ends it.
+#[test]
+fn an_app_change_elsewhere_leaves_the_composition_alone() {
+    let (mut app, editor) = start_composition_in(&["Seed", "Other"], false);
+    app.clear_commands();
+    compose(&mut app, true, "にほん");
+    sink_text(&mut app, "日本");
+    see(&mut app, "Transitions [true]");
+    // The block the caret is not in: "Seed" spans 1..5, "Other" 7..12.
+    let head = editor.state().selection().head();
+    let at = if head <= 6 { 12 } else { 5 };
+    let mut tr = editor.state().tr();
+    tr.insert_text("!", Some(at), Some(at));
+    editor.dispatch(tr).unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(editor.composing());
+    assert!(!commit_sent(&app));
+    compose(&mut app, false, "");
+    see(&mut app, "Transitions [true, false]");
+    let text = doc_text(editor.state().doc());
+    assert!(text.contains("日本") && text.contains('!'), "{text}");
+}
+
+/// The view's own edits (the input method's commit) are not the app's:
+/// they do not end a composition.
+#[test]
+fn the_views_own_commit_does_not_ask_the_sink_to_commit() {
+    let (mut app, editor) = start_composition(false);
+    app.clear_commands();
+    compose(&mut app, true, "にほん");
+    sink_text(&mut app, "日本");
+    compose(&mut app, false, "");
+    see(&mut app, "Transitions [true, false]");
+    assert!(doc_text(editor.state().doc()).contains("日本"));
+    assert!(!commit_sent(&app));
+    compose(&mut app, true, "か");
+    sink_text(&mut app, "日本か");
+    see(&mut app, "Transitions [true, false, true]");
+    assert!(editor.composing());
+    assert!(!commit_sent(&app));
 }

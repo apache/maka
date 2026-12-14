@@ -489,6 +489,13 @@ pub(crate) const MODULES: &[NativeModule] = &[
         types: decl!(desktop::TYPES),
     },
     NativeModule {
+        name: "nsh/extensions",
+        exports: crate::extensions::EXPORTS,
+        also: &[],
+        moved_to: None,
+        types: decl!(crate::extensions::TYPES),
+    },
+    NativeModule {
         name: "nsh/i18n",
         exports: crate::i18n::EXPORTS,
         also: &[],

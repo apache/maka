@@ -1142,67 +1142,84 @@ impl Drawing {
                 SvgPaint::Color(c) => c,
             })
         };
-        let mut out = self.clone();
-        for &(at, view) in &self.view_paints {
-            let Some(op) = out.ops.get_mut(at as usize) else {
+        // Built in one pass at its final length: the runs of operations
+        // between those the view paints name are copied whole (as a
+        // drawing's clone copies them), the named ones become what they
+        // resolve to, a background the fills it expands to.
+        let mut views: Vec<(usize, ViewPaint)> = self
+            .view_paints
+            .iter()
+            .map(|&(at, view)| (at as usize, view))
+            .filter(|&(at, _)| at < self.ops.len())
+            .collect();
+        views.sort_by_key(|&(at, _)| at);
+        let fills = usize::from(!background.is_transparent()) + images.len();
+        let added = views
+            .iter()
+            .filter(|(_, v)| matches!(v, ViewPaint::Background { .. }))
+            .count()
+            * (1 + 2 * fills);
+        let mut ops = Vec::with_capacity(self.ops.len() + added);
+        let mut copied = 0;
+        let mut views = views.into_iter().peekable();
+        while let Some(&(at, _)) = views.peek() {
+            ops.extend_from_slice(&self.ops[copied..at]);
+            copied = at + 1;
+            let mut resolved = None;
+            let mut fill = None;
+            while let Some((_, view)) = views.next_if(|&(i, _)| i == at) {
+                resolved = Some(match view {
+                    ViewPaint::Fill(initial) => {
+                        CanvasOp::FillStyle(color(paint.fill.unwrap_or(initial)))
+                    }
+                    ViewPaint::Stroke(initial) => {
+                        CanvasOp::StrokeStyle(color(paint.stroke.unwrap_or(initial)))
+                    }
+                    ViewPaint::StrokeWidth => {
+                        CanvasOp::LineWidth(Num::Const(paint.stroke_width.map_or(1.0, |w| w.0)))
+                    }
+                    ViewPaint::StrokeDasharray => CanvasOp::LineDash(
+                        paint
+                            .stroke_dasharray
+                            .clone()
+                            .unwrap_or_else(|| Arc::from([])),
+                    ),
+                    ViewPaint::FillCurrentColor => CanvasOp::FillStyle(Paint::Color(current)),
+                    ViewPaint::StrokeCurrentColor => CanvasOp::StrokeStyle(Paint::Color(current)),
+                    ViewPaint::Fit(fit) => CanvasOp::Transform(fit.transform(size).map(Num::Const)),
+                    // Its place holds the fill it becomes.
+                    ViewPaint::Background { area, rule } => {
+                        fill = Some((area, rule));
+                        continue;
+                    }
+                });
+            }
+            let Some((area, rule)) = fill else {
+                ops.extend(resolved);
                 continue;
             };
-            *op = match view {
-                ViewPaint::Fill(initial) => {
-                    CanvasOp::FillStyle(color(paint.fill.unwrap_or(initial)))
-                }
-                ViewPaint::Stroke(initial) => {
-                    CanvasOp::StrokeStyle(color(paint.stroke.unwrap_or(initial)))
-                }
-                ViewPaint::StrokeWidth => {
-                    CanvasOp::LineWidth(Num::Const(paint.stroke_width.map_or(1.0, |w| w.0)))
-                }
-                ViewPaint::StrokeDasharray => CanvasOp::LineDash(
-                    paint
-                        .stroke_dasharray
-                        .clone()
-                        .unwrap_or_else(|| Arc::from([])),
-                ),
-                ViewPaint::FillCurrentColor => CanvasOp::FillStyle(Paint::Color(current)),
-                ViewPaint::StrokeCurrentColor => CanvasOp::StrokeStyle(Paint::Color(current)),
-                ViewPaint::Fit(fit) => CanvasOp::Transform(fit.transform(size).map(Num::Const)),
-                // Expanded below: its place holds the fill it becomes.
-                ViewPaint::Background { .. } => continue,
-            };
-        }
-        out.view_paints = Vec::new();
-        if !self.paints_background() {
-            return out;
-        }
-        let ops = std::mem::take(&mut out.ops);
-        let mut backgrounds = self.view_paints.iter().filter_map(|&(at, v)| match v {
-            ViewPaint::Background { area, rule } => Some((at as usize, area, rule)),
-            _ => None,
-        });
-        let mut next = backgrounds.next();
-        for (i, op) in ops.into_iter().enumerate() {
-            let Some((_, area, rule)) = next.filter(|&(at, ..)| at == i) else {
-                out.ops.push(op);
-                continue;
-            };
-            next = backgrounds.next();
-            out.ops.push(CanvasOp::Save);
+            ops.push(CanvasOp::Save);
             if !background.is_transparent() {
-                out.ops.push(CanvasOp::FillStyle(Paint::Color(background)));
-                out.ops.push(CanvasOp::Fill(None, rule));
+                ops.push(CanvasOp::FillStyle(Paint::Color(background)));
+                ops.push(CanvasOp::Fill(None, rule));
             }
             for image in images.iter().rev() {
                 let Some(gradient) = CanvasGradient::from_css(image, area) else {
                     log::warn!("an elliptical `radial-gradient()` fills no canvas shape");
                     continue;
                 };
-                out.ops
-                    .push(CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient))));
-                out.ops.push(CanvasOp::Fill(None, rule));
+                ops.push(CanvasOp::FillStyle(Paint::Gradient(Arc::new(gradient))));
+                ops.push(CanvasOp::Fill(None, rule));
             }
-            out.ops.push(CanvasOp::Restore);
+            ops.push(CanvasOp::Restore);
         }
-        out
+        ops.extend_from_slice(&self.ops[copied..]);
+        Drawing {
+            ops,
+            slots: self.slots.clone(),
+            nodes: self.nodes.clone(),
+            view_paints: Vec::new(),
+        }
     }
 
     /// The slot of animated value `node`, adding it if new. It scans the

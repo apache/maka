@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
+    geometry::{COMPOSITION_SIDE, DOC, HARD_BREAKS, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -490,8 +490,15 @@ fn details_block(rv: Rv, item: ReadSignal<BlockItem>, id: u64) -> impl IntoEleme
     let state_open = open;
     let mark_open = open;
     let content_rv = rv.clone();
+    // The summary line and the content sit in views of this block's own
+    // (the marker's row, then the content), so their frames do not tell
+    // where the block's box starts: the card's padding and borders are
+    // noted here (`Geometry::insets`), or the caret, a selection's boxes
+    // and hit testing inside a padded card sit its padding off.
+    let inset_rv = rv.clone();
     view()
         .flex_col()
+        .on_layout(move |b: &Bounds<Points>| inset_rv.set_inset(id, b.origin))
         .child(
             view()
                 .flex_row()
@@ -843,6 +850,8 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
         dynamic(move || {
             shown.get().then(|| {
                 view()
+                    // Keep the spacer in layout without treating it as a reading anchor.
+                    .invisible()
                     .flex_shrink_0()
                     .h(move || Length::from(px(height())))
                     .into_element()
@@ -1518,11 +1527,11 @@ fn inline_of(
     let size = node.content().size();
     let end = start + size;
     // Where inline decorations and tokens start and end, and widgets sit.
-    let mut cuts: Vec<usize> = Vec::new();
+    let mut cuts: Vec<usize> = Vec::with_capacity(tokens.len() * 2 + decorations.len() * 2);
     for (a, b, _) in tokens {
         cuts.extend([*a, *b]);
     }
-    let mut inline: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut inline: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut raw_conceals: Vec<(usize, usize)> = Vec::new();
     let mut raw_glyphs: Vec<(usize, char)> = Vec::new();
     // A widget's class, or the composition's text.
@@ -1534,7 +1543,10 @@ fn inline_of(
             {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
                 cuts.extend([a, b]);
-                inline.push((a, b, class_of(attrs)));
+                if let Some(class) = class_of(attrs) {
+                    let orig = inline.len();
+                    inline.push((a, b, orig, class));
+                }
             }
             DecorationKind::Replacement(None) if d.from < end && d.to > start && d.from < d.to => {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
@@ -1652,9 +1664,32 @@ fn inline_of(
     }
     cuts.sort_unstable();
     cuts.dedup();
+    if inline.len() > 1 && !inline.windows(2).all(|w| w[0].0 <= w[1].0) {
+        inline.sort_unstable_by_key(|d| (d.0, d.2));
+    }
+    let tokens_disjoint_sorted = tokens
+        .windows(2)
+        .all(|w| w[0].0 <= w[0].1 && w[0].1 <= w[1].0)
+        && tokens.last().is_none_or(|t| t.0 <= t.1);
+    let sorted_tokens: Vec<(usize, usize, usize, Token)> = if tokens_disjoint_sorted {
+        Vec::new()
+    } else {
+        let mut v: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, (a, b, _))| a < b)
+            .map(|(i, &(a, b, t))| (a, b, i, t))
+            .collect();
+        v.sort_unstable_by_key(|t| (t.0, t.2));
+        v
+    };
     let mut cut_idx = 0usize;
     let mut conceal_idx = 0usize;
     let mut glyph_idx = 0usize;
+    let mut inline_idx = 0usize;
+    let mut active_inline: Vec<(usize, usize, usize)> = Vec::new();
+    let mut token_idx = 0usize;
+    let mut active_tokens: Vec<(usize, usize, Token)> = Vec::new();
     let mut offset = 0usize;
     for child in node.content().iter() {
         let len = child.node_size();
@@ -1720,15 +1755,48 @@ fn inline_of(
                         let b1 = advance_to(to - offset);
                         (Some(text[b0..b1].to_owned()), (to - from) as u32, b0..b1)
                     };
-                    let classes = inline
-                        .iter()
-                        .filter(|(a, b, _)| *a <= from && *b >= to)
-                        .filter_map(|(_, _, c)| c.clone())
-                        .collect();
-                    let token = tokens
-                        .iter()
-                        .find(|(a, b, _)| *a <= from && *b >= to)
-                        .map(|(_, _, t)| *t);
+                    let classes = if inline.is_empty() {
+                        Vec::new()
+                    } else {
+                        active_inline.retain(|&(b, _, _)| b > from);
+                        while inline_idx < inline.len() && inline[inline_idx].0 <= from {
+                            let (_, b, orig, _) = inline[inline_idx];
+                            if b > from {
+                                let pos = active_inline.partition_point(|&(_, o, _)| o < orig);
+                                active_inline.insert(pos, (b, orig, inline_idx));
+                            }
+                            inline_idx += 1;
+                        }
+                        active_inline
+                            .iter()
+                            .map(|&(_, _, idx)| inline[idx].3.clone())
+                            .collect()
+                    };
+                    let token = if tokens.is_empty() {
+                        None
+                    } else if tokens_disjoint_sorted {
+                        while token_idx < tokens.len() && tokens[token_idx].1 <= from {
+                            token_idx += 1;
+                        }
+                        tokens
+                            .get(token_idx)
+                            .filter(|(a, b, _)| *a <= from && *b >= to)
+                            .map(|(_, _, t)| *t)
+                    } else {
+                        active_tokens.retain(|&(b, _, _)| b > from);
+                        while token_idx < sorted_tokens.len() && sorted_tokens[token_idx].0 <= from
+                        {
+                            let (_, b, orig, tok) = sorted_tokens[token_idx];
+                            if b > from {
+                                active_tokens.push((b, orig, tok));
+                            }
+                            token_idx += 1;
+                        }
+                        active_tokens
+                            .iter()
+                            .min_by_key(|&&(_, orig, _)| orig)
+                            .map(|&(_, _, tok)| tok)
+                    };
                     out.map.runs.push(Run {
                         doc: from,
                         doc_len: to - from,
@@ -1784,11 +1852,11 @@ fn inline_of(
         .rev()
         .find(|p| !matches!(p, Piece::Widget { .. }));
     let ends_in_break = match last {
-        Some(Piece::Text { text, .. }) => text.ends_with('\n'),
+        Some(Piece::Text { text, .. }) => text.ends_with(HARD_BREAKS),
         Some(Piece::Leaf { node, text, .. }) => text
             .as_deref()
             .or(node.ty().spec().leaf_text.as_deref())
-            .is_some_and(|t| t.ends_with('\n')),
+            .is_some_and(|t| t.ends_with(HARD_BREAKS)),
         _ => false,
     };
     if text_at == 0 || ends_in_break {
@@ -1870,22 +1938,24 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
             // The spans by key: an inline leaf keeps its element while it
             // is the same node at the same place among the block's leaves,
             // so typing before a node view moves it rather than making its
-            // box again; the other pieces are made again on every change
-            // (they are runs of the text, not views of their own).
-            let pass = Cell::new(0u64);
+            // box again; unchanged prefix and suffix pieces keep their keys
+            // across edits so typing in a large code block updates only the
+            // edited spans rather than rebuilding every span in the block.
+            let keys = RefCell::new(SpanKeys::default());
             let rows = computed(move || {
                 let inline = content.get();
-                pass.set(pass.get() + 1);
-                let mut rows = span_rows(inline.pieces.clone(), pass.get());
+                let mut pieces: Vec<SpanPiece> = inline
+                    .pieces
+                    .iter()
+                    .cloned()
+                    .map(SpanPiece::Piece)
+                    .collect();
                 if inline.pieces == [Piece::Filler]
                     && let Some(label) = placeholder.get()
                 {
-                    rows.push(SpanRow {
-                        key: SpanKey::Piece(pass.get(), rows.len()),
-                        piece: SpanPiece::Placeholder(label),
-                    });
+                    pieces.push(SpanPiece::Placeholder(label));
                 }
-                rows
+                keys.borrow_mut().sync(pieces)
             });
             each(
                 rows,
@@ -2012,6 +2082,19 @@ fn code_tokens(
 /// `tokens` (byte ranges of `code`) as UTF-16 offsets in its text.
 fn utf16_tokens(code: &str, tokens: &Tokens) -> Vec<(usize, usize, Token)> {
     let mut out = Vec::with_capacity(tokens.len());
+    if code.is_ascii() {
+        let len = code.len();
+        for (range, token) in tokens {
+            if range.start >= len {
+                break;
+            }
+            let end = range.end.min(len);
+            if range.start < end {
+                out.push((range.start, end, *token));
+            }
+        }
+        return out;
+    }
     let (mut byte, mut unit) = (0usize, 0usize);
     let mut chars = code.char_indices();
     let mut at = |target: usize| -> Option<usize> {
@@ -2096,15 +2179,14 @@ fn placeholder_text(rv: &Rv, it: &BlockItem) -> Option<String> {
     Some(label)
 }
 
-/// The spans of textblock `id`'s pieces.
 /// What a span of a textblock's text is keyed by in its list
-/// ([`span_rows`]).
+/// ([`SpanKeys::sync`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SpanKey {
     /// An inline leaf: its order among the block's leaves and its node.
     Leaf(usize, usize),
-    /// Any other piece: the pass that made it and its index.
-    Piece(u64, usize),
+    /// Any other piece: a stable id kept while the piece stays unchanged.
+    Piece(u64),
 }
 
 /// What a span draws: a piece of the text, or the empty block's
@@ -2122,28 +2204,79 @@ struct SpanRow {
     piece: SpanPiece,
 }
 
-/// The spans of `pieces`, keyed: a leaf by its order among the leaves and
-/// its node, so one that stays where it is among them keeps its view; the
-/// others by `pass`, so they are made again.
-fn span_rows(pieces: Vec<Piece>, pass: u64) -> Vec<SpanRow> {
-    let mut leaves = 0usize;
-    pieces
-        .into_iter()
-        .enumerate()
-        .map(|(i, piece)| {
-            let key = match &piece {
-                Piece::Leaf { node, .. } => {
+/// Assigns stable keys to a textblock's spans across edits by keeping keys
+/// on the unchanged prefix and suffix and allocating fresh keys only for the
+/// changed middle. Inline leaves always key by their ordinal and node pointer
+/// so their node views survive edits before them.
+#[derive(Default)]
+struct SpanKeys {
+    prev: Vec<SpanRow>,
+    next_id: u64,
+}
+
+impl SpanKeys {
+    fn sync(&mut self, pieces: Vec<SpanPiece>) -> Vec<SpanRow> {
+        let mut leaves = 0usize;
+        let leaf_keys: Vec<Option<SpanKey>> = pieces
+            .iter()
+            .map(|p| match p {
+                SpanPiece::Piece(Piece::Leaf { node, .. }) => {
                     leaves += 1;
-                    SpanKey::Leaf(leaves, node.as_ptr())
+                    Some(SpanKey::Leaf(leaves, node.as_ptr()))
                 }
-                _ => SpanKey::Piece(pass, i),
+                _ => None,
+            })
+            .collect();
+
+        let old = &self.prev;
+        let (old_len, new_len) = (old.len(), pieces.len());
+        let same_item = |old_row: &SpanRow, new_piece: &SpanPiece, new_leaf: Option<SpanKey>| match (
+            old_row.key,
+            new_leaf,
+        ) {
+            (SpanKey::Leaf(a, b), Some(SpanKey::Leaf(c, d))) => a == c && b == d,
+            (SpanKey::Piece(_), None) => old_row.piece == *new_piece,
+            _ => false,
+        };
+
+        let mut prefix = 0usize;
+        while prefix < old_len.min(new_len)
+            && same_item(&old[prefix], &pieces[prefix], leaf_keys[prefix])
+        {
+            prefix += 1;
+        }
+
+        let mut suffix = 0usize;
+        let max_suffix = (old_len - prefix).min(new_len - prefix);
+        while suffix < max_suffix
+            && same_item(
+                &old[old_len - 1 - suffix],
+                &pieces[new_len - 1 - suffix],
+                leaf_keys[new_len - 1 - suffix],
+            )
+        {
+            suffix += 1;
+        }
+
+        let suffix_new_start = new_len - suffix;
+        let suffix_old_start = old_len - suffix;
+        let mut rows = Vec::with_capacity(new_len);
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let key = if let Some(leaf) = leaf_keys[i] {
+                leaf
+            } else if i < prefix {
+                old[i].key
+            } else if i >= suffix_new_start {
+                old[suffix_old_start + (i - suffix_new_start)].key
+            } else {
+                self.next_id += 1;
+                SpanKey::Piece(self.next_id)
             };
-            SpanRow {
-                key,
-                piece: SpanPiece::Piece(piece),
-            }
-        })
-        .collect()
+            rows.push(SpanRow { key, piece });
+        }
+        self.prev = rows.clone();
+        rows
+    }
 }
 
 /// Span `row` of textblock `id`.
@@ -2175,49 +2308,56 @@ fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
             {
                 return view.create_piece(mark, &t, source_bytes, &classes);
             }
-            let style_marks = marks.clone();
-            // The built-in link mark's destination, shown while the
-            // pointer rests on it, as `TextView`'s links show theirs (a
-            // terminal links the text itself). Hover only: the span
-            // takes no presses, so the editor's touches still place the
-            // caret, select and open the link (`handleClickLink`). An
-            // app's `MarkView` of a mark here renders the piece itself,
-            // above, and owns its hint.
-            let hint = (!crate::terminal::is_terminal())
-                .then(|| link_destination(&marks))
-                .flatten()
-                .map(|(href, title)| {
-                    link_hint(
-                        move || Some(href.clone()),
-                        move || title.clone(),
-                        HintAt::Pointer,
-                    )
-                });
             let mut span = text(t);
             if let Some(token) = token {
                 *span.style() = token.style();
             }
-            span.app_class(move || {
-                props.classes.with(|c| {
-                    let mut list: Vec<String> = marks
-                        .iter()
-                        .flat_map(|m| parts::mark_classes(c, m))
-                        .collect();
-                    list.extend(classes.iter().cloned());
-                    parts::join(list)
+            if marks.is_empty() {
+                if let Some(class) = parts::join(classes) {
+                    span = span.app_class(class);
+                }
+                span.into_element()
+            } else {
+                // The built-in link mark's destination, shown while the
+                // pointer rests on it, as `TextView`'s links show theirs (a
+                // terminal links the text itself). Hover only: the span
+                // takes no presses, so the editor's touches still place the
+                // caret, select and open the link (`handleClickLink`). An
+                // app's `MarkView` of a mark here renders the piece itself,
+                // above, and owns its hint.
+                let hint = (!crate::terminal::is_terminal())
+                    .then(|| link_destination(&marks))
+                    .flatten()
+                    .map(|(href, title)| {
+                        link_hint(
+                            move || Some(href.clone()),
+                            move || title.clone(),
+                            HintAt::Pointer,
+                        )
+                    });
+                let style_marks = marks.clone();
+                span.app_class(move || {
+                    props.classes.with(|c| {
+                        let mut list: Vec<String> = marks
+                            .iter()
+                            .flat_map(|m| parts::mark_classes(c, m))
+                            .collect();
+                        list.extend(classes.iter().cloned());
+                        parts::join(list)
+                    })
                 })
-            })
-            .inline_style(move || {
-                props.styles.with(|s| {
-                    let list: Vec<Style> = style_marks
-                        .iter()
-                        .flat_map(|m| parts::mark_styles(s, m))
-                        .collect();
-                    merge_styles(&list)
+                .inline_style(move || {
+                    props.styles.with(|s| {
+                        let list: Vec<Style> = style_marks
+                            .iter()
+                            .flat_map(|m| parts::mark_styles(s, m))
+                            .collect();
+                        merge_styles(&list)
+                    })
                 })
-            })
-            .when_some(hint, |t, hint| t.child(hint))
-            .into_element()
+                .when_some(hint, |t, hint| t.child(hint))
+                .into_element()
+            }
         }
         Piece::Leaf { node, text, .. } => {
             let SpanKey::Leaf(ordinal, _) = first.key else {
@@ -2665,6 +2805,27 @@ fn caret(rv: Rv) -> impl IntoElement {
     })
 }
 
+/// Where the sink is in the content box, before the scroll and the
+/// viewport's bounds place it.
+fn sink_anchor(rv: &Rv) -> Point<Points> {
+    // A selected block atom has no caret: the sink is at its box, or the
+    // platform would scroll the page to the editor's top as it focuses the
+    // sink.
+    let caret = rv
+        .caret_rect()
+        .or_else(|| rv.node_selection_box())
+        .unwrap_or_default();
+    // At the bottom of the caret's line: input methods open their
+    // candidates under the field's line, which would cover the lower part
+    // of a taller line (a heading's). A terminal's line is one row: the
+    // sink on the caret's own cell, where the terminal draws its cursor.
+    let bottom = match crate::terminal::is_terminal() {
+        true => px(0.0),
+        false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
+    };
+    Point::new(caret.origin.x, caret.origin.y + bottom)
+}
+
 /// The native input that takes typed text and input methods, kept at the
 /// caret (where the input method's candidates open), invisible. It lies
 /// over the scroll view, not in it: the platforms scroll a focused field
@@ -2675,28 +2836,34 @@ fn sink(rv: Rv) -> impl IntoElement {
         computed(move || {
             rv.sel_rev.get();
             rv.layout_rev.get();
-            // A selected block atom has no caret: the sink is at its box, or
-            // the platform would scroll the page to the editor's top as
-            // it focuses the sink.
-            let caret = rv
-                .caret_rect()
-                .or_else(|| rv.node_selection_box())
-                .unwrap_or_default();
+            let anchor = sink_anchor(&rv);
             let size = rv.viewport.get();
-            // At the bottom of the caret's line: input methods open their
-            // candidates under the field's line, which would cover the
-            // lower part of a taller line (a heading's).
-            // A terminal's line is one row: the sink on the caret's own
-            // Cell, where the terminal draws its cursor.
-            let bottom = match crate::terminal::is_terminal() {
-                true => px(0.0),
-                false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
-            };
-            let y = caret.origin.y + bottom - rv.scroll_y.get();
+            let y = anchor.y - rv.scroll_y.get();
             Point::new(
-                caret.origin.x.min(size.width - px(1.0)).max(px(0.0)),
+                anchor.x.min(size.width - px(1.0)).max(px(0.0)),
                 y.min(size.height - px(1.0)).max(px(0.0)),
             )
+        })
+    };
+    // Relative to the sink, which moves with the caret and the scroll: a
+    // scroll moves both alike, so it changes neither the rects nor the
+    // value (the platform places them by the sink's frame).
+    let text_selection_rects = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.sel_rev.get();
+            rv.layout_rev.get();
+            let origin = sink_anchor(&rv);
+            let rects: Vec<Bounds<Points>> = rv
+                .accessible_selection_rects()
+                .into_iter()
+                .map(|mut b| {
+                    b.origin.x -= origin.x;
+                    b.origin.y -= origin.y;
+                    b
+                })
+                .collect();
+            Arc::<[Bounds<Points>]>::from(rects)
         })
     };
     let props = rv.props;
@@ -2739,6 +2906,23 @@ fn sink(rv: Rv) -> impl IntoElement {
     let text = rv.clone();
     let value = rv.sink_value;
     let doc_text = Rc::new(RefCell::new(DocText::default()));
+    // What screen readers and other accessibility clients read of the
+    // text: the sink's own text and selection are the keyboard's context,
+    // so the editor gives the platform the selection in the document's
+    // text and where it is drawn, in the viewport (the sink's parent),
+    // scroll applied (nsh#5292).
+    let text_selection = {
+        let (rv, doc_text) = (rv.clone(), doc_text.clone());
+        computed(move || {
+            rv.doc_rev.get();
+            rv.sel_rev.get();
+            let state = rv.session.state();
+            let sel = state.selection();
+            let mut text = doc_text.borrow_mut();
+            text.of(state.doc());
+            Some((text.offset(sel.from()), text.offset(sel.to())))
+        })
+    };
     input()
         .element_ref(&rv.input)
         .focusable(true)
@@ -2780,6 +2964,8 @@ fn sink(rv: Rv) -> impl IntoElement {
             let doc = text.session.state().doc().clone();
             Some(AccessibilityValue {
                 text: Some(doc_text.borrow_mut().of(&doc)),
+                text_selection: text_selection.get(),
+                text_selection_rects: text_selection_rects.get(),
                 ..Default::default()
             })
         })
@@ -2804,7 +2990,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         .on(EventKind::KeyPress, move |p: &EventPayload| {
             key.sink_key_event(p)
         })
-        .on_paste(move |p: &PasteEvent| paste.paste_event(p))
+        .__forward_paste(rv.cx, move |p| paste.paste_event(p))
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
             menu.edit_action(p)
@@ -2969,7 +3155,6 @@ impl Rv {
             };
             text.lines = lines;
             text.geometry = Some(geometry);
-            text.laid_len = Some(text.map.len);
         }
         self.refresh_block_selection_rects(id);
         self.layout_rev.update(|r| *r += 1);
@@ -3039,6 +3224,21 @@ mod tests {
         for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
             assert_eq!(&*cache.of(&d), d.text_content());
         }
+    }
+
+    #[test]
+    fn a_position_maps_to_its_utf16_offset_in_the_documents_text() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let mut cache = DocText::default();
+        // "ab" at 1..3, "cdé😀" at 5..10 (the emoji two units, one
+        // position each per UTF-16 unit).
+        let d = doc(vec![p("ab"), p("cdé😀")]);
+        assert_eq!(&*cache.of(&d), "abcdé😀");
+        let offsets: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 99]
+            .into_iter()
+            .map(|pos| cache.offset(pos))
+            .collect();
+        assert_eq!(offsets, [0, 0, 1, 2, 2, 2, 3, 5, 7, 7, 7]);
     }
 
     #[test]
@@ -3437,6 +3637,24 @@ mod tests {
     }
 
     #[test]
+    fn trailing_unicode_breaks_leave_a_caret_line() {
+        let schema = starter::schema();
+        for separator in [
+            "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let doc = schema.node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": format!("a{separator}")}]}
+            ]})).unwrap();
+            let inline = inline_of(doc.child(0), 1, &[], None, &[], |_| None);
+            assert!(
+                matches!(inline.pieces.last(), Some(Piece::Filler)),
+                "{separator:?}"
+            );
+            assert_eq!(inline.map.to_text(inline.map.size), inline.map.len);
+        }
+    }
+
+    #[test]
     fn a_code_block_ending_in_a_newline_has_a_filler_after_it() {
         let schema = starter::schema();
         let doc = schema
@@ -3448,6 +3666,412 @@ mod tests {
         assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
         assert_eq!(inline.map.to_text(2), 3);
         assert_eq!(inline.map.to_doc(3), 2);
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_inline_of_code_and_decorations() {
+        use std::{hint::black_box, time::Instant};
+
+        let schema = starter::schema();
+        // 500-line Rust code block (~4,000 tokens).
+        let mut code = String::new();
+        let mut tokens: Vec<(usize, usize, Token)> = Vec::new();
+        for i in 0..500usize {
+            let line_start = code.len();
+            let line = format!(
+                "pub fn compute_{i}(x: usize, y: f64) -> usize {{ let v = x + {i}; v * 2 }}\n"
+            );
+            code.push_str(&line);
+            for (rel, len, tok) in [
+                (0, 3, Token::Keyword),
+                (4, 2, Token::Keyword),
+                (7, 8 + i.to_string().len(), Token::Title),
+            ] {
+                tokens.push((line_start + rel, line_start + rel + len, tok));
+            }
+            for (needle, tok) in [
+                ("usize", Token::Built),
+                ("f64", Token::Built),
+                ("let", Token::Keyword),
+            ] {
+                if let Some(pos) = line.find(needle) {
+                    tokens.push((line_start + pos, line_start + pos + needle.len(), tok));
+                }
+            }
+            let num = format!("{i};");
+            if let Some(pos) = line.rfind(&num) {
+                tokens.push((
+                    line_start + pos,
+                    line_start + pos + num.len() - 1,
+                    Token::Number,
+                ));
+            }
+            let last_two = line.rfind("2 ").unwrap();
+            tokens.push((
+                line_start + last_two,
+                line_start + last_two + 1,
+                Token::Number,
+            ));
+        }
+        tokens.sort_by_key(|t| t.0);
+        let code_block = schema
+            .node_from_json(&json!({"type": "codeBlock", "content": [
+                {"type": "text", "text": code}
+            ]}))
+            .unwrap();
+
+        let rounds = 20u32;
+        let t0 = Instant::now();
+        for _ in 0..rounds {
+            black_box(inline_of(&code_block, 1, &[], None, &tokens, |_| None));
+        }
+        let code_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+
+        // 20 KB paragraph with 1,000 inline decorations (e.g. search matches).
+        let para_text = "alpha beta gamma delta ".repeat(1000);
+        let para = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": para_text}
+            ]}))
+            .unwrap();
+        let mut decos = Vec::with_capacity(1000);
+        for (i, _) in para_text.match_indices("beta") {
+            let mut attrs = std::collections::BTreeMap::new();
+            attrs.insert("class".to_owned(), Value::String("match".to_owned()));
+            decos.push(Decoration::inline(1 + i, 1 + i + 4, attrs));
+        }
+        let t1 = Instant::now();
+        for _ in 0..rounds {
+            black_box(inline_of(&para, 1, &decos, None, &[], |_| None));
+        }
+        let deco_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+
+        eprintln!(
+            "inline_of: 500-line code ({} tokens) = {code_us:.1} us | 1000 inline decos = {deco_us:.1} us",
+            tokens.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_span_keystroke_each() {
+        use std::{hint::black_box, time::Instant};
+
+        // Simulate 500 lines of highlighted code (~4,000 text spans) where
+        // each keystroke edits one token in the middle.
+        let make_pieces = |version: usize| -> Vec<SpanPiece> {
+            let mut out = Vec::with_capacity(4000);
+            for i in 0..500usize {
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: "pub fn ".to_owned(),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: Some(Token::Keyword),
+                }));
+                let name = if i == 250 {
+                    format!("compute_{i}_{version}")
+                } else {
+                    format!("compute_{i}")
+                };
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: name,
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: Some(Token::Title),
+                }));
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: "(x: ".to_owned(),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: None,
+                }));
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: "usize".to_owned(),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: Some(Token::Built),
+                }));
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: ") -> ".to_owned(),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: None,
+                }));
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: "usize".to_owned(),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: Some(Token::Built),
+                }));
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: " { let v = ".to_owned(),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: Some(Token::Keyword),
+                }));
+                out.push(SpanPiece::Piece(Piece::Text {
+                    text: format!("{i} }}\n"),
+                    source_bytes: 0..0,
+                    marks: Vec::new(),
+                    classes: Vec::new(),
+                    token: Some(Token::Number),
+                }));
+            }
+            out
+        };
+
+        let rounds = 30usize;
+        // Measure reactive `each()` reconciliation + `Core::commit()` with
+        // pass-incrementing keys (old behavior) vs `SpanKeys::sync` + skipping
+        // empty reactive bindings (new behavior), including span creation and
+        // mount batch item counts per keystroke.
+        let run = |stable: bool| -> (f64, usize, usize) {
+            thread_local! {
+                static STATE: RefCell<Option<(bool, Rc<Cell<usize>>)>> =
+                    const { RefCell::new(None) };
+                static PENDING: RefCell<Option<Vec<SpanRow>>> = const { RefCell::new(None) };
+            }
+            #[nsh_core::prelude::component]
+            fn BenchHost() -> impl IntoElement {
+                let (stable, created_row) = STATE.with(|s| {
+                    let s = s.borrow();
+                    let (stable, c) = s.as_ref().unwrap();
+                    (*stable, c.clone())
+                });
+                let props_classes = signal(parts::RichEditorClasses::default());
+                let props_styles = signal(parts::RichEditorStyles::default());
+                let items = signal(Vec::<SpanRow>::new());
+                view()
+                    .on(EventKind::Press, move |_: &EventPayload| {
+                        if let Some(rows) = PENDING.with(|p| p.borrow_mut().take()) {
+                            items.set(rows);
+                        }
+                    })
+                    .child(text("").child(each(
+                        move || items.get(),
+                        |row: &SpanRow| row.key,
+                        move |row, _| {
+                            created_row.set(created_row.get() + 1);
+                            let first = row.get_untracked();
+                            let SpanPiece::Piece(Piece::Text {
+                                text: t,
+                                marks,
+                                classes,
+                                token,
+                                ..
+                            }) = first.piece
+                            else {
+                                return text("").into_element();
+                            };
+                            let mut span = text(t);
+                            if let Some(tok) = token {
+                                *span.style() = tok.style();
+                            }
+                            if !stable || !marks.is_empty() {
+                                let style_marks = marks.clone();
+                                span = span
+                                    .app_class(move || {
+                                        props_classes.with(|c| {
+                                            let mut list: Vec<String> = marks
+                                                .iter()
+                                                .flat_map(|m| parts::mark_classes(c, m))
+                                                .collect();
+                                            list.extend(classes.iter().cloned());
+                                            parts::join(list)
+                                        })
+                                    })
+                                    .inline_style(move || {
+                                        props_styles.with(|s| {
+                                            let list: Vec<Style> = style_marks
+                                                .iter()
+                                                .flat_map(|m| parts::mark_styles(s, m))
+                                                .collect();
+                                            merge_styles(&list)
+                                        })
+                                    });
+                            }
+                            span.into_element()
+                        },
+                    )))
+            }
+
+            let created = Rc::new(Cell::new(0usize));
+            STATE.with(|s| *s.borrow_mut() = Some((stable, created.clone())));
+            let mut core =
+                nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+            core.mount_root(&nsh_core::element::Root::new::<BenchHost>(Default::default));
+            let batch = core.commit().unwrap();
+            let host_id = batch
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    nsh_core::MountItem::Create { id, .. }
+                        if core.listens(*id, EventKind::Press) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            STATE.with(|s| *s.borrow_mut() = None);
+
+            let mut keys = SpanKeys::default();
+            let mut pass = 0u64;
+            let push = |v: usize,
+                        core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>,
+                        keys: &mut SpanKeys,
+                        pass: &mut u64|
+             -> usize {
+                let pieces = make_pieces(v);
+                let rows = if stable {
+                    keys.sync(pieces)
+                } else {
+                    *pass += 1;
+                    let base = (*pass) << 32;
+                    pieces
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, piece)| SpanRow {
+                            key: SpanKey::Piece(base + i as u64),
+                            piece,
+                        })
+                        .collect()
+                };
+                PENDING.with(|p| *p.borrow_mut() = Some(rows));
+                core.component_event(host_id, EventKind::Press, &EventPayload::None);
+                let batch = core.commit();
+                let count = batch.as_ref().map_or(0, |b| b.items.len());
+                black_box(batch);
+                count
+            };
+            push(0, &mut core, &mut keys, &mut pass);
+            created.set(0);
+            let mut mount_items = 0usize;
+            let start = Instant::now();
+            for r in 1..=rounds {
+                mount_items += push(r, &mut core, &mut keys, &mut pass);
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / rounds as f64;
+            (us, created.get() / rounds, mount_items / rounds)
+        };
+
+        let (old_us, old_created, old_mount) = run(false);
+        let (new_us, new_created, new_mount) = run(true);
+        eprintln!(
+            "code_block keystroke each (4000 spans): old={old_us:.1} us ({old_created} spans created, {old_mount} mount items/key) | new={new_us:.1} us ({new_created} spans created, {new_mount} mount items/key)"
+        );
+    }
+
+    #[test]
+    fn inline_of_overlapping_decorations_and_unsorted_tokens_preserve_order() {
+        let schema = starter::schema();
+        let block = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "abcdefghij"}
+            ]}))
+            .unwrap();
+        let attr = |c: &str| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("class".to_owned(), Value::String(c.to_owned()));
+            m
+        };
+        // Unsorted and overlapping decorations: output classes must follow
+        // decoration input order ("outer", "inner", "late").
+        let decos = vec![
+            Decoration::inline(1, 10, attr("outer")),
+            Decoration::inline(4, 8, attr("inner")),
+            Decoration::inline(2, 6, attr("late")),
+        ];
+        // Unsorted and overlapping tokens: first covering token wins.
+        let tokens = vec![(5, 9, Token::Keyword), (1, 7, Token::String)];
+        let inline = inline_of(&block, 1, &decos, None, &tokens, |_| None);
+        let got: Vec<(&str, Vec<&str>, Option<Token>)> = inline
+            .pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text {
+                    text,
+                    classes,
+                    token,
+                    ..
+                } => (
+                    text.as_str(),
+                    classes.iter().map(String::as_str).collect(),
+                    *token,
+                ),
+                other => panic!("unexpected piece: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a", vec!["outer"], None),
+                ("bc", vec!["outer", "late"], Some(Token::String)),
+                ("de", vec!["outer", "inner", "late"], Some(Token::String)),
+                ("fg", vec!["outer", "inner"], Some(Token::Keyword)),
+                ("hi", vec!["outer"], Some(Token::Keyword)),
+                ("j", vec![], None),
+            ]
+        );
+    }
+
+    #[test]
+    fn span_keys_reuse_unchanged_prefix_and_suffix_and_preserve_leaves() {
+        let schema = starter::schema();
+        let leaf = schema
+            .node("hardBreak", None, Default::default(), vec![])
+            .unwrap();
+        let txt = |s: &str, tok: Option<Token>| {
+            SpanPiece::Piece(Piece::Text {
+                text: s.to_owned(),
+                source_bytes: 0..0,
+                marks: Vec::new(),
+                classes: Vec::new(),
+                token: tok,
+            })
+        };
+        let mut keys = SpanKeys::default();
+        let first = keys.sync(vec![
+            txt("fn ", Some(Token::Keyword)),
+            txt("foo", Some(Token::Title)),
+            SpanPiece::Piece(Piece::Leaf {
+                node: leaf.clone(),
+                offset: 6,
+                text: Some("\n".to_owned()),
+            }),
+            txt("return ", Some(Token::Keyword)),
+            txt("42", Some(Token::Number)),
+        ]);
+        // Edit the middle identifier ("foo" -> "foobar"), shifting the leaf's offset.
+        let second = keys.sync(vec![
+            txt("fn ", Some(Token::Keyword)),
+            txt("foobar", Some(Token::Title)),
+            SpanPiece::Piece(Piece::Leaf {
+                node: leaf.clone(),
+                offset: 9,
+                text: Some("\n".to_owned()),
+            }),
+            txt("return ", Some(Token::Keyword)),
+            txt("42", Some(Token::Number)),
+        ]);
+        // Unchanged prefix, leaf, and unchanged suffix all keep their exact keys.
+        assert_eq!(first[0].key, second[0].key);
+        assert_ne!(first[1].key, second[1].key);
+        assert_eq!(first[2].key, second[2].key);
+        assert_eq!(first[3].key, second[3].key);
+        assert_eq!(first[4].key, second[4].key);
+        // All keys remain strictly distinct even when identical pieces appear.
+        let dup = keys.sync(vec![txt(" ", None), txt(" ", None), txt(" ", None)]);
+        let uniq: std::collections::HashSet<_> = dup.iter().map(|r| r.key).collect();
+        assert_eq!(uniq.len(), 3);
     }
 }
 
@@ -3515,5 +4139,26 @@ impl DocText {
         self.doc = Some(doc.clone());
         self.text = Some(text.clone());
         text
+    }
+
+    /// The UTF-16 offset in the text ([`DocText::of`]) of document
+    /// position `pos`: the top-level blocks before it whole, and the text
+    /// of the one it is in up to it. Read after [`DocText::of`] for the
+    /// same document.
+    fn offset(&self, pos: usize) -> u32 {
+        let mut offset = 0;
+        let mut start = 0;
+        for (block, text) in &self.blocks {
+            let end = start + block.node_size();
+            if pos < end {
+                // Inside the block: past its opening token.
+                let inner = pos.saturating_sub(start + 1).min(block.content().size());
+                let before = block.text_between(0, inner, Some(""), None);
+                return (offset + utf16_len(&before)) as u32;
+            }
+            offset += utf16_len(text);
+            start = end;
+        }
+        offset as u32
     }
 }

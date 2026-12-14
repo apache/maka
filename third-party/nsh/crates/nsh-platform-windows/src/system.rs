@@ -32,12 +32,19 @@
 //!   unit setting: the region's; the time zone, below;
 //! - the font scale: Settings > Accessibility > Text size
 //!   (`TextScaleFactor`, 100 to 225 percent);
+//! - the accent color (`accentColor()`): Settings > Personalization >
+//!   Colors > Accent color, the `AccentPalette`'s shades Windows 11's own
+//!   accent buttons use on light and dark backgrounds, live
+//!   (`WM_SETTINGCHANGE`, `WM_DWMCOLORIZATIONCOLORCHANGED`);
 //! - reduce motion: Settings > Accessibility > Visual effects > Animation
 //!   effects off (`SPI_GETCLIENTAREAANIMATION`);
 //! - right to left: the reading direction of the UI language (what the
 //!   shell's own layout follows);
 //! - the screen reader: `SPI_GETSCREENREADER` (Narrator, NVDA and JAWS set
 //!   it);
+//! - keyboard cues: Settings > Accessibility > Keyboard > Underline access
+//!   keys (`SPI_GETKEYBOARDCUES`): on, the keyboard focus shows whatever
+//!   moved it; off, none shows until a key is typed;
 //! - the pixel ratio: the window's DPI over 96;
 //! - the OS version: `RtlGetVersion`'s major and minor version (10.0 on
 //!   Windows 10 and 11 alike: Windows 11 kept the version number);
@@ -84,6 +91,7 @@ use std::{
 use nsh_core::{
     AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
+    element::AdaptiveColor,
     geometry::px,
     platform::{Appearance, clipboard},
 };
@@ -125,9 +133,9 @@ use windows::{
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SystemParametersInfoW, WM_CLOSE,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
+                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
             },
         },
     },
@@ -181,6 +189,7 @@ struct Settings {
     reduce_motion: bool,
     rtl: bool,
     screen_reader: bool,
+    keyboard_cues: Option<bool>,
     locale: Locale,
     /// All but the time zone, which [`update`] reads ([`time_zone`]).
     locale_settings: LocaleSettings,
@@ -305,6 +314,10 @@ fn settings() -> Settings {
         reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
         rtl: ui_language_rtl(),
         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
+        // Settings > Accessibility > Keyboard > Underline access keys: on,
+        // Windows draws focus rectangles whatever moved the focus; off, a
+        // window hides them until a key is typed in it (`UISF_HIDEFOCUS`).
+        keyboard_cues: Some(spi_bool(SPI_GETKEYBOARDCUES) == Some(true)),
         locale,
         locale_settings: locale_settings(locale, name.as_deref()),
     }
@@ -507,6 +520,9 @@ fn update(surface: &Surface, settings: Settings) {
         ColorScheme::Light
     };
     env.color_scheme = surface.appearance.get().resolve(system);
+    env.accent_color = ACCENT
+        .with(Cell::get)
+        .map(|(light, dark)| AdaptiveColor::new(light, dark));
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
     env.locale_settings.time_zone = time_zone();
@@ -515,8 +531,9 @@ fn update(surface: &Surface, settings: Settings) {
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
+    env.keyboard_cues = settings.keyboard_cues;
     if !surface.hwnd().is_invalid() {
-        env.pixel_ratio = surface.scale();
+        env.pixel_ratio = surface.app_scale();
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
@@ -832,7 +849,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
-            let written = set_clipboard_text(text);
+            let written = set_clipboard_text(surface.hwnd(), text);
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -856,7 +873,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             if crate::terminal::clipboard_write(&item.text) {
                 return;
             }
-            let written = set_clipboard_item(&item.text, item.html.as_deref());
+            let written = set_clipboard_item(surface.hwnd(), &item.text, item.html.as_deref());
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -864,7 +881,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
             Some(("image/png", bytes)) => {
-                if !set_clipboard_png(&bytes) {
+                if !set_clipboard_png(surface.hwnd(), &bytes) {
                     log::debug!("windows: cannot set the clipboard");
                 }
             }
@@ -2155,7 +2172,7 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
     let buttons = &dialog.buttons[..];
     let styles: Vec<DialogButtonStyle> = buttons.iter().map(|b| b.style).collect();
     let cancel = styles.iter().position(|s| *s == DialogButtonStyle::Cancel);
-    let fs = surface.environment.get().font_scale;
+    let fs = surface.font_scale();
     let sheet = dialog.sheet;
     let (title_size, title_weight, text_align) = if sheet {
         (13.0, 400, DWRITE_TEXT_ALIGNMENT_CENTER)
@@ -2312,8 +2329,8 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 // The clipboard
 
 /// Puts `text` (Unicode text) and, when given, `html` (`HTML Format`) on
-/// the clipboard together.
-pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
+/// the clipboard together, owned by `owner`.
+pub(crate) fn set_clipboard_item(owner: HWND, text: &str, html: Option<&str>) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
     let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
@@ -2327,7 +2344,7 @@ pub(crate) fn set_clipboard_item(text: &str, html: Option<&str>) -> bool {
         .iter()
         .map(|(kind, bytes)| (*kind, bytes.as_slice()))
         .collect();
-    set_clipboard_formats(&formats)
+    set_clipboard_formats(owner, &formats)
 }
 
 /// Bounded retry count for transient `OpenClipboard` contention.
@@ -2340,11 +2357,11 @@ const MAX_CLIPBOARD_DIB_BYTES: usize = 256 * 1024 * 1024;
 
 /// Opens the system clipboard with bounded retries to survive transient locks
 /// held by clipboard managers or other processes.
-fn open_clipboard() -> bool {
+fn open_clipboard(owner: Option<HWND>) -> bool {
     use windows::Win32::System::DataExchange::OpenClipboard;
     for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
-        // SAFETY: opens the process clipboard without tying it to an HWND.
-        if unsafe { OpenClipboard(None).is_ok() } {
+        // SAFETY: opens the process clipboard, optionally owned by `owner`.
+        if unsafe { OpenClipboard(owner).is_ok() } {
             return true;
         }
         if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
@@ -2354,45 +2371,19 @@ fn open_clipboard() -> bool {
     false
 }
 
-/// Puts `text` on the clipboard (Unicode text).
-pub(crate) fn set_clipboard_text(text: &str) -> bool {
+/// Puts `text` on the clipboard (Unicode text), owned by `owner`.
+pub(crate) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     #[cfg(feature = "terminal")]
     if crate::terminal::clipboard_write(text) {
         return true;
     }
-    use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL},
-        System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::CF_UNICODETEXT,
-        },
-    };
-    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the clipboard is opened and closed here; the global memory
-    // holds `units` and is owned by the clipboard once `SetClipboardData`
-    // succeeds (freed here otherwise).
-    unsafe {
-        if !open_clipboard() {
-            return false;
-        }
-        let mut ok = false;
-        if EmptyClipboard().is_ok()
-            && let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)
-        {
-            let ptr = GlobalLock(memory) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-                let _ = GlobalUnlock(memory);
-                ok = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).is_ok();
-            }
-            if !ok {
-                let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-            }
-        }
-        let _ = CloseClipboard();
-        ok
-    }
+    let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    set_clipboard_formats(owner, &[(unicode, &bytes)])
 }
 
 /// The clipboard's text, if it has some.
@@ -2413,7 +2404,7 @@ pub(crate) fn clipboard_text() -> Option<String> {
     // while locked and copied out.
     unsafe {
         IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)).ok()?;
-        if !open_clipboard() {
+        if !open_clipboard(None) {
             return None;
         }
         let text = GetClipboardData(u32::from(CF_UNICODETEXT.0))
@@ -2457,7 +2448,7 @@ fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
     // while locked and copied out.
     unsafe {
         IsClipboardFormatAvailable(format).ok()?;
-        if !open_clipboard() {
+        if !open_clipboard(None) {
             return None;
         }
         let bytes = GetClipboardData(format).ok().and_then(|h| {
@@ -2488,8 +2479,8 @@ pub(crate) fn clipboard_html() -> Option<String> {
 }
 
 /// Puts `bytes` on the clipboard as `format`, replacing what it holds.
-fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
-    set_clipboard_formats(&[(format, bytes)])
+fn set_clipboard_bytes(owner: HWND, format: u32, bytes: &[u8]) -> bool {
+    set_clipboard_formats(owner, &[(format, bytes)])
 }
 
 fn write_dib_header(dib: &mut Vec<u8>, width: i32, height: i32, image_size: u32) {
@@ -2597,18 +2588,20 @@ fn decode_png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
 
 /// Puts a PNG image on the clipboard in both `"PNG"` and `CF_DIB` formats so
 /// legacy Win32/GDI paste targets receive the bitmap alongside lossless PNG.
-fn set_clipboard_png(bytes: &[u8]) -> bool {
+fn set_clipboard_png(owner: HWND, bytes: &[u8]) -> bool {
     use windows::Win32::System::Ole::CF_DIB;
     let png = png_format();
     match png_to_dib(bytes) {
-        Some(dib) => set_clipboard_formats(&[(png, bytes), (u32::from(CF_DIB.0), &dib)]),
-        None => set_clipboard_bytes(png, bytes),
+        Some(dib) => set_clipboard_formats(owner, &[(png, bytes), (u32::from(CF_DIB.0), &dib)]),
+        None => set_clipboard_bytes(owner, png, bytes),
     }
 }
 
 /// Puts each of `formats`' bytes on the clipboard as its format, together,
-/// replacing what it holds: the same content in several formats.
-fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
+/// replacing what it holds: the same content in several formats. `owner`
+/// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
+/// that opened the clipboard, and with none `SetClipboardData` fails.
+fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
@@ -2616,10 +2609,11 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
     };
-    // SAFETY: as in `set_clipboard_text`: each format's memory is the
-    // clipboard's once `SetClipboardData` succeeds, freed here otherwise.
+    // SAFETY: the clipboard is opened and closed here; each format's memory
+    // is the clipboard's once `SetClipboardData` succeeds, freed here
+    // otherwise.
     unsafe {
-        if !open_clipboard() {
+        if !open_clipboard(Some(owner)) {
             return false;
         }
         let mut ok = EmptyClipboard().is_ok();
@@ -2742,7 +2736,7 @@ fn clipboard_paths() -> Vec<PathBuf> {
     // SAFETY: the clipboard is opened and closed here; the HDROP is the
     // clipboard's and only read while it is open.
     unsafe {
-        if IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_err() || !open_clipboard() {
+        if IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_err() || !open_clipboard(None) {
             return files;
         }
         if let Ok(handle) = GetClipboardData(u32::from(CF_HDROP.0)) {
@@ -3000,6 +2994,65 @@ mod tests {
         assert!(os_version().0 >= 10);
     }
 
+    /// The window that owns the clipboard after `write` puts a text on it,
+    /// then the clipboard's text, put back as it was.
+    fn owner_after(write: impl FnOnce(HWND) -> bool) -> (HWND, HWND, Option<String>) {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+            },
+            core::w,
+        };
+        let before = clipboard_text();
+        // SAFETY: creates, and below destroys, a hidden window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("owner window")
+        };
+        assert!(write(hwnd), "the clipboard is written");
+        // SAFETY: a plain query.
+        let owner = unsafe { windows::Win32::System::DataExchange::GetClipboardOwner() }
+            .unwrap_or_default();
+        let text = clipboard_text();
+        // SAFETY: `hwnd` is this test's own window.
+        unsafe { DestroyWindow(hwnd) }.expect("destroy the owner window");
+        if let Some(before) = before {
+            set_clipboard_text(HWND::default(), &before);
+        }
+        (hwnd, owner, text)
+    }
+
+    /// The three writes share the one system clipboard, so one test makes
+    /// them in turn.
+    #[test]
+    fn what_a_window_puts_on_the_clipboard_is_owned_by_it() {
+        let (hwnd, owner, text) = owner_after(|hwnd| set_clipboard_text(hwnd, "owned text"));
+        assert_eq!(owner, hwnd, "text");
+        assert_eq!(text.as_deref(), Some("owned text"));
+
+        let (hwnd, owner, text) =
+            owner_after(|hwnd| set_clipboard_item(hwnd, "owned item", Some("<b>owned item</b>")));
+        assert_eq!(owner, hwnd, "text with HTML");
+        assert_eq!(text.as_deref(), Some("owned item"));
+
+        let (hwnd, owner, _) =
+            owner_after(|hwnd| set_clipboard_bytes(hwnd, png_format(), b"\x89PNG"));
+        assert_eq!(owner, hwnd, "image");
+    }
+
     /// Text 8 points per character, 20 points per line.
     fn measure(texts: &'static [&'static str]) -> impl Fn(Part, f32) -> (f32, f32) {
         move |part, width| {
@@ -3101,6 +3154,70 @@ mod tests {
         assert!(g.buttons[0].origin.y.0 < g.buttons[2].origin.y.0);
         assert!(g.buttons[1].origin.y.0 > cancel.origin.y.0);
         assert!(g.separator.is_some());
+    }
+
+    #[nsh_core::prelude::component]
+    fn ScaledDialogs() -> impl nsh_core::prelude::IntoElement {
+        // The commands and the scale request reach the engine in one turn.
+        nsh_core::element::set_font_scale(Some(1.5));
+        for sheet in [false, true] {
+            drop(nsh_core::element::dialog(AlertDialogRequest {
+                id: 0,
+                title: Some("Title".into()),
+                message: Some("Message".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: DialogButtonStyle::Default,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            }));
+        }
+        nsh_core::prelude::view()
+    }
+
+    #[test]
+    fn alerts_and_sheets_use_the_apps_font_scale() {
+        let surface = Surface::new(Environment {
+            window: nsh_core::Size::new(px(640.0), px(480.0)),
+            font_scale: 1.25,
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<ScaledDialogs>(|| ()),
+        ));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        surface.control(|control| control.flush(move |_| tx.send(()).unwrap()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        surface.drain();
+        assert_eq!(surface.environment.get().font_scale, 1.25);
+        let size = |label: &Label| {
+            let mut points = 0.0;
+            // SAFETY: each label has a live layout and nonempty text.
+            unsafe { label.layout.GetFontSize(0, &mut points, None).unwrap() };
+            points
+        };
+        OVERLAYS.with(|overlays| {
+            let overlays = overlays.borrow();
+            let mut seen = Vec::new();
+            for overlay in overlays.iter().filter(|o| o.key == surface.key()) {
+                let OverlayKind::Dialog(dialog) = &overlay.kind;
+                let texts = &dialog.texts;
+                let (title, message) = if dialog.sheet {
+                    (13.0, 13.0)
+                } else {
+                    (20.0, 14.0)
+                };
+                assert_eq!(size(texts.title.as_ref().unwrap()), title * 1.5);
+                assert_eq!(size(texts.message.as_ref().unwrap()), message * 1.5);
+                assert_eq!(size(&texts.buttons[0]), 14.0 * 1.5);
+                seen.push(dialog.sheet);
+            }
+            assert_eq!(seen, [false, true]);
+        });
+        surface.stop();
     }
 
     #[test]

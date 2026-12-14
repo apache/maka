@@ -503,7 +503,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   field's error line), looked up the same way into `Accessibility::described_by`; while that element is there, its
   text (its labels and texts, the hidden ones left out) is also `Accessibility::description`, in the place of the
   element's own `accessibilityDescription`, so every platform reads it where it reads a description; the web also
-  sets `aria-describedby` on the focused element. Views without a label read their texts. The props go as one `MountItem::ViewProps`, except
+  sets `aria-describedby` on the focused element. Views without a label read their texts. An element with a `tooltip`
+  and no name of its own (no `accessibilityLabel`, no labels or texts inside it: an icon-only button) takes the
+  tooltip's text as its `Accessibility::label` while the tooltip is plain text (texts in views only), as the web's
+  `title` does; the element's own label is kept apart and wins (`core/relations.rs`). The props go as one `MountItem::ViewProps`, except
   a label changing alone on mounted props (one that follows app state: a count, a price), which goes as
   `MountItem::AccessibilityLabel`. Android tells TalkBack when new props change what a mounted view's node says,
   as its own widgets do (`A11y.changed`, the choice in `A11yChanges`): a new state description (mixed, expanded,

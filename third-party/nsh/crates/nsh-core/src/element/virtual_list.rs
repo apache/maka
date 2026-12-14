@@ -485,6 +485,18 @@ impl List {
         self
     }
 
+    /// Rows came within a few rows past those the list renders, in the
+    /// direction it scrolls (TS: `onPrefetch`): the items in `range` are
+    /// next, so warm their images or parse their text now. Each row once as
+    /// it enters the lookahead; one that leaves and comes back is reported
+    /// again, and a change of the rows starts over.
+    pub fn on_prefetch<M>(self, listener: impl IntoListener<RangeInclusive<usize>, M>) -> Self {
+        self.on(
+            EventKind::Prefetch,
+            events::typed(listener.into_listener(), prefetched),
+        )
+    }
+
     /// This list as the rows of a component's `Items` prop named `name`
     /// ([`super::ComponentElement::items`]): the slot's node, laid out and
     /// styled by the component that places it.
@@ -571,6 +583,11 @@ fn viewable(p: &EventPayload) -> Option<Cow<'_, ViewableItems>> {
         viewable: range("first", "last"),
         previous: range("previousFirst", "previousLast"),
     }))
+}
+
+/// The items of an `onPrefetch` payload.
+fn prefetched(p: &EventPayload) -> Option<Cow<'_, RangeInclusive<usize>>> {
+    viewable_range(p, "first", "last").map(|(f, l)| Cow::Owned(f as usize..=l as usize))
 }
 
 impl ListLayout for List {

@@ -332,19 +332,26 @@ impl Dv {
             .is_some_and(|l| selection.start as usize <= l && l <= selection.end as usize)
     }
 
-    fn line_number_press(&self, side: DiffSide, line: usize) {
-        let number = {
-            let st = self.st.borrow();
-            match side {
-                DiffSide::Old => st.old.number(line),
-                DiffSide::New => st.new.number(line),
-            }
+    /// Line `line` of `side` with its number and file, `None` past the
+    /// side's last line.
+    pub(crate) fn line_info(&self, side: DiffSide, line: usize) -> Option<DiffLine> {
+        let st = self.st.borrow();
+        let text = match side {
+            DiffSide::Old => &st.old,
+            DiffSide::New => &st.new,
         };
-        self.emit(DiffViewEvent::LineNumberPress(DiffLine {
+        (line < text.lines()).then(|| DiffLine {
             side,
             line: line as u32,
-            number: number as u64,
-        }));
+            number: text.number(line) as u64,
+            file: st.files.file_of(side, line).map(|file| file as u32),
+        })
+    }
+
+    fn line_number_press(&self, side: DiffSide, line: usize) {
+        if let Some(info) = self.line_info(side, line) {
+            self.emit(DiffViewEvent::LineNumberPress(info));
+        }
     }
 
     // Hover and the add control.

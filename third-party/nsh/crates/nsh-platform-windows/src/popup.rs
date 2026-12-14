@@ -195,6 +195,7 @@ fn snapshot(surface: &Rc<Surface>, popup: &Popup) -> Option<crate::render::Pixel
         &popup.view,
         (scale, size),
         inset,
+        false,
     )
     .ok()?;
     crate::render::read_back(&gfx.dc, &target, crate::render::whole_rect(size)).ok()

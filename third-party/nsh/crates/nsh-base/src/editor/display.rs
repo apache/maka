@@ -325,17 +325,17 @@ impl DisplayMap {
             &mut laid,
             &mut self.scratch,
         );
+        let old_rows = self.rows.len();
         let new_rows = laid.rows.len();
         let row_delta = new_rows as isize - (r1 - r0) as isize;
         self.rows.splice(r0..r1, laid.rows);
-        self.widths.get_mut().splice(r0..r1, laid.widths);
         self.line_rows.splice(a..b, laid.line_rows);
         if row_delta != 0 {
             for row in &mut self.line_rows[b..] {
                 *row = shift(*row, row_delta);
             }
         }
-        self.widest.set(None);
+        self.splice_widths_and_widest(rope, old_rows, r0, r1, laid.widths);
         self.update_tops(r0, r1 - r0, new_rows);
     }
 
@@ -636,6 +636,7 @@ impl DisplayMap {
             &mut laid,
             &mut self.scratch,
         );
+        let old_rows = self.rows.len();
         let new_rows = laid.rows.len();
         let row_delta = new_rows as isize - (r1 - r0) as isize;
         let new_firsts = laid.line_rows.len();
@@ -647,16 +648,70 @@ impl DisplayMap {
                 row.range = shift(row.range.start, byte_delta)..shift(row.range.end, byte_delta);
             }
         }
-        self.widths.get_mut().splice(r0..r1, laid.widths);
         self.line_rows.splice(a..b, laid.line_rows);
         if row_delta != 0 {
             for row in &mut self.line_rows[a + new_firsts..] {
                 *row = shift(*row, row_delta);
             }
         }
-        self.widest.set(None);
         self.rope = rope.clone();
+        self.splice_widths_and_widest(rope, old_rows, r0, r1, laid.widths);
         self.update_tops(r0, r1 - r0, new_rows);
+    }
+
+    /// Splices `new_widths` into `self.widths[r0..r1]` while keeping
+    /// `self.widest` cached when possible:
+    /// - Crossing from lazy (`> EAGER_ROWS`) into eager (`<= EAGER_ROWS`)
+    ///   clears `widest` so `widest_row` measures any remaining unmeasured rows.
+    /// - Otherwise, if `widest` was already known, we measure only the newly
+    ///   spliced rows when eager (or up to 64 rows when replacing a previous
+    ///   widest row in lazy mode) and keep `widest` in O(edited rows) unless
+    ///   a removed row held the previous maximum and shrank.
+    fn splice_widths_and_widest(
+        &mut self,
+        rope: &Rope,
+        old_rows: usize,
+        r0: usize,
+        r1: usize,
+        new_widths: Vec<f32>,
+    ) {
+        let new_rows = new_widths.len();
+        let prev_widest = self.widest.get();
+        let old_eager = old_rows <= EAGER_ROWS;
+        let new_eager = self.rows.len() <= EAGER_ROWS;
+        let widths = self.widths.get_mut();
+        let removed_max = prev_widest
+            .is_some_and(|pw| pw > 0.0 && widths[r0..r1].iter().any(|w| !w.is_nan() && *w >= pw));
+        widths.splice(r0..r1, new_widths);
+        let Some(pw) = prev_widest else {
+            return;
+        };
+        if !old_eager && new_eager {
+            self.widest.set(None);
+            return;
+        }
+        let measure_new = new_eager || (removed_max && new_rows <= 64);
+        let mut new_max = 0.0f32;
+        for index in r0..r0 + new_rows {
+            let width = &mut widths[index];
+            if width.is_nan() {
+                if !measure_new {
+                    continue;
+                }
+                let row = &self.rows[index];
+                self.scratch.clear();
+                for chunk in rope.byte_slice(row.range.clone()).chunks() {
+                    self.scratch.push_str(chunk);
+                }
+                *width = row.indent.0 + self.fonts.run_width(row.range.start, &self.scratch);
+            }
+            new_max = new_max.max(*width);
+        }
+        if removed_max && new_max < pw {
+            self.widest.set(None);
+        } else {
+            self.widest.set(Some(pw.max(new_max)));
+        }
     }
 
     /// Whether rows need their tops kept: a font of the runs is taller
@@ -3522,5 +3577,92 @@ mod tests {
         assert_eq!(map.row_height(0), px(20.0));
         assert_eq!(map.row_top(1), px(35.0));
         assert_same(&map, &buffer);
+    }
+
+    #[test]
+    fn edited_keeps_widest_cached_unless_widest_row_shrinks_or_turns_eager() {
+        // 1. Eager mode (<= EAGER_ROWS): editing a non-widest line or growing
+        //    the widest line keeps `widest` cached; shrinking it invalidates
+        //    and recomputes the exact new maximum.
+        let mut buffer = Buffer::new("short\nvery_long_line\nmid_line\n");
+        let mut map = map(&buffer, None, vec![]);
+        assert_eq!(map.widest_row(), px(140.0));
+        assert_eq!(map.widest.get(), Some(140.0));
+
+        // Grow a non-widest line without exceeding widest: stays cached.
+        edit(&mut buffer, &mut map, 5..5, "12");
+        assert_eq!(map.widest.get(), Some(140.0));
+        assert_same_as_rebuilt(&map, &buffer);
+
+        // Grow a non-widest line past widest: updates cached widest in place.
+        edit(&mut buffer, &mut map, 0..0, "0123456789_extra_");
+        assert_eq!(map.widest.get(), Some(240.0));
+        assert_same_as_rebuilt(&map, &buffer);
+
+        // Grow the widest line itself: stays cached and grows.
+        edit(&mut buffer, &mut map, 0..0, "++");
+        assert_eq!(map.widest.get(), Some(260.0));
+        assert_same_as_rebuilt(&map, &buffer);
+
+        // Shrink the unique widest line: invalidates and recomputes to 140.
+        let line0_end = buffer.line_end(0);
+        edit(&mut buffer, &mut map, 0..line0_end, "hi");
+        assert_eq!(map.widest.get(), None);
+        assert_eq!(map.widest_row(), px(140.0));
+        assert_same_as_rebuilt(&map, &buffer);
+
+        // 2. Lazy mode (> EAGER_ROWS) and crossing EAGER_ROWS -> eager.
+        let mut text = String::new();
+        for i in 0..=EAGER_ROWS {
+            if i == 5 {
+                text.push_str("wwwwwwwwwwwwwwwwwwww");
+            } else if i == EAGER_ROWS {
+                text.push_str("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+            } else {
+                text.push_str("aa");
+            }
+            if i < EAGER_ROWS {
+                text.push('\n');
+            }
+        }
+        let mut big = Buffer::new(&text);
+        let mut big_map = map_for_text(&big);
+        assert!(big_map.row_count() > EAGER_ROWS);
+        big_map.measure_rows(0..20);
+        assert_eq!(big_map.widest_row(), px(200.0));
+
+        // Non-widest edit in lazy mode keeps `widest` cached without rescanning.
+        let at = big.line_end(1);
+        edit(&mut big, &mut big_map, at..at, "b");
+        assert_eq!(big_map.widest.get(), Some(200.0));
+        assert_eq!(big_map.widest_row(), px(200.0));
+
+        // Growing the widest row in lazy mode keeps `widest` cached.
+        let w_end = big.line_end(5);
+        edit(&mut big, &mut big_map, w_end..w_end, "ww");
+        assert_eq!(big_map.widest.get(), Some(220.0));
+        assert_eq!(big_map.widest_row(), px(220.0));
+
+        // Shrinking the widest row in lazy mode invalidates and rescans to 30 ("aab").
+        let w_start = big.line_start(5);
+        let w_end = big.line_end(5);
+        edit(&mut big, &mut big_map, w_start..w_end, "x");
+        assert_eq!(big_map.widest.get(), None);
+        big_map.measure_rows(0..20);
+        assert_eq!(big_map.widest_row(), px(30.0));
+
+        // Deleting a line so row count drops from > EAGER_ROWS to <= EAGER_ROWS
+        // must clear `widest` so the previously unmeasured last line (300 px)
+        // is eagerly measured on the next `widest_row()` call.
+        let del = big.line_start(2)..big.line_start(3);
+        edit(&mut big, &mut big_map, del, "");
+        assert_eq!(big_map.row_count(), EAGER_ROWS);
+        assert_eq!(big_map.widest.get(), None);
+        assert_eq!(big_map.widest_row(), px(300.0));
+        assert_same_as_rebuilt(&big_map, &big);
+    }
+
+    fn map_for_text(buffer: &Buffer) -> DisplayMap {
+        map(buffer, None, vec![])
     }
 }

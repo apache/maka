@@ -112,6 +112,29 @@ pub fn compile_chunk_bytecode(
         .collect()
 }
 
+/// Compiles the code of extension `id` (`nsh-bundler`'s extension build:
+/// one module importing only native modules) to bytecode under its module
+/// name ([`nsh_core::js::extension_chunk`]), which its stack frames show and
+/// its errors are attributed by, for [`crate::Host::add_chunk_bytecode`].
+/// `ui_sets` as [`compile_bytecode_with`]'s: the host app's sets it imports.
+pub fn compile_extension_bytecode(
+    id: &str,
+    source: &str,
+    strip: impl Into<Strip>,
+    ui_sets: &[SetDescription],
+) -> Result<Vec<u8>, JsError> {
+    let name = nsh_core::js::extension_chunk(id);
+    if nsh_core::js::extension_of_chunk(&name) != Some(id) {
+        return Err(JsError::new(format!("'{id}' is no extension id")));
+    }
+    compile(
+        &name,
+        source,
+        crate::modules::ModuleTable::compiling(ui_sets),
+        strip.into(),
+    )
+}
+
 /// Compiles module `name` with the loader of `modules`.
 fn compile(
     name: &str,

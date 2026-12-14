@@ -36,10 +36,21 @@ const ICON_ID: u16 = 1;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
 
 /// The id of the version resource: Explorer's Details tab, Task Manager's
 /// description and `(Get-Item app.exe).VersionInfo` read the first one.
 const VERSION_ID: u16 = 1;
+
+/// The id of the manifest resource (`CREATEPROCESS_MANIFEST_RESOURCE_ID`),
+/// the one the loader reads for the process.
+const MANIFEST_ID: u16 = 1;
+
+/// The manifest of a packaged runner: the Common-Controls 6.0 dependency
+/// and per-monitor v2 DPI awareness, which the runner asks for in code too
+/// (`SetProcessDpiAwarenessContext`), so the two agree. The development
+/// host links the same file (`crates/nsh-windows-host/windows.manifest`).
+const MANIFEST: &str = include_str!("windows.manifest");
 
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
@@ -193,6 +204,14 @@ pub(crate) fn package(
             config.build.unwrap_or(1),
         ),
     )];
+    // A manifest the app linked (a `build.rs` resource script) stays.
+    let has_manifest = fs::read(&exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .is_some_and(|types| types.contains(&RT_MANIFEST));
+    if !has_manifest {
+        embedded.push((RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec()));
+    }
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
@@ -526,17 +545,51 @@ fn file_stem(name: &str) -> String {
     let stem = stem.trim_end_matches(['.', ' ']).trim_start();
     if stem.is_empty() {
         "App".to_owned()
+    } else if is_reserved_device(stem) {
+        format!("_{stem}")
     } else {
         stem.to_owned()
     }
+}
+
+/// Whether Windows treats `stem` as a device (`CON`, `NUL`, `COM1`, ...):
+/// the part before the first dot, ignoring case and trailing spaces, names
+/// the device whatever extension follows, so `NUL.exe` cannot be created.
+fn is_reserved_device(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ');
+    let base = base.to_ascii_uppercase();
+    if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix).is_some_and(|digit| {
+            matches!(
+                digit,
+                "1" | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    })
 }
 
 /// The development host's arguments for the app `entry`: its name
 /// (`--name`) and its icon (`--icon`), `nsh.json` `"icon"` made an `.ico`
 /// in `work` (`.nsh`). A broken icon
 /// warns and leaves the host's.
-pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
-    let config = crate::package::read_config(entry).unwrap_or_default();
+pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsString>> {
+    let config = crate::package::read_config_or_default_on_parse_error(entry)?;
     let (name, _) = crate::package::name_and_id(entry, &config);
     let mut args = vec!["--name".into(), name.into()];
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
@@ -546,7 +599,7 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
             Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
     }
-    args
+    Ok(args)
 }
 
 /// Writes the currently selected `icon` as the `.ico` file `ico`.
@@ -862,7 +915,6 @@ fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Resul
 
 /// The resource types in the root resource directory of the PE image `bytes`,
 /// or `None` when it is not a PE image nsh can read.
-#[cfg_attr(windows, allow(dead_code))]
 fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -949,6 +1001,22 @@ fn update_platform() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn invalid_json_syntax_gives_the_host_default_arguments() {
+        let dir = std::env::temp_dir().join(format!("nsh-windows-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        let args = host_args(&entry, &dir.join(".nsh")).unwrap();
+        assert_eq!(args.first().and_then(|a| a.to_str()), Some("--name"));
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = host_args(&entry, &dir.join(".nsh")).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A minimal PE32+ image with one `.rsrc` section whose root directory
     /// lists `types`.
     fn pe_with_resources(types: &[u16]) -> Vec<u8> {
@@ -988,6 +1056,15 @@ mod tests {
         );
         assert_eq!(resource_types(&pe_with_resources(&[])), Some(vec![]));
         assert_eq!(resource_types(b"not an executable"), None);
+    }
+
+    /// The runner's manifest asks for the themed common controls and the
+    /// DPI awareness the runner sets in code.
+    #[test]
+    fn the_manifest_asks_for_common_controls_and_per_monitor_dpi() {
+        assert!(MANIFEST.contains("Microsoft.Windows.Common-Controls"));
+        assert!(MANIFEST.contains("6.0.0.0"));
+        assert!(MANIFEST.contains(">PerMonitorV2</dpiAwareness>"));
     }
 
     /// A package cross-built on Linux or macOS is the update of Windows, not
@@ -1098,6 +1175,13 @@ mod tests {
         assert_eq!(file_stem("A/B: C?"), "AB C");
         assert_eq!(file_stem("Dots..."), "Dots");
         assert_eq!(file_stem("<>"), "App");
+        // A device name cannot be a file name, `.exe` or not.
+        assert_eq!(file_stem("NUL"), "_NUL");
+        assert_eq!(file_stem("con"), "_con");
+        assert_eq!(file_stem("Com1"), "_Com1");
+        assert_eq!(file_stem("aux.v2"), "_aux.v2");
+        assert_eq!(file_stem("Console"), "Console");
+        assert_eq!(file_stem("COM10"), "COM10");
     }
 
     #[test]

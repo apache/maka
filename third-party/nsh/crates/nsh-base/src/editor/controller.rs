@@ -30,8 +30,18 @@ use crate::sink_text::{sink_edit, utf16_to_byte};
 const SINK_LIMIT: usize = 256;
 
 /// How many reported texts an echo of the app's `value` is looked for in
-/// (`State::unechoed`).
-const UNECHOED_LIMIT: usize = 64;
+/// (`State::unechoed`). Each is kept as a hash, so the bound is large
+/// enough for a burst of input that comes before the app runs (a typed
+/// string in a test, a held key on a busy thread; #5319).
+const UNECHOED_LIMIT: usize = 4096;
+
+/// The key an unechoed report is kept under (`State::unechoed`).
+fn echo_key(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    (text.len(), h.finish())
+}
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -302,23 +312,34 @@ impl Ed {
         let ed = self.clone();
         effect(move || {
             // Every option that is not the text's.
+            let read_only = ed.props.read_only.get();
             let _ = (
-                ed.props.read_only.get(),
                 ed.props.tab_size.get(),
                 ed.props.hard_tabs.get(),
                 ed.props.auto_close.get(),
                 ed.props.auto_indent.get(),
             );
-            let mut st = ed.st.borrow_mut();
-            let options = options_of(&ed.props, st.language);
-            let relayout = options.tab_size != st.options.tab_size;
-            st.options = options;
+            let relayout = {
+                let mut st = ed.st.borrow_mut();
+                let options = options_of(&ed.props, st.language);
+                let relayout = options.tab_size != st.options.tab_size;
+                st.options = options;
+                if relayout {
+                    let tab = st.options.tab_size;
+                    st.display.set_tab_size(tab);
+                    st.relayout();
+                }
+                relayout
+            };
             if relayout {
-                let tab = st.options.tab_size;
-                st.display.set_tab_size(tab);
-                st.relayout();
-                drop(st);
                 ed.bump_text();
+            }
+            // Dismiss active completions, ghost text, pending inline timers, and
+            // snippet sessions once editing is disabled while the editor keeps focus.
+            if read_only {
+                ed.hide_completions();
+                ed.hide_inline_completion();
+                ed.end_snippet();
             }
         });
         let ed = self.clone();
@@ -479,11 +500,8 @@ impl Ed {
             // A text reported before the last one, from an app that passes
             // `onChange` back: an older report, the newer ones on their way.
             // (An app that does not pass reports back sets its own texts.)
-            if let Some(i) = st
-                .unechoed
-                .iter()
-                .position(|t| st.echoes && t.as_ref() == value)
-            {
+            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
+            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
                 st.unechoed.drain(..=i);
                 return;
             }
@@ -1074,6 +1092,8 @@ impl Ed {
             let mut sink = self.sink.borrow_mut();
             let started = composing && !sink.composing;
             if started && let Some(start) = start {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
                 sink.emptied
                     .take_if(|old| old.encode_utf16().count() != start);
             }
@@ -1599,8 +1619,9 @@ impl Ed {
             if viewport == Size::default() || height <= px(0.0) {
                 return;
             }
-            // Wrapped lines do not scroll sideways (the horizontal scroll
-            // view is gone, what it last reported with it).
+            // Wrapped lines do not scroll sideways: under wrap x is 0, also
+            // in the round where the wrap turned on and the effect that
+            // resets `scroll_x` has not run yet.
             let (x, beyond) = match ed.props.soft_wrap.get() {
                 true => (px(0.0), px(0.0)),
                 false => (
@@ -1638,7 +1659,7 @@ impl Ed {
                 if st.unechoed.len() == UNECHOED_LIMIT {
                     st.unechoed.pop_front();
                 }
-                st.unechoed.push_back(last);
+                st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
             text

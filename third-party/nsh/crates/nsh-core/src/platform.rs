@@ -76,8 +76,10 @@ impl Appearance {
 /// (`focus-visible:`) by it, as browsers decide CSS's `:focus-visible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputModality {
-    /// A key press (not a modifier alone): Tab, an arrow, a shortcut,
-    /// typing, from a hardware keyboard.
+    /// A key press from a hardware keyboard that is not a modifier alone
+    /// nor held with Command, Control or Alt
+    /// ([`crate::keymap::Modifiers::holds_shortcut`]): Tab, an arrow,
+    /// Escape, typing (AltGr's characters too).
     Keyboard,
     /// A mouse button, a pen or a finger going down.
     Pointer,
@@ -448,6 +450,12 @@ pub struct Environment {
     pub keyboard_duration: f32,
     /// Light or dark appearance.
     pub color_scheme: ColorScheme,
+    /// The accent color the user chose in the system's settings, in a
+    /// shade for each appearance (macOS's accent color, Windows' accent
+    /// color, the desktop portal's `accent-color`, Android's dynamic
+    /// colors); `None` where the system has none (iOS, the terminal) or
+    /// does not say (a browser without the `AccentColor` system color).
+    pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
     /// Preferred text weight offset relative to each style's weight (-200..=200; 0 is the default).
@@ -468,6 +476,14 @@ pub struct Environment {
     /// nothing more; without it, they announce the row or move the screen
     /// reader's focus to it.
     pub reads_active_descendants: bool,
+    /// The system's setting for showing keyboard cues, where it has one
+    /// (Windows' "Underline access keys", `SPI_GETKEYBOARDCUES`):
+    /// `Some(true)` shows the keyboard focus (`focus-visible:`) whatever
+    /// moved it, `Some(false)` shows none until a key is typed (an
+    /// `autoFocus` at launch shows none). `None` where the system has no
+    /// such setting: the focus before any input shows, as a browser's
+    /// `autofocus` does.
+    pub keyboard_cues: Option<bool>,
     /// The operating system.
     pub os: Os,
     /// The platform's name where it is not the OS's: a platform built
@@ -661,6 +677,7 @@ impl Default for Environment {
             keyboard_height: Points(0.0),
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
+            accent_color: None,
             font_scale: 1.0,
             font_weight_offset: 0,
             rtl: false,
@@ -668,6 +685,7 @@ impl Default for Environment {
             pixel_ratio: 1.0,
             screen_reader: false,
             reads_active_descendants: false,
+            keyboard_cues: None,
             os: Os::default(),
             platform: None,
             os_version: (0, 0),
