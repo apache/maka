@@ -821,8 +821,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -1742,11 +1741,17 @@ export function ChatScreen(
     };
     const hasReply = () =>
       props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
-    const share = computed(() =>
-      active() && props.turn.role === 'assistant' && hasReply()
-        ? replyShare(props.turn.bodies)
-        : undefined,
-    );
+    const share = computed(() => {
+      if (props.turn.role !== 'assistant' || !hasReply()) return;
+      const action = replyShare(props.turn.bodies);
+      if (!action) return;
+      return {
+        id: action.id,
+        async onSelect() {
+          if (active()) await action.onSelect();
+        },
+      };
+    });
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>

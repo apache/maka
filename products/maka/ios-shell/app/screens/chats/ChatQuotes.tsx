@@ -210,7 +210,11 @@ export function MessageBody(props: {
                       {
                         label: tr('Share full reply…'),
                         symbol: 'square.and.arrow.up',
-                        onSelect: props.share.onSelect,
+                        onSelect: () => {
+                          selection.set(null);
+                          area?.clearSelection();
+                          void props.share?.onSelect();
+                        },
                       },
                     ]
                   : []),
