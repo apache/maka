@@ -1003,11 +1003,37 @@ fn run_spec(session: &str, owner: &RunOwner, input: ContentRef, empty: &ContentR
     }
 }
 
-fn page_ids(page: &maka_agent_state::session_catalog::Page) -> Vec<&str> {
-    page.sessions
-        .iter()
-        .map(|r| r.metadata.id.as_str())
+async fn scoped_ids(catalog: &SessionCatalog, scope: CatalogScope, filter: Filter) -> Vec<String> {
+    catalog
+        .page(scope, None, Position::Start, filter, 20)
+        .await
+        .unwrap()
+        .sessions
+        .into_iter()
+        .map(|r| r.metadata.id)
         .collect()
+}
+
+async fn profile_ids(catalog: &SessionCatalog, filter: Filter) -> Vec<String> {
+    scoped_ids(catalog, CatalogScope::Profile, filter).await
+}
+
+async fn terminate_run(store: &Store, run: RunId, at: i64) {
+    let claim = store.claim(run).await.unwrap();
+    let head = maka_agent_state::Head::from(&store.frontier(run).await.unwrap());
+    let fact = Fact::RunTerminated {
+        terminal: Terminal::Completed,
+        diagnostic: None,
+    };
+    store
+        .append(
+            &claim,
+            head,
+            vec![Change::new(fact, UnixMillis(at))],
+            vec![],
+        )
+        .await
+        .unwrap();
 }
 
 async fn create_bound_session(
@@ -1043,12 +1069,12 @@ async fn create_bound_session(
                 id,
                 fingerprint: &fp,
                 owner_scope: "test/agent",
-                workspace: move |project_id| json!({"kind": "directory", "path": ws, "projectId": project_id}),
+                workspace: move |pid| json!({"kind": "directory", "path": ws, "projectId": pid}),
                 project: Some(plan),
                 now: created_at,
             },
             &writer,
-            move |binding| Ok(json!({"title": title_owned, "labels": [], "pinned": false, "workspace": binding, "boundary_revision": 1})),
+            move |b| Ok(json!({"title": title_owned, "labels": [], "pinned": false, "workspace": b, "boundary_revision": 1})),
         )
         .await
         .unwrap();
@@ -1117,6 +1143,11 @@ async fn establish_side_lineage(
         .capture()
         .await
         .unwrap();
+    let origin = maka_agent_facts::session::BranchOrigin {
+        parent_session_id: parent.into(),
+        position: maka_agent_facts::session::ForkPosition::End,
+        side: true,
+    };
     catalog
         .apply(
             child.into(),
@@ -1125,13 +1156,7 @@ async fn establish_side_lineage(
                 at: UnixMillis(at),
                 expected_revision: 0,
                 edit: maka_agent_state::session_catalog::ControlEdit::EstablishLineage {
-                    lineage: maka_agent_facts::session::Lineage::Branch {
-                        origin: maka_agent_facts::session::BranchOrigin {
-                            parent_session_id: parent.into(),
-                            position: maka_agent_facts::session::ForkPosition::End,
-                            side: true,
-                        },
-                    },
+                    lineage: maka_agent_facts::session::Lineage::Branch { origin },
                     source,
                 },
             },
@@ -1150,62 +1175,50 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
     let rooms = store.rooms(owner.clone());
 
     for (id, title) in [("s_pin_b", "Pinned B"), ("s_pin_a", "Pinned A")] {
-        root.create_session(
-            id,
-            &format!("fp-{id}"),
-            &json!({"title": title, "labels": [], "pinned": true}),
-            1_000,
-        )
-        .await
-        .unwrap();
+        let cfg = json!({"title": title, "labels": [], "pinned": true});
+        root.create_session(id, &format!("fp-{id}"), &cfg, 1_000)
+            .await
+            .unwrap();
     }
 
-    let (ws_alpha, ws_beta) = (dir.path().join("ws-alpha"), dir.path().join("ws-beta"));
-    std::fs::create_dir_all(&ws_alpha).unwrap();
-    std::fs::create_dir_all(&ws_beta).unwrap();
-    let (ws_alpha_str, ws_beta_str) = (
-        ws_alpha.to_string_lossy().into_owned(),
-        ws_beta.to_string_lossy().into_owned(),
+    let (ws_a, ws_b) = (dir.path().join("ws-alpha"), dir.path().join("ws-beta"));
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let (ws_a_s, ws_b_s) = (
+        ws_a.to_string_lossy().into_owned(),
+        ws_b.to_string_lossy().into_owned(),
     );
-    let proj_alpha = create_bound_session(
-        &root,
-        "s_ws_alpha",
-        "Needle Alpha",
-        &ws_alpha_str,
-        "Alpha",
-        2_000,
-    )
-    .await;
-    let _proj_beta = create_bound_session(
-        &root,
-        "s_ws_beta",
-        "Beta Plain",
-        &ws_beta_str,
-        "Beta",
-        2_500,
-    )
-    .await;
+    let proj_a =
+        create_bound_session(&root, "s_ws_alpha", "Needle Alpha", &ws_a_s, "Alpha", 2_000).await;
+    let _proj_b =
+        create_bound_session(&root, "s_ws_beta", "Beta Plain", &ws_b_s, "Beta", 2_500).await;
 
     create_session(&root, "s_plain", "Needle Plain", 1_500, None).await;
     admit_user_message(&store, &owner, "s_plain", "hello plain", 5_000).await;
 
+    // Post rm-1 (at=7_000) before rm-2 (at=6_000): updated_at must reflect MAX(at)=7_000 while
+    // tail/preview/recorded_at/recency reflect the latest sequence rm-2 (at=6_000).
     create_session(&root, "s_room", "Team Room", 1_200, None).await;
     data.write(rooms.create_statement("s_room".into()))
         .await
         .unwrap();
-    data.write(rooms.post_statement(maka_agent_state::room::Post {
-        session: "s_room".into(),
-        id: "rm-1".into(),
-        at: UnixMillis(6_000),
-        author: maka_agent_facts::room::RoomAuthor::Human,
-        content: MessageInput::from("hello room".to_string()),
-        reply_to: None,
-        mentions: Vec::new(),
-        deliveries: Vec::new(),
-        published_evidence: Vec::new(),
-    }))
-    .await
-    .unwrap();
+    for (id, at, text) in [
+        ("rm-1", 7_000, "earlier seq newer at"),
+        ("rm-2", 6_000, "hello room"),
+    ] {
+        let post = maka_agent_state::room::Post {
+            session: "s_room".into(),
+            id: id.into(),
+            at: UnixMillis(at),
+            author: maka_agent_facts::room::RoomAuthor::Human,
+            content: MessageInput::from(text.to_string()),
+            reply_to: None,
+            mentions: Vec::new(),
+            deliveries: Vec::new(),
+            published_evidence: Vec::new(),
+        };
+        data.write(rooms.post_statement(post)).await.unwrap();
+    }
 
     create_session(&root, "s_side_quiet", "Quiet Side", 3_000, None).await;
     establish_side_lineage(&catalog, &store, &owner, "s_plain", "s_side_quiet", 3_010).await;
@@ -1213,7 +1226,7 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
     establish_side_lineage(&catalog, &store, &owner, "s_plain", "s_side_pending", 3_110).await;
     establish_pending_interactions(&store, &owner, "s_side_pending", &["req-side-1"], 4_500).await;
 
-    let expected_order = vec![
+    let expected = vec![
         "s_pin_a",
         "s_pin_b",
         "s_room",
@@ -1232,7 +1245,13 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
         )
         .await
         .unwrap();
-    assert_eq!(page_ids(&full), expected_order);
+    assert_eq!(
+        full.sessions
+            .iter()
+            .map(|r| r.metadata.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
     assert_eq!(full.pending_session_count, 1);
 
     let room_rec = full
@@ -1241,13 +1260,14 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
         .find(|r| r.metadata.id == "s_room")
         .unwrap();
     assert!(room_rec.is_room);
-    assert_eq!(room_rec.metadata.updated_at, 6_000);
+    assert_eq!(room_rec.metadata.updated_at, 7_000);
     assert_eq!(
-        room_rec
-            .last_message
-            .as_ref()
-            .map(|m| (m.tail_message_id.as_str(), m.preview.as_deref())),
-        Some(("rm-1", Some("hello room")))
+        room_rec.last_message.as_ref().map(|m| (
+            m.tail_message_id.as_str(),
+            m.preview.as_deref(),
+            m.recorded_at
+        )),
+        Some(("rm-2", Some("hello room"), 6_000))
     );
 
     let plain_rec = full
@@ -1269,122 +1289,79 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
         .unwrap();
     assert_eq!(side_rec.status.pending_interaction_since, Some(4_510));
 
-    let needs_you = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            Filter {
-                needs_you_only: true,
-                ..root_filter()
-            },
-            20,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&needs_you), vec!["s_side_pending"]);
+    let f_needs = Filter {
+        needs_you_only: true,
+        ..root_filter()
+    };
+    let f_sides = Filter {
+        side: SideQuestions::Of("s_plain".into()),
+        ..root_filter()
+    };
+    let f_room = Filter {
+        room: Some(true),
+        ..root_filter()
+    };
+    let f_non_room = Filter {
+        room: Some(false),
+        ..root_filter()
+    };
+    assert_eq!(profile_ids(&catalog, f_needs).await, vec!["s_side_pending"]);
+    assert_eq!(
+        profile_ids(&catalog, f_sides).await,
+        vec!["s_side_pending", "s_side_quiet"]
+    );
+    assert_eq!(profile_ids(&catalog, f_room).await, vec!["s_room"]);
+    assert_eq!(
+        profile_ids(&catalog, f_non_room).await,
+        vec![
+            "s_pin_a",
+            "s_pin_b",
+            "s_plain",
+            "s_side_pending",
+            "s_ws_beta",
+            "s_ws_alpha"
+        ]
+    );
 
-    let sides = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            Filter {
-                side: SideQuestions::Of("s_plain".into()),
-                ..root_filter()
-            },
-            20,
+    let owned = |sel, q: &str| CatalogScope::Owned {
+        id_prefix: "s_".into(),
+        selection: sel,
+        title_query: q.into(),
+    };
+    assert_eq!(
+        scoped_ids(
+            &catalog,
+            owned(maka_event_log::sessions::CatalogSelection::All, ""),
+            root_filter()
         )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&sides), vec!["s_side_pending", "s_side_quiet"]);
-
-    let only_rooms = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            Filter {
-                room: Some(true),
-                ..root_filter()
-            },
-            20,
+        .await,
+        expected
+    );
+    assert_eq!(
+        scoped_ids(
+            &catalog,
+            owned(maka_event_log::sessions::CatalogSelection::All, "Needle"),
+            root_filter()
         )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&only_rooms), vec!["s_room"]);
-    let no_rooms = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            Filter {
-                room: Some(false),
-                ..root_filter()
-            },
-            20,
+        .await,
+        vec!["s_plain", "s_ws_alpha"]
+    );
+    assert_eq!(
+        scoped_ids(&catalog, CatalogScope::Workspace(ws_b_s), root_filter()).await,
+        vec!["s_ws_beta"]
+    );
+    assert_eq!(
+        scoped_ids(
+            &catalog,
+            owned(
+                maka_event_log::sessions::CatalogSelection::Project(proj_a),
+                ""
+            ),
+            root_filter()
         )
-        .await
-        .unwrap();
-    assert!(!page_ids(&no_rooms).contains(&"s_room"));
-
-    let empty_title = catalog
-        .page(
-            CatalogScope::Owned {
-                id_prefix: "s_".into(),
-                selection: maka_event_log::sessions::CatalogSelection::All,
-                title_query: String::new(),
-            },
-            None,
-            Position::Start,
-            root_filter(),
-            20,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&empty_title), expected_order);
-    let needle = catalog
-        .page(
-            CatalogScope::Owned {
-                id_prefix: "s_".into(),
-                selection: maka_event_log::sessions::CatalogSelection::All,
-                title_query: "Needle".into(),
-            },
-            None,
-            Position::Start,
-            root_filter(),
-            20,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&needle), vec!["s_plain", "s_ws_alpha"]);
-
-    let by_ws = catalog
-        .page(
-            CatalogScope::Workspace(ws_beta_str),
-            None,
-            Position::Start,
-            root_filter(),
-            20,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&by_ws), vec!["s_ws_beta"]);
-    let by_project = catalog
-        .page(
-            CatalogScope::Owned {
-                id_prefix: "s_".into(),
-                selection: maka_event_log::sessions::CatalogSelection::Project(proj_alpha),
-                title_query: String::new(),
-            },
-            None,
-            Position::Start,
-            root_filter(),
-            20,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&by_project), vec!["s_ws_alpha"]);
+        .await,
+        vec!["s_ws_alpha"]
+    );
 
     let rev = full.revision.clone();
     let (mut forward, mut cursor) = (Vec::new(), None);
@@ -1406,10 +1383,7 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
             None => break,
         }
     }
-    assert_eq!(
-        forward.iter().map(String::as_str).collect::<Vec<_>>(),
-        expected_order
-    );
+    assert_eq!(forward, expected);
 
     let (mut back_pages, mut prev) = (Vec::new(), Some("s_ws_alpha".to_string()));
     while let Some(anchor) = prev {
@@ -1433,10 +1407,7 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
     }
     back_pages.reverse();
     let back_flat: Vec<String> = back_pages.into_iter().flatten().collect();
-    assert_eq!(
-        back_flat.iter().map(String::as_str).collect::<Vec<_>>(),
-        &expected_order[..expected_order.len() - 1]
-    );
+    assert_eq!(back_flat, &expected[..expected.len() - 1]);
 
     let at_pin_b = catalog
         .page(
@@ -1448,37 +1419,32 @@ async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_si
         )
         .await
         .unwrap();
-    assert_eq!(page_ids(&at_pin_b), vec!["s_pin_b", "s_room"]);
+    assert_eq!(
+        at_pin_b
+            .sessions
+            .iter()
+            .map(|r| r.metadata.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s_pin_b", "s_room"]
+    );
     assert_eq!(at_pin_b.previous_cursor.as_deref(), Some("s_pin_b"));
     assert_eq!(at_pin_b.next_cursor.as_deref(), Some("s_room"));
 }
 
 #[tokio::test]
-async fn catalog_historical_cutoff_excludes_pre_marker_admissions_and_pending() {
+async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pending() {
     let dir = tempdir().unwrap();
     let (root, store, owner) = open_test_root(dir.path()).await;
     let data = root.data_writer().unwrap();
     let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let f_needs = Filter {
+        needs_you_only: true,
+        ..root_filter()
+    };
 
     create_session(&root, "s_src", "Source", 1_000, None).await;
     let src_run = admit_user_message(&store, &owner, "s_src", "source msg", 1_100).await;
-    let claim = store.claim(src_run).await.unwrap();
-    let head = maka_agent_state::Head::from(&store.frontier(src_run).await.unwrap());
-    store
-        .append(
-            &claim,
-            head,
-            vec![Change::new(
-                Fact::RunTerminated {
-                    terminal: Terminal::Completed,
-                    diagnostic: None,
-                },
-                UnixMillis(1_200),
-            )],
-            vec![],
-        )
-        .await
-        .unwrap();
+    terminate_run(&store, src_run, 1_200).await;
     let src_rev = root
         .get_session::<serde_json::Value>("s_src")
         .await
@@ -1504,41 +1470,26 @@ async fn catalog_historical_cutoff_excludes_pre_marker_admissions_and_pending() 
 
     create_session(&root, "s_mid", "Midpoint", 3_000, None).await;
     create_session(&root, "s_cut", "Cutoff Session", 1_050, None).await;
-    let pre_run = admit_user_message(&store, &owner, "s_cut", "pre-marker msg", 5_000).await;
-    let pre_claim = store.claim(pre_run).await.unwrap();
-    let pre_head = maka_agent_state::Head::from(&store.frontier(pre_run).await.unwrap());
-    store
-        .append(
-            &pre_claim,
-            pre_head,
-            vec![Change::new(
-                Fact::RunTerminated {
-                    terminal: Terminal::Completed,
-                    diagnostic: None,
-                },
-                UnixMillis(5_100),
-            )],
-            vec![],
-        )
-        .await
-        .unwrap();
 
-    let before_cut = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            root_filter(),
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&before_cut), vec!["s_cut", "s_mid", "s_src"]);
+    // Establish an unanswered pending interaction on pre_run (t=5_000), verify it surfaces
+    // while live, then terminate pre_run without answering so the pending row remains with live=0.
+    establish_pending_interactions(&store, &owner, "s_cut", &["req-pre"], 5_000).await;
+    let pre_run = store.latest_run("s_cut".into()).await.unwrap().unwrap();
+    assert_eq!(profile_ids(&catalog, f_needs.clone()).await, vec!["s_cut"]);
+    terminate_run(&store, pre_run, 5_100).await;
 
+    assert!(profile_ids(&catalog, f_needs.clone()).await.is_empty());
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_cut", "s_mid", "s_src"]
+    );
+
+    // Adopt the historical snapshot onto s_cut at t=2_000.
     let target_history = store.session_history(owner.clone(), "s_cut".into());
     let empty = ContentBlob::json(&json!({})).unwrap();
+    let src_ref = captured.snapshot().reference().clone();
     let input = ContentBlob::json(&RunInput::HistorySource {
-        source: captured.snapshot().reference().clone(),
+        source: src_ref.clone(),
     })
     .unwrap();
     let mut adopt_spec = run_spec(
@@ -1549,7 +1500,7 @@ async fn catalog_historical_cutoff_excludes_pre_marker_admissions_and_pending() 
     );
     adopt_spec.origin = RunOrigin::Forked {
         source_run: src_run,
-        source: captured.snapshot().reference().clone(),
+        source: src_ref,
     };
     adopt_spec.trigger = Trigger::HistorySource;
     adopt_spec.backend = BackendSpec::Historical {};
@@ -1575,56 +1526,47 @@ async fn catalog_historical_cutoff_excludes_pre_marker_admissions_and_pending() 
         .await
         .unwrap();
 
-    // Historical marker cuts off the pre-marker t=5_000 admission so s_cut drops below s_mid (3_000).
-    let after_cut = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            root_filter(),
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&after_cut), vec!["s_mid", "s_cut", "s_src"]);
+    // Historical cutoff drops pre-marker t=5_000 admission below s_mid (3_000).
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_mid", "s_cut", "s_src"]
+    );
 
-    // Tucked side question stays hidden until a post-marker pending interaction arrives.
+    // Tucked side question stays hidden; residual pre-marker pending row must not surface it.
     establish_side_lineage(&catalog, &store, &owner, "s_src", "s_cut", 2_100).await;
-    let tucked = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            root_filter(),
-            10,
-        )
-        .await
-        .unwrap();
-    assert!(!page_ids(&tucked).contains(&"s_cut"));
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_mid", "s_src"]
+    );
+    assert!(profile_ids(&catalog, f_needs.clone()).await.is_empty());
 
+    // Live post-marker pending interaction from a different RunOwner must stay owner-isolated.
+    let other_owner: RunOwner = serde_json::from_value(
+        json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    )
+    .unwrap();
+    let other_catalog =
+        SessionCatalog::new(data.clone(), other_owner.clone(), "s_".into()).unwrap();
+    establish_pending_interactions(&store, &other_owner, "s_cut", &["req-other-owner"], 5_500)
+        .await;
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_mid", "s_src"]
+    );
+    assert!(profile_ids(&catalog, f_needs.clone()).await.is_empty());
+    assert_eq!(
+        profile_ids(&other_catalog, f_needs.clone()).await,
+        vec!["s_cut"]
+    );
+
+    // Live post-marker pending interaction for owner surfaces s_cut and ranks it above s_mid.
     establish_pending_interactions(&store, &owner, "s_cut", &["req-post"], 6_000).await;
-    let post_all = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            root_filter(),
-            10,
-        )
-        .await
-        .unwrap();
-    assert_eq!(page_ids(&post_all), vec!["s_cut", "s_mid", "s_src"]);
+    assert_eq!(
+        profile_ids(&catalog, root_filter()).await,
+        vec!["s_cut", "s_mid", "s_src"]
+    );
     let post_needs = catalog
-        .page(
-            CatalogScope::Profile,
-            None,
-            Position::Start,
-            Filter {
-                needs_you_only: true,
-                ..root_filter()
-            },
-            10,
-        )
+        .page(CatalogScope::Profile, None, Position::Start, f_needs, 10)
         .await
         .unwrap();
     assert_eq!(
