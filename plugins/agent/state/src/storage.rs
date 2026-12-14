@@ -43,16 +43,19 @@ use std::{
 /// written by `plugins/agent/native/src/owner/worktrees.rs`.
 pub const AGENT_WORKTREE_NAMESPACE_PACKAGE: &str = "maka.agent.api";
 
-const CHUNK_SHIFT: u32 = 12;
+const CHUNK_SHIFT: u32 = 11;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_SIZE - 1;
 const MAX_DELTA_CIDS: usize = 8_192;
 
-const UNOWNED: u32 = u32::MAX;
-const SHARED: u32 = u32::MAX - 1;
+const OWNER_BITS: u32 = 29;
+const OWNER_MASK: u32 = (1 << OWNER_BITS) - 1;
+const UNOWNED: u32 = OWNER_MASK;
+const SHARED: u32 = OWNER_MASK - 1;
 const FLAG_EXTERNAL: u8 = 1 << 0;
 const FLAG_RETAINED_SNAPSHOT: u8 = 1 << 1;
 const FLAG_IMPORTED: u8 = 1 << 2;
+const FLAGS_MASK: u8 = FLAG_EXTERNAL | FLAG_RETAINED_SNAPSHOT | FLAG_IMPORTED;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -484,32 +487,68 @@ fn assemble_session_entries(
     sessions
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OwnerSlot(u32);
+
+impl OwnerSlot {
+    const EMPTY: Self = Self(UNOWNED);
+
+    #[inline]
+    fn owner(self) -> u32 {
+        self.0 & OWNER_MASK
+    }
+
+    #[inline]
+    fn flags(self) -> u8 {
+        (self.0 >> OWNER_BITS) as u8
+    }
+
+    #[inline]
+    fn set_owner(&mut self, owner: u32) {
+        debug_assert!(owner <= OWNER_MASK);
+        self.0 = (self.0 & !OWNER_MASK) | (owner & OWNER_MASK);
+    }
+
+    #[inline]
+    fn add_flags(&mut self, flags: u8) {
+        debug_assert!(flags & !FLAGS_MASK == 0);
+        self.0 |= ((flags & FLAGS_MASK) as u32) << OWNER_BITS;
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == UNOWNED
+    }
+}
+
+enum ArtifactOwner {
+    Single(u32),
+    Shared(Vec<u32>),
+}
+
+// Exact 16 KiB power-of-two chunk avoids macOS xzone_malloc 16 KiB-quantum rounding waste.
 struct LedgerChunk {
     sizes: [u32; CHUNK_SIZE],
-    owner: [u32; CHUNK_SIZE],
-    artifact_owner: [u32; CHUNK_SIZE],
-    flags: [u8; CHUNK_SIZE],
+    owners: [OwnerSlot; CHUNK_SIZE],
 }
+
+const _: () = assert!(std::mem::size_of::<LedgerChunk>() == 16 * 1024);
 
 impl LedgerChunk {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
             sizes: [0u32; CHUNK_SIZE],
-            owner: [UNOWNED; CHUNK_SIZE],
-            artifact_owner: [UNOWNED; CHUNK_SIZE],
-            flags: [0u8; CHUNK_SIZE],
+            owners: [OwnerSlot::EMPTY; CHUNK_SIZE],
         })
     }
 }
 
-/// Sparse chunked ownership ledger: allocates 52 KiB chunks only for occupied 4096-ID
-/// blocks, keeping memory proportional to live content IDs even on sparse high-ID roots.
 #[derive(Default)]
 struct ChunkedContentLedger {
     chunks: HashMap<u64, Box<LedgerChunk>>,
     large_sizes: HashMap<i64, u64>,
     shared_sessions: HashMap<i64, Vec<u32>>,
-    shared_artifacts: HashMap<i64, Vec<u32>>,
+    artifact_owners: HashMap<i64, ArtifactOwner>,
 }
 
 impl ChunkedContentLedger {
@@ -559,11 +598,22 @@ impl ChunkedContentLedger {
     }
 
     #[inline]
+    fn size_of_cid(&self, cid: i64) -> u64 {
+        let Some((ck, slot)) = Self::split(cid) else {
+            return 0;
+        };
+        let Some(chunk) = self.chunks.get(&ck) else {
+            return 0;
+        };
+        self.size_of_slot(cid, chunk.sizes[slot])
+    }
+
+    #[inline]
     fn mark_flag(&mut self, cid: i64, flag: u8) {
         let Some((ck, slot)) = Self::split(cid) else {
             return;
         };
-        self.chunk_mut(ck).flags[slot] |= flag;
+        self.chunk_mut(ck).owners[slot].add_flags(flag);
     }
 
     #[inline]
@@ -571,13 +621,14 @@ impl ChunkedContentLedger {
         let Some((ck, slot)) = Self::split(cid) else {
             return;
         };
-        let cur = self.chunk_mut(ck).owner[slot];
+        let owner_slot = &mut self.chunk_mut(ck).owners[slot];
+        let cur = owner_slot.owner();
         if cur == UNOWNED {
-            self.chunk_mut(ck).owner[slot] = sid_idx;
+            owner_slot.set_owner(sid_idx);
         } else if cur == sid_idx {
             // Fast path: duplicate reference within the same session.
         } else if cur != SHARED {
-            self.chunk_mut(ck).owner[slot] = SHARED;
+            owner_slot.set_owner(SHARED);
             self.shared_sessions.insert(cid, vec![cur, sid_idx]);
         } else if let Some(list) = self.shared_sessions.get_mut(&cid)
             && !list.contains(&sid_idx)
@@ -588,21 +639,25 @@ impl ChunkedContentLedger {
 
     #[inline]
     fn record_artifact_ref(&mut self, sid_idx: u32, cid: i64) {
-        let Some((ck, slot)) = Self::split(cid) else {
+        if cid < 0 {
             return;
-        };
-        let cur = self.chunk_mut(ck).artifact_owner[slot];
-        if cur == UNOWNED {
-            self.chunk_mut(ck).artifact_owner[slot] = sid_idx;
-        } else if cur == sid_idx {
-            // Fast path: duplicate artifact reference within the same session.
-        } else if cur != SHARED {
-            self.chunk_mut(ck).artifact_owner[slot] = SHARED;
-            self.shared_artifacts.insert(cid, vec![cur, sid_idx]);
-        } else if let Some(list) = self.shared_artifacts.get_mut(&cid)
-            && !list.contains(&sid_idx)
-        {
-            list.push(sid_idx);
+        }
+        match self.artifact_owners.entry(cid) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(ArtifactOwner::Single(sid_idx));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
+                ArtifactOwner::Single(existing) if *existing == sid_idx => {}
+                ArtifactOwner::Single(existing) => {
+                    let first = *existing;
+                    *slot.get_mut() = ArtifactOwner::Shared(vec![first, sid_idx]);
+                }
+                ArtifactOwner::Shared(list) => {
+                    if !list.contains(&sid_idx) {
+                        list.push(sid_idx);
+                    }
+                }
+            },
         }
     }
 
@@ -614,6 +669,7 @@ impl ChunkedContentLedger {
         accounting: &mut HashMap<String, SessionAccountingEntry>,
         totals: &mut AccountingTotals,
     ) {
+        let prev_art = self.artifact_owners.remove(&cid);
         let Some((ck, slot)) = Self::split(cid) else {
             return;
         };
@@ -621,21 +677,18 @@ impl ChunkedContentLedger {
             return;
         };
         let raw_size = chunk.sizes[slot];
-        let owner = chunk.owner[slot];
-        let art_owner = chunk.artifact_owner[slot];
-        let flag = chunk.flags[slot];
+        let owner_slot = chunk.owners[slot];
+        let owner = owner_slot.owner();
+        let flag = owner_slot.flags();
         let len = if raw_size == u32::MAX {
             self.large_sizes.remove(&cid).unwrap_or(u32::MAX as u64)
         } else {
             raw_size as u64
         };
         let prev_shared = self.shared_sessions.remove(&cid);
-        let prev_shared_art = self.shared_artifacts.remove(&cid);
 
         chunk.sizes[slot] = 0;
-        chunk.owner[slot] = UNOWNED;
-        chunk.artifact_owner[slot] = UNOWNED;
-        chunk.flags[slot] = 0;
+        chunk.owners[slot] = OwnerSlot::EMPTY;
 
         if owner != UNOWNED {
             let is_external = (flag & FLAG_EXTERNAL) != 0;
@@ -670,20 +723,23 @@ impl ChunkedContentLedger {
             }
         }
 
-        if art_owner != UNOWNED {
+        if let Some(art_owner) = prev_art {
             totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_sub(len);
-            if art_owner != SHARED {
-                if let Some(sid) = sessions.ids.get(art_owner as usize)
-                    && let Some(entry) = accounting.get_mut(sid)
-                {
-                    entry.artifact_bytes = entry.artifact_bytes.saturating_sub(len);
-                }
-            } else if let Some(list) = prev_shared_art {
-                for s in list {
+            match art_owner {
+                ArtifactOwner::Single(s) => {
                     if let Some(sid) = sessions.ids.get(s as usize)
                         && let Some(entry) = accounting.get_mut(sid)
                     {
                         entry.artifact_bytes = entry.artifact_bytes.saturating_sub(len);
+                    }
+                }
+                ArtifactOwner::Shared(list) => {
+                    for s in list {
+                        if let Some(sid) = sessions.ids.get(s as usize)
+                            && let Some(entry) = accounting.get_mut(sid)
+                        {
+                            entry.artifact_bytes = entry.artifact_bytes.saturating_sub(len);
+                        }
                     }
                 }
             }
@@ -710,9 +766,9 @@ impl ChunkedContentLedger {
             return;
         };
         let len = self.size_of_slot(cid, chunk.sizes[slot]);
-        let owner = chunk.owner[slot];
-        let art_owner = chunk.artifact_owner[slot];
-        let flag = chunk.flags[slot];
+        let owner_slot = chunk.owners[slot];
+        let owner = owner_slot.owner();
+        let flag = owner_slot.flags();
 
         if owner != UNOWNED {
             let is_external = (flag & FLAG_EXTERNAL) != 0;
@@ -745,18 +801,21 @@ impl ChunkedContentLedger {
             }
         }
 
-        if art_owner != UNOWNED {
+        if let Some(art_owner) = self.artifact_owners.get(&cid) {
             totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_add(len);
-            if art_owner != SHARED {
-                if let Some(sid) = sessions.ids.get(art_owner as usize) {
-                    let entry = accounting.entry(sid.clone()).or_default();
-                    entry.artifact_bytes = entry.artifact_bytes.saturating_add(len);
-                }
-            } else if let Some(list) = self.shared_artifacts.get(&cid) {
-                for &s in list {
-                    if let Some(sid) = sessions.ids.get(s as usize) {
+            match art_owner {
+                ArtifactOwner::Single(s) => {
+                    if let Some(sid) = sessions.ids.get(*s as usize) {
                         let entry = accounting.entry(sid.clone()).or_default();
                         entry.artifact_bytes = entry.artifact_bytes.saturating_add(len);
+                    }
+                }
+                ArtifactOwner::Shared(list) => {
+                    for &s in list {
+                        if let Some(sid) = sessions.ids.get(s as usize) {
+                            let entry = accounting.entry(sid.clone()).or_default();
+                            entry.artifact_bytes = entry.artifact_bytes.saturating_add(len);
+                        }
                     }
                 }
             }
@@ -780,6 +839,10 @@ impl SessionTable {
         let mut index = HashMap::with_capacity(raw_sessions.len() + 32);
         for raw in raw_sessions {
             let idx = ids.len() as u32;
+            assert!(
+                idx < SHARED,
+                "session table index exceeded 29-bit owner slot capacity"
+            );
             ids.push(raw.id.clone());
             index.insert(raw.id.clone(), idx);
         }
@@ -792,6 +855,10 @@ impl SessionTable {
             return idx;
         }
         let idx = self.ids.len() as u32;
+        assert!(
+            idx < SHARED,
+            "session table index exceeded 29-bit owner slot capacity"
+        );
         let owned = sid.to_owned();
         self.ids.push(owned.clone());
         self.index.insert(owned, idx);
@@ -814,12 +881,12 @@ fn finalize_chunked_ledger(
     for (&ck, chunk) in &ledger.chunks {
         let base_cid = (ck << CHUNK_SHIFT) as i64;
         for slot in 0..CHUNK_SIZE {
-            let owner = chunk.owner[slot];
-            let art_owner = chunk.artifact_owner[slot];
-            let flag = chunk.flags[slot];
-            if owner == UNOWNED && art_owner == UNOWNED && flag == 0 {
+            let owner_slot = chunk.owners[slot];
+            if owner_slot.is_empty() {
                 continue;
             }
+            let owner = owner_slot.owner();
+            let flag = owner_slot.flags();
             let cid = base_cid + slot as i64;
             let len = ledger.size_of_slot(cid, chunk.sizes[slot]);
 
@@ -850,22 +917,26 @@ fn finalize_chunked_ledger(
                 }
             }
 
-            if art_owner != UNOWNED {
-                totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_add(len);
-                if art_owner != SHARED {
-                    let s = art_owner as usize;
-                    artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
-                } else if let Some(list) = ledger.shared_artifacts.get(&cid) {
-                    for &s in list {
-                        let s = s as usize;
-                        artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
-                    }
-                }
-            }
-
             if (flag & FLAG_IMPORTED) != 0 {
                 totals.imported_snapshot_unique_bytes =
                     totals.imported_snapshot_unique_bytes.saturating_add(len);
+            }
+        }
+    }
+
+    for (&cid, art_owner) in &ledger.artifact_owners {
+        let len = ledger.size_of_cid(cid);
+        totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_add(len);
+        match art_owner {
+            ArtifactOwner::Single(s) => {
+                let s = *s as usize;
+                artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
+            }
+            ArtifactOwner::Shared(list) => {
+                for &s in list {
+                    let s = s as usize;
+                    artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
+                }
             }
         }
     }
@@ -1786,4 +1857,86 @@ fn load_worktree_usage(conn: &Connection) -> Result<WorktreeUsageReport, StoreEr
         allocations,
         dir_live_sessions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_ledger_packed_owner_flags_and_sparse_artifacts_round_trip() {
+        let mut sessions = SessionTable::new(&[]);
+        let s0 = sessions.intern_str("sess-a");
+        let s1 = sessions.intern_str("sess-b");
+
+        let mut ledger = ChunkedContentLedger::default();
+        // Cross the 2048-ID chunk boundary and exercise single, shared, flagged, and large (>4 GiB) slots.
+        let cid_reclaimable = 5;
+        let cid_shared_art = CHUNK_SIZE as i64 + 7;
+        let cid_external_large = (CHUNK_SIZE as i64) * 3 + 1;
+        let cid_imported = (CHUNK_SIZE as i64) * 3 + 2;
+        let large_bytes: u64 = (u32::MAX as u64) + 123;
+
+        ledger.set_size(cid_reclaimable, 100);
+        ledger.record_session_ref(s0, cid_reclaimable);
+
+        ledger.set_size(cid_shared_art, 250);
+        ledger.record_session_ref(s0, cid_shared_art);
+        ledger.record_session_ref(s1, cid_shared_art);
+        ledger.record_artifact_ref(s0, cid_shared_art);
+        ledger.record_artifact_ref(s1, cid_shared_art);
+
+        ledger.set_size(cid_external_large, large_bytes);
+        ledger.record_session_ref(s0, cid_external_large);
+        ledger.mark_flag(cid_external_large, FLAG_EXTERNAL);
+
+        ledger.set_size(cid_imported, 400);
+        ledger.record_session_ref(s1, cid_imported);
+        ledger.mark_flag(cid_imported, FLAG_IMPORTED | FLAG_RETAINED_SNAPSHOT);
+        ledger.record_artifact_ref(s1, cid_imported);
+
+        let (mut accounting, mut totals) =
+            finalize_chunked_ledger(&ledger, &sessions, &[1, 2], &[false, true]);
+        assert_eq!(totals.total_session_unique_bytes, 100 + 250 + 400);
+        assert_eq!(totals.shared_content_bytes, 250 + large_bytes + 400);
+        assert_eq!(totals.artifact_unique_bytes, 250 + 400);
+        assert_eq!(totals.imported_snapshot_unique_bytes, 400);
+        assert_eq!(
+            accounting["sess-a"].referenced_bytes,
+            100 + 250 + large_bytes
+        );
+        assert_eq!(accounting["sess-a"].reclaimable_bytes, 100);
+        assert_eq!(accounting["sess-a"].artifact_bytes, 250);
+        assert_eq!(accounting["sess-b"].referenced_bytes, 250 + 400);
+        assert_eq!(accounting["sess-b"].reclaimable_bytes, 0);
+        assert_eq!(accounting["sess-b"].artifact_bytes, 250 + 400);
+
+        for cid in [
+            cid_reclaimable,
+            cid_shared_art,
+            cid_external_large,
+            cid_imported,
+        ] {
+            ledger.clear_and_subtract_cid(cid, &sessions, &mut accounting, &mut totals);
+        }
+        assert_eq!(totals, AccountingTotals::default());
+        assert_eq!(accounting["sess-a"].referenced_bytes, 0);
+        assert_eq!(accounting["sess-a"].reclaimable_bytes, 0);
+        assert_eq!(accounting["sess-a"].artifact_bytes, 0);
+        assert_eq!(accounting["sess-b"].referenced_bytes, 0);
+        assert_eq!(accounting["sess-b"].artifact_bytes, 0);
+        assert!(ledger.artifact_owners.is_empty());
+        assert!(ledger.shared_sessions.is_empty());
+        assert!(ledger.large_sizes.is_empty());
+
+        // Re-add one artifact+session CID via delta path and confirm exact totals.
+        ledger.set_size(cid_shared_art, 300);
+        ledger.record_session_ref(s1, cid_shared_art);
+        ledger.record_artifact_ref(s1, cid_shared_art);
+        ledger.add_cid_contribution(cid_shared_art, &sessions, &mut accounting, &mut totals);
+        assert_eq!(totals.total_session_unique_bytes, 300);
+        assert_eq!(totals.artifact_unique_bytes, 300);
+        assert_eq!(accounting["sess-b"].reclaimable_bytes, 300);
+        assert_eq!(accounting["sess-b"].artifact_bytes, 300);
+    }
 }

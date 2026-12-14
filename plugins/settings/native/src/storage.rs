@@ -56,6 +56,8 @@ const SYNC_DBSTAT_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const DBSTAT_REFRESH_MIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
 const COLD_DBSTAT_WAIT_MS: u64 = 150;
+/// Evict the in-memory `AgentStorageTracker` after 5 minutes without Storage Settings reads.
+const TRACKER_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Canonical 64-character lowercase hex managed worktree identity, matching
 /// `maka_fs_tools::worktree::is_valid_id`. Enforcing this type at the deletion
@@ -99,6 +101,9 @@ struct RootCacheState {
     summary: Option<Arc<AgentStorageSummary>>,
     tracker_generation: Option<u64>,
     tracker: Option<AgentStorageTracker>,
+    tracker_expires_at: Option<tokio::time::Instant>,
+    tracker_reaper_id: u64,
+    tracker_reaper: Option<tokio::task::AbortHandle>,
     dbstat_available: bool,
     dbstat_table_bytes: Option<BTreeMap<String, u64>>,
     dbstat_page_count: u64,
@@ -135,21 +140,93 @@ fn cache_for_root(root_id: &str) -> Arc<RootStorageCache> {
         .clone()
 }
 
+async fn run_tracker_reaper(
+    cache: std::sync::Weak<RootStorageCache>,
+    reaper_id: u64,
+    mut sleep_until: tokio::time::Instant,
+) {
+    loop {
+        tokio::time::sleep_until(sleep_until).await;
+        let Some(cache) = cache.upgrade() else {
+            return;
+        };
+        let evicted = {
+            let Ok(mut state) = cache.state.lock() else {
+                return;
+            };
+            if state.tracker_reaper_id != reaper_id {
+                return;
+            }
+            if state.tracker.is_none() {
+                state.tracker_reaper = None;
+                return;
+            }
+            match state.tracker_expires_at {
+                Some(deadline) if deadline > tokio::time::Instant::now() => {
+                    sleep_until = deadline;
+                    continue;
+                }
+                _ => {
+                    state.tracker_generation = None;
+                    state.tracker_expires_at = None;
+                    state.tracker_reaper = None;
+                    state.tracker.take()
+                }
+            }
+        };
+        drop(evicted);
+        return;
+    }
+}
+
+pub(crate) fn evict_tracker_for_root(root_id: &str) {
+    let Some(map) = ROOT_STORAGE_CACHES.get() else {
+        return;
+    };
+    let cache = map
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(root_id).cloned());
+    let Some(cache) = cache else {
+        return;
+    };
+    let (evicted_tracker, old_reaper) = if let Ok(mut state) = cache.state.lock() {
+        state.tracker_generation = None;
+        state.tracker_expires_at = None;
+        state.tracker_reaper_id = state.tracker_reaper_id.wrapping_add(1);
+        (state.tracker.take(), state.tracker_reaper.take())
+    } else {
+        (None, None)
+    };
+    if let Some(handle) = old_reaper {
+        handle.abort();
+    }
+    drop(evicted_tracker);
+}
+
 /// Ordered invalidation: bumps `invalidation_epoch`, clears in-memory state, and removes
 /// the on-disk dbstat cache under `disk_publish_lock` so in-flight refreshes cannot clobber it.
 async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
     let cache = cache_for_root(root_id);
     let _pub_guard = cache.disk_publish_lock.lock().await;
-    if let Ok(mut state) = cache.state.lock() {
+    let (evicted_tracker, old_reaper) = if let Ok(mut state) = cache.state.lock() {
         state.invalidation_epoch = state.invalidation_epoch.saturating_add(1);
         state.write_generation = None;
         state.summary = None;
         state.tracker_generation = None;
-        state.tracker = None;
+        state.tracker_expires_at = None;
+        state.tracker_reaper_id = state.tracker_reaper_id.wrapping_add(1);
         state.dbstat_table_bytes = None;
         state.dbstat_page_count = 0;
         state.dbstat_freelist_count = 0;
+        (state.tracker.take(), state.tracker_reaper.take())
+    } else {
+        (None, None)
+    };
+    if let Some(handle) = old_reaper {
+        handle.abort();
     }
+    drop(evicted_tracker);
     let cache_file = root_path.join(DISK_CACHE_FILE);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = fs::remove_file(cache_file);
@@ -257,6 +334,14 @@ async fn cached_agent_summary(
     log: &RootStore,
     writer: &DataWriter,
 ) -> Result<Arc<AgentStorageSummary>, String> {
+    cached_agent_summary_with_ttl(log, writer, TRACKER_IDLE_TTL).await
+}
+
+async fn cached_agent_summary_with_ttl(
+    log: &RootStore,
+    writer: &DataWriter,
+    idle_ttl: std::time::Duration,
+) -> Result<Arc<AgentStorageSummary>, String> {
     let root_id = log
         .owned_root()
         .map_err(|_| "settings_storage_unavailable")?
@@ -268,12 +353,20 @@ async fn cached_agent_summary(
     // L0: exact (instance_id, write_generation) fast path so reopening RootStore in-process
     // with a fresh generation counter starting at 0 can NEVER collide with a closed instance.
     let gen_before = log.write_generation();
-    if let Ok(state) = cache.state.lock()
+    if let Ok(mut state) = cache.state.lock()
         && state.instance_id == Some(instance_id)
         && state.write_generation == Some(gen_before)
-        && let Some(summary) = state.summary.as_ref()
+        && let Some(summary) = state.summary.clone()
     {
-        return Ok(summary.clone());
+        if state.tracker.is_some() {
+            let next_deadline = tokio::time::Instant::now() + idle_ttl;
+            state.tracker_expires_at = Some(
+                state
+                    .tracker_expires_at
+                    .map_or(next_deadline, |cur| cur.max(next_deadline)),
+            );
+        }
+        return Ok(summary);
     }
 
     // Singleflight: coalesce concurrent overview/sessions requests for the same root.
@@ -284,27 +377,48 @@ async fn cached_agent_summary(
         .lock()
         .map(|s| s.invalidation_epoch)
         .unwrap_or(0);
-    if let Ok(state) = cache.state.lock()
+    if let Ok(mut state) = cache.state.lock()
         && state.instance_id == Some(instance_id)
         && state.write_generation == Some(gen_locked)
-        && let Some(summary) = state.summary.as_ref()
+        && let Some(summary) = state.summary.clone()
     {
-        return Ok(summary.clone());
+        if state.tracker.is_some() {
+            let next_deadline = tokio::time::Instant::now() + idle_ttl;
+            state.tracker_expires_at = Some(
+                state
+                    .tracker_expires_at
+                    .map_or(next_deadline, |cur| cur.max(next_deadline)),
+            );
+        }
+        return Ok(summary);
     }
 
     // Take existing in-memory tracker ONLY if it belongs to this writer instance.
-    let taken_tracker = cache.state.lock().ok().and_then(|mut s| {
-        if s.instance_id != Some(instance_id) {
-            s.tracker = None;
-            s.tracker_generation = None;
-            s.summary = None;
-            s.write_generation = None;
-            return None;
+    let (taken_tracker, stale_tracker, stale_reaper) = match cache.state.lock() {
+        Ok(mut s) => {
+            if s.instance_id != Some(instance_id) {
+                let stale_tracker = s.tracker.take();
+                let stale_reaper = s.tracker_reaper.take();
+                s.tracker_reaper_id = s.tracker_reaper_id.wrapping_add(1);
+                s.tracker_generation = None;
+                s.tracker_expires_at = None;
+                s.summary = None;
+                s.write_generation = None;
+                (None, stale_tracker, stale_reaper)
+            } else {
+                s.tracker_expires_at = None;
+                match (s.tracker.take(), s.tracker_generation.take()) {
+                    (Some(tracker), Some(t_gen)) => (Some((tracker, t_gen)), None, None),
+                    (stale, _) => (None, stale, None),
+                }
+            }
         }
-        let tracker = s.tracker.take()?;
-        let t_gen = s.tracker_generation.take()?;
-        Some((tracker, t_gen))
-    });
+        Err(_) => (None, None, None),
+    };
+    if let Some(handle) = stale_reaper {
+        handle.abort();
+    }
+    drop(stale_tracker);
 
     let (summary, updated_tracker, snapshot_lower_bound_gen) = if let Some((tracker, tracker_gen)) =
         taken_tracker
@@ -339,12 +453,28 @@ async fn cached_agent_summary(
     };
 
     let gen_after = log.write_generation();
+    let mut deferred_drop: Option<AgentStorageTracker> = Some(updated_tracker);
+    let mut old_reaper: Option<tokio::task::AbortHandle> = None;
     if let Ok(mut state) = cache.state.lock()
         && state.invalidation_epoch == start_epoch
     {
         state.instance_id = Some(instance_id);
-        state.tracker = Some(updated_tracker);
+        let next_tracker = deferred_drop.take().expect("tracker present");
+        deferred_drop = state.tracker.replace(next_tracker);
         state.tracker_generation = Some(snapshot_lower_bound_gen);
+        let deadline = tokio::time::Instant::now() + idle_ttl;
+        let next_deadline = state
+            .tracker_expires_at
+            .map_or(deadline, |cur| cur.max(deadline));
+        state.tracker_expires_at = Some(next_deadline);
+        if state.tracker_reaper.is_none() {
+            state.tracker_reaper_id = state.tracker_reaper_id.wrapping_add(1);
+            let reaper_id = state.tracker_reaper_id;
+            let weak = Arc::downgrade(&cache);
+            let handle =
+                tokio::spawn(run_tracker_reaper(weak, reaper_id, next_deadline)).abort_handle();
+            old_reaper = state.tracker_reaper.replace(handle);
+        }
         if gen_after == snapshot_lower_bound_gen {
             state.write_generation = Some(snapshot_lower_bound_gen);
             state.summary = Some(summary.clone());
@@ -353,6 +483,10 @@ async fn cached_agent_summary(
             state.summary = None;
         }
     }
+    if let Some(handle) = old_reaper {
+        handle.abort();
+    }
+    drop(deferred_drop);
 
     Ok(summary)
 }
@@ -379,7 +513,7 @@ fn should_measure_dbstat_table(name: &str) -> bool {
         || is_conversation_table(name)
 }
 
-/// Shared bidirectional drift predicate for both foreground overview and background warmup.
+/// Bidirectional drift predicate for `dbstat` cache freshness.
 /// Detects total page growth/shrinkage, freelist growth/shrinkage (e.g. bulk deletes before
 /// VACUUM), and used-page changes so stale table breakdowns never persist indefinitely.
 fn dbstat_needs_refresh(
@@ -418,7 +552,7 @@ impl Drop for ClearDbstatInflight {
 }
 
 /// True singleflight for `dbstat`: at most ONE refresh task runs per root at a time;
-/// concurrent callers (foreground overview or background warmup) join the same watch channel.
+/// concurrent callers join the same watch channel.
 fn start_or_join_dbstat_refresh(
     log: Arc<RootStore>,
     root_path: PathBuf,
@@ -604,53 +738,6 @@ async fn cached_dbstat_table_bytes(
             Err(_) => Ok((true, true, BTreeMap::new())),
         }
     }
-}
-
-/// Low-priority background warmup invoked once when the Settings plugin activates.
-/// Hydrates the in-memory `AgentStorageTracker` and refreshes stale `dbstat` cache via
-/// the exact same singleflight and drift rules as foreground `overview()`.
-pub fn spawn_background_warmup(log: Arc<RootStore>) {
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let Ok(owner) = log.owned_root() else {
-            return;
-        };
-        let root_path = owner.canonical_path().to_owned();
-        let root_id = owner.root_id().to_owned();
-        let Ok(writer) = log.data_writer() else {
-            return;
-        };
-        let _ = cached_agent_summary(&log, &writer).await;
-        if let Ok(quick) = log.storage_database_quick_stats().await {
-            let cache = cache_for_root(&root_id);
-            ensure_dbstat_disk_loaded(&cache, &root_path, &root_id).await;
-            let needs_dbstat = cache
-                .state
-                .lock()
-                .map(|s| match s.dbstat_table_bytes.as_ref() {
-                    None => true,
-                    Some(_) => dbstat_needs_refresh(
-                        s.dbstat_page_count,
-                        s.dbstat_freelist_count,
-                        quick.page_count,
-                        quick.freelist_count,
-                        quick.page_size,
-                    ),
-                })
-                .unwrap_or(false);
-            if needs_dbstat {
-                let mut rx = start_or_join_dbstat_refresh(
-                    Arc::clone(&log),
-                    root_path,
-                    root_id,
-                    cache,
-                    quick.page_count,
-                    quick.freelist_count,
-                );
-                let _ = rx.changed().await;
-            }
-        }
-    });
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2951,6 +3038,93 @@ mod host_log_storage_tests {
         );
         assert_eq!(after.details.host_logs_files, 1);
 
+        store.drain().await;
+    }
+
+    #[tokio::test]
+    async fn storage_tracker_evicts_after_idle_ttl_and_on_root_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns = RootNamespaces {
+            ownership: dir.path().join("ownership"),
+            control: dir.path().join("control"),
+        };
+        let owner = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
+        let root_id = owner.root_id().to_owned();
+
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let store = RootStore::open(Arc::clone(&owner), &migrations)
+            .await
+            .unwrap();
+        let writer = store.data_writer().unwrap();
+
+        tokio::time::pause();
+
+        let ttl = std::time::Duration::from_secs(60);
+        let first = cached_agent_summary_with_ttl(&store, &writer, ttl)
+            .await
+            .unwrap();
+        {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert!(state.tracker.is_some());
+            assert!(state.tracker_reaper.is_some());
+        }
+
+        // L0 read at t=40s extends the idle deadline past t=60s.
+        tokio::time::advance(std::time::Duration::from_secs(40)).await;
+        tokio::task::yield_now().await;
+        let second = cached_agent_summary_with_ttl(&store, &writer, ttl)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            cache_for_root(&root_id)
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .is_some(),
+            "active L0 read must keep tracker alive until the extended deadline"
+        );
+
+        // Passing the extended deadline evicts the heavy tracker while keeping L0 summary intact.
+        tokio::time::advance(std::time::Duration::from_secs(35)).await;
+        tokio::task::yield_now().await;
+        {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert!(state.tracker.is_none());
+            assert!(state.tracker_reaper.is_none());
+            assert!(state.summary.is_some());
+        }
+
+        // Invalidate and hydrate again, then confirm explicit close eviction drops tracker immediately.
+        invalidate_root_cache(&root_id, owner.canonical_path()).await;
+        let _ = cached_agent_summary_with_ttl(&store, &writer, ttl)
+            .await
+            .unwrap();
+        assert!(
+            cache_for_root(&root_id)
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .is_some()
+        );
+
+        evict_tracker_for_root(&root_id);
+        {
+            let cache = cache_for_root(&root_id);
+            let state = cache.state.lock().unwrap();
+            assert!(state.tracker.is_none());
+            assert!(state.tracker_reaper.is_none());
+        }
+
+        tokio::time::resume();
         store.drain().await;
     }
 }
