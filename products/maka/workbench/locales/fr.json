@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "Taux de change indisponibles",
   "Host logs": "Journaux de l'hôte",
   "No diagnostic logs": "Aucun journal de diagnostic",
-  "{count} diagnostic log files": "{count} fichiers journaux de diagnostic"
+  "{count} diagnostic log files": "{count} fichiers journaux de diagnostic",
+  "Highlights in {version}": "Points forts de {version}"
 }

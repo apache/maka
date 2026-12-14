@@ -622,9 +622,41 @@ struct ManifestHighlightsPayload {
     #[serde(default)]
     version: Option<String>,
     #[serde(default)]
-    highlights: Option<String>,
+    highlights: Option<serde_json::Value>,
     #[serde(default)]
     release_url: Option<String>,
+}
+
+fn normalize_manifest_highlights(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => truncate_release_notes(text),
+        serde_json::Value::Array(items) => {
+            let mut lines = Vec::new();
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("- ")
+                    || trimmed.starts_with("* ")
+                    || trimmed.starts_with("+ ")
+                {
+                    lines.push(trimmed.to_owned());
+                } else {
+                    lines.push(format!("- {trimmed}"));
+                }
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                truncate_release_notes(&lines.join("\n"))
+            }
+        }
+        _ => None,
+    }
 }
 
 const RELEASE_NOTES_END_HEADINGS: &[&str] = &[
@@ -730,8 +762,8 @@ fn parse_manifest_highlights(
     }
     let highlights = payload
         .highlights
-        .as_deref()
-        .and_then(truncate_release_notes);
+        .as_ref()
+        .and_then(normalize_manifest_highlights);
     let release_url = payload.release_url.filter(|candidate| match repo {
         Some(expected_repo) => is_safe_github_release_url(candidate, expected_repo),
         None => is_safe_https_url(candidate),
@@ -1937,6 +1969,54 @@ mod tests {
                 release_url: None,
             }
         );
+
+        // Structured string-array highlights normalize cleanly into Markdown bullets.
+        let array_highlights = br###"{
+            "version": "0.4.0",
+            "highlights": ["Faster startup", "   ", "- Improved PDF preview", 42],
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(array_highlights, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Faster startup\n- Improved PDF preview".into()),
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+
+        // Malformed highlights value yields None without dropping a valid releaseUrl.
+        let malformed_highlights = br###"{
+            "version": "0.4.0",
+            "highlights": { "unexpected": true },
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(malformed_highlights, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: None,
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn available_update_deserializes_legacy_payload_without_highlights_or_release_url() {
+        let legacy_json = r###"{
+            "version": "0.3.1",
+            "notes": "Bug fixes",
+            "url": "https://github.com/apache/maka/releases/download/v0.3.1/Maka.tar.gz",
+            "sha256": null,
+            "size": 1024
+        }"###;
+        let parsed: AvailableUpdate = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(parsed.version, "0.3.1");
+        assert_eq!(parsed.notes.as_deref(), Some("Bug fixes"));
+        assert_eq!(parsed.highlights, None);
+        assert_eq!(parsed.release_url, None);
     }
 
     #[test]

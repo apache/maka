@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "Exchange rates unavailable",
   "Host logs": "Host logs",
   "No diagnostic logs": "No diagnostic logs",
-  "{count} diagnostic log files": "{count} diagnostic log files"
+  "{count} diagnostic log files": "{count} diagnostic log files",
+  "Highlights in {version}": "Highlights in {version}"
 }

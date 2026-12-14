@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "Tassi di cambio non disponibili",
   "Host logs": "Log dell'host",
   "No diagnostic logs": "Nessun log di diagnostica",
-  "{count} diagnostic log files": "{count} file di log di diagnostica"
+  "{count} diagnostic log files": "{count} file di log di diagnostica",
+  "Highlights in {version}": "Novità in {version}"
 }

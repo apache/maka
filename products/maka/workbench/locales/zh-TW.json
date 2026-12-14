@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "無法取得匯率",
   "Host logs": "主機日誌",
   "No diagnostic logs": "無診斷日誌",
-  "{count} diagnostic log files": "{count} 個診斷日誌檔案"
+  "{count} diagnostic log files": "{count} 個診斷日誌檔案",
+  "Highlights in {version}": "{version} 更新亮點"
 }

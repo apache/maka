@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "无法获取汇率",
   "Host logs": "主机日志",
   "No diagnostic logs": "无诊断日志",
-  "{count} diagnostic log files": "{count} 个诊断日志文件"
+  "{count} diagnostic log files": "{count} 个诊断日志文件",
+  "Highlights in {version}": "{version} 更新亮点"
 }

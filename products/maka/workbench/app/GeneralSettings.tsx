@@ -24,7 +24,17 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
-import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
+import {
+  colorScheme,
+  Image,
+  inputAction,
+  openUrl,
+  platform,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
   LanguagePreference,
@@ -49,6 +59,11 @@ import {
   restartMinuteChoices,
   splitRestartTime,
 } from './appUpdater';
+import {
+  extractPreUpdateHighlights,
+  extractPreUpdateReleaseUrl,
+  sanitizeWhatsNewExternalUrl,
+} from './whatsNewCore';
 import { whatsNew } from './whatsNewState';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
@@ -94,12 +109,16 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   floatingStyle,
+  fontWeights,
   IconButton,
   interactiveTransition,
+  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   stateLayer,
 } from './ui';
@@ -777,6 +796,29 @@ function UpdatesSection() {
   const prefs = () => appUpdater.preferences();
   const timeParts = () => splitRestartTime(prefs().scheduledRestartTime);
   const canSchedule = () => canConfigureScheduledRestart(appUpdater.snapshot());
+  const isPreUpdateStatus = () => {
+    const state = appUpdater.snapshot();
+    if (!state || state.channel === 'dev') return false;
+    return (
+      state.status === 'available' || state.status === 'downloading' || state.status === 'ready'
+    );
+  };
+  const availableVersion = () => appUpdater.snapshot()?.available?.version ?? '';
+  const preUpdateHighlights = () =>
+    isPreUpdateStatus()
+      ? extractPreUpdateHighlights(appUpdater.snapshot()?.available, 3).map((text, index) => ({
+          id: `${index}:${text}`,
+          text,
+        }))
+      : [];
+  const preUpdateReleaseUrl = () =>
+    isPreUpdateStatus() ? extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available) : null;
+  const openReleaseNotes = (url: string) => {
+    const safe = sanitizeWhatsNewExternalUrl(url);
+    if (!safe) return;
+    void openUrl(safe).catch(() => undefined);
+  };
+  const isTerminal = platform.idiom === 'terminal';
 
   return (
     <If when={appUpdater.snapshot() !== null}>
@@ -789,6 +831,122 @@ function UpdatesSection() {
               <If when={!!errorMessage()}>
                 <Text style={{ ...captionTextStyle, color: C.danger }}>{errorMessage()}</Text>
               </If>
+            }
+            below={
+              <>
+                <If when={preUpdateHighlights().length > 0}>
+                  <View
+                    style={{
+                      marginTop: isTerminal ? 4 : 8,
+                      paddingHorizontal: isTerminal ? 0 : 10,
+                      paddingVertical: isTerminal ? 2 : 8,
+                      borderRadius: isTerminal ? 0 : radius(8),
+                      backgroundColor: isTerminal ? undefined : C.card,
+                      borderWidth: isTerminal ? 0 : lineWidth(),
+                      borderColor: C.lineSoft,
+                      gap: 6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
+                    >
+                      <Text
+                        style={[
+                          {
+                            ...captionTextStyle,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {availableVersion()
+                          ? tr('Highlights in {version}', { version: availableVersion() })
+                          : tr("What's New")}
+                      </Text>
+                      <If when={preUpdateReleaseUrl() !== null}>
+                        <Button
+                          accessibilityLabel={tr('Full release notes')}
+                          onPress={() => {
+                            const url = preUpdateReleaseUrl();
+                            if (url) openReleaseNotes(url);
+                          }}
+                          style={{
+                            ...interactiveTransition(),
+                            height: 22,
+                            paddingHorizontal: 6,
+                            borderRadius: radius(PILL),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 3,
+                            flexShrink: 0,
+                          }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                            {tr('Full release notes')}
+                          </Text>
+                          <Icon name="arrow" size={11} color={C.accentText} />
+                        </Button>
+                      </If>
+                    </View>
+                    <View style={{ gap: 4 }}>
+                      <Each of={preUpdateHighlights()} key={(item) => item.id}>
+                        {(item) => (
+                          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                            <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                            <Text
+                              style={[
+                                { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {item().text}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                </If>
+                <If when={preUpdateHighlights().length === 0 && preUpdateReleaseUrl() !== null}>
+                  <View style={{ marginTop: 4, flexDirection: 'row', alignItems: 'center' }}>
+                    <Button
+                      accessibilityLabel={tr('Full release notes')}
+                      onPress={() => {
+                        const url = preUpdateReleaseUrl();
+                        if (url) openReleaseNotes(url);
+                      }}
+                      style={{
+                        ...interactiveTransition(),
+                        height: 22,
+                        paddingHorizontal: 6,
+                        borderRadius: radius(PILL),
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      }}
+                      hoverStyle={quietHoverStyle()}
+                      activeStyle={quietActiveStyle()}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                        {tr('Full release notes')}
+                      </Text>
+                      <Icon name="arrow" size={11} color={C.accentText} />
+                    </Button>
+                  </View>
+                </If>
+              </>
             }
             trailing={
               <If when={appUpdater.snapshot()?.channel !== 'dev'}>

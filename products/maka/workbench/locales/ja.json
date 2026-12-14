@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "為替レートを取得できません",
   "Host logs": "ホストログ",
   "No diagnostic logs": "診断ログはありません",
-  "{count} diagnostic log files": "診断ログファイル {count} 件"
+  "{count} diagnostic log files": "診断ログファイル {count} 件",
+  "Highlights in {version}": "{version} の主な変更点"
 }

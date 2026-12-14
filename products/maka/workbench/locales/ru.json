@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "Курсы валют недоступны",
   "Host logs": "Журналы хоста",
   "No diagnostic logs": "Нет диагностических журналов",
-  "{count} diagnostic log files": "Файлов диагностических журналов: {count}"
+  "{count} diagnostic log files": "Файлов диагностических журналов: {count}",
+  "Highlights in {version}": "Главное в {version}"
 }

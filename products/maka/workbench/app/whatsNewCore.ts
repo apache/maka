@@ -38,8 +38,12 @@ export function sanitizeWhatsNewExternalUrl(raw: string | null | undefined): str
   }
 }
 
+const DEFAULT_HIGHLIGHT_MAX_LENGTH = 110;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
+
 function stripInlineMarkdown(line: string): string {
   return line
+    .replace(CONTROL_CHARS_RE, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(INLINE_CODE_RE, '$1')
     .replace(/(\*\*|__|\*|_)(.*?)\1/g, '$2')
@@ -47,8 +51,19 @@ function stripInlineMarkdown(line: string): string {
     .trim();
 }
 
-export function summarizeReleaseNotes(raw: string | null | undefined, maxItems = 2): string[] {
-  if (typeof raw !== 'string' || !raw.trim() || maxItems <= 0) return [];
+function clipHighlightLine(text: string, maxLength: number): string {
+  if (maxLength <= 0) return '';
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 3) return text.slice(0, maxLength);
+  return text.slice(0, maxLength - 3).trimEnd() + '…';
+}
+
+export function summarizeReleaseNotes(
+  raw: string | null | undefined,
+  maxItems = 2,
+  maxLineLength = DEFAULT_HIGHLIGHT_MAX_LENGTH,
+): string[] {
+  if (typeof raw !== 'string' || !raw.trim() || maxItems <= 0 || maxLineLength <= 0) return [];
   const bullets: string[] = [];
   const paragraphs: string[] = [];
   const seen = new Set<string>();
@@ -65,8 +80,8 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
     const bulletMatch = /^(?:[-*+]|\d+\.)\s+(.+)$/.exec(line);
     const cleaned = stripInlineMarkdown(bulletMatch ? bulletMatch[1]! : line);
     if (!cleaned) continue;
-    const clipped = cleaned.length > 110 ? cleaned.slice(0, 107).trimEnd() + '…' : cleaned;
-    if (seen.has(clipped)) continue;
+    const clipped = clipHighlightLine(cleaned, maxLineLength);
+    if (!clipped || seen.has(clipped)) continue;
     seen.add(clipped);
     if (bulletMatch) {
       bullets.push(clipped);
@@ -76,4 +91,51 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
     }
   }
   return bullets.length > 0 ? bullets : paragraphs.slice(0, maxItems);
+}
+
+export type PreUpdateHighlightSource = {
+  highlights?: string | readonly string[] | null;
+  notes?: string | null;
+};
+
+/**
+ * Extracts concise pre-update preview highlights from an available update payload.
+ * Prefers structured `highlights` (string array or Markdown string), falling back to
+ * `summarizeReleaseNotes(notes, maxItems)` when `highlights` is empty or absent.
+ */
+export function extractPreUpdateHighlights(
+  source: PreUpdateHighlightSource | null | undefined,
+  maxItems = 3,
+  maxLineLength = DEFAULT_HIGHLIGHT_MAX_LENGTH,
+): string[] {
+  if (!source || maxItems <= 0 || maxLineLength <= 0) return [];
+  const rawHighlights = source.highlights;
+  if (Array.isArray(rawHighlights)) {
+    const items: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of rawHighlights) {
+      if (typeof entry !== 'string') continue;
+      const flattened = entry.replace(/\r\n?|\n/g, ' ').trim();
+      if (!flattened) continue;
+      const withoutBullet = flattened.replace(/^(?:[-*+]|\d+\.)\s+/, '');
+      const cleaned = stripInlineMarkdown(withoutBullet);
+      if (!cleaned) continue;
+      const clipped = clipHighlightLine(cleaned, maxLineLength);
+      if (!clipped || seen.has(clipped)) continue;
+      seen.add(clipped);
+      items.push(clipped);
+      if (items.length >= maxItems) return items;
+    }
+    if (items.length > 0) return items;
+  } else if (typeof rawHighlights === 'string') {
+    const fromHighlights = summarizeReleaseNotes(rawHighlights, maxItems, maxLineLength);
+    if (fromHighlights.length > 0) return fromHighlights;
+  }
+  return summarizeReleaseNotes(source.notes, maxItems, maxLineLength);
+}
+
+export function extractPreUpdateReleaseUrl(
+  source: { releaseUrl?: string | null } | null | undefined,
+): string | null {
+  return sanitizeWhatsNewExternalUrl(source?.releaseUrl);
 }

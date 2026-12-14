@@ -4623,5 +4623,6 @@
   "Exchange rates unavailable": "Wechselkurse nicht verfügbar",
   "Host logs": "Host-Protokolle",
   "No diagnostic logs": "Keine Diagnoseprotokolle",
-  "{count} diagnostic log files": "{count} Diagnoseprotokolldateien"
+  "{count} diagnostic log files": "{count} Diagnoseprotokolldateien",
+  "Highlights in {version}": "Highlights in {version}"
 }
