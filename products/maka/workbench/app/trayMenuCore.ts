@@ -184,14 +184,34 @@ export function resolveEffectiveTrayClickMode(
   return mode;
 }
 
-export function toggleTrayMainWindow(win: TrayWindowTarget): 'focus' | 'hide' {
-  const state = win.state();
-  if (state && state.visible && !state.minimized && state.focused) {
-    win.hide();
-    return 'hide';
+export const TRAY_LAUNCHER_BLUR_SUPPRESS_MS = 300;
+
+export function activateTrayMainWindow(win: TrayWindowTarget, os: string): 'focus' | 'hide' {
+  if (os === 'macos') {
+    const state = win.state();
+    if (state && state.visible && !state.minimized && state.focused) {
+      win.hide();
+      return 'hide';
+    }
   }
   win.focus();
   return 'focus';
+}
+
+export function shouldSuppressTrayLauncherReopen(
+  lastBlurCloseAt: number | null,
+  now: number,
+  windowMs = TRAY_LAUNCHER_BLUR_SUPPRESS_MS,
+): boolean {
+  return lastBlurCloseAt !== null && now >= lastBlurCloseAt && now - lastBlurCloseAt <= windowMs;
+}
+
+export function needsTrayRebindOnClickToggle(
+  os: string,
+  previousHasOnClick: boolean | null,
+  nextHasOnClick: boolean,
+): boolean {
+  return os === 'linux' && previousHasOnClick !== null && previousHasOnClick !== nextHasOnClick;
 }
 
 export function resolveTrayOnClick(
@@ -199,6 +219,7 @@ export function resolveTrayOnClick(
   context: {
     readonly appReady: boolean;
     readonly quickToolsEnabled: boolean;
+    readonly isQuickToolsEnabled?: () => boolean;
     readonly toggleWindow: () => void;
     readonly toggleLauncher: () => void;
   },
@@ -206,7 +227,10 @@ export function resolveTrayOnClick(
   const effective = resolveEffectiveTrayClickMode(mode, context);
   if (effective === 'menu') return undefined;
   if (effective === 'focus') return context.toggleWindow;
-  return context.toggleLauncher;
+  return () => {
+    if (context.isQuickToolsEnabled && !context.isQuickToolsEnabled()) return;
+    context.toggleLauncher();
+  };
 }
 
 function defaultTrayMenuItems(): TrayMenuEntry[] {

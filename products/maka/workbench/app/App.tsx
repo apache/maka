@@ -81,7 +81,7 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { registerTrayActions } from './trayMenuPreferences';
+import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
 import logo from './assets/maka.png';
 import {
   controlsLeft,
@@ -2297,7 +2297,10 @@ function App(
       shell.openSettings(undefined, 'system-permissions');
     }),
   );
-  let trayLauncherControls: { toggle(): void; launch(key: string): void } | null = null;
+  let trayLauncherControls: {
+    toggle(options?: TrayLauncherToggleOptions): void;
+    launch(key: string): void;
+  } | null = null;
   const runTrayActionLeavingSettings = (action: () => void) => {
     if (!alive || blocked()) return;
     if (!settingsOpened()) {
@@ -2322,8 +2325,8 @@ function App(
       newConversation: () => {
         runTrayActionLeavingSettings(() => newConversationOn(localRootId));
       },
-      toggleLauncher: () => {
-        trayLauncherControls?.toggle();
+      toggleLauncher: (options) => {
+        trayLauncherControls?.toggle(options);
       },
       openMakaBot: () => {
         runTrayActionLeavingSettings(() => openBotOn(localRootId));

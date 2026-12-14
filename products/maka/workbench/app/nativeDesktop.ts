@@ -23,9 +23,10 @@ import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
 import { currentLocale, tr } from './locale';
 import {
+  activateTrayMainWindow,
   buildNativeTrayMenu,
+  needsTrayRebindOnClickToggle,
   resolveTrayOnClick,
-  toggleTrayMainWindow,
   type TraySystemActionId,
   type TrayUpdateMenuState,
 } from './trayMenuCore';
@@ -78,9 +79,13 @@ export function nativeDesktop() {
   if ((host.params as { startHidden?: boolean }).startHidden === true) {
     main.hide();
   }
+  let previousHasOnClick: boolean | null = null;
   cleanup(main.on('closePress', () => main.hide()));
   cleanup(Application.on('reopen', () => main.focus()));
-  cleanup(() => Tray.set(null));
+  cleanup(() => {
+    previousHasOnClick = null;
+    Tray.set(null);
+  });
 
   // Memoize only the menu-relevant status so download progress ticks do not rebuild NSMenu.
   const updateMenuState = computed((): TrayUpdateMenuState => {
@@ -105,6 +110,7 @@ export function nativeDesktop() {
     currentLocale();
     const icon = appearance.trayIcon();
     if (!appearance.trayIconKnown() || icon === 'none') {
+      previousHasOnClick = null;
       Tray.set(null);
       return;
     }
@@ -125,9 +131,12 @@ export function nativeDesktop() {
           main.focus();
           actions?.newConversation();
           return;
-        case 'quick-launcher':
-          actions?.toggleLauncher();
+        case 'quick-launcher': {
+          const current = untracked(trayActions);
+          if (!current || !untracked(() => current.quickToolsEnabled())) return;
+          current.toggleLauncher();
           return;
+        }
         case 'maka-bot':
           main.focus();
           actions?.openMakaBot();
@@ -167,23 +176,43 @@ export function nativeDesktop() {
       systemLabel: traySystemLabel,
       updateLabel: trayUpdateLabel,
       runSystem,
-      runTool: (key) => actions?.launchQuickTool(key),
+      runTool: (key) => {
+        const current = untracked(trayActions);
+        if (!current || !untracked(() => current.quickToolsEnabled())) return;
+        current.launchQuickTool(key);
+      },
     });
 
     const onClick = resolveTrayOnClick(config.clickMode, {
       appReady: actions !== null,
       quickToolsEnabled,
+      isQuickToolsEnabled: () => {
+        const current = untracked(trayActions);
+        return current !== null && untracked(() => current.quickToolsEnabled());
+      },
       toggleWindow: () => {
-        toggleTrayMainWindow({
-          state: () => untracked(() => main.state()),
-          focus: () => main.focus(),
-          hide: () => main.hide(),
-        });
+        activateTrayMainWindow(
+          {
+            state: () => untracked(() => main.state()),
+            focus: () => main.focus(),
+            hide: () => main.hide(),
+          },
+          platform.os,
+        );
       },
       toggleLauncher: () => {
-        actions?.toggleLauncher();
+        const current = untracked(trayActions);
+        if (!current || !untracked(() => current.quickToolsEnabled())) return;
+        current.toggleLauncher({ fromTrayClick: true });
       },
     });
+
+    const nextHasOnClick = Boolean(onClick);
+    if (needsTrayRebindOnClickToggle(platform.os, previousHasOnClick, nextHasOnClick)) {
+      // Linux StatusNotifierItem updates do not emit ItemIsMenu PropertiesChanged; re-register to refresh panel caches.
+      Tray.set(null);
+    }
+    previousHasOnClick = nextHasOnClick;
 
     // Omitting onClick binds NSMenu directly to NSStatusItem on macOS, enabling native press-drag-release.
     Tray.set({
