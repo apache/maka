@@ -196,12 +196,12 @@ export function MessageBody(props: {
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const document = signal<TextViewRef>();
-  const outline = signal<{ source: string; headings: TextViewHeading[] }>();
+  const outline = signal<TextViewHeading[]>();
   effect(() => {
     const parsed = outline();
     const view = document();
-    if (!parsed || !view || parsed.source !== props.row.text || sourceId()) return;
-    return props.publishOutline?.({ key: props.row.key, view, headings: parsed.headings });
+    if (!parsed || !view || sourceId()) return;
+    return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
   });
   const quoteSelection = () => {
     const text = selectedExcerpt();
@@ -255,7 +255,7 @@ export function MessageBody(props: {
             <TextView
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>
-                outline.set(headings.length >= 2 ? { source: props.row.text, headings } : undefined)
+                outline.set(headings.length >= 2 ? headings : undefined)
               }
               markdown={props.row.text}
               renderImage={
