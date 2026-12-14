@@ -278,6 +278,7 @@ jobs:
 
       - name: Generate automated release notes
         if: inputs.publish_release
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -290,7 +291,7 @@ jobs:
             --tag "$TAG" \
             --head-commit "$COMMIT" \
             --notes-env RELEASE_NOTES \
-            --output auto-notes.md || true
+            --output auto-notes.md
 
       - name: Generate checksums, signed updater manifest, and release notes
         if: inputs.publish_release
@@ -316,10 +317,11 @@ jobs:
             --require-signature
             --expected-public-key "$MAKA_UPDATE_PUBLIC_KEY"
           )
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            args+=(--notes-env RELEASE_NOTES)
+          fi
           if [[ -s auto-notes.md ]]; then
             args+=(--notes-file auto-notes.md)
-          elif [[ -n "$RELEASE_NOTES" ]]; then
-            args+=(--notes-env RELEASE_NOTES)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)

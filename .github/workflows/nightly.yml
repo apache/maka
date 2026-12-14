@@ -336,6 +336,7 @@ jobs:
           gh release create nightly-previous "${prev_files[@]}"             --repo "$GITHUB_REPOSITORY"             --target main             --prerelease             --latest=false             --title "Maka Nightly (Previous: ${PREV_VERSION})"             --notes-file prev-notes.md
 
       - name: Generate automated nightly release notes
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -351,7 +352,7 @@ jobs:
           if [[ -f prev-meta.json ]]; then
             notes_args+=(--previous-meta prev-meta.json)
           fi
-          node scripts/rust/release-notes.mjs "${notes_args[@]}" || true
+          node scripts/rust/release-notes.mjs "${notes_args[@]}"
 
       - name: Generate checksums, signed updater manifest, and release notes
         env:
@@ -374,10 +375,11 @@ jobs:
             --require-signature
             --expected-public-key "$MAKA_UPDATE_PUBLIC_KEY"
           )
+          if [[ -n "$NIGHTLY_NOTES" ]]; then
+            args+=(--notes-env NIGHTLY_NOTES)
+          fi
           if [[ -s auto-notes.md ]]; then
             args+=(--notes-file auto-notes.md)
-          elif [[ -n "$NIGHTLY_NOTES" ]]; then
-            args+=(--notes-env NIGHTLY_NOTES)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)

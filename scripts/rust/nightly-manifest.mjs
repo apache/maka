@@ -501,8 +501,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       try {
         const fileNotes = await readFile(resolve(values['notes-file']), 'utf8');
         if (fileNotes.trim()) extraNotes = fileNotes;
-      } catch {
-        // Degrade gracefully to inline --notes / --notes-env if notes file is missing.
+      } catch (error) {
+        console.warn(
+          'Warning: failed to read --notes-file ' +
+            values['notes-file'] +
+            '; falling back to inline/env notes: ' +
+            (error?.message ?? String(error)),
+        );
       }
     }
     const result = await generateNightlyMetadata({
