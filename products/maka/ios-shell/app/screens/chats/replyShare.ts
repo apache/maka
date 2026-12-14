@@ -43,7 +43,7 @@ export async function shareBodyMenu(title: string, content: (format: BodyFormat)
     else if (action === 'share') await Share.show({ text });
     else await iosAttachments.exportText(action, text);
   } catch {
-    showToast(tr('Could not share the reply.'));
+    showToast(tr('Could not share text.'));
   }
 }
 

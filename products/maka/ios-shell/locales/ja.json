@@ -177,7 +177,7 @@
   "Could not save the proxy password.": "プロキシのパスワードを保存できませんでした。",
   "Could not save the search API key.": "検索 API キーを保存できませんでした。",
   "Could not send the message.": "メッセージを送信できませんでした。",
-  "Could not share the reply.": "返信を共有できませんでした。",
+  "Could not share text.": "テキストを共有できませんでした。",
   "Could not stop the reply. Try again.": "応答を停止できませんでした。もう一度お試しください。",
   "Could not sync Pending": "保留中のリクエストを同期できませんでした",
   "Could not sync chats": "チャットを同期できませんでした",

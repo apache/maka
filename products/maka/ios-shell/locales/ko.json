@@ -177,7 +177,7 @@
   "Could not save the proxy password.": "프록시 비밀번호를 저장하지 못했습니다.",
   "Could not save the search API key.": "검색 API 키를 저장하지 못했습니다.",
   "Could not send the message.": "메시지를 보낼 수 없습니다.",
-  "Could not share the reply.": "답변을 공유할 수 없습니다.",
+  "Could not share text.": "텍스트를 공유할 수 없습니다.",
   "Could not stop the reply. Try again.": "답변을 중지하지 못했어요. 다시 시도해 주세요.",
   "Could not sync Pending": "대기 중인 요청을 동기화하지 못했습니다",
   "Could not sync chats": "채팅을 동기화할 수 없습니다",

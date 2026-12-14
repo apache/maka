@@ -195,7 +195,7 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
             "role:button[Selection]",
             "Export Markdown (.md)",
             "message.md",
-            "world\n\\- one\n  \\+ two\n1\\. three\n4\\) four\n\\---\nTitle\n\\===",
+            "```\nworld\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===\n```",
         ),
     ] {
         app.on_dialog(move |dialog| {
