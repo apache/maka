@@ -107,6 +107,7 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
+import { roomPlacement } from '../../state/roomVisit';
 import { watchSideQuestions, type ScopedSession } from '../../state/sessions';
 import {
   createSideDraft,
@@ -766,8 +767,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -2206,39 +2206,44 @@ export function ChatScreen(
         if (!openedTranscript && ctrl.historyLoaded()) scrollToBottom(false);
         return;
       }
+      const active = props.active();
+      if (active && openedTranscript && untracked(firstUnread)) return;
+      firstUnread.set(undefined);
+      if (!active) return;
       const connection = generation();
-      if (connection === undefined || !props.active()) return;
+      if (connection === undefined) return;
       let live = true;
       cleanup(() => {
         live = false;
-        firstUnread.set(undefined);
       });
-      const mayPlace = () =>
-        live && !openedTranscript && roomForeground() && generation() === connection;
+      const current = () => live && generation() === connection && props.active();
+      const mayPlace = () => current() && !openedTranscript;
+      const placement = roomPlacement(mayPlace, roomForeground);
+      effect(placement.resume);
       void untracked(async () => {
-        try {
-          const plan = await ctrl.beginRoomVisit(connection, mayPlace);
-          if (!live || generation() !== connection) return;
-          if (plan) {
-            const target = plan.kind === 'none' ? undefined : plan.target;
-            firstUnread.set(target);
-            if (plan.kind === 'place' && mayPlace()) {
-              const index = transcript().findIndex((row) => row.key === target);
-              if (index >= 0) {
-                openedTranscript = true;
-                followLatest.set(false);
-                transcriptRef()?.scrollToIndex({
-                  index,
-                  viewOffset: Math.max(80, transcriptTop()),
-                  animated: false,
-                });
-              }
+        const plan = await ctrl.beginRoomVisit(connection, mayPlace).catch((cause) => {
+          if (current()) console.warn('Could not locate the Room read position', cause);
+        });
+        if (!current()) return;
+        if (plan && plan.kind !== 'none') firstUnread.set(plan.target);
+        const place = () => {
+          if (plan?.kind === 'place') {
+            followLatest.set(false);
+            if (plan.window) ctrl.roomWindow.set(plan.window);
+            const index = transcript().findIndex((row) => row.key === plan.target);
+            if (index >= 0) {
+              openedTranscript = true;
+              transcriptRef()?.scrollToIndex({
+                index,
+                viewOffset: Math.max(80, transcriptTop()),
+                animated: false,
+              });
+              return;
             }
           }
-        } catch (cause) {
-          if (live) console.warn('Could not locate the Room read position', cause);
-        }
-        if (mayPlace() && ctrl.historyLoaded()) scrollToBottom(false);
+          if (ctrl.historyLoaded()) scrollToBottom(false);
+        };
+        placement.schedule(() => untracked(place));
       });
     });
 

@@ -71,7 +71,7 @@ import {
   type RoomAction,
   type RoomState,
 } from './sessions';
-import { roomVisitPlan } from './roomVisit';
+import { type BoundaryPosition, locateRoomVisit } from './roomVisit';
 import { roomAddress, roomReply, type RoomReply } from './roomDraft';
 import {
   loadModelCatalog,
@@ -1344,12 +1344,17 @@ export function createConversationController(
     }
   };
 
-  const around = async (messageId: string) => {
-    const result = await queryHistory({ kind: 'around_message', messageId }, null);
-    if (result.kind !== 'room' || !result.page.items.some((item) => item.id === messageId))
+  const readRoomPage = async (position: BoundaryPosition) => {
+    const result = await queryHistory(position, null);
+    if (
+      result.kind !== 'room' ||
+      (position.kind === 'around_message' &&
+        !result.page.items.some((item) => item.id === position.messageId))
+    )
       throw new Error(tr('Could not load conversation history.'));
     return result.page;
   };
+  const around = (messageId: string) => readRoomPage({ kind: 'around_message', messageId });
 
   const jumping = signal(false);
   let jumpId = 0;
@@ -1684,15 +1689,7 @@ export function createConversationController(
     const startLoaded = window
       ? window.page.before == null
       : earlierHistory() === null && messages.length === roomTailLength;
-    const plan = roomVisitPlan(session, rows, startLoaded, !window && mayPlace());
-    if (plan.kind !== 'fetch') return plan;
-    const anchor = session.lastReadMessageId!;
-    const page = await around(anchor);
-    if (!isCurrent(generation) || !mayPlace()) return { kind: 'none' } as const;
-    const found = roomVisitPlan(session, page.items, false, true);
-    if (found.kind !== 'place') return { kind: 'none' } as const;
-    roomWindow.set({ anchor, page });
-    return found;
+    return locateRoomVisit(session, rows, startLoaded, !window && mayPlace(), readRoomPage);
   };
 
   const syncIdleTail = (snapshot: AgentObservation) => {
