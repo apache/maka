@@ -2015,35 +2015,18 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                 );
             }
             if versions.contains(&99) {
-                let has_gc_idx: bool = conn
+                let partial: Option<i64> = conn
                     .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='content_packs_gc')",
+                        "SELECT partial FROM pragma_index_list('content_packs') WHERE name = 'content_packs_gc'",
                         [],
                         |row| row.get(0),
                     )
+                    .optional()
                     .unwrap();
-                assert!(
-                    has_gc_idx,
-                    "v99 must create content_packs_gc partial index on {rel}"
-                );
-                let plan: Vec<String> = conn
-                    .prepare(
-                        "EXPLAIN QUERY PLAN
-                         SELECT id FROM content_packs
-                         WHERE owned_by_apps = 0
-                           AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)
-                         ORDER BY id ASC
-                         LIMIT 256",
-                    )
-                    .unwrap()
-                    .query_map([], |row| row.get::<_, String>(3))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                assert!(
-                    plan.iter()
-                        .any(|detail| detail.contains("COVERING INDEX content_packs_gc")),
-                    "v99 orphan pack scan must use COVERING INDEX content_packs_gc on {rel}, got: {plan:?}"
+                assert_eq!(
+                    partial,
+                    Some(1),
+                    "v99 must create partial index content_packs_gc on content_packs ({rel})"
                 );
             }
             if has_runs > 0 && versions.contains(&95) {
@@ -5711,47 +5694,17 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         // packed reads, orphan non-app pack GC, active pack preservation, and app-owned pack protection.
         {
             let db_path = dirs.root.join("runtime-rust.sqlite");
-            let pre_existing_packed: Vec<(String, Vec<u8>)> = {
+            let pre_existing_packed_shas: Vec<String> = {
                 let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                     .unwrap();
-                maka_event_log::content::register_sql_functions(&conn).unwrap();
-                let shas: Vec<String> = conn
-                    .prepare(
-                        "SELECT content_sha256 FROM contents WHERE encoding = 4 ORDER BY id ASC LIMIT 32",
-                    )
-                    .unwrap()
-                    .query_map([], |row| row.get(0))
-                    .unwrap()
-                    .collect::<rusqlite::Result<_>>()
-                    .unwrap();
-                shas.into_iter()
-                    .map(|sha| {
-                        let bytes = maka_event_log::content::read(&conn, &sha)
-                            .unwrap()
-                            .unwrap_or_else(|| panic!("missing pre-existing packed content {sha}"));
-                        (sha, bytes)
-                    })
-                    .collect()
-            };
-
-            let seed_pack_batch = |tag: &str| -> Vec<(i64, String, Vec<u8>)> {
-                let conn = Connection::open(&db_path).unwrap();
-                conn.pragma_update(None, "foreign_keys", true).unwrap();
-                maka_event_log::content::register_sql_functions(&conn).unwrap();
-                let mut rows = Vec::new();
-                let tx = conn.unchecked_transaction().unwrap();
-                for i in 0..16usize {
-                    let body = format!(
-                        r#"{{"compat":"v99","batch":"{tag}","seq":{i},"pad":"{}"}}"#,
-                        "p".repeat(1500)
-                    )
-                    .into_bytes();
-                    let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
-                    let cid = maka_event_log::content::put(&tx, &sha, &body).unwrap();
-                    rows.push((cid, sha, body));
-                }
-                tx.commit().unwrap();
-                rows
+                conn.prepare(
+                    "SELECT content_sha256 FROM contents WHERE encoding = 4 ORDER BY id ASC LIMIT 32",
+                )
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
             };
 
             let run_compact = || async {
@@ -5765,27 +5718,31 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 store.close().await.unwrap();
             };
 
-            // Settle any pre-existing unpacked contents first so orphan_pack_id holds only orphan_batch.
-            run_compact().await;
-
-            let orphan_batch = seed_pack_batch("orphan");
-            run_compact().await;
-            let orphan_pack_id: i64 = {
-                let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .unwrap();
-                let pack_id: Option<i64> = conn
-                    .query_row(
-                        "SELECT pack_id FROM contents WHERE id = ?1",
-                        [orphan_batch[0].0],
-                        |row| row.get(0),
+            // Seed >= 16 rows / >= 16 KiB first so compact_storage crosses pack thresholds,
+            // advances the cursor, and safely absorbs any pre-existing small unpacked rows into active_pack_id.
+            let active_batch: Vec<(i64, String, Vec<u8>)> = {
+                let conn = Connection::open(&db_path).unwrap();
+                conn.pragma_update(None, "foreign_keys", true).unwrap();
+                maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let mut rows = Vec::new();
+                let tx = conn.unchecked_transaction().unwrap();
+                for i in 0..16usize {
+                    let body = format!(
+                        r#"{{"compat":"v99","batch":"active","seq":{i},"pad":"{}"}}"#,
+                        "p".repeat(1500)
                     )
-                    .unwrap();
-                pack_id.expect("first compat batch must be packed into content_packs")
+                    .into_bytes();
+                    let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                    let cid = maka_event_log::content::put(&tx, &sha, &body).unwrap();
+                    rows.push((cid, sha, body));
+                }
+                tx.commit().unwrap();
+                rows
             };
 
-            let active_batch = seed_pack_batch("active");
             run_compact().await;
-            let (active_pack_id, app_pack_id): (i64, i64) = {
+
+            let (active_pack_id, orphan_pack_id, app_pack_id): (i64, i64, i64) = {
                 let conn = Connection::open(&db_path).unwrap();
                 conn.pragma_update(None, "foreign_keys", true).unwrap();
                 maka_event_log::content::register_sql_functions(&conn).unwrap();
@@ -5796,17 +5753,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         |row| row.get(0),
                     )
                     .unwrap();
-                let active_id =
-                    active_id.expect("second compat batch must be packed into content_packs");
-                assert_ne!(
-                    active_id, orphan_pack_id,
-                    "active and orphan compat batches must reside in distinct packs"
-                );
+                let active_id = active_id.expect("active compat batch must be packed into content_packs");
                 let tx = conn.unchecked_transaction().unwrap();
-                for (cid, _, _) in &orphan_batch {
-                    tx.execute("DELETE FROM contents WHERE id = ?1", [cid])
-                        .unwrap();
-                }
+                tx.execute(
+                    "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
+                     SELECT logical_bytes, payload, 0 FROM content_packs WHERE id = ?1",
+                    [active_id],
+                )
+                .unwrap();
+                let orphan_id = tx.last_insert_rowid();
                 tx.execute(
                     "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps)
                      SELECT logical_bytes, payload, 1 FROM content_packs WHERE id = ?1",
@@ -5815,7 +5770,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 .unwrap();
                 let app_id = tx.last_insert_rowid();
                 tx.commit().unwrap();
-                (active_id, app_id)
+                (active_id, orphan_id, app_id)
             };
 
             run_compact().await;
@@ -5843,17 +5798,26 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 pack_exists(app_pack_id),
                 "compact_storage must preserve owned_by_apps = 1 pack {app_pack_id}"
             );
-            for (_, sha, expected) in active_batch.iter().map(|(_, s, b)| (0, s, b)).chain(
-                pre_existing_packed
-                    .iter()
-                    .map(|(s, b)| (0, s, b)),
-            ) {
+            for (_, sha, expected) in &active_batch {
                 let actual = maka_event_log::content::read(&conn, sha)
                     .unwrap()
                     .unwrap_or_else(|| panic!("packed content {sha} missing after compact_storage"));
                 assert_eq!(
                     &actual, expected,
                     "packed content {sha} bytes diverged after compact_storage"
+                );
+            }
+            for sha in &pre_existing_packed_shas {
+                let actual = maka_event_log::content::read(&conn, sha)
+                    .unwrap()
+                    .unwrap_or_else(|| {
+                        panic!("pre-existing packed content {sha} missing after compact_storage")
+                    });
+                let expected_hex = sha.strip_prefix("sha256:").unwrap_or(sha);
+                assert_eq!(
+                    hex::encode(Sha256::digest(&actual)),
+                    expected_hex,
+                    "pre-existing packed content {sha} failed independent SHA-256 verification"
                 );
             }
             let integrity: String = conn

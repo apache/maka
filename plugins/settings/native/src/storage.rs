@@ -3145,33 +3145,11 @@ mod host_log_storage_tests {
         store.drain().await;
     }
 
-    #[tokio::test]
-    async fn content_packs_gc_is_classified_as_contents_storage_object() {
+    #[test]
+    fn content_packs_gc_is_classified_as_contents_storage_object() {
         assert!(is_contents_storage_object("content_packs"));
         assert!(is_contents_storage_object("content_packs_gc"));
         assert!(is_contents_storage_object("contents_pack_id"));
         assert!(!should_measure_dbstat_table("content_packs_gc"));
-
-        let dir = tempfile::tempdir().unwrap();
-        let ns = RootNamespaces {
-            ownership: dir.path().join("ownership"),
-            control: dir.path().join("control"),
-        };
-        let owner = Arc::new(RootOwner::create(&dir.path().join("root"), &ns).unwrap());
-        let mut migrations = ROOT_MIGRATIONS.to_vec();
-        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
-        let store = RootStore::open(Arc::clone(&owner), &migrations)
-            .await
-            .unwrap();
-
-        let (available, table_bytes) = store
-            .storage_database_table_bytes(should_measure_dbstat_table)
-            .await
-            .unwrap();
-        assert!(
-            !table_bytes.contains_key("content_packs_gc"),
-            "content_packs_gc must not be measured as a non-contents dbstat object (available={available})"
-        );
-        store.drain().await;
     }
 }

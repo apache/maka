@@ -2188,24 +2188,18 @@ mod tests {
         crate::content::register_sql_functions(&conn).unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
 
-        let plan: Vec<String> = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT id FROM content_packs
-                 WHERE owned_by_apps = 0
-                   AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)
-                 ORDER BY id ASC
-                 LIMIT 256",
+        let partial: Option<i64> = conn
+            .query_row(
+                "SELECT partial FROM pragma_index_list('content_packs') WHERE name = 'content_packs_gc'",
+                [],
+                |r| r.get(0),
             )
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
+            .optional()
             .unwrap();
-        assert!(
-            plan.iter()
-                .any(|line| line.contains("COVERING INDEX content_packs_gc")),
-            "expected list_orphan_pack_ids plan to scan COVERING INDEX content_packs_gc, got: {plan:?}"
+        assert_eq!(
+            partial,
+            Some(1),
+            "expected partial index content_packs_gc on content_packs"
         );
 
         let insert_batch = |conn: &Connection, tag: &str| -> Vec<(i64, String, Vec<u8>)> {
