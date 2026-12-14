@@ -176,6 +176,7 @@ async fn activated_queue_parks_disabled_codex_without_blocking_and_unblocks_on_r
 #[derive(PartialEq)]
 pub(in crate::owner) enum BusyRead {
     Frontier,
+    RetryFrontier,
     DriverSession,
 }
 
@@ -298,6 +299,7 @@ impl McpServer {
 #[derive(PartialEq)]
 enum Withdrawal {
     Resume,
+    RetryRead,
     Stop,
     ReconnectOpening,
     ReconnectReady,
@@ -339,10 +341,21 @@ async fn withdraw_during_retry(read: BusyRead, scenario: Withdrawal) {
             .await;
         assert_eq!(stopped["requested"], true);
     }
+    let started = if scenario == Withdrawal::RetryRead {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            BusyRead::RetryFrontier.inject(&session, None),
+        )
+        .await
+        .expect("retry frontier not reached")
+        .expect("retry frontier fault")
+    } else {
+        started
+    };
     client.cancel();
     tokio::time::timeout_at(started + Duration::from_secs(1), server.closing.cancelled())
         .await
-        .expect("withdrawal must interrupt the first backoff");
+        .expect("withdrawal must interrupt the retry");
     tokio::time::timeout(Duration::from_secs(4), async {
         if stop {
             wait_for_condition("Stop during MCP withdrawal", || async {
@@ -423,7 +436,7 @@ async fn withdraw_during_retry(read: BusyRead, scenario: Withdrawal) {
     );
     let expected_calls = match scenario {
         Withdrawal::Stop => 0,
-        Withdrawal::Resume => 2,
+        Withdrawal::Resume | Withdrawal::RetryRead => 2,
         Withdrawal::ReconnectOpening | Withdrawal::ReconnectReady => 1,
     };
     assert_eq!(script.calls.load(Ordering::SeqCst), expected_calls);
@@ -437,6 +450,11 @@ async fn mcp_withdrawal_during_probe_retry_resumes_the_run() {
 #[tokio::test]
 async fn mcp_withdrawal_during_driver_retry_resumes_the_run() {
     withdraw_during_retry(BusyRead::DriverSession, Withdrawal::Resume).await;
+}
+
+#[tokio::test]
+async fn mcp_withdrawal_during_failed_retry_read_resumes_the_run() {
+    withdraw_during_retry(BusyRead::DriverSession, Withdrawal::RetryRead).await;
 }
 
 #[tokio::test]
