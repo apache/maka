@@ -15,6 +15,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PayloadValue, Points, ResizeMode, StickyCell, SubmitBehavior,
     ViewKind, ViewProps, ViewStyle,
     animation::{AnimationProp, AnimationValue},
+    element::header::MenuLifetime,
     geometry::{DevicePixels, Size, point, size},
     id_table::IdTable,
     shader::ShaderRole,
@@ -6257,12 +6258,8 @@ impl Mounter {
     /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
     /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
-    pub(crate) fn menu_id_event(&self, id: u32) {
-        self.control.dispatch_event(
-            nsh_core::ROOT_ID,
-            EventKind::Menu,
-            EventPayload::Map(vec![("id", nsh_core::PayloadValue::Number(id as f64))]),
-        );
+    pub(crate) fn menu_id_event(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.control.dispatch_header_action(id, lifetime);
     }
 
     /// The finger lifted on a pressable view.

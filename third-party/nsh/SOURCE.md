@@ -106,6 +106,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
   `import.meta.assetBase` resource namespaces, main-thread lifecycle hooks and
   terminal inspection are required by Maka's shells and plugin composition.
+- **Scroll ordering:** Before a subscribed drag, momentum or scroll-end
+  event, the engine flushes only that view's pending scroll, even inside
+  its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
   Custom Markdown image renderers expose their own accessible
@@ -185,6 +188,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   shared key. A matching dialog element aligns the fitted picture with the
   source crop. UIKit resolves the current weak source for presentation and
   return, and owns downward interactive dismissal at minimum magnification.
+- **iOS header menus:** UIKit actions and queued selections keep their original
+  JS menu binding alive across header updates and prop removal. The last native
+  reference wakes the VM to release callbacks; disposing the page cancels them.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not
