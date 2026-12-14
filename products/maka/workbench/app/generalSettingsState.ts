@@ -91,6 +91,7 @@ type GlobalEditor = {
 type LocalEditor =
   | { kind: 'theme'; id: number }
   | { kind: 'appIcon'; id: number }
+  | { kind: 'trayMenu'; id: number }
   | { kind: 'promptTemplates'; id: number };
 type Editor = PreferencesEditor | GlobalEditor | LocalEditor;
 export type GeneralSettingsSnapshot = {
@@ -187,7 +188,12 @@ export function createGeneralSettings(
           ? { source: form.document.basis.source, revision: form.document.basis.revision }
           : null,
       };
-    if (form?.kind === 'theme' || form?.kind === 'appIcon' || form?.kind === 'promptTemplates')
+    if (
+      form?.kind === 'theme' ||
+      form?.kind === 'appIcon' ||
+      form?.kind === 'trayMenu' ||
+      form?.kind === 'promptTemplates'
+    )
       return { view: view(), policyRevision: facts()?.revision ?? null, kind: form.kind };
     return {
       view: view(),
@@ -729,23 +735,25 @@ export function createGeneralSettings(
     title: () =>
       editor()?.kind === 'appIcon'
         ? tr('appIcon.title')
-        : editor()?.kind === 'theme'
-          ? tr('Theme')
-          : editor()?.kind === 'promptTemplates'
-            ? tr('Prompt templates')
-            : editor()?.kind === 'dictation'
-              ? tr('Dictation')
-              : editor()?.kind === 'personalization'
-                ? tr('Personalization')
-                : editor()?.kind === 'shell'
-                  ? tr('Bash tool shell')
-                  : editor()?.kind === 'globalInstructions'
-                    ? tr('Global instructions')
-                    : editor()?.kind === 'compaction'
-                      ? tr('Compaction prompt')
-                      : editor()?.kind === 'predictions'
-                        ? tr('Message predictions')
-                        : tr('General'),
+        : editor()?.kind === 'trayMenu'
+          ? tr('Menu bar menu')
+          : editor()?.kind === 'theme'
+            ? tr('Theme')
+            : editor()?.kind === 'promptTemplates'
+              ? tr('Prompt templates')
+              : editor()?.kind === 'dictation'
+                ? tr('Dictation')
+                : editor()?.kind === 'personalization'
+                  ? tr('Personalization')
+                  : editor()?.kind === 'shell'
+                    ? tr('Bash tool shell')
+                    : editor()?.kind === 'globalInstructions'
+                      ? tr('Global instructions')
+                      : editor()?.kind === 'compaction'
+                        ? tr('Compaction prompt')
+                        : editor()?.kind === 'predictions'
+                          ? tr('Message predictions')
+                          : tr('General'),
     open: ({ request, kind }: { request: GeneralAction; kind: PreferencesEditor['kind'] }) =>
       open(request, kind),
     openLocalEditor({ request, kind }: { request: GeneralAction; kind: LocalEditor['kind'] }) {

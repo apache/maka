@@ -596,5 +596,10 @@
   "Copy raw template": "複製原始模板",
   "Placeholders": "佔位符",
   "Fetching exchange rates…": "正在獲取匯率…",
-  "Exchange rates unavailable": "無法獲取匯率"
+  "Exchange rates unavailable": "無法獲取匯率",
+  "System tray menu": "系統托盤選單",
+  "Customize tray menu": "自訂托盤選單",
+  "Clicking the system tray icon": "點擊系統托盤圖示",
+  "System tray icon is hidden": "系統托盤圖示已隱藏",
+  "Reset to default": "重設為預設"
 }

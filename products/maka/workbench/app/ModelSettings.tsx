@@ -403,7 +403,12 @@ export function ModelSettings(props: {
       if (!requestedPage || !alive || busy()) return;
       const targetRoute = {
         instance: props.context.instance,
-        id: requestedPage === 'external-agents' ? 'connections' : requestedPage,
+        id:
+          requestedPage === 'external-agents'
+            ? 'connections'
+            : requestedPage === 'tray-menu'
+              ? 'general'
+              : requestedPage,
       };
       const target =
         pages().find((item) => matches(item, targetRoute)) ??
@@ -412,6 +417,9 @@ export function ModelSettings(props: {
       const from = contributed()?.key ?? null;
       if (from === target.key) {
         const current = page();
+        if (requestedPage === 'tray-menu' && current?.navigation().includes('"trayMenu"')) {
+          return;
+        }
         if (current?.nested() && current.returnToRoot) {
           leave(() => {
             if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;

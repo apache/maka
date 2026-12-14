@@ -1,0 +1,302 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  addTrayMenuItem,
+  buildNativeTrayMenu,
+  canInsertTraySeparator,
+  defaultTrayClickMode,
+  defaultTrayMenuConfig,
+  insertTraySeparator,
+  isDefaultTrayMenuConfig,
+  moveTrayMenuItem,
+  normalizeTrayMenuConfig,
+  normalizeTrayMenuItems,
+  parseTrayMenuConfig,
+  removeTrayMenuItem,
+  serializeTrayMenuConfig,
+  TRAY_MENU_CONFIG_VERSION,
+} from '../app/trayMenuCore.ts';
+
+function makeContext(overrides = {}) {
+  const ranSystem = [];
+  const ranTools = [];
+  const ctx = {
+    appReady: true,
+    quickToolsEnabled: true,
+    launcherShortcut: 'alt+space',
+    updateState: 'hidden',
+    tools: [
+      {
+        key: 'screenshot-ui/tool/capture',
+        title: 'Capture a screen region',
+        pluginTitle: 'Screenshot',
+        shortcut: 'mod+shift+a',
+      },
+      {
+        key: 'clipboard-history-ui/tool/history',
+        title: 'Clipboard history',
+        pluginTitle: 'Clipboard history',
+      },
+      {
+        key: 'quick-notes-ui/tool/notes',
+        title: 'Notes',
+        pluginTitle: 'Notes',
+      },
+    ],
+    systemLabel: (id) => `label:${id}`,
+    updateLabel: (state) => `update:${state}`,
+    runSystem: (id) => ranSystem.push(id),
+    runTool: (key) => ranTools.push(key),
+    ...overrides,
+  };
+  return { ctx, ranSystem, ranTools };
+}
+
+test('default clickMode is menu on macOS and focus on Windows and Linux', () => {
+  assert.equal(defaultTrayClickMode('macos'), 'menu');
+  assert.equal(defaultTrayClickMode('windows'), 'focus');
+  assert.equal(defaultTrayClickMode('linux'), 'focus');
+
+  assert.equal(defaultTrayMenuConfig('macos').clickMode, 'menu');
+  assert.equal(defaultTrayMenuConfig('windows').clickMode, 'focus');
+  assert.equal(defaultTrayMenuConfig('linux').clickMode, 'focus');
+  assert.equal(defaultTrayMenuConfig('macos').version, TRAY_MENU_CONFIG_VERSION);
+});
+
+test('normalizeTrayMenuItems enforces system.quit, deduplicates, strips invalid entries, and collapses separators', () => {
+  const normalized = normalizeTrayMenuItems([
+    { kind: 'separator', id: 'lead' },
+    { kind: 'system', id: 'unknown-action' },
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'separator', id: 'dup' },
+    { kind: 'separator', id: 'dup' },
+    { kind: 'tool', key: '  ' },
+    { kind: 'tool', key: 'screenshot-ui/tool/capture' },
+    { kind: 'tool', key: 'screenshot-ui/tool/capture' },
+    { kind: 'separator', id: 'trail' },
+    null,
+    42,
+  ]);
+
+  assert.deepEqual(normalized, [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'separator', id: 'dup' },
+    { kind: 'tool', key: 'screenshot-ui/tool/capture' },
+    { kind: 'system', id: 'quit' },
+  ]);
+});
+
+test('normalizeTrayMenuItems guarantees unique separator IDs even when payload reuses an ID', () => {
+  const normalized = normalizeTrayMenuItems([
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'separator', id: 's' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'separator', id: 's' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  const sepIds = normalized.filter((e) => e.kind === 'separator').map((e) => e.id);
+  assert.equal(sepIds.length, 2);
+  assert.notEqual(sepIds[0], sepIds[1]);
+});
+
+test('parseTrayMenuConfig handles malformed JSON and versioned roundtrip', () => {
+  assert.equal(isDefaultTrayMenuConfig(parseTrayMenuConfig(null, 'macos'), 'macos'), true);
+  assert.equal(
+    isDefaultTrayMenuConfig(parseTrayMenuConfig('{bad json', 'windows'), 'windows'),
+    true,
+  );
+
+  const custom = normalizeTrayMenuConfig(
+    {
+      version: 1,
+      clickMode: 'focus',
+      items: [
+        { kind: 'system', id: 'open-maka' },
+        { kind: 'tool', key: 'calculator-ui/tool/calc' },
+      ],
+    },
+    'macos',
+  );
+  const roundtripped = parseTrayMenuConfig(serializeTrayMenuConfig(custom), 'macos');
+  assert.deepEqual(roundtripped, custom);
+  assert.equal(roundtripped.items[roundtripped.items.length - 1]?.id, 'quit');
+});
+
+test('system.quit can be reordered freely but can never be removed', () => {
+  let items = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'quit' },
+  ];
+
+  // Move quit to top
+  items = moveTrayMenuItem(items, 2, -1);
+  items = moveTrayMenuItem(items, 1, -1);
+  assert.equal(items[0].id, 'quit');
+
+  // Attempt to remove quit at index 0 -> protected no-op
+  const afterRemoveQuit = removeTrayMenuItem(items, 0);
+  assert.deepEqual(afterRemoveQuit, items);
+
+  // Removing every other item still leaves quit intact
+  const afterRemoveOthers = removeTrayMenuItem(removeTrayMenuItem(items, 2), 1);
+  assert.deepEqual(afterRemoveOthers, [{ kind: 'system', id: 'quit' }]);
+});
+
+test('addTrayMenuItem inserts before trailing quit and prevents duplicates', () => {
+  const base = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'quit' },
+  ];
+  const added = addTrayMenuItem(base, { kind: 'tool', key: 'calculator-ui/tool/calc' });
+  assert.deepEqual(added, [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'tool', key: 'calculator-ui/tool/calc' },
+    { kind: 'system', id: 'quit' },
+  ]);
+
+  const dup = addTrayMenuItem(added, { kind: 'tool', key: 'calculator-ui/tool/calc' });
+  assert.deepEqual(dup, added);
+});
+
+test('separator insertion and removal collapse orphaned dividers cleanly', () => {
+  const base = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'quit' },
+  ];
+  assert.equal(canInsertTraySeparator(base), true);
+  const withSep1 = insertTraySeparator(base);
+  assert.equal(withSep1.length, 4);
+  assert.equal(withSep1[2].kind, 'separator');
+
+  const withSep2 = insertTraySeparator(withSep1);
+  assert.equal(withSep2.length, 5);
+  assert.equal(withSep2[1].kind, 'separator');
+  assert.equal(canInsertTraySeparator(withSep2), false);
+
+  // Removing middle item collapses two adjacent separators into one
+  const afterRemoveMiddle = removeTrayMenuItem(withSep2, 2);
+  assert.equal(afterRemoveMiddle.filter((e) => e.kind === 'separator').length, 1);
+  assert.equal(afterRemoveMiddle[0].id, 'open-maka');
+  assert.equal(afterRemoveMiddle[2].id, 'quit');
+});
+
+test('buildNativeTrayMenu falls back cleanly before app is ready', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const { ctx, ranSystem } = makeContext({ appReady: false });
+  const menu = buildNativeTrayMenu(defaults, ctx);
+  assert.deepEqual(
+    menu.map((item) => ('type' in item ? '---' : item.label)),
+    ['label:open-maka', '---', 'label:quit'],
+  );
+  menu[0].onSelect();
+  menu[2].onSelect();
+  assert.deepEqual(ranSystem, ['open-maka', 'quit']);
+});
+
+test('buildNativeTrayMenu hides quick tools when disabled while keeping config intact and collapsing separators', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const { ctx } = makeContext({ quickToolsEnabled: false });
+  const menu = buildNativeTrayMenu(defaults, ctx);
+
+  assert.deepEqual(
+    menu.map((item) => ('type' in item ? '---' : item.label)),
+    [
+      'label:open-maka',
+      'label:new-conversation',
+      '---',
+      'label:settings',
+      'label:customize-menu',
+      'label:quit',
+    ],
+  );
+  // Saved config still keeps the configured quick tool entries
+  assert.equal(
+    defaults.some((item) => item.kind === 'tool'),
+    true,
+  );
+});
+
+test('buildNativeTrayMenu renders available quick tools with shortcuts and dispatches callbacks', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const { ctx, ranSystem, ranTools } = makeContext({
+    tools: [
+      {
+        key: 'screenshot-ui/tool/capture',
+        title: 'Capture a screen region',
+        shortcut: 'mod+shift+a',
+      },
+      // clipboard-history omitted to simulate disabled or unsupported platform tool
+      {
+        key: 'quick-notes-ui/tool/notes',
+        title: 'Notes',
+      },
+    ],
+  });
+  const menu = buildNativeTrayMenu(defaults, ctx);
+  assert.deepEqual(
+    menu.map((item) =>
+      'type' in item ? '---' : { label: item.label, shortcut: item.shortcut ?? null },
+    ),
+    [
+      { label: 'label:open-maka', shortcut: null },
+      { label: 'label:new-conversation', shortcut: null },
+      { label: 'label:quick-launcher', shortcut: 'alt+space' },
+      '---',
+      { label: 'Capture a screen region', shortcut: 'mod+shift+a' },
+      { label: 'Notes', shortcut: null },
+      '---',
+      { label: 'label:settings', shortcut: 'mod+,' },
+      { label: 'label:customize-menu', shortcut: null },
+      { label: 'label:quit', shortcut: null },
+    ],
+  );
+
+  menu[4].onSelect();
+  menu[8].onSelect();
+  assert.deepEqual(ranTools, ['screenshot-ui/tool/capture']);
+  assert.deepEqual(ranSystem, ['customize-menu']);
+});
+
+test('buildNativeTrayMenu reflects update states including disabled installing state', () => {
+  const items = [
+    { kind: 'system', id: 'check-updates' },
+    { kind: 'system', id: 'quit' },
+  ];
+
+  const hidden = buildNativeTrayMenu(items, makeContext({ updateState: 'hidden' }).ctx);
+  assert.deepEqual(
+    hidden.map((i) => i.label),
+    ['label:quit'],
+  );
+
+  const ready = buildNativeTrayMenu(items, makeContext({ updateState: 'ready' }).ctx);
+  assert.equal(ready[0].label, 'update:ready');
+  assert.equal(ready[0].disabled, undefined);
+
+  const installing = buildNativeTrayMenu(items, makeContext({ updateState: 'installing' }).ctx);
+  assert.equal(installing[0].label, 'update:installing');
+  assert.equal(installing[0].disabled, true);
+  assert.equal(installing[0].onSelect, undefined);
+});

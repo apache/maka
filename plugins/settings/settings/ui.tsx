@@ -39,6 +39,7 @@ import {
 import { settingsItems } from '../../../products/maka/workbench/app/settingsSearchCatalog';
 import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
+import { trayMenuPreferences } from '../../../products/maka/workbench/app/trayMenuPreferences';
 import {
   dictationPreferences,
   supportsDictation,
@@ -207,6 +208,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       storage.syncPreferencesRevision(revision);
     },
   );
+  const openTrayMenu = signal(false);
   const general = createGeneralSettings(
     host,
     operations,
@@ -444,6 +446,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           openStageFromSettings = input.openStageUri ?? null;
           effect(() => {
             if (!input.opened()) return;
+            input.navigation?.();
             untracked(() => {
               if (input.page === 'external-agents') {
                 route.set(connectionsRoute);
@@ -453,6 +456,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   connections.connectionQuery.set('');
                   connections.reset();
                 });
+              } else if (input.page === 'tray-menu') {
+                route.set(defaultRoute);
+                openTrayMenu.set(true);
               } else if (input.page) {
                 route.set({ instance: context.instance, id: input.page });
               } else if (input.model) {
@@ -482,6 +488,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         search: () => [
           ...settingsItems('general').filter((item) => {
             if (item.id === 'app-icon') return supportsAppIcon;
+            if (item.id === 'tray-icon' || item.id === 'tray-menu')
+              return trayMenuPreferences.supported;
             if (item.id === 'interface-scale')
               return uiScale.supported || platform.idiom === 'terminal';
             if (item.id === 'bash-tool-shell') return platform.os === 'windows';
@@ -543,6 +551,20 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               }
             });
           });
+          effect(() => {
+            if (!openTrayMenu() || !active('general')()) return;
+            const request = general.action();
+            untracked(() => {
+              if (request.kind === 'trayMenu') {
+                openTrayMenu.set(false);
+                return;
+              }
+              if (request.kind === 'root') {
+                openTrayMenu.set(false);
+                general.openLocalEditor({ request, kind: 'trayMenu' });
+              }
+            });
+          });
           const finish = () => {
             adding.set(false);
             form.deactivate();
@@ -588,7 +610,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   ? form.page() === 'advanced'
                     ? tr('Advanced')
                     : tr('Add a DeepSeek connection')
-                  : general.title(),
+                  : general.editor()?.kind === 'trayMenu'
+                    ? platform.os === 'macos'
+                      ? tr('Menu bar menu')
+                      : tr('System tray menu')
+                    : general.title(),
               titleIcon: () => (
                 <If when={adding()}>
                   <BrandIcon id="deepseek" />
@@ -615,6 +641,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 openPromptTemplates.set(
                   id === 'prompt-templates' || id.startsWith('prompt-template:'),
                 );
+                if (id === 'tray-menu') openTrayMenu.set(true);
                 return id;
               },
               returnToRoot: () => {

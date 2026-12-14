@@ -17,10 +17,55 @@
  * under the License.
  */
 
-import { cleanup, effect, host, platform } from 'nsh';
-import { Application, currentWindow, isAvailable, Tray } from 'nsh/desktop';
+import { cleanup, computed, effect, host, platform } from 'nsh';
+import { Application, currentWindow, isAvailable, Tray, type MenuItem } from 'nsh/desktop';
 import { appearance } from './appearance';
-import { tr } from './locale';
+import { appUpdater } from './appUpdater';
+import { currentLocale, tr } from './locale';
+import {
+  buildNativeTrayMenu,
+  type TraySystemActionId,
+  type TrayUpdateMenuState,
+} from './trayMenuCore';
+import { trayActions, trayMenuPreferences } from './trayMenuPreferences';
+
+function traySystemLabel(id: TraySystemActionId): string {
+  switch (id) {
+    case 'open-maka':
+      return tr('Open Maka');
+    case 'new-conversation':
+      return tr('New conversation');
+    case 'quick-launcher':
+      return tr('Quick launcher');
+    case 'maka-bot':
+      return 'Maka Bot';
+    case 'settings':
+      return `${tr('Settings')}…`;
+    case 'customize-menu':
+      return platform.os === 'macos'
+        ? `${tr('Customize menu bar')}…`
+        : `${tr('Customize tray menu')}…`;
+    case 'check-updates':
+      return tr('Check for updates…');
+    case 'quit':
+      return tr('Quit Maka');
+  }
+}
+
+function trayUpdateLabel(state: Exclude<TrayUpdateMenuState, 'hidden'>): string {
+  switch (state) {
+    case 'ready':
+      return tr('Restart to update…');
+    case 'installing':
+      return tr('Installing update…');
+    case 'checking':
+      return tr('Checking for updates…');
+    case 'downloading':
+      return tr('Downloading update…');
+    case 'check':
+      return tr('Check for updates…');
+  }
+}
 
 /** The Bootstrap owner outlives replaceable UI contributions. */
 export function nativeDesktop() {
@@ -34,21 +79,99 @@ export function nativeDesktop() {
   cleanup(main.on('closePress', () => main.hide()));
   cleanup(Application.on('reopen', () => main.focus()));
   cleanup(() => Tray.set(null));
+
+  // Memoize only the menu-relevant status so download progress ticks do not rebuild NSMenu.
+  const updateMenuState = computed((): TrayUpdateMenuState => {
+    if (!appUpdater.supported) return 'hidden';
+    const state = appUpdater.snapshot();
+    if (!state || state.channel === 'dev') return 'hidden';
+    switch (state.status) {
+      case 'ready':
+        return 'ready';
+      case 'installing':
+        return 'installing';
+      case 'checking':
+        return 'checking';
+      case 'downloading':
+        return 'downloading';
+      default:
+        return 'check';
+    }
+  });
+
   effect(() => {
+    currentLocale();
     const icon = appearance.trayIcon();
     if (!appearance.trayIconKnown() || icon === 'none') {
       Tray.set(null);
       return;
     }
+
+    const config = trayMenuPreferences.config();
+    const actions = trayActions();
+    const updateState = updateMenuState();
+    const quickToolsEnabled = actions?.quickToolsEnabled() ?? false;
+    const launcherShortcut = actions?.launcherShortcut();
+    const tools = actions ? actions.quickToolEntries() : [];
+
+    const runSystem = (id: TraySystemActionId) => {
+      switch (id) {
+        case 'open-maka':
+          main.focus();
+          return;
+        case 'new-conversation':
+          main.focus();
+          actions?.newConversation();
+          return;
+        case 'quick-launcher':
+          actions?.toggleLauncher();
+          return;
+        case 'maka-bot':
+          main.focus();
+          actions?.openMakaBot();
+          return;
+        case 'settings':
+          main.focus();
+          actions?.openSettings();
+          return;
+        case 'customize-menu':
+          main.focus();
+          actions?.openSettings('tray-menu');
+          return;
+        case 'check-updates':
+          if (updateMenuState() === 'ready') {
+            void appUpdater.installAndRestart();
+          } else if (updateMenuState() === 'checking' || updateMenuState() === 'downloading') {
+            main.focus();
+            actions?.openUpdates();
+          } else {
+            actions?.checkForUpdates();
+          }
+          return;
+        case 'quit':
+          host.post('desktop.quit');
+          return;
+      }
+    };
+
+    const menu: MenuItem[] = buildNativeTrayMenu(config.items, {
+      appReady: actions !== null,
+      quickToolsEnabled,
+      launcherShortcut,
+      updateState,
+      tools,
+      systemLabel: traySystemLabel,
+      updateLabel: trayUpdateLabel,
+      runSystem,
+      runTool: (key) => actions?.launchQuickTool(key),
+    });
+
+    // Omitting onClick binds NSMenu directly to NSStatusItem on macOS, enabling native press-drag-release.
     Tray.set({
       icon: `asset:/maka/tray-${icon}.svg`,
       tooltip: 'Maka',
-      onClick: () => main.focus(),
-      menu: [
-        { label: tr('Open Maka'), onSelect: () => main.focus() },
-        { type: 'separator' },
-        { label: tr('Quit Maka'), onSelect: () => host.post('desktop.quit') },
-      ],
+      ...(config.clickMode === 'focus' ? { onClick: () => main.focus() } : {}),
+      menu,
     });
   });
 }
