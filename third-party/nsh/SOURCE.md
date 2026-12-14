@@ -108,6 +108,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   terminal inspection are required by Maka's shells and plugin composition.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  `TextView.headingOffset` reports the laid-out top of a heading by block
+  index without switching the document to a virtual list.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
   List geometry replays pending instant scrolls without projecting animated

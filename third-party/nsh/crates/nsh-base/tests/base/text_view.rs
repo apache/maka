@@ -3473,6 +3473,80 @@ Second section body.
     }
 
     #[component]
+    fn MountedOutline() -> impl IntoElement {
+        let tv = component_ref::<TextView>();
+        let second = signal(None::<u32>);
+        let reader = element_ref();
+        let source = SharedString::from(format!(
+            "## Setup\n\n```sh\n## Setup\n```\n\n{}## Setup\n\nSECOND_MARKER\n\n{}",
+            "Earlier paragraph.\n\n".repeat(32),
+            "Later paragraph.\n\n".repeat(12),
+        ));
+        view()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .child(
+                view()
+                    .test_id("jump-second")
+                    .h(px(44.0))
+                    .on_press(move || {
+                        let api = tv.api::<TextViewApi>().unwrap();
+                        assert_eq!(api.heading_offset(1), None);
+                        let y = api.heading_offset(second.get_untracked().unwrap()).unwrap();
+                        reader.scroll_to_index(0, percentage(0.0), px(-y.0), false);
+                    })
+                    .child(text(move || {
+                        if second.get().is_some() {
+                            "Jump"
+                        } else {
+                            "Wait"
+                        }
+                    })),
+            )
+            .child(
+                list(
+                    move || 1usize,
+                    move |_| {
+                        view().w_full().child(
+                            text_view()
+                                .component_ref(&tv)
+                                .markdown(source.clone())
+                                .on_headings_change(move |e: &TextViewHeadingsEvent| {
+                                    if let [_, target] = e.headings.as_slice() {
+                                        second.set(Some(target.block_index));
+                                    }
+                                }),
+                        )
+                    },
+                )
+                .element_ref(&reader)
+                .flex_1()
+                .w_full(),
+            )
+    }
+
+    #[test]
+    fn reveals_second_duplicate_heading_in_plain_document_inside_list() {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(420.0), px(360.0)),
+            ..EngineConfig::new(Root::of::<MountedOutline>())
+        })
+        .unwrap();
+        app.wait_for("text:Jump").unwrap();
+
+        app.press("id:jump-second").unwrap();
+        app.wait_for("text:SECOND_MARKER").unwrap();
+        let marker = app
+            .screen()
+            .layout("text:SECOND_MARKER")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!((44.0..180.0).contains(&marker.origin.y.0), "{marker:?}");
+    }
+
+    #[component]
     fn VirtualizedScrollTarget() -> impl IntoElement {
         let tv = component_ref::<TextView>();
         let deep_dive_block = signal(None::<u32>);

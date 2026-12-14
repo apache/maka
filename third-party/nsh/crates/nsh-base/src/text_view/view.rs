@@ -535,6 +535,13 @@ impl TextViewApi {
         true
     }
 
+    /// Last laid-out top of a heading block in this document, in points.
+    /// None before layout, for other blocks, or in virtualized documents
+    /// (use `scrollToBlock` there).
+    pub fn heading_offset(&self, block_index: u32) -> Option<Points> {
+        self.blocks.borrow().get(&(block_index as usize))?.heading_y
+    }
+
     /// Scrolls the scroll views around the view so `range` of its plain
     /// text (`TextView.plainText`, as `searchMatches`) shows in their
     /// middle, from the next frame on, so a `currentSearchMatch` set just
@@ -564,7 +571,7 @@ impl TextViewApi {
                 let block = document.with_untracked(|d| {
                     super::search::block_at_blocks(&d.document.blocks, range.start)
                 })?;
-                blocks.borrow().get(&block).copied()
+                blocks.borrow().get(&block).map(|row| row.root)
             });
             if let Some(target) = target {
                 target.reveal(RevealOptions::default().vertical(ScrollAlignment::Center));
@@ -601,7 +608,12 @@ type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
 
 /// The rows a view shows, by their block's place: what `revealRange`
 /// brings into view for a range outside the search matches.
-type Rows = Rc<std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>>;
+type Rows = Rc<RefCell<std::collections::HashMap<usize, MountedRow>>>;
+
+struct MountedRow {
+    root: ElementRef,
+    heading_y: Option<Points>,
+}
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -895,6 +907,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .collect::<Vec<_>>()
             })
         });
+        // Virtualize in parent-viewport mode only when source-addressed reading
+        // or explicit list content styling is active; plain TextViews keep
+        // regular flex-column layout so they size naturally inside shrink-to-fit
+        // (e.g. `align-items: flex-start`) containers as upstream does.
+        let virtualized =
+            props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
         let render_row = move |item: ReadSignal<DocumentRow>,
                                plugins: Rc<MarkdownPlugins>,
                                choices: BlockChoices,
@@ -902,12 +920,20 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                                blocks: Rows| {
             let cx = Cx::read(&props, cx, plugins, parsed, choices, math_loaded, found);
             match item.get_untracked() {
-                DocumentRow::Block(_, index, _) => {
+                DocumentRow::Block(_, index, initial) => {
+                    let heading = !virtualized && matches!(*initial, Block::Heading { .. });
                     let root = element_ref();
-                    blocks.borrow_mut().insert(index, root);
+                    blocks.borrow_mut().insert(
+                        index,
+                        MountedRow {
+                            root,
+                            heading_y: None,
+                        },
+                    );
+                    let rows = blocks.clone();
                     cleanup(move || {
-                        let mut blocks = blocks.borrow_mut();
-                        if blocks.get(&index) == Some(&root) {
+                        let mut blocks = rows.borrow_mut();
+                        if blocks.get(&index).is_some_and(|row| row.root == root) {
                             blocks.remove(&index);
                         }
                     });
@@ -928,6 +954,15 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     view()
                         .__pass_position(true)
                         .element_ref(&root)
+                        .when(heading, |v| {
+                            v.on_layout(move |frame: &Bounds<Points>| {
+                                if let Some(row) = blocks.borrow_mut().get_mut(&index)
+                                    && row.root == root
+                                {
+                                    row.heading_y = Some(frame.origin.y);
+                                }
+                            })
+                        })
                         .child(cx.block(block, index.to_string(), last, before))
                         .into_element()
                 }
@@ -948,12 +983,6 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         let row_found = row_found.clone();
         let row_blocks = row_blocks.clone();
         let reported = reported.clone();
-        // Virtualize in parent-viewport mode only when source-addressed reading
-        // or explicit list content styling is active; plain TextViews keep
-        // regular flex-column layout so they size naturally inside shrink-to-fit
-        // (e.g. `align-items: flex-start`) containers as upstream does.
-        let virtualized =
-            props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
         if virtualized {
             let count = computed(move || {
                 visible.with(Vec::len) + document.with(|d| usize::from(!d.footnotes.is_empty()))
