@@ -389,6 +389,7 @@ pub(crate) struct Projects {
     snapshots: RwLock<Snapshots>,
     opening: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
     cleanup_failures: std::sync::Mutex<Vec<CleanupFailure>>,
+    prune_gate: tokio::sync::RwLock<()>,
     workers: TaskTracker,
     stop: CancellationToken,
 }
@@ -416,6 +417,7 @@ impl Projects {
             snapshots: RwLock::default(),
             opening: std::sync::Mutex::default(),
             cleanup_failures: std::sync::Mutex::new(Vec::new()),
+            prune_gate: tokio::sync::RwLock::new(()),
             workers,
             stop,
         }
@@ -1316,6 +1318,10 @@ impl Projects {
             .map_err(|_| "agent_mcp_startup_unknown".to_owned())?
     }
     pub(crate) async fn prune(&self) -> Result<(), String> {
+        let _prune_guard = self.prune_gate.read().await;
+        if self.stop.is_cancelled() {
+            return Ok(());
+        }
         loop {
             let mut retired = {
                 let mut snapshots = self.snapshots.write().expect("MCP snapshots");
@@ -1599,6 +1605,8 @@ impl Projects {
         self.stop.cancel();
     }
     pub async fn close(&self) -> Result<(), String> {
+        self.stop.cancel();
+        let _drain_prunes = self.prune_gate.write().await;
         let snapshots: Vec<_> = {
             let snapshots = self.snapshots.read().expect("MCP snapshots");
             snapshots

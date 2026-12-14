@@ -253,7 +253,7 @@ impl PromptBuilder {
         &mut self,
         recipe: &maka_agent_facts::model::prompt_source::source::MessageRecipe,
     ) -> Result<(), RunError> {
-        self.builder.append_recipe(recipe).await?;
+        self.builder.append_recipe(recipe, None).await?;
         Ok(())
     }
     pub fn has_non_system_messages(&self) -> bool {

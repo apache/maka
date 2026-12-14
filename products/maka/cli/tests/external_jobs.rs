@@ -4305,3 +4305,390 @@ rl.on('line', (line) => {
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_delayed_close_completes_without_unconfirmed_cleanup_errors() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let endpoint = rig
+            .endpoint
+            .as_ref()
+            .ok_or("missing Host endpoint")?
+            .clone();
+
+        // Phase 1: with zero active subscriptions or pending calls, idle retirement must still
+        // be rejected while the completed external executor run is in pending teardown.
+        let (session, run_idle) = phase(
+            "launch delayed-close ACP run without subscriptions",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-delayed-close-idle",
+                "Delayed close idle",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let started_idle = phase(
+            "idle-check delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close-idle", "ready"),
+        )
+        .await?;
+        let pid_idle = started_idle["pid"].as_u64().ok_or("missing worker pid")?;
+        let original_idle = rig.resource(pid_idle).await?;
+
+        rig.controller.send(
+            pid_idle,
+            json!({"action":"complete","promptId":started_idle["promptId"]}),
+        )?;
+        phase(
+            "idle-check worker enters session/close",
+            rig.controller
+                .event("ACP-delayed-close-idle", "close_pending"),
+        )
+        .await?;
+        phase(
+            "idle-check run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run_idle, "completed"),
+        )
+        .await?;
+        assert!(
+            isolated::cleanup_evidence(&original_idle)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be alive before close is released"
+        );
+        let while_closing = query(
+            &sdk,
+            "agent",
+            "workReadiness",
+            json!({"sessionId": &session, "target": {"kind": "run", "runId": &run_idle}}),
+        )
+        .await?;
+        assert_eq!(
+            while_closing["kind"], "pending",
+            "original work lease must stay pending during normal teardown: {while_closing}"
+        );
+        let retired_while_pending =
+            HostClient::retire_with_options(&endpoint, anchor.epoch(), false, true).await?;
+        assert!(
+            !retired_while_pending,
+            "idle retirement must be rejected by Agent Owner while teardown is pending"
+        );
+        rig.controller
+            .send(pid_idle, json!({"action":"release_close"}))?;
+        phase(
+            "idle-check worker acknowledges release_close",
+            rig.controller
+                .event("ACP-delayed-close-idle", "close_released"),
+        )
+        .await?;
+        phase("idle-check worker seals after delayed close", sealed(original_idle)).await?;
+        phase(
+            "idle-check work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run_idle),
+        )
+        .await?;
+
+        // Phase 2: disconnecting sessionMcp during pending teardown awaits normal settlement
+        // without poisoning subsequent MCP attaches.
+        let mcp_lease = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(
+            mcp_lease.next().await?.is_some(),
+            "sessionMcp must emit initial attached event"
+        );
+        let run_mcp = phase(
+            "send delayed-close ACP run with sessionMcp attached",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-delayed-close-mcp",
+                "Delayed close MCP",
+                true,
+            ),
+        )
+        .await?;
+        let started_mcp = phase(
+            "MCP delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close-mcp", "ready"),
+        )
+        .await?;
+        let pid_mcp = started_mcp["pid"].as_u64().ok_or("missing worker pid")?;
+        let original_mcp = rig.resource(pid_mcp).await?;
+
+        rig.controller.send(
+            pid_mcp,
+            json!({"action":"complete","promptId":started_mcp["promptId"]}),
+        )?;
+        phase(
+            "MCP worker enters session/close",
+            rig.controller
+                .event("ACP-delayed-close-mcp", "close_pending"),
+        )
+        .await?;
+        phase(
+            "MCP run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run_mcp, "completed"),
+        )
+        .await?;
+
+        let mcp_close = tokio::spawn(async move { mcp_lease.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !mcp_close.is_finished(),
+            "sessionMcp disconnect must await pending teardown settlement rather than failing or releasing early"
+        );
+        assert!(
+            isolated::cleanup_evidence(&original_mcp)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be awaiting release_close before MCP settlement completes"
+        );
+
+        rig.controller
+            .send(pid_mcp, json!({"action":"release_close"}))?;
+        phase(
+            "MCP worker acknowledges release_close",
+            rig.controller
+                .event("ACP-delayed-close-mcp", "close_released"),
+        )
+        .await?;
+        phase("MCP worker seals after delayed close", sealed(original_mcp)).await?;
+        phase(
+            "sessionMcp close settles cleanly after pending teardown",
+            async {
+                mcp_close
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .await?;
+        phase(
+            "MCP run work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run_mcp),
+        )
+        .await?;
+
+        let reattached = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(
+            reattached.next().await?.is_some(),
+            "sessionMcp must re-attach cleanly without poisoned cleanup state"
+        );
+        reattached.close().await?;
+
+        let follow_up = phase(
+            "send follow-up turn on same session",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-steer-after-delayed-close",
+                "Follow-up after delayed close",
+                true,
+            ),
+        )
+        .await?;
+        phase(
+            "follow-up turn completes cleanly",
+            terminal_state(&sdk, &session, &follow_up, "completed"),
+        )
+        .await?;
+        phase(
+            "follow-up work readiness settles cleanly",
+            readiness(&sdk, &session, &follow_up),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+
+        let resolved =
+            maka_event_log::root::resolve(&rig.sandbox.root).map_err(|e| e.to_string())?;
+        let namespaces = RootNamespaces::for_current_account().map_err(|e| e.to_string())?;
+        let log_source = maka_host_runtime::logs::Source::for_root(resolved.root_id(), &namespaces)
+            .map_err(|e| e.to_string())?;
+        let host_logs = std::fs::read_to_string(log_source.path()).map_err(|e| e.to_string())?;
+        assert!(
+            !host_logs.trim().is_empty(),
+            "isolated Host must write diagnostics to {}",
+            log_source.path().display()
+        );
+        for forbidden in [
+            "Original driver finish left cleanup unconfirmed",
+            "queue_cleanup_unconfirmed",
+            "Original executor cleanup remained unconfirmed after teardown",
+        ] {
+            assert!(
+                !host_logs.contains(forbidden),
+                "normal delayed ACP teardown must not log {forbidden}:\n{host_logs}"
+            );
+        }
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_pending_teardown_with_session_mcp_unblocks_host_quit() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let created = mutate(
+            &sdk,
+            "agent",
+            "create",
+            json!({
+                "title": "External job ACP-delayed-close quit",
+                "automaticTitle": false,
+                "labels": [],
+                "workspace": {"kind": "directory", "path": &rig.sandbox.workspace},
+                "backend": {"kind": "executor", "selection": {"executor": "external", "settings": {"runtime": "antigravity", "model": "default"}}},
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session = created["session"]["id"]
+            .as_str()
+            .ok_or("session id missing")?
+            .to_owned();
+        let changed = mutate(
+            &sdk,
+            "agent",
+            "metadata",
+            json!({
+                "sessionId": &session,
+                "expectedRevision": created["session"]["revision"],
+                "title": created["session"]["title"],
+                "labels": [],
+                "permissions": {"settings": {"access": "danger_full_access", "requestPermissions": true}, "revokeGrants": false},
+            }),
+        )
+        .await?;
+        assert_eq!(changed["kind"], "committed", "{changed}");
+
+        let mcp_lease = sdk
+            .subscribe(
+                "agent",
+                "sessionMcp",
+                json!({"sessionId": &session, "servers": []}),
+            )
+            .await?;
+        assert!(mcp_lease.next().await?.is_some());
+
+        let run = phase(
+            "send delayed-close ACP run",
+            send_native(&sdk, &session, "ACP-delayed-close", "Delayed close quit", true),
+        )
+        .await?;
+        let started = phase(
+            "delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close", "ready"),
+        )
+        .await?;
+        let pid = started["pid"].as_u64().ok_or("missing worker pid")?;
+        let original = rig.resource(pid).await?;
+
+        rig.controller.send(
+            pid,
+            json!({"action":"complete","promptId":started["promptId"]}),
+        )?;
+        phase(
+            "worker enters session/close",
+            rig.controller.event("ACP-delayed-close", "close_pending"),
+        )
+        .await?;
+        phase(
+            "run commits terminal completed state",
+            terminal_state(&sdk, &session, &run, "completed"),
+        )
+        .await?;
+
+        let mcp_close = tokio::spawn(async move { mcp_lease.close().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!mcp_close.is_finished());
+
+        // Trigger interrupting Host retirement while child is still blocked in session/close:
+        // Host::drain notifies native retiring before transport drain, waking the Pending observer
+        // to escalate and unblock the MCP waiter before supervisor close timeout expires.
+        let endpoint = rig.endpoint.as_ref().ok_or("missing Host endpoint")?;
+        let retiring =
+            HostClient::retire_with_options(endpoint, anchor.epoch(), true, true).await?;
+        assert!(retiring, "interrupting Host retirement must be accepted");
+        let close_result = tokio::time::timeout(Duration::from_secs(1), mcp_close)
+            .await
+            .map_err(|_| "sessionMcp waiter did not unblock promptly on Host shutdown".to_owned())?
+            .map_err(|e| e.to_string())?;
+        assert!(
+            close_result.is_err(),
+            "sessionMcp close must not report clean confirmation when shutdown interrupts pending teardown: {close_result:?}"
+        );
+        assert!(
+            isolated::cleanup_evidence(&original)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "MCP waiter must unblock before child close finishes or hits supervisor timeout"
+        );
+
+        rig.controller
+            .send(pid, json!({"action":"release_close"}))?;
+        phase(
+            "worker acknowledges release_close after shutdown unblocked MCP waiter",
+            rig.controller.event("ACP-delayed-close", "close_released"),
+        )
+        .await?;
+        phase("worker seals after delayed close", sealed(original)).await?;
+        let _ = sdk.close().await;
+        rig.clients.pop();
+        let _ = anchor.close().await;
+        let host_status = phase("Host exits on its own after shutdown", rig.hosts[0].wait_exit())
+            .await?;
+        assert!(
+            host_status.code().is_some(),
+            "Host must exit cleanly on its own rather than requiring SIGKILL: {host_status}"
+        );
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}

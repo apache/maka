@@ -655,6 +655,10 @@ pub(crate) struct WriterIngress {
     custody: Option<Custody>,
 }
 impl WriterIngress {
+    pub(crate) fn in_flight_writes(&self) -> usize {
+        WRITE_CAPACITY.saturating_sub(self.capacity.available_permits())
+    }
+
     pub(crate) async fn write<S: crate::writeback::Statement>(
         &self,
         statement: S,
@@ -1242,6 +1246,18 @@ impl OwnedConnection {
     }
     pub(crate) fn write_generation(&self) -> u64 {
         self.write_generation.load(Ordering::Acquire)
+    }
+    pub(crate) fn in_flight_writes(&self) -> usize {
+        self.writer.in_flight_writes()
+    }
+    #[cfg(test)]
+    pub(crate) async fn acquire_write_permit_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.writer
+            .capacity
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("writer capacity semaphore open")
     }
     pub(crate) fn storage_changes_since(&self, since_generation: u64) -> StorageChangesSince {
         self.storage_feed
