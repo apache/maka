@@ -72,7 +72,13 @@ import {
   type RoomState,
 } from './sessions';
 import { type BoundaryPosition, locateRoomVisit, type RoomPlacement } from './roomVisit';
-import { roomAddress, roomReply, type RoomReply } from './roomDraft';
+import {
+  historyRoomParticipants,
+  mergeRoomParticipants,
+  roomAddress,
+  roomReply,
+  type RoomReply,
+} from './roomDraft';
 import {
   loadModelCatalog,
   labelModelChoices,
@@ -809,14 +815,13 @@ function deliverDraft(
   delivery: SendDelivery,
   operationId: string,
   onPrepared?: (messageId: string) => void,
+  address?: ReturnType<typeof roomAddress>,
 ) {
   return hostMutate<AgentSendResult>(
     'agent',
     'send',
     {
-      ...(room
-        ? roomAddress(sessionId, draft.input.text, draft.reply)
-        : { mentions: [], replyTo: null }),
+      ...(room ? address! : { mentions: [], replyTo: null }),
       onComplete: null,
       ...(!room && { quotes: draft.quotes.map((quote) => quote.reference), ...target }),
       delivery,
@@ -930,6 +935,7 @@ type SendAttempt = {
   operationId: string;
   startsRun: boolean;
   target: SendTarget;
+  address?: ReturnType<typeof roomAddress>;
 };
 
 type ComposerSend = ComposerSubmission &
@@ -1109,7 +1115,10 @@ export function createConversationController(
   // the mutation; handoff can then use identity even before the final receipt.
   type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
   let roomTailLength = 0;
-  const roomWindow = signal<{ anchor: string; page: RoomPage; position?: BoundaryPosition } | null>(null);
+  const roomWindow = signal<{ anchor: string; page: RoomPage; position?: BoundaryPosition } | null>(
+    null,
+  );
+  const roomParticipants = signal<NonNullable<RoomPage['participants']>>([]);
   const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
   const roomState = signal<RoomState | null>(null);
   const roomBusy = signal(false);
@@ -1397,8 +1406,7 @@ export function createConversationController(
         const page = window.position
           ? await readRoomPage(window.position, null)
           : await around(window.anchor);
-        if (isCurrent(generation) && roomWindow() === window)
-          roomWindow.set({ ...window, page });
+        if (isCurrent(generation) && roomWindow() === window) roomWindow.set({ ...window, page });
       }
     } catch (cause) {
       if (isCurrent(generation))
@@ -1467,12 +1475,14 @@ export function createConversationController(
       if (page.kind === 'room') {
         batch(() => {
           isRoom.set(true);
-          const { items: tail, before, through } = page.page;
+          const { items: tail, before, through, participants } = page.page;
+          const pageMembers = historyRoomParticipants(tail, participants ?? []);
           roomTailLength = tail.length;
           const existing = roomMessages() ?? [];
           // Room sequences need not be consecutive. A shared message proves overlap.
           const overlaps = tail.length > 0 && existing.some((item) => item.id === tail[0].id);
           if (preserveHistory && overlaps) {
+            roomParticipants.update((existing) => mergeRoomParticipants(existing, pageMembers));
             roomMessages.set([
               ...existing.filter((item) => item.sequence < tail[0].sequence),
               ...tail,
@@ -1480,6 +1490,7 @@ export function createConversationController(
           } else {
             if (loadingEarlier()) earlierState.set(null);
             pagedHistory = false;
+            roomParticipants.set(pageMembers);
             roomMessages.set(tail);
             earlierHistory.set(before == null ? null : { kind: 'room', cursor: before });
           }
@@ -2066,6 +2077,12 @@ export function createConversationController(
         assertHistoryAdvance(edge.cursor, before, items.length);
         pagedHistory = true;
         batch(() => {
+          roomParticipants.update((existing) =>
+            mergeRoomParticipants(
+              existing,
+              historyRoomParticipants(items, page.page.participants ?? []),
+            ),
+          );
           roomMessages.update((existing) => {
             if (!existing?.length) return items;
             const first = existing[0];
@@ -2192,10 +2209,17 @@ export function createConversationController(
       }
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
+      let address = pending?.attempt?.address;
+      if (room && !address) {
+        const members = content.reply?.sender ? (await readRoom(rootId, sessionId)).members : [];
+        if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
+        address = roomAddress(sessionId, content.input.text, content.reply, members);
+      }
       const attempt: SendAttempt = {
         operationId: pending?.attempt?.operationId ?? crypto.randomUUID(),
         startsRun,
         target: { backend, expectedRunId },
+        ...(room && { address }),
       };
       let preparedMessageId = pending?.messageId;
       if (!keep({ ...send, state: 'sending', attempt, messageId: preparedMessageId })) return false;
@@ -2220,6 +2244,7 @@ export function createConversationController(
             preparedMessageId = messageId;
             settle({ ...send, state: 'sending', attempt, messageId });
           },
+          attempt.address,
         );
       } catch (cause) {
         console.warn('Could not confirm send result', cause);
@@ -3042,6 +3067,7 @@ export function createConversationController(
     selectingModel,
     chunks: visibleChunks,
     roomMessages: visibleRoomMessages,
+    roomParticipants: () => roomWindow()?.page.participants ?? roomParticipants(),
     roomState,
     roomBusy,
     roomError,

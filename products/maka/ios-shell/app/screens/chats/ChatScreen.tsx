@@ -806,6 +806,13 @@ export function ChatScreen(
   const members = computed(
     () => new Map(ctrl.roomState()?.members.map((member) => [roomMemberId(member), member])),
   );
+  const transcriptMembers = computed(() => {
+    const combined = new Map(
+      ctrl.roomParticipants().map((member) => [roomMemberId(member), member]),
+    );
+    for (const [id, member] of members()) combined.set(id, member);
+    return combined;
+  });
   const roomPins = computed(
     () => ctrl.roomState()?.pinned.filter((message) => message.deletedAt == null) ?? [],
   );
@@ -826,7 +833,7 @@ export function ChatScreen(
   const replyName = (reply?: RoomReply) => {
     if (!reply || (!reply.sender && byId().get(reply.id)?.author.kind !== 'human'))
       return tr('Reply');
-    const member = reply.sender && members().get(reply.sender);
+    const member = reply.sender && transcriptMembers().get(reply.sender);
     return member ? memberName(member) : reply.sender ? tr('Agent') : tr('You');
   };
   const roomDisabled = () => !hostOnline() || ctrl.roomBusy() || session().archived;
@@ -1662,7 +1669,8 @@ export function ChatScreen(
       ctrl.sending() ||
       detailsOpen() ||
       composerSheet()
-    ) return null;
+    )
+      return null;
     const text = composerText();
     const range = suggestions.caret();
     return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
@@ -2844,12 +2852,7 @@ export function ChatScreen(
             />
           </If>
           <If when={showRoomPins()}>
-            <PinnedBanner
-              pins={roomPins()}
-              disabled={roomDisabled()}
-              onJump={(id) => void jumpTo(id)}
-              onUnpin={(messageId) => void ctrl.changeRoom({ kind: 'unpin', messageId })}
-            />
+            <PinnedBanner pins={roomPins()} onJump={(id) => void jumpTo(id)} />
           </If>
         </View>
         <List
@@ -3110,7 +3113,14 @@ export function ChatScreen(
                         }}
                       >
                         <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
-                        <Text style={{ ...type.footnote, color: token('glass-accent'), flexShrink: 1, textAlign: 'center' }}>
+                        <Text
+                          style={{
+                            ...type.footnote,
+                            color: token('glass-accent'),
+                            flexShrink: 1,
+                            textAlign: 'center',
+                          }}
+                        >
                           {tr('New messages')}
                         </Text>
                         <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
@@ -3119,7 +3129,7 @@ export function ChatScreen(
                     <RoomTranscriptItem
                       rootId={rootId}
                       message={(row() as RoomTranscriptRow).message}
-                      members={members()}
+                      members={transcriptMembers()}
                       pinned={
                         ctrl.roomState()
                           ? pinIds().has(row().key)

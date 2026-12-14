@@ -144,8 +144,11 @@ export function NewChatSheet(props: {
     );
     if (matchIndex >= 0) modelIndex.set(String(matchIndex));
   };
+  const roleBackend = () =>
+    roles().find((role) => role.slug === selectedRoleSlug())?.backendDisplay;
+  const displayedModel = () => (roleBackend()?.backend ? 'role' : modelIndex());
   const changeModel = (index: string) => {
-    if (creating() || createdRoom() || modelIndex() === index) return;
+    if (creating() || createdRoom() || displayedModel() === index) return;
     submission.set(null);
     modelIndex.set(index);
     const currentRole = roles().find((item) => item.slug === selectedRoleSlug());
@@ -629,9 +632,10 @@ export function NewChatSheet(props: {
             </If>
             <SettingChoice
               title={tr('Model')}
-              value={modelIndex()}
+              value={displayedModel()}
               disabled={loadingWorkspaces() || creating()}
               options={[
+                ...(roleBackend()?.backend ? [{ id: 'role', label: roleBackend()!.label }] : []),
                 { id: '', label: defaultModel()?.label ?? tr('Unavailable') },
                 ...models().map((model, index) => ({ id: String(index), label: model.label })),
               ]}

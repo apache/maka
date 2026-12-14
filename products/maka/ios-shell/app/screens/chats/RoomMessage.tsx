@@ -163,12 +163,7 @@ export function RoomMentions(props: {
   );
 }
 
-export function PinnedBanner(props: {
-  pins: AgentRoomMessage[];
-  disabled: boolean;
-  onJump: (id: string) => void;
-  onUnpin: (id: string) => void;
-}) {
+export function PinnedBanner(props: { pins: AgentRoomMessage[]; onJump: (id: string) => void }) {
   const collapsed = signal(false);
   const pin = () => props.pins[0];
   return (
@@ -215,14 +210,6 @@ export function PinnedBanner(props: {
             </Text>
           )}
         </If>
-      </Button>
-      <Button
-        disabled={props.disabled}
-        style={target}
-        accessibilityLabel={tr('Unpin')}
-        onPress={() => props.onUnpin(pin().id)}
-      >
-        <Icon name="pin.slash" size={16} color={token('glass-muted')} />
       </Button>
     </View>
   );
