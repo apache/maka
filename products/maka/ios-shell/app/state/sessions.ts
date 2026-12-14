@@ -249,9 +249,11 @@ export const runningChats = computed(() => {
     const sessions =
       pendingHeads()[rootId]?.sessions ?? sessionsByHost()[rootId]?.snapshot?.catalog.sessions;
     if (!sessions) return [];
+    const botSessionId = botsByHost()[rootId]?.sessionId;
     const rows: ScopedSession[] = [];
     for (const session of sessions) {
-      if (session.archived || chatSection({ session }) !== 'working') continue;
+      if (session.id === botSessionId || session.archived || chatSection({ session }) !== 'working')
+        continue;
       rows.push({ key: rootId + '::' + session.id, rootId, hostName, session });
     }
     return rows;
