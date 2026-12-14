@@ -820,6 +820,7 @@
   "When you finish, {computer} sends the recording to DeepSeek. Charges may apply. Record up to two minutes.": "После завершения «{computer}» отправит запись в DeepSeek. Может взиматься плата. Длительность записи — до двух минут.",
   "Add a DeepSeek API connection on this computer to use cloud dictation.": "Для облачной диктовки добавьте на этом компьютере подключение к DeepSeek API.",
   "DeepSeek dictation is unavailable. Check the connection in General.": "Диктовка DeepSeek недоступна. Проверьте подключение в разделе «Основные».",
+  "Could not load DeepSeek connections.": "Не удалось загрузить подключения DeepSeek.",
   "Could not save dictation settings.": "Не удалось сохранить настройки диктовки.",
   "Recording for DeepSeek…": "Запись для DeepSeek…",
   "Transcribing with DeepSeek…": "Распознавание в DeepSeek…",

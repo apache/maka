@@ -19,6 +19,8 @@
 
 mod attachments;
 pub mod bridge;
+#[cfg(not(target_os = "ios"))]
+mod dictation_unavailable;
 mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
@@ -59,6 +61,8 @@ fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Regist
         attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
         #[cfg(target_os = "ios")]
         bridge::dictation::registry(bridge),
+        #[cfg(not(target_os = "ios"))]
+        dictation_unavailable::registry(),
     ]
 }
 

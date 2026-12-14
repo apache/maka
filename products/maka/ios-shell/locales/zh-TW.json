@@ -820,6 +820,7 @@
   "When you finish, {computer} sends the recording to DeepSeek. Charges may apply. Record up to two minutes.": "點一下完成後，錄音會透過「{computer}」傳送給 DeepSeek，可能產生費用。每次最多錄音兩分鐘。",
   "Add a DeepSeek API connection on this computer to use cloud dictation.": "若要使用雲端聽寫，請在這台電腦上新增 DeepSeek API 連線。",
   "DeepSeek dictation is unavailable. Check the connection in General.": "DeepSeek 聽寫無法使用，請到「一般」檢查連線。",
+  "Could not load DeepSeek connections.": "無法載入 DeepSeek 連線。",
   "Could not save dictation settings.": "無法儲存聽寫設定。",
   "Recording for DeepSeek…": "正在錄音 · DeepSeek…",
   "Transcribing with DeepSeek…": "DeepSeek 正在轉錄…",

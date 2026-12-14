@@ -820,6 +820,7 @@
   "When you finish, {computer} sends the recording to DeepSeek. Charges may apply. Record up to two minutes.": "완료하면 ‘{computer}’을(를) 통해 녹음이 DeepSeek로 전송됩니다. 요금이 부과될 수 있습니다. 최대 2분까지 녹음할 수 있습니다.",
   "Add a DeepSeek API connection on this computer to use cloud dictation.": "클라우드 받아쓰기를 사용하려면 이 컴퓨터에 DeepSeek API 연결을 추가하세요.",
   "DeepSeek dictation is unavailable. Check the connection in General.": "DeepSeek 받아쓰기를 사용할 수 없습니다. 일반에서 연결을 확인하세요.",
+  "Could not load DeepSeek connections.": "DeepSeek 연결을 불러올 수 없습니다.",
   "Could not save dictation settings.": "받아쓰기 설정을 저장할 수 없습니다.",
   "Recording for DeepSeek…": "DeepSeek용 녹음 중…",
   "Transcribing with DeepSeek…": "DeepSeek로 변환 중…",

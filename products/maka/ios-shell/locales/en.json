@@ -820,6 +820,7 @@
   "When you finish, {computer} sends the recording to DeepSeek. Charges may apply. Record up to two minutes.": "When you finish, {computer} sends the recording to DeepSeek. Charges may apply. Record up to two minutes.",
   "Add a DeepSeek API connection on this computer to use cloud dictation.": "Add a DeepSeek API connection on this computer to use cloud dictation.",
   "DeepSeek dictation is unavailable. Check the connection in General.": "DeepSeek dictation is unavailable. Check the connection in General.",
+  "Could not load DeepSeek connections.": "Could not load DeepSeek connections.",
   "Could not save dictation settings.": "Could not save dictation settings.",
   "Recording for DeepSeek…": "Recording for DeepSeek…",
   "Transcribing with DeepSeek…": "Transcribing with DeepSeek…",

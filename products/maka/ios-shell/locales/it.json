@@ -820,6 +820,7 @@
   "When you finish, {computer} sends the recording to DeepSeek. Charges may apply. Record up to two minutes.": "Al termine, «{computer}» invia la registrazione a DeepSeek. Potrebbero esserci costi. Puoi registrare fino a due minuti.",
   "Add a DeepSeek API connection on this computer to use cloud dictation.": "Aggiungi una connessione API DeepSeek su questo computer per la dettatura nel cloud.",
   "DeepSeek dictation is unavailable. Check the connection in General.": "Dettatura DeepSeek non disponibile. Controlla la connessione in Generali.",
+  "Could not load DeepSeek connections.": "Impossibile caricare le connessioni DeepSeek.",
   "Could not save dictation settings.": "Impossibile salvare le impostazioni di dettatura.",
   "Recording for DeepSeek…": "Registrazione per DeepSeek…",
   "Transcribing with DeepSeek…": "Trascrizione con DeepSeek…",
