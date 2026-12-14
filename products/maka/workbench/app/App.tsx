@@ -1107,6 +1107,10 @@ function App(
     () => hasMultiComputer() && workspaceMode() === 'conversations' && !settingsOpened(),
     roots,
     checkConnections,
+    {
+      excludeCatalogRootId: () => (platform.os === 'web' ? null : localRootId),
+      selectedRef: scopedSelection,
+    },
   );
   checkConnections();
   const mainWindow = desktopAvailable ? currentWindow() : null;
@@ -2098,8 +2102,14 @@ function App(
       let kind: AgentSessionKind = 'agent';
       if (found.connected && found.endpoints.includes('agent')) {
         try {
-          kind = (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session
-            .kind;
+          const meta = (
+            await rootClient(targetRootId).query('agent', 'sessionMetadata', {
+              sessionIds: [sessionId],
+            })
+          ).sessions[0];
+          kind =
+            meta?.kind ??
+            (await rootClient(targetRootId).query('agent', 'observe', { sessionId })).session.kind;
         } catch {
           kind = 'agent';
         }
@@ -2703,7 +2713,6 @@ function App(
     sessionGroupsError: () => '',
     hasMore: () => false,
     loading: () => rootCatalog.merged().loading,
-    waitingForRevision: () => false,
     error: () => '',
     projectError: () => '',
     setScope: () => {},

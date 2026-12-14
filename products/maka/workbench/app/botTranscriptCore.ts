@@ -552,9 +552,13 @@ export async function assembleChildren<S extends Session, P extends Page<S>>(
   while (tail.after && !seen.has(tail.after)) {
     seen.add(tail.after);
     const page = await next(tail);
-    if (page.revision !== first.revision) throw new Error('agent_catalog_changed');
-    if (page.after === tail.after) break;
-    for (const session of page.sessions) rows.set(session.id, session);
+    if (page.sessions.length === 0 || page.after === tail.after) break;
+    let added = 0;
+    for (const session of page.sessions) {
+      if (!rows.has(session.id)) added += 1;
+      rows.set(session.id, session);
+    }
+    if (added === 0) break;
     tail = page;
   }
   return [...rows.values()];

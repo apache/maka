@@ -104,7 +104,6 @@ function Fixture() {
     sessions,
     hasMore: () => false,
     loading: () => false,
-    waitingForRevision: () => false,
     projects: () => [project],
     error: () => '',
     groupedSessions: () => [],
