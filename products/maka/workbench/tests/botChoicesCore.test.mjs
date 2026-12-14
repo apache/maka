@@ -143,7 +143,7 @@ test('plain-text export projection matches explicit D<seq> channel fallback and 
       '[Decision D12] How should we roll out v2? (Single choice)',
       '1. Canary 10% — Bake for 30 minutes first',
       '2. Full rollout',
-      'Reply "D12 <number>" (e.g. "D12 1") or "D12 <number> <note>".',
+      'Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>".',
     ].join('\n'),
   );
 
@@ -370,7 +370,7 @@ test('botTranscriptCore applies coalesced multi-card ring buffer updates without
   core.close();
 });
 
-test('botTranscriptCore advances local revision on applyChoiceResolution and falls back to full catchUp when gap exceeds 16', async () => {
+test('botTranscriptCore keeps watch/sync as SSOT so local AlreadyResolved never drops peer card resolution and overflow falls back to catchUp', async () => {
   const card2 = { ...singlePrompt, id: 'D2', resolution: null };
   const card3 = { ...multiPrompt, id: 'qa_targets', resolution: null };
   const initial = [
@@ -401,42 +401,75 @@ test('botTranscriptCore advances local revision on applyChoiceResolution and fal
   await new Promise((r) => setTimeout(r, 15));
   const queriesAfterBoot = mock.getPageQueries();
 
-  // 1. Local rapid multi-card clicks pass choiceResolutionRevision -> watch echo triggers ZERO rescan.
-  const localRes2 = {
+  // 1. Card A (seq=2) settles at rev=1 via watch/sync.
+  const resA = {
     selectedOptionIds: ['full'],
     selectedLabels: ['Full rollout'],
     resolvedAt: 3000,
-    messageId: 'u-local-2',
-    turnId: 't-local-2',
+    messageId: 'u-a',
+    turnId: 't-a',
   };
-  assert.equal(core.applyChoiceResolution(2, 'D2', localRes2, 'turn-1', 1), true);
   mock.setHeadResolutions([
-    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: localRes2 },
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: resA },
   ]);
   mock.emit();
   await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(core.forTurn('turn-1')[1].choices.resolution, resA);
+
+  // 2. Peer resolves Card B (seq=3) at rev=2; before watch arrives, local client clicks old Card A
+  //    and receives AlreadyResolved -> calls applyChoiceResolution without mutating revision.
+  const resB = {
+    selectedOptionIds: ['unit'],
+    selectedLabels: ['Unit tests'],
+    resolvedAt: 3500,
+    messageId: 'u-b',
+    turnId: 't-b',
+  };
+  assert.equal(core.applyChoiceResolution(2, 'D2', resA, 'turn-1'), true);
+
+  // When sync delivers the rev=2 ring buffer, Card B MUST still be applied (never skipped!) with 0 rescans.
+  mock.setHeadResolutions([
+    { revision: 1, sequence: 2, turnId: 'turn-1', choiceId: 'D2', resolution: resA },
+    { revision: 2, sequence: 3, turnId: 'turn-2', choiceId: 'qa_targets', resolution: resB },
+  ]);
+  mock.emit();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(
+    core.forTurn('turn-2')[0].choices.resolution,
+    resB,
+    'peer card B resolution at rev=2 must not be lost after local AlreadyResolved patch',
+  );
   assert.equal(mock.getPageQueries(), queriesAfterBoot);
 
-  // 2. Gap exceeding the 16-entry ring buffer (local rev=1, ring starts at rev=4..19, so rev 2 & 3
-  //    were evicted): card 3 settled at evicted rev=2 -> MUST fall back to full catchUp rebuild.
-  const evictedRes3 = {
+  // 3. Gap exceeding the 16-entry ring buffer (local rev=2, ring starts at rev=5..20) falls back to catchUp.
+  const card4 = { ...multiPrompt, id: 'D4', resolution: null };
+  const evictedRes4 = {
     selectedOptionIds: ['lint'],
     selectedLabels: ['Lint & format'],
     resolvedAt: 4000,
-    messageId: 'u-evicted-3',
-    turnId: 't-evicted-3',
+    messageId: 'u-evicted-4',
+    turnId: 't-evicted-4',
   };
   mock.setStoredMessages([
     initial[0],
-    { ...initial[1], choices: { ...card2, resolution: localRes2 } },
-    { ...initial[2], choices: { ...card3, resolution: evictedRes3 } },
+    { ...initial[1], choices: { ...card2, resolution: resA } },
+    { ...initial[2], choices: { ...card3, resolution: resB } },
+    {
+      sequence: 4,
+      messageId: 'm-4',
+      index: 0,
+      text: 'Card 4',
+      choices: { ...card4, resolution: evictedRes4 },
+      at: 1300,
+      turnId: 'turn-2',
+    },
   ]);
   const overflowRing = Array.from({ length: 16 }, (_, idx) => ({
-    revision: 4 + idx,
+    revision: 5 + idx,
     sequence: 99 + idx,
     turnId: 'turn-other',
     choiceId: `D${99 + idx}`,
-    resolution: localRes2,
+    resolution: resA,
   }));
   mock.setHeadResolutions(overflowRing);
   mock.emit();
@@ -447,9 +480,107 @@ test('botTranscriptCore advances local revision on applyChoiceResolution and fal
     'gap beyond 16-entry ring buffer must trigger full catchUp rebuild',
   );
   assert.deepEqual(
-    core.forTurn('turn-2')[0].choices.resolution,
-    evictedRes3,
-    'evicted card 3 resolution must be recovered via full catchUp',
+    core.forTurn('turn-2')[1].choices.resolution,
+    evictedRes4,
+    'evicted card 4 resolution must be recovered via full catchUp',
+  );
+
+  core.close();
+});
+
+test('in-flight catchUp returning an older unresolved snapshot never overwrites a locally patched resolution', async () => {
+  const card2 = { ...singlePrompt, id: 'D2', resolution: null };
+  let releaseDelayedPage = null;
+  let pageCallCount = 0;
+  let emitWatch = null;
+
+  const host = {
+    async query(_ep, _method, input) {
+      if (input.limit === 0) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through: pageCallCount === 0 ? 1 : 2,
+          choiceResolution: null,
+          choiceResolutions: [],
+          messages: [],
+        };
+      }
+      pageCallCount += 1;
+      if (pageCallCount === 1) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through: 1,
+          nextAfter: null,
+          messages: [
+            { sequence: 1, messageId: 'm-1', index: 0, text: 'Intro', at: 1000, turnId: 'turn-1' },
+          ],
+        };
+      }
+      // Second page fetch stalls mid-flight while returning an older snapshot where Card 2 is still null.
+      await new Promise((resolve) => {
+        releaseDelayedPage = resolve;
+      });
+      return {
+        sessionId: 'bot-1',
+        isBot: true,
+        through: 2,
+        nextAfter: null,
+        messages: [
+          {
+            sequence: 2,
+            messageId: 'm-2',
+            index: 0,
+            text: 'Card 2',
+            choices: structuredClone(card2),
+            at: 1100,
+            turnId: 'turn-1',
+          },
+        ],
+      };
+    },
+    async subscribe() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            emitWatch = resolve;
+          });
+        },
+        async close() {},
+      };
+    },
+  };
+
+  const core = createBotTranscriptCore(host, 'bot-1', () => {});
+  await core.started;
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Trigger a second catchUp page fetch and pause it in flight.
+  emitWatch({ sessionId: 'bot-1' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(releaseDelayedPage, 'second page fetch should be in flight');
+
+  // While the stale page fetch is still awaiting, a terminal resolution for Card 2 arrives locally.
+  const settled = {
+    selectedOptionIds: ['canary'],
+    selectedLabels: ['Canary 10%'],
+    resolvedAt: 5000,
+    messageId: 'u-settled-2',
+    turnId: 't-settled-2',
+  };
+  core.applyChoiceResolution(2, 'D2', settled, 'turn-1');
+
+  // Now the delayed older snapshot arrives with choices.resolution === null -> MUST NOT regress!
+  releaseDelayedPage();
+  await new Promise((r) => setTimeout(r, 20));
+
+  const msgs = core.forTurn('turn-1');
+  assert.equal(msgs.length, 2);
+  assert.deepEqual(
+    msgs[1].choices.resolution,
+    settled,
+    'in-flight catchUp with older snapshot must preserve settled choice resolution',
   );
 
   core.close();

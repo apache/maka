@@ -5851,6 +5851,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             std::panic::resume_unwind(panic);
         }
     }
+
+    verify_bot_inline_choices_after_upgrade(bin, &dirs, &manifest.connection_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5966,21 +5968,13 @@ async fn start_bot_choices_compat_mock() -> MockAiServer {
         .expect("start bot choices compat mock server")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_inline_choices_upgrade_compat_roundtrip() {
-    let bin = maka_binary();
-    let capsule_tmp = tempfile::tempdir().unwrap();
-    let manifest = produce_capsule(&bin, capsule_tmp.path(), true).await;
-    let canonical_base = fs::canonicalize(capsule_tmp.path()).unwrap();
-    let dirs = EnvDirs::in_base(&canonical_base);
-    dirs.prepare();
-
+async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, connection_id: &str) {
     let server = start_bot_choices_compat_mock().await;
     let mock_url = server.base_url();
 
-    // 1. Cold-start upgraded Host from the produced capsule, send an inline choice card,
+    // 1. Cold-start upgraded Host from the verified capsule root, send an inline choice card,
     //    and settle it atomically via `agent.respondBotChoice`.
-    let mut host1 = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
+    let mut host1 = Host::spawn_command(build_command(bin, dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn upgraded Host {}: {e}", bin.display()));
     let settled_state = AssertUnwindSafe(async {
         let (client, _) = host1.ready().await.expect("Host 1 ready");
@@ -5989,7 +5983,7 @@ async fn bot_inline_choices_upgrade_compat_roundtrip() {
             &client,
             "settings",
             "connection",
-            json!({ "connectionId": manifest.connection_id }),
+            json!({ "connectionId": connection_id }),
             Attachments::new(),
         )
         .await;
@@ -6006,6 +6000,7 @@ async fn bot_inline_choices_upgrade_compat_roundtrip() {
                     "configuration": { "baseUrl": mock_url },
                     "modelOverrides": {
                         "gpt-4.1": {
+                            "contextWindow": 128000,
                             "codeMode": false,
                             "apiProtocol": "openai-chat-completions"
                         }
@@ -6016,6 +6011,30 @@ async fn bot_inline_choices_upgrade_compat_roundtrip() {
         )
         .await;
         assert_eq!(updated["kind"], "committed", "{updated}");
+
+        let prefs = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        let mem_off = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation": {
+                    "kind": "memory",
+                    "value": { "enabled": false, "agentReadEnabled": false }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(mem_off["revision"].is_u64(), "{mem_off}");
 
         let opened = call(&client, "agent", "openBot", json!({}), Attachments::new()).await;
         assert_eq!(opened["kind"], "opened", "{opened}");
@@ -6044,7 +6063,7 @@ async fn bot_inline_choices_upgrade_compat_roundtrip() {
                 "message": "compat choice card",
                 "backend": {
                     "kind": "model",
-                    "connectionId": manifest.connection_id,
+                    "connectionId": connection_id,
                     "modelId": "gpt-4.1",
                     "thinkingLevel": null
                 }
@@ -6125,7 +6144,7 @@ async fn bot_inline_choices_upgrade_compat_roundtrip() {
 
     // 2. Cold-restart Host on the same upgraded state root: verify durable recovery of
     //    choices + resolution + ring buffer and idempotent replay rejection.
-    let mut host2 = Host::spawn_command(build_command(&bin, &dirs), &dirs.root)
+    let mut host2 = Host::spawn_command(build_command(bin, dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn restarted Host {}: {e}", bin.display()));
     let restart_outcome = AssertUnwindSafe(async {
         let (client, _) = host2.ready().await.expect("Host 2 ready");

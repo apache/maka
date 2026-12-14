@@ -199,13 +199,13 @@ export function formatBotChoicePlainText(prompt: BotChoicePromptLike, sequence?:
   } else if (prompt.mode === 'single') {
     lines.push(
       prompt.allowOther
-        ? `Reply "${code} <number>" (e.g. "${code} 1") or "${code} <number> <note>".`
+        ? `Reply "${code} <number>" (e.g. "${code} 1"), "${code} <number> <note>", or "${code} other <note>".`
         : `Reply "${code} <number>" (e.g. "${code} 1").`,
     );
   } else {
     lines.push(
       prompt.allowOther
-        ? `Reply "${code} <numbers>" (e.g. "${code} 1,2") or "${code} <numbers> <note>".`
+        ? `Reply "${code} <numbers>" (e.g. "${code} 1,2"), "${code} <numbers> <note>", or "${code} other <note>".`
         : `Reply "${code} <numbers>" (e.g. "${code} 1,2").`,
     );
   }

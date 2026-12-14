@@ -131,6 +131,21 @@ export function createBotTranscriptCore(
   let linkRevision = 0;
   let choiceResolutionRevision = 0;
   let latest: BotTranscriptMessage | null = null;
+  // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
+  // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
+  const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
+  const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
+
+  const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
+    if (!message.choices) return message;
+    const key = resolutionKey(message.sequence, message.choices.id);
+    if (message.choices.resolution) {
+      knownResolutions.set(key, message.choices.resolution);
+      return message;
+    }
+    const known = knownResolutions.get(key);
+    return known ? { ...message, choices: { ...message.choices, resolution: known } } : message;
+  };
 
   const patchChoiceResolution = (
     sequence: number,
@@ -138,6 +153,7 @@ export function createBotTranscriptCore(
     resolution: BotTranscriptChoiceResolution,
     turnId?: string | null,
   ): boolean => {
+    knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
     const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
       if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
       return { ...m, choices: { ...m.choices, resolution } };
@@ -177,18 +193,33 @@ export function createBotTranscriptCore(
     while (alive && after < through) {
       const page = await host.query('agent', 'botOutbox', { after, sessionId });
       if (!alive || !page.isBot || page.messages.length === 0) return false;
-      const next = new Map(turns);
-      for (const message of page.messages) {
+      // Start from the latest `byTurn` on incremental catchUp so patches applied while awaiting
+      // the page fetch are never overwritten by a stale local `turns` reference.
+      const base = rebuild ? turns : byTurn;
+      const next = new Map<string, BotTranscriptMessage[]>();
+      for (const [turnId, list] of base) {
+        next.set(turnId, list.map(preserveKnownResolution));
+      }
+      for (const rawMessage of page.messages) {
+        const message = preserveKnownResolution(rawMessage);
         after = message.sequence;
         if (!message.turnId) continue;
         last = message;
-        next.set(message.turnId, [...(next.get(message.turnId) ?? []), message]);
+        const existing = next.get(message.turnId) ?? [];
+        const existingIndex = existing.findIndex((item) => item.sequence === message.sequence);
+        if (existingIndex >= 0) {
+          const replaced = [...existing];
+          replaced[existingIndex] = message;
+          next.set(message.turnId, replaced);
+        } else {
+          next.set(message.turnId, [...existing, message]);
+        }
       }
       turns = next;
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
-        latest = last;
+        latest = last ? preserveKnownResolution(last) : null;
         changed();
       }
       if (page.nextAfter == null) break;
@@ -390,18 +421,14 @@ export function createBotTranscriptCore(
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    // Optimistic UI patch only; `watch`/`sync` remains the single source of truth for
+    // `choiceResolutionRevision` so out-of-order AlreadyResolved replies can never skip peer updates.
     applyChoiceResolution: (
       sequence: number,
       choiceId: string,
       resolution: BotTranscriptChoiceResolution,
       turnId?: string | null,
-      revision?: number | null,
-    ) => {
-      if (typeof revision === 'number' && revision > choiceResolutionRevision) {
-        choiceResolutionRevision = revision;
-      }
-      return patchChoiceResolution(sequence, choiceId, resolution, turnId);
-    },
+    ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
     close() {
       alive = false;
       resolveIdentified();

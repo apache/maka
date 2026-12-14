@@ -352,9 +352,9 @@ mod publication;
 mod wake;
 
 pub(in crate::owner) use choices::{
-    combine_bot_message_text_and_choices, format_bot_choice_im_already_resolved,
-    format_bot_choice_im_confirmation, format_bot_choice_im_invalid,
-    format_bot_choice_im_not_found, parse_bot_choice_im_command, parse_bot_choice_im_selection,
+    BotChoiceImSelection, combine_bot_message_text_and_choices,
+    format_bot_choice_im_already_resolved, format_bot_choice_im_confirmation,
+    format_bot_choice_im_invalid, parse_bot_choice_im_command, parse_bot_choice_im_selection,
 };
 
 #[derive(Clone)]

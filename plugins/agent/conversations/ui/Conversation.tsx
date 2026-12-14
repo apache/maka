@@ -7116,7 +7116,6 @@ export function Conversation(props: ConversationProps) {
                               turnId: result.resolution.turnId ?? undefined,
                             },
                             initial.turnId,
-                            result.choiceResolutionRevision ?? undefined,
                           );
                         }
                         return result;

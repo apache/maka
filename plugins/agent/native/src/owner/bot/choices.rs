@@ -275,7 +275,7 @@ pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
             }
             (BotChoiceMode::Single, true) => {
                 format!(
-                    "Reply \"{code} <number>\" (e.g. \"{code} 1\") or \"{code} <number> <note>\"."
+                    "Reply \"{code} <number>\" (e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
                 )
             }
             (BotChoiceMode::Multi, false) => {
@@ -283,7 +283,7 @@ pub(in crate::owner) fn format_bot_choice_prompt_plain_text(
             }
             (BotChoiceMode::Multi, true) => {
                 format!(
-                    "Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\") or \"{code} <numbers> <note>\"."
+                    "Reply \"{code} <numbers>\" (e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
                 )
             }
         };
@@ -344,10 +344,24 @@ pub(in crate::owner) struct BotChoiceImCommand {
     pub body: String,
 }
 
-/// Parse an explicit Bot choice card reply from an IM message.
-/// Strictly requires a leading `D<positive-integer>` (case-insensitive, no `#`),
-/// followed by whitespace/colon or end-of-message. Bare numbers (like `"1"`) and
-/// `#hex` interactive short IDs never match.
+/// Three-way parse outcome for an IM message starting with `D<sequence>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::owner) enum BotChoiceImSelection {
+    /// Valid explicit choice selection (option number(s)/id(s) + optional note, or `other <note>`).
+    Valid {
+        selected_option_ids: Vec<String>,
+        note: Option<String>,
+    },
+    /// Recognizable explicit choice command with invalid/out-of-range arguments (e.g. `D2 99`,
+    /// multi-select `D1 1,2` on a single-choice card, or `D2 other` when disallowed/empty).
+    InvalidSyntax,
+    /// Ordinary chat text (e.g. `"D3 怎么画柱状图"`) — must NOT be intercepted as a choice reply.
+    NotAChoiceReply,
+}
+
+/// Parse a candidate explicit Bot choice card prefix (`D<positive-integer> <body>`).
+/// Requires a non-empty body after whitespace/colon; bare numbers (like `"1"`), bare `"D3"`,
+/// and `#hex` interactive short IDs never match.
 pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotChoiceImCommand> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -370,16 +384,17 @@ pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotCho
     }
     let sequence = digits.parse::<u64>().ok()?;
     let after_digits = &rest[digit_end..];
-    if !after_digits.is_empty() {
-        let sep = after_digits.chars().next()?;
-        if !(sep.is_whitespace() || sep == ':' || sep == '：') {
-            return None;
-        }
+    let sep = after_digits.chars().next()?;
+    if !(sep.is_whitespace() || sep == ':' || sep == '：') {
+        return None;
     }
     let body = after_digits
         .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
         .trim()
         .to_owned();
+    if body.is_empty() {
+        return None;
+    }
     let raw_prefix = trimmed[..first.len_utf8() + digit_end].to_ascii_lowercase();
     Some(BotChoiceImCommand {
         sequence,
@@ -388,7 +403,10 @@ pub(in crate::owner) fn parse_bot_choice_im_command(text: &str) -> Option<BotCho
     })
 }
 
-fn match_option_token<'a>(prompt: &'a BotChoicePrompt, token: &str) -> Option<&'a BotChoiceOption> {
+fn match_explicit_option_token<'a>(
+    prompt: &'a BotChoicePrompt,
+    token: &str,
+) -> Option<&'a BotChoiceOption> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return None;
@@ -399,22 +417,20 @@ fn match_option_token<'a>(prompt: &'a BotChoicePrompt, token: &str) -> Option<&'
     {
         return Some(&prompt.options[num - 1]);
     }
-    if let Some(exact_id) = prompt
+    prompt
         .options
         .iter()
         .find(|opt| opt.id.eq_ignore_ascii_case(trimmed))
-    {
-        return Some(exact_id);
-    }
-    let label_matches: Vec<&BotChoiceOption> = prompt
-        .options
-        .iter()
-        .filter(|opt| opt.label.eq_ignore_ascii_case(trimmed))
-        .collect();
-    if label_matches.len() == 1 {
-        return Some(label_matches[0]);
-    }
-    None
+}
+
+fn is_numeric_selector_token(token: &str) -> bool {
+    let normalized = token.replace('、', ",").replace('，', ",");
+    let parts: Vec<&str> = normalized.split(',').collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            let p = part.trim();
+            !p.is_empty() && p.chars().all(|ch| ch.is_ascii_digit())
+        })
 }
 
 fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<String>> {
@@ -426,7 +442,7 @@ fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<
     let mut ids = Vec::with_capacity(parts.len());
     let mut seen = HashSet::new();
     for part in parts {
-        let opt = match_option_token(prompt, part)?;
+        let opt = match_explicit_option_token(prompt, part)?;
         if seen.insert(opt.id.clone()) {
             ids.push(opt.id.clone());
         }
@@ -437,49 +453,69 @@ fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<
     Some(ids)
 }
 
-/// Parse the body after `D<sequence>` into `(selected_option_ids, optional_note)`.
-/// Supports option numbers (`1`, `1,2`), option ids, exact labels, optional trailing notes
-/// (when `allow_other` is true), or free-text note-only replies (when `allow_other` is true).
+/// Strictly classify the body after `D<sequence>`:
+/// - Explicit `other <note>` subcommand (only valid when `allow_other` is true and note is non-empty);
+/// - Explicit option number(s) (`1`, `1,2`) or option `id`(s), optionally followed by a note when `allow_other` is true;
+/// - Recognizable invalid numeric/option syntax (e.g. `99` or `1,2` on single mode) -> `InvalidSyntax`;
+/// - Any other ordinary text (e.g. `"怎么画柱状图"`) -> `NotAChoiceReply` so normal IM chat is never swallowed.
 pub(in crate::owner) fn parse_bot_choice_im_selection(
     prompt: &BotChoicePrompt,
     body: &str,
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> BotChoiceImSelection {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Err("missing_selection".into());
+        return BotChoiceImSelection::NotAChoiceReply;
     }
 
-    // 1. Exact full-body match against a single option label / id / number or comma-separated list
-    //    (including comma lists with spaces like "1, 2").
-    if let Some(opt) = match_option_token(prompt, trimmed) {
-        return Ok((vec![opt.id.clone()], None));
-    }
-    let comma_compact = trimmed.replace('、', ",").replace('，', ",");
-    if comma_compact.contains(',')
-        && comma_compact
-            .split(',')
-            .all(|part| match_option_token(prompt, part).is_some())
-        && let Some(ids) = parse_option_list_token(prompt, &comma_compact)
-    {
-        if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
-            return Err("single_mode_violation".into());
-        }
-        return Ok((ids, None));
-    }
-
-    // 2. Leading selector token (number / id / comma list like "1,2") + optional trailing note.
-    let split_at = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let split_at = trimmed
+        .find(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+        .unwrap_or(trimmed.len());
     let head = &trimmed[..split_at];
-    let tail = trimmed[split_at..].trim();
+    let tail = trimmed[split_at..]
+        .trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '：')
+        .trim();
+
+    // 1. Explicit `other <note>` subcommand for note-only submissions.
+    if head.eq_ignore_ascii_case("other") {
+        if !prompt.allow_other || tail.is_empty() || tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+        return BotChoiceImSelection::Valid {
+            selected_option_ids: Vec::new(),
+            note: Some(tail.to_owned()),
+        };
+    }
+
+    // 2. Full comma-separated list of explicit option numbers/ids (allowing spaces like "1, 2").
+    let comma_compact = trimmed.replace('、', ",").replace('，', ",");
+    if comma_compact.contains(',') {
+        if let Some(ids) = parse_option_list_token(prompt, &comma_compact) {
+            if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
+                return BotChoiceImSelection::InvalidSyntax;
+            }
+            return BotChoiceImSelection::Valid {
+                selected_option_ids: ids,
+                note: None,
+            };
+        }
+        if is_numeric_selector_token(&comma_compact) {
+            return BotChoiceImSelection::InvalidSyntax;
+        }
+    }
+
+    // 3. Leading explicit option token (number / id / comma list) + optional trailing note.
     if let Some(ids) = parse_option_list_token(prompt, head) {
         if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
-            return Err("single_mode_violation".into());
+            return BotChoiceImSelection::InvalidSyntax;
         }
         if tail.is_empty() {
-            return Ok((ids, None));
+            return BotChoiceImSelection::Valid {
+                selected_option_ids: ids,
+                note: None,
+            };
         }
         if !prompt.allow_other {
-            // Check if multi-choice space-separated numbers/ids without note (e.g. "1 2").
+            // Allow space-separated explicit option tokens on multi-choice cards (e.g. "1 2").
             if matches!(prompt.mode, BotChoiceMode::Multi) {
                 let mut all_ids = ids;
                 let mut seen: HashSet<String> = all_ids.iter().cloned().collect();
@@ -497,26 +533,30 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
                     }
                 }
                 if all_matched {
-                    return Ok((all_ids, None));
+                    return BotChoiceImSelection::Valid {
+                        selected_option_ids: all_ids,
+                        note: None,
+                    };
                 }
             }
-            return Err("note_not_allowed".into());
+            return BotChoiceImSelection::InvalidSyntax;
         }
         if tail.chars().count() > MAX_CHOICE_NOTE_CHARS {
-            return Err("note_too_long".into());
+            return BotChoiceImSelection::InvalidSyntax;
         }
-        return Ok((ids, Some(tail.to_owned())));
+        return BotChoiceImSelection::Valid {
+            selected_option_ids: ids,
+            note: Some(tail.to_owned()),
+        };
     }
 
-    // 3. Free-text note-only reply when allow_other is enabled.
-    if prompt.allow_other {
-        if trimmed.chars().count() > MAX_CHOICE_NOTE_CHARS {
-            return Err("note_too_long".into());
-        }
-        return Ok((Vec::new(), Some(trimmed.to_owned())));
+    // 4. Explicit out-of-range numeric selector (e.g. "D2 99" or "D2 0").
+    if is_numeric_selector_token(head) {
+        return BotChoiceImSelection::InvalidSyntax;
     }
 
-    Err("invalid_option".into())
+    // 5. Ordinary chat text (e.g. "D3 怎么画柱状图") — never hijack!
+    BotChoiceImSelection::NotAChoiceReply
 }
 
 pub(in crate::owner) fn format_bot_choice_im_confirmation(
@@ -562,10 +602,6 @@ pub(in crate::owner) fn format_bot_choice_im_already_resolved(
     }
 }
 
-pub(in crate::owner) fn format_bot_choice_im_not_found(sequence: u64) -> String {
-    format!("Decision D{sequence} was not found.")
-}
-
 pub(in crate::owner) fn format_bot_choice_im_invalid(
     sequence: u64,
     prompt: &BotChoicePrompt,
@@ -580,7 +616,7 @@ pub(in crate::owner) fn format_bot_choice_im_invalid(
         }
         (BotChoiceMode::Single, true) => {
             format!(
-                "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\") or \"{code} <number> <note>\"."
+                "Invalid choice for {code}. Reply \"{code} <number>\" ({range}, e.g. \"{code} 1\"), \"{code} <number> <note>\", or \"{code} other <note>\"."
             )
         }
         (BotChoiceMode::Multi, false) => {
@@ -590,7 +626,7 @@ pub(in crate::owner) fn format_bot_choice_im_invalid(
         }
         (BotChoiceMode::Multi, true) => {
             format!(
-                "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\") or \"{code} <numbers> <note>\"."
+                "Invalid choice for {code}. Reply \"{code} <numbers>\" ({range}, e.g. \"{code} 1,2\"), \"{code} <numbers> <note>\", or \"{code} other <note>\"."
             )
         }
     }
@@ -1172,7 +1208,9 @@ mod tests {
         assert!(rendered.contains("1. Staging first — Verify migration on staging"));
         assert!(rendered.contains("2. Direct to production"));
         assert!(
-            rendered.contains(r#"Reply "D12 <number>" (e.g. "D12 1") or "D12 <number> <note>"."#),
+            rendered.contains(
+                r#"Reply "D12 <number>" (e.g. "D12 1"), "D12 <number> <note>", or "D12 other <note>"."#
+            ),
             "{rendered}"
         );
 
@@ -1304,26 +1342,53 @@ mod tests {
             })
         );
 
+        assert_eq!(parse_bot_choice_im_command("D3"), None);
+
         let single = validate_and_normalize_choice(&sample_choice_input())
             .unwrap()
             .into_prompt(2);
         assert_eq!(
             parse_bot_choice_im_selection(&single, "1"),
-            Ok((vec!["staging".into()], None))
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: None,
+            }
         );
         assert_eq!(
             parse_bot_choice_im_selection(&single, "1 check metrics"),
-            Ok((vec!["staging".into()], Some("check metrics".into())))
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into()],
+                note: Some("check metrics".into()),
+            }
         );
         assert_eq!(
             parse_bot_choice_im_selection(&single, "prod"),
-            Ok((vec!["prod".into()], None))
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["prod".into()],
+                note: None,
+            }
+        );
+        // Explicit `other <note>` triggers note-only settlement when allow_other=true.
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "other 自定义方案"),
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec![],
+                note: Some("自定义方案".into()),
+            }
+        );
+        // Ordinary chat text (even on an allow_other=true card!) MUST NOT be hijacked.
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "怎么画柱状图"),
+            BotChoiceImSelection::NotAChoiceReply
         );
         assert_eq!(
-            parse_bot_choice_im_selection(&single, "wait until Friday"),
-            Ok((vec![], Some("wait until Friday".into())))
+            parse_bot_choice_im_selection(&single, "1,2"),
+            BotChoiceImSelection::InvalidSyntax
         );
-        assert!(parse_bot_choice_im_selection(&single, "1,2").is_err());
+        assert_eq!(
+            parse_bot_choice_im_selection(&single, "other"),
+            BotChoiceImSelection::InvalidSyntax
+        );
 
         let mut multi_in = sample_choice_input();
         multi_in.mode = BotChoiceMode::Multi;
@@ -1333,14 +1398,34 @@ mod tests {
             .into_prompt(3);
         assert_eq!(
             parse_bot_choice_im_selection(&multi, "1,2"),
-            Ok((vec!["staging".into(), "prod".into()], None))
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
         );
         assert_eq!(
             parse_bot_choice_im_selection(&multi, "1、2"),
-            Ok((vec!["staging".into(), "prod".into()], None))
+            BotChoiceImSelection::Valid {
+                selected_option_ids: vec!["staging".into(), "prod".into()],
+                note: None,
+            }
         );
-        assert!(parse_bot_choice_im_selection(&multi, "1 extra note").is_err());
-        assert!(parse_bot_choice_im_selection(&multi, "99").is_err());
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "1 extra note"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "99"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "other nope"),
+            BotChoiceImSelection::InvalidSyntax
+        );
+        assert_eq!(
+            parse_bot_choice_im_selection(&multi, "怎么画柱状图"),
+            BotChoiceImSelection::NotAChoiceReply
+        );
     }
 
     #[test]
