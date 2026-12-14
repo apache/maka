@@ -367,7 +367,8 @@ impl fmt::Debug for Cleanup {
 /// component adds goes with the component. Returned from a synchronous
 /// call: a task's or an op's result reaches JS when nothing owns the call.
 /// What `f` holds stays alive as long as the JS function does, so it holds
-/// instances weakly.
+/// instances weakly. Dropped on the Rust side without ever reaching JS, it
+/// stops when it goes ([`Drop`]), so a Rust owner needs no wrapper.
 #[derive(Default)]
 #[non_exhaustive]
 pub struct Stop {
@@ -394,6 +395,17 @@ impl Stop {
     }
 }
 
+impl Drop for Stop {
+    fn drop(&mut self) {
+        // Only as the last handle: once converted to JS, the stop function
+        // and the cleanup closure hold clones and own running it, so dropping
+        // this handle (including at the end of `into_js`) must not.
+        if Rc::strong_count(&self.run) == 1 {
+            Self::run(&self.run);
+        }
+    }
+}
+
 impl fmt::Debug for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Stop")
@@ -406,7 +418,10 @@ impl Ret for Stop {
     }
 
     fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<super::JsOwned<'a>, super::PropError> {
-        let run = self.run;
+        // Cloned, not moved: `Stop` implements `Drop`, and the clone the stop
+        // function and the cleanup closure take keeps this handle's drop (at
+        // the end of this call) from running the cleanup itself.
+        let run = self.run.clone();
         let release = host.on_cleanup(Box::new({
             let run = run.clone();
             move || Self::run(&run)
@@ -923,6 +938,24 @@ mod tests {
         host.call(f);
         host.call(f);
         assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn dropping_a_stop_runs_it_once_on_the_rust_side() {
+        let runs = std::rc::Rc::new(std::cell::Cell::new(0));
+        let stop = Stop::new({
+            let runs = runs.clone();
+            move || runs.set(runs.get() + 1)
+        });
+        assert_eq!(runs.get(), 0);
+        drop(stop);
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_default_stop_drops_without_running() {
+        let stop = Stop::default();
+        drop(stop);
     }
 
     #[derive(Debug, JsObject)]

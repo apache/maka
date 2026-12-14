@@ -5,9 +5,10 @@
 // query typed in its input (`query`, `onQueryChange`, `placeholder`), the
 // trigger button, the footer and its part, and a single combobox whose
 // input typing opens and whose choice replaces the value and closes, its
-// input found by its test id (`inputTestID`). Its script checks each.
+// input found by its test id (`inputTestID`), and focused by the app
+// through its ref (`focus()`). Its script checks each.
 import { Text, View, signal } from "nsh";
-import { Combobox } from "nsh/base";
+import { Combobox, type ComboboxRef } from "nsh/base";
 
 const TAGS = [
   { value: "red", title: "Red" },
@@ -20,6 +21,7 @@ function App() {
   const query = signal("");
   const one = signal<string[]>([]);
   const confirmed = signal("Confirmed: none");
+  let oneRef!: ComboboxRef;
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <Text>{`Tags: ${tags().join(",")}`}</Text>
@@ -49,7 +51,9 @@ function App() {
         inputTestID="one-input"
         placeholder="FindOne"
         triggerButton={<View testID="one" style={{ height: 30 }}><Text>OneTrigger</Text></View>}
+        ref={(r) => (oneRef = r)}
       />
+      <View testID="focus-one" style={{ height: 20 }} onPress={() => oneRef.focus()} />
     </View>
   );
 }

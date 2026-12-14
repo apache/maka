@@ -35,6 +35,11 @@ pub mod handoff;
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub mod image_source;
+// Where layer trees draw and which backdrop readers share one picture, for
+// the macOS and iOS shader views, no API of apps': hidden from the docs, so
+// it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod layer_reach;
 // The path monitor and the cellular data permission behind `network()`,
 // read by the backends' environments, no API of apps': hidden from the
 // docs, so it stays out of what NSH keeps compatible.
@@ -46,6 +51,11 @@ pub mod notifications;
 // NSH keeps compatible.
 #[doc(hidden)]
 pub mod picked_image;
+// Pixel buffers as Core Graphics images for the macOS and iOS image loaders,
+// no API of apps': hidden from the docs, so it stays out of what NSH keeps
+// compatible.
+#[doc(hidden)]
+pub mod rgba;
 // Whether a view shows through the ancestors that clip it, for the backends'
 // view trees, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.

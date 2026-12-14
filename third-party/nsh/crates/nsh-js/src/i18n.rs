@@ -472,7 +472,7 @@ pub(crate) const EXPORTS: &[Item] = &[
         "setLocale",
         Export::Function(set_locale, 1),
         Ts::function(
-            "Shows the app in `locale` (a BCP 47 tag, `\"zh-CN\"`) whatever the\nuser's language: `locale()`, `t` and `Intl` follow it; `null` follows\nthe user's again.",
+            "Shows the app in `locale` (a BCP 47 tag, `\"zh-CN\"`) whatever the\nuser's language: `locale()`, `t`, `Intl` and the layout direction\nfollow it (`\"ar\"` lays the app out right to left); `null` follows the\nuser's again.",
             &["(locale: LocaleTag | null): void"],
         ),
     ),

@@ -1752,6 +1752,7 @@ mod tests {
                         sender_id: "user-im".into(),
                         external_message_id: "im-settings-1".into(),
                         text: "channel-change-settings".into(),
+                        attachments: Vec::new(),
                         reply_target: json!({ "chat": "conv-settings" }),
                     },
                 )

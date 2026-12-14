@@ -5,5 +5,6 @@
   "build": 7,
   "schemes": ["compat"],
   "links": [{ "host": "compat.example", "paths": ["/orders/*"] }],
-  "locales": ["de", "fa", "zh-CN"]
+  "locales": ["de", "fa", "zh-CN"],
+  "extensions": { "api": "1.0", "roots": ["iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="] }
 }

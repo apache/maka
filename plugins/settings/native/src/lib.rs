@@ -29,6 +29,7 @@ mod service;
 mod setup;
 pub mod storage;
 pub mod usage;
+mod usage_cache;
 use futures_util::future::BoxFuture;
 use maka_agent_facts::language::LanguagePreference;
 use maka_host_runtime::application::{NativeActivation, NativeOwner, NativeRegistry};
@@ -93,20 +94,23 @@ pub fn provide_with_configuration_root(
                             .store()
                             .owned_root()
                             .map_err(|_| "settings_root_unavailable")?;
+                        let storage_tracker_root_id =
+                            (implementation == IMPLEMENTATION).then(|| root.root_id().to_owned());
                         let store = Arc::new(
                             maka_config::ConfigurationStore::for_root(injected.unwrap_or(root))
                                 .await
                                 .map_err(|_| "settings_store_unavailable")?,
                         );
-                        if implementation == IMPLEMENTATION {
-                            storage::spawn_background_warmup(persistence.store().clone());
-                        }
                         Ok::<_, String>(Arc::new(service::Settings {
                             source: persistence.source().clone(),
                             catalog,
                             configuration: store,
                             log: persistence.store().clone(),
-                            channel_deployment: Arc::new(channels::DeploymentCache::default()),
+                            storage_tracker_root_id,
+                            channel_deployment: Arc::new(channels::DeploymentIndex::new(
+                                persistence.plan(),
+                            )),
+                            usage_limits_cache: Arc::new(usage_cache::UsageLimitsCache::new()),
                             configured_locale: LanguagePreference::from_locale(
                                 &configuration.locale,
                             ),

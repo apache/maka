@@ -141,8 +141,9 @@ pub(crate) struct ShaderState {
     backdrop: (Readback, Pixels),
 }
 
-/// A frame as a Direct2D bitmap.
-struct Drawn {
+/// A frame as a Direct2D bitmap (a shader's, or a GPU view's:
+/// [`crate::gpu_view`]).
+pub(crate) struct Drawn {
     bitmap: ID2D1Bitmap1,
     /// Its size in pixels.
     size: (u32, u32),
@@ -156,8 +157,9 @@ struct Drawn {
 /// A view's textures shared with the shader's device
 /// ([`ShaderView::surface`]), opened on the window's Direct3D 11
 /// device as Direct2D bitmaps, and the fence that tells the shader's device
-/// when a frame that drew them was submitted.
-struct Opened {
+/// when a frame that drew them was submitted (a GPU view's too:
+/// [`crate::gpu_view`]).
+pub(crate) struct Opened {
     /// The textures of this size ([`SharedTexture::set`]).
     set: u64,
     /// The device generation they were opened in.
@@ -170,7 +172,7 @@ struct Opened {
 /// `shared`'s texture as a bitmap on `dc`'s device: opened into `opened`
 /// on first use, for a new size and after a device loss. The fence value
 /// is signalled after the frame that draws it ([`signal_drawn`]).
-fn open(
+pub(crate) fn open(
     dc: &ID2D1DeviceContext,
     opened: &mut Option<Opened>,
     shared: &SharedTexture,
@@ -259,7 +261,7 @@ pub(crate) fn signal_drawn(gfx: &Gfx) {
 /// `pixels` (`height` rows `stride` bytes apart) as a bitmap on `dc`'s
 /// device: copied into `drawn`'s when `serial` is new, into a new one on
 /// first use, for a new size and after a device loss.
-fn upload(
+pub(crate) fn upload(
     dc: &ID2D1DeviceContext,
     drawn: &mut Option<Drawn>,
     pixels: &[u8],
@@ -981,7 +983,7 @@ fn in_sight(view: &NshView) -> bool {
 /// Whether `view` may show in `surface`: attached with visible ancestors, and
 /// its owning native window (if any) is currently visible, unminimized,
 /// uncloaked, and on a seen display.
-fn in_sight_on(surface: &Surface, view: &NshView) -> bool {
+pub(crate) fn in_sight_on(surface: &Surface, view: &NshView) -> bool {
     if !in_sight(view) {
         return false;
     }
@@ -1048,7 +1050,7 @@ pub(crate) fn reveal() {
 }
 
 /// Draws `bitmap` over the box of `frame` and `o` points around it.
-fn draw_bitmap(cx: &DrawCx<'_>, bitmap: &ID2D1Bitmap1, frame: Size<Points>, o: f32) {
+pub(crate) fn draw_bitmap(cx: &DrawCx<'_>, bitmap: &ID2D1Bitmap1, frame: Size<Points>, o: f32) {
     let (w, h) = (frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o);
     // SAFETY: a COM call on the live context with a bitmap of its device.
     unsafe {

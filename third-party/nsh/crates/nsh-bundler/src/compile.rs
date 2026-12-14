@@ -256,7 +256,7 @@ pub(crate) fn compile_native(
 
 /// 1-based line and column (in characters) of byte `offset` of `source`.
 pub(crate) fn position(source: &str, offset: u32) -> (usize, usize) {
-    let before = &source[..(offset as usize).min(source.len())];
+    let before = &source[..source.floor_char_boundary(offset as usize)];
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     (line, column)
@@ -504,5 +504,16 @@ mod tests {
         assert_eq!(edit_distance("kitten", "sitting"), 3);
         // Optimal string alignment edits no substring twice.
         assert_eq!(edit_distance("ca", "abc"), 3);
+    }
+
+    #[test]
+    fn position_clamps_non_char_boundary_offset() {
+        let source = "a\n日b";
+        // `'日'` occupies bytes 2..5 on line 2, column 1.
+        assert_eq!(super::position(source, 2), (2, 1));
+        assert_eq!(super::position(source, 3), (2, 1));
+        assert_eq!(super::position(source, 4), (2, 1));
+        assert_eq!(super::position(source, 5), (2, 2));
+        assert_eq!(super::position(source, 99), (2, 3));
     }
 }

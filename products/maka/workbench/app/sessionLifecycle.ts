@@ -162,7 +162,7 @@ export async function performSessionAction(
     const reason =
       action.kind === 'fork' && result.reason === 'history_unavailable'
         ? new UiError(
-            'The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.',
+            'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
           )
         : result.reason === 'busy'
           ? new UiError(

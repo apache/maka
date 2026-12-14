@@ -628,7 +628,10 @@ impl Renderer {
                 mapped_at_creation: true,
             });
             {
-                let mut mapped = buffer.slice(..).get_mapped_range_mut();
+                let mut mapped = buffer
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .expect("a buffer mapped at creation maps its whole range");
                 let start = y as usize * stride as usize;
                 if stride == pitch {
                     mapped.copy_from_slice(&pixels[start..start + bytes as usize]);
@@ -2285,6 +2288,74 @@ mod tests {
         );
     }
 
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_resized_view_keeps_its_previous_surface_until_the_new_size_has_one() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba)
+            .filter(|renderer| crate::shader_surfaces::is_metal(&renderer.queue))
+        else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.show_on_surfaces(true);
+        view.set_size(size(px(4.0), px(2.0)), 1.0);
+        let solid = |r: f32| {
+            layer(
+                "struct Uniforms { r: f32 }\n\
+                 fn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.r, 0.0, 0.0, 1.0); }",
+                &[("r", UniformValue::Number(r))],
+            )
+        };
+        view.set_layer(Some(solid(0.5)));
+        surface_frame(&mut view, &renderer);
+        let shown = view.surface().expect("initial surface");
+        assert_eq!((shown.width(), shown.height()), (4, 2));
+
+        // Submit another 4x2 frame and let it finish on Metal without
+        // collecting it yet, then resize to 8x4 while pausing the submitter so
+        // the 8x4 frame stays in flight. render() collects the completed 4x2
+        // frame (returning true) and immediately swaps the pool to 8x4 in the
+        // same call. Without keeping the previous pool, view.surface() became
+        // None while render() returned true, causing Apple backends'
+        // display_frame to clear layer contents.
+        view.set_layer(Some(solid(1.0)));
+        let _ = view.render(&renderer, Instant::now());
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(renderer.when_done(move || {
+            let _ = done_tx.send(());
+        }));
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second 4x2 frame finished on Metal");
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+
+        let pause = pause_submitter(&renderer);
+        view.set_size(size(px(8.0), px(4.0)), 1.0);
+        let showed = view.render(&renderer, Instant::now());
+        assert!(
+            showed,
+            "the finished 4x2 frame was collected on the resize tick"
+        );
+        let during_resize = view
+            .surface()
+            .expect("the previous surface must stay available when render() returns true");
+        assert_eq!((during_resize.width(), during_resize.height()), (4, 2));
+        assert!(
+            view.set_input_from_frame(&renderer, ShaderInput::Content),
+            "mid-resize transitions still capture the shown surface"
+        );
+        drop(pause);
+
+        let rows = surface_frame(&mut view, &renderer);
+        assert_eq!((rows[0].len(), rows.len()), (8, 4));
+        let resized = view.surface().expect("the new size's surface shows");
+        assert_eq!((resized.width(), resized.height()), (8, 4));
+    }
+
     #[test]
     fn a_read_back_frame_becomes_a_picture() {
         let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
@@ -2774,7 +2845,8 @@ mod tests {
             backend,
             subgroup_min_size: wgpu::MINIMUM_SUBGROUP_MIN_SIZE,
             subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
-            transient_saves_memory: false,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
         }
     }
 
@@ -2851,7 +2923,10 @@ mod tests {
                 renderer.queue.submit([encoder.finish()]);
                 buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
                 let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
-                let data = buffer.slice(..).get_mapped_range();
+                let data = buffer
+                    .slice(..)
+                    .get_mapped_range()
+                    .expect("mapped readback");
                 return (0..height as usize)
                     .map(|y| {
                         (0..width as usize)

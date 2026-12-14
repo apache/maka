@@ -271,12 +271,23 @@ impl Native for AndroidNative {
     }
 
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
-        let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(id))?;
+        // A layout-only node has no view (`nsh_core::flatten`): its frame is
+        // at an offset in its host's.
+        let (view, at, size) = match self.host.upgrade() {
+            Some(host) => host
+                .flattener
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(id),
+            None => (id, None, None),
+        };
+        let b = self.floats("bounds", "(Lcom/longbridge/nsh/NshView;I)[F", Some(view))?;
         let d = self.density;
-        Some(Bounds::new(
-            point(Points(b[0] / d), Points(b[1] / d)),
-            Size::new(Points(b[2] / d), Points(b[3] / d)),
-        ))
+        let (x, y) = (Points(b[0] / d), Points(b[1] / d));
+        Some(match (at, size) {
+            (Some(at), Some(size)) => Bounds::new(point(x + at.x, y + at.y), size),
+            _ => Bounds::new(point(x, y), Size::new(Points(b[2] / d), Points(b[3] / d))),
+        })
     }
 
     fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {

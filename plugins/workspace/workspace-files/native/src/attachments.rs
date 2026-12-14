@@ -113,9 +113,52 @@ pub async fn read(
                     bytes,
                     mime_type: mime_type.to_owned(),
                 })
-            } else if matches!(record.kind, ArtifactKind::Audio | ArtifactKind::Video) {
+            } else if record.kind == ArtifactKind::Audio {
+                if request.has_explicit_line_range() {
+                    return Err(failed(
+                        "Read does not support line offset or limit on audio or video files",
+                    ));
+                }
+                let mime_type = record
+                    .mime_type
+                    .as_deref()
+                    .ok_or_else(|| failed("Attachment has no media type"))?;
+                let normalized = maka_agent_facts::attachment::normalize_media_mime(mime_type);
+                if !maka_agent_facts::tool_output::audio::valid_mime(&normalized) {
+                    return Err(failed(format!("Unsupported audio MIME: {mime_type}")));
+                }
+                if record.size_bytes
+                    > maka_workspace_api::files::MAX_CROSS_SESSION_AUDIO_READ_BYTES as u64
+                {
+                    return Err(failed(
+                        "Cross-session audio exceeds the 20 MiB Read limit; forward it via SessionSend(attachments) instead",
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(record.size_bytes as usize);
+                let mut buffer = [0; 32 * 1024];
+                loop {
+                    cancelled(&stop)?;
+                    let count = reader.read(&mut buffer).map_err(failed)?;
+                    if count == 0 {
+                        break;
+                    }
+                    if bytes.len().saturating_add(count)
+                        > maka_workspace_api::files::MAX_CROSS_SESSION_AUDIO_READ_BYTES
+                    {
+                        return Err(failed("Cross-session audio exceeds the 20 MiB Read limit"));
+                    }
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                if bytes.len() as u64 != record.size_bytes {
+                    return Err(failed("Attachment content changed"));
+                }
+                Ok(Output::Audio {
+                    bytes,
+                    mime_type: normalized,
+                })
+            } else if record.kind == ArtifactKind::Video {
                 Err(failed(
-                    "Cross-session audio/video attachment read requires same-session reference",
+                    "Cross-session video attachments cannot be read via Read; use VideoView with this maka:// URI or forward via SessionSend(attachments)",
                 ))
             } else {
                 let page = text_page(reader, &request, &stop)?;

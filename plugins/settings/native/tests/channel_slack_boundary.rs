@@ -1128,7 +1128,7 @@ async fn slack_channel_host_js_boundary_vault_socket_mode_and_live_ws_shutdown()
                     inbox.sequence,
                     1,
                     "hello from maka slack boundary".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

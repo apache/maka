@@ -29,9 +29,10 @@
 //! rendered with `renderInContext:` (without its mask) and, for
 //! `sample_backdrop`, the window with the view left out, taken again on
 //! the tick after the core says they changed ([`Shaders::input_changed`])
-//! or the mounter changed a view in them ([`Shaders::ui_changed`]). A
-//! transition pictures the children as they were when it starts
-//! ([`Shaders::start_transition`]).
+//! or the mounter changed a view in them ([`Shaders::ui_changed`]);
+//! backdrops due in the same tick near each other share one render of the
+//! window ([`Shaders::share_backdrops`]). A transition pictures the
+//! children as they were when it starts ([`Shaders::start_transition`]).
 //!
 //! A page's or a dialog's `transitionShader` changes the screens at once
 //! under a [`NavOverlay`] over the window's part where the surface is:
@@ -49,6 +50,7 @@ use nsh_core::{
     shader::{ShaderInput, ShaderLayer, ShaderRole},
 };
 use nsh_engine::shader::{Frame, PixelFormat, Renderer, ShaderView};
+use nsh_platform_apple::layer_reach::{cluster, cut, finite, fits_slack, grow, keep_shareable};
 use objc2::{Message, rc::Retained, runtime::AnyObject, sel};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
@@ -94,6 +96,9 @@ pub(crate) struct Shaders {
     link: Retained<CADisplayLink>,
     /// The link is unpaused.
     running: bool,
+    /// Where backdrops shared by several readers are drawn
+    /// ([`Shaders::share_backdrops`]), kept for the next.
+    shared_canvas: Option<Canvas>,
 }
 
 /// What one shader view shows.
@@ -145,6 +150,151 @@ impl Shaders {
             held: Vec::new(),
             link,
             running: false,
+            shared_canvas: None,
+        }
+    }
+
+    /// Takes, once for several readers, the backdrops due this tick that one
+    /// `renderInContext:` of their window can give, as the macOS backend
+    /// does: readers in one window at one scale, near each other
+    /// ([`cluster`]), none of whose trees draws where another reads
+    /// ([`keep_shareable`]). Their layers go to opacity 0 together, the
+    /// window draws once over their union, and each reader's picture is cut
+    /// out of it, the pixels its own picture would have; its backdrop is no
+    /// longer due. A backdrop renders the whole window, so a tab bar of glass
+    /// buttons or a row of glass cards renders it once instead of once each.
+    fn share_backdrops(
+        views: &mut FxHashMap<NodeId, ShaderState>,
+        canvas: &mut Option<Canvas>,
+        renderer: &Renderer,
+    ) {
+        let mut candidates = 0usize;
+        for state in views.values() {
+            if state.backdrop_stale && state.reads(ShaderInput::Backdrop) && !is_screen(state.role)
+            {
+                candidates += 1;
+                if candidates >= 2 {
+                    break;
+                }
+            }
+        }
+        if candidates < 2 {
+            return;
+        }
+        // Each reader: its id, its window, its scale, its area in the
+        // window's points and its picture's pixels.
+        let mut due = Vec::new();
+        for (&id, state) in views.iter() {
+            if !state.backdrop_stale
+                || !state.reads(ShaderInput::Backdrop)
+                || is_screen(state.role)
+                || !crate::sight::shown(&state.host)
+            {
+                continue;
+            }
+            let Some(window) = state.host.window() else {
+                continue;
+            };
+            let o = state.view.overflow().0 as CGFloat;
+            let at = state
+                .host
+                .convertRect_toView(state.host.bounds(), Some(&window));
+            let (w, h) = (at.size.width + 2.0 * o, at.size.height + 2.0 * o);
+            // A picture the renderer's limit scales down is taken on its own.
+            if w.max(h) * state.scale > nsh_engine::shader::MAX_SIDE as CGFloat {
+                continue;
+            }
+            let Some(pixels) = picture_size(w, h, state.scale) else {
+                continue;
+            };
+            let area = grow(at, o);
+            if !finite(area) {
+                continue;
+            }
+            let key = (Retained::as_ptr(&window) as usize, state.scale.to_bits());
+            due.push((key, id, window, area, pixels, state.host.layer()));
+        }
+        if due.len() < 2 {
+            return;
+        }
+        due.sort_by_key(|d| (d.0, d.1));
+        for group in due.chunk_by(|a, b| a.0 == b.0) {
+            if group.len() < 2 {
+                continue;
+            }
+            let scale = CGFloat::from_bits(group[0].0.1);
+            let window = group[0].2.layer();
+            let areas: Vec<_> = group.iter().map(|d| (d.3, d.4)).collect();
+            for set in cluster(&areas, scale) {
+                // Each leaves out its own layer only: UIKit's backdrop is
+                // the window with the reader at opacity 0.
+                let mut members: Vec<_> = set
+                    .iter()
+                    .map(|&i| (&group[i], [group[i].5.clone()]))
+                    .collect();
+                keep_shareable(&mut members, &window, |(d, own)| (d.3, &own[..]));
+                if members.len() < 2 {
+                    continue;
+                }
+                let kept_areas: Vec<_> = members.iter().map(|(d, _)| (d.3, d.4)).collect();
+                let subsets: Vec<Vec<usize>> = if members.len() == set.len()
+                    || cut(&kept_areas, scale)
+                        .is_some_and(|(_, _, size)| fits_slack(&kept_areas, size))
+                {
+                    vec![(0..members.len()).collect()]
+                } else {
+                    cluster(&kept_areas, scale)
+                };
+                for sub in subsets {
+                    let sub_areas: Vec<_> = sub.iter().map(|&i| kept_areas[i]).collect();
+                    let Some((union, at, (w, h))) = cut(&sub_areas, scale) else {
+                        continue;
+                    };
+                    let Some(canvas) = Canvas::shared(canvas, (w, h, scale)) else {
+                        continue;
+                    };
+                    let (pixels, _, _, stride) = quiet(|| {
+                        let kept: Vec<_> = sub
+                            .iter()
+                            .map(|&i| {
+                                let layer = &members[i].0.5;
+                                let opacity = layer.opacity();
+                                layer.setOpacity(0.0);
+                                opacity
+                            })
+                            .collect();
+                        let picture = canvas.render(&window, (union.origin.x, union.origin.y));
+                        for (&i, opacity) in sub.iter().zip(kept) {
+                            members[i].0.5.setOpacity(opacity);
+                        }
+                        picture
+                    });
+                    if pixels.is_empty() {
+                        continue;
+                    }
+                    log::debug!(
+                        "shaders: {} backdrops from one {w} × {h} picture",
+                        sub.len()
+                    );
+                    for (&i, &(x, y)) in sub.iter().zip(&at) {
+                        let d = members[i].0;
+                        let Some(state) = views.get_mut(&d.1) else {
+                            continue;
+                        };
+                        let (pw, ph) = d.4;
+                        let picture = (
+                            &pixels[y * stride as usize + x * 4..],
+                            pw as u32,
+                            ph as u32,
+                            stride,
+                        );
+                        state.backdrop_stale = false;
+                        state
+                            .view
+                            .set_input(renderer, ShaderInput::Backdrop, Some(picture));
+                    }
+                }
+            }
         }
     }
 
@@ -564,6 +714,7 @@ impl Shaders {
         let now = Instant::now();
         let mut wants = false;
         let mut masks = Vec::new();
+        Self::share_backdrops(&mut self.views, &mut self.shared_canvas, renderer);
         for (&id, state) in &mut self.views {
             if !state.due() {
                 continue;
@@ -994,20 +1145,50 @@ type Pixels<'a> = (&'a [u8], u32, u32, u32);
 /// frame.
 struct Canvas {
     context: CFRetained<objc2_core_graphics::CGContext>,
-    /// Width and height in pixels, and pixels per point.
+    /// Allocated bitmap dimensions in pixels.
+    cap: (usize, usize),
+    /// Active region in pixels, and pixels per point.
     size: (usize, usize, CGFloat),
 }
 
 impl Canvas {
     /// `slot`'s canvas, made again when it is not of `size`.
     fn of(slot: &mut Option<Canvas>, size: (usize, usize, CGFloat)) -> Option<&mut Canvas> {
-        if slot.as_ref().is_none_or(|c| c.size != size) {
-            *slot = Canvas::new(size);
+        if slot
+            .as_ref()
+            .is_none_or(|c| c.cap != (size.0, size.1) || c.size != size)
+        {
+            *slot = Canvas::new((size.0, size.1), size);
         }
         slot.as_mut()
     }
 
-    fn new((pw, ph, scale): (usize, usize, CGFloat)) -> Option<Canvas> {
+    /// `slot`'s canvas for a shared picture of `(pw, ph)` pixels at `scale`,
+    /// reusing a larger backing store when it stays within 4x the pixels so
+    /// multiple clusters in one frame do not reallocate on every tick.
+    fn shared(
+        slot: &mut Option<Canvas>,
+        size @ (pw, ph, _): (usize, usize, CGFloat),
+    ) -> Option<&mut Canvas> {
+        let limit = 4usize.saturating_mul(pw.saturating_mul(ph));
+        let fits = slot.as_ref().is_some_and(|c| {
+            c.cap.0 >= pw && c.cap.1 >= ph && c.cap.0.saturating_mul(c.cap.1) <= limit
+        });
+        if fits {
+            let c = slot.as_mut()?;
+            c.size = size;
+            return Some(c);
+        }
+        let cap = slot
+            .as_ref()
+            .map(|c| (c.cap.0.max(pw), c.cap.1.max(ph)))
+            .filter(|&(w, h)| w.saturating_mul(h) <= limit)
+            .unwrap_or((pw, ph));
+        *slot = Canvas::new(cap, size);
+        slot.as_mut()
+    }
+
+    fn new((cap_w, cap_h): (usize, usize), size: (usize, usize, CGFloat)) -> Option<Canvas> {
         use objc2_core_graphics::{
             CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
             kCGColorSpaceSRGB,
@@ -1019,17 +1200,18 @@ impl Canvas {
         let context = unsafe {
             CGBitmapContextCreate(
                 std::ptr::null_mut(),
-                pw,
-                ph,
+                cap_w,
+                cap_h,
                 8,
-                pw * 4,
+                cap_w * 4,
                 Some(&space),
                 CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
             )
         }?;
         Some(Canvas {
             context,
-            size: (pw, ph, scale),
+            cap: (cap_w, cap_h),
+            size,
         })
     }
 
@@ -1041,14 +1223,19 @@ impl Canvas {
         };
         display_tree(layer);
         let (pw, ph, scale) = self.size;
+        let (cap_w, cap_h) = self.cap;
         let context = &self.context;
-        CGContext::clear_rect(
-            Some(context),
-            CGRect::new(CGPoint::ZERO, CGSize::new(pw as CGFloat, ph as CGFloat)),
+        let rect = CGRect::new(
+            CGPoint::new(0.0, (cap_h - ph) as CGFloat),
+            CGSize::new(pw as CGFloat, ph as CGFloat),
         );
+        CGContext::clear_rect(Some(context), rect);
         CGContext::save_g_state(Some(context));
+        if pw < cap_w || ph < cap_h {
+            CGContext::clip_to_rect(Some(context), rect);
+        }
         // UIKit's layers draw y down.
-        CGContext::translate_ctm(Some(context), 0.0, ph as CGFloat);
+        CGContext::translate_ctm(Some(context), 0.0, cap_h as CGFloat);
         CGContext::scale_ctm(Some(context), scale, -scale);
         CGContext::translate_ctm(Some(context), -origin.0, -origin.1);
         // The layer is rendered on the main thread, which owns it.
@@ -1059,8 +1246,8 @@ impl Canvas {
         if data.is_null() {
             return (&[], 0, 0, 0);
         }
-        // SAFETY: the context's `stride * ph` bytes, which it keeps while
-        // `self` is borrowed and nothing draws into.
+        // SAFETY: the context's `stride * cap_h` bytes (with `ph <= cap_h`),
+        // which it keeps while `self` is borrowed and nothing draws into.
         let pixels = unsafe { std::slice::from_raw_parts(data, stride * ph) };
         (pixels, pw as u32, ph as u32, stride as u32)
     }

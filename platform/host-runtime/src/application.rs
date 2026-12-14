@@ -72,7 +72,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -249,12 +249,18 @@ pub(super) struct Method {
     progress: Option<Arc<jsonschema::Validator>>,
 }
 pub(super) struct Service {
+    registration_basis: OnceLock<Arc<str>>,
     contract: Arc<Contract>,
     methods: BTreeMap<String, Method>,
     implementation: Arc<dyn Handler>,
 }
 impl Service {
     fn new(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
+        // Operation templates check the same schemas that the live methods retain.
+        maka_plugin_core::with_validation_cache(|| Self::compile(contract, implementation))
+    }
+
+    fn compile(contract: Contract, implementation: Arc<dyn Handler>) -> Result<Self> {
         let Interface::Service { methods } = &contract.interface else {
             return Err("Host export must declare a service".into());
         };
@@ -284,6 +290,7 @@ impl Service {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            registration_basis: OnceLock::new(),
             contract: Arc::new(contract),
             methods: compiled,
             implementation,
@@ -540,10 +547,12 @@ pub struct Application {
     client: Client,
     adoptions: mpsc::Sender<Adoption>,
     stop: CancellationToken,
+    retiring: CancellationToken,
     source: Option<DeploymentRef>,
 }
 impl Drop for Application {
     fn drop(&mut self) {
+        self.retiring.cancel();
         self.stop.cancel();
     }
 }
@@ -1032,6 +1041,7 @@ impl Application {
             ..Default::default()
         });
         let stop = CancellationToken::new();
+        let retiring = CancellationToken::new();
         let preparation_resources =
             maka_capabilities::model_preparation::ModelPreparationResources::new(
                 maka_capabilities::model_preparation::PreparationPolicy::default(),
@@ -1066,12 +1076,19 @@ impl Application {
                 shutdown_recovery_grace,
                 priority_consumers,
             )
-            .run(receiver, controls, adoption_requests, stop.clone()),
+            .run(
+                receiver,
+                controls,
+                adoption_requests,
+                stop.clone(),
+                retiring.clone(),
+            ),
         );
         Ok(Self {
             client,
             adoptions,
             stop,
+            retiring,
             source,
         })
     }
@@ -1081,7 +1098,13 @@ impl Application {
     pub async fn ready(&self) -> Result<()> {
         self.client.ready().await
     }
+    /// Signal native owners that Host retirement has begun before transport drain
+    /// completes, without advancing plugin close ahead of physical transport cleanup.
+    pub fn notify_retiring(&self) {
+        self.retiring.cancel();
+    }
     pub async fn shutdown(&self) -> Result<()> {
+        self.retiring.cancel();
         self.stop.cancel();
         self.wait_closed().await
     }

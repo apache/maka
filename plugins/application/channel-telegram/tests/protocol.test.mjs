@@ -288,7 +288,15 @@ test('decodeGetUpdatesResponse enforces chatScope, idempotent externalMessageId,
     replyToMessageId: 11,
   });
   assert.equal(mentionBatch.messages[2].conversationId, '-100999:topic:77');
-  assert.equal(mentionBatch.messages[2].text, '[attachment]');
+  assert.equal(mentionBatch.messages[2].text, '');
+  assert.deepEqual(mentionBatch.messages[2].media, [
+    {
+      fileId: 'abc',
+      name: 'photo_13.jpg',
+      mimeType: 'image/jpeg',
+      kind: 'image',
+    },
+  ]);
   assert.deepEqual(mentionBatch.messages[2].replyTarget, {
     kind: 'telegram',
     chatId: '-100999',

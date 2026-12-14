@@ -1499,7 +1499,7 @@ fn send(cx: *mut JsContext, node: JsValue, out: Rc<Vec<Rec>>, mut used: Vec<JsVa
     let id = dom::node_id(cx, node).unwrap_or(0);
     let op = Op::Draw {
         id,
-        drawing: Box::new(drawing),
+        drawing: std::sync::Arc::new(drawing),
     };
     match dom::push_op(cx, op) {
         Ok(()) => UNDEFINED,

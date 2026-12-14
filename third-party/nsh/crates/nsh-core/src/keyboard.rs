@@ -197,9 +197,54 @@ impl KeyCapture {
     }
 }
 
+/// Whether a focused native text input lets the key of canonical shortcut
+/// `stroke` go on to its ancestors' raw key listeners and capture rules:
+/// the keys the field does not own. A function key (F1 to F24, with any
+/// modifiers) always passes; Tab and Shift+Tab pass a single-line field,
+/// which uses them only to move the focus. Every other key edits the field
+/// or is the system's, and no ancestor hears it. A key that ends an input
+/// method composition (`composing`) stays the field's.
+#[doc(hidden)]
+pub fn input_passes_key(stroke: Option<&Keystroke>, multiline: bool, composing: bool) -> bool {
+    use crate::keymap::Key;
+    let Some(stroke) = stroke else {
+        return false;
+    };
+    if composing {
+        return false;
+    }
+    let m = &stroke.modifiers;
+    match stroke.key {
+        Key::F(_) => true,
+        Key::Tab => !multiline && !m.ctrl && !m.alt && !m.cmd,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_input_passes_only_tab_and_function_keys() {
+        let pass = |t: &str, multiline: bool| input_passes_key(Some(&stroke(t)), multiline, false);
+        assert!(pass("tab", false) && pass("shift+tab", false));
+        assert!(pass("f6", false) && pass("f6", true) && pass("shift+f6", true));
+        assert!(!pass("tab", true) && !pass("ctrl+tab", false));
+        for key in [
+            "a",
+            "enter",
+            "escape",
+            "left",
+            "backspace",
+            "ctrl+a",
+            "home",
+        ] {
+            assert!(!pass(key, false), "{key}");
+        }
+        assert!(!input_passes_key(Some(&stroke("tab")), false, true));
+        assert!(!input_passes_key(None, false, false));
+    }
 
     /// The keystroke `text` names on a non-Apple platform.
     fn stroke(text: &str) -> Keystroke {

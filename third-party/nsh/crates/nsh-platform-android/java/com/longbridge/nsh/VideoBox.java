@@ -222,9 +222,6 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     void captureFrame(String request, float seconds) {
         String req = request == null ? "" : request;
-        if (seconds >= 0f && player != null && prepared) {
-            player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
-        }
         Bitmap frame = texture.getBitmap();
         if (frame == null) {
             mounter.eventMap(id, Native.FRAME_CAPTURE, new String[] {"request", "error"},
@@ -280,7 +277,10 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         int maxPx = Math.max(getWidth(), getHeight());
         if (maxPx <= 0) return;
         String uri = posterSource;
-        Images.Image cached = mounter.images.request(uri, maxPx, 0, (image, error) -> {
+        // A cropped poster fills the view, so it decodes for the view's shape (`CoverDecode.side`).
+        boolean cover = resizeMode == 0;
+        int coverWidth = cover ? getWidth() : 0, coverHeight = cover ? getHeight() : 0;
+        Images.Image cached = mounter.images.request(uri, maxPx, coverWidth, coverHeight, 0, false, (image, error) -> {
             if (!posterVisible || !Objects.equals(uri, posterSource) || image == null) return;
             setPoster(image);
         });

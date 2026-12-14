@@ -477,9 +477,8 @@ impl<H: Host> Graph<H> {
         self.nodes[id as usize].generation
     }
 
-    /// The owner of node `id` (for a root, the slot it was made under: an
-    /// owner that re-makes its root in place, as a region does, is found
-    /// through it again).
+    /// The live owner of node `id`, or [`NONE`] once the slot it named
+    /// was freed or reused by another generation.
     pub fn parent(&self, id: u32) -> u32 {
         self.owner_of(id)
     }

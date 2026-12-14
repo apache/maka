@@ -231,6 +231,53 @@ impl Query for Source {
         }))
     }
 }
+pub(super) struct ReferenceSource {
+    pub scope: SessionScope,
+    pub id: String,
+    pub root: DataWriter,
+}
+impl Query for ReferenceSource {
+    type Output = Option<CopySource>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let scope = reference_scope(c, self.scope, &self.id)?;
+        Source {
+            scope,
+            id: self.id,
+            root: self.root,
+        }
+        .execute(c)
+    }
+}
+pub(super) struct ListProducedForRun {
+    pub scope: SessionScope,
+    pub run: RunId,
+}
+impl Query for ListProducedForRun {
+    type Output = Vec<Artifact>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        identity(&self.scope.session)?;
+        let owner = serde_json::to_string(&self.scope.owner)?;
+        let mut stmt = c.prepare_cached(
+            "SELECT a.artifact, a.record_json              FROM agent_artifact_run_bindings b              JOIN agent_artifacts a ON a.session = b.session AND a.artifact = b.artifact              WHERE b.run = ? AND b.session = ? AND a.owner = ? AND b.origin IN ('tool', 'cell')              ORDER BY b.revision ASC, b.artifact ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![self.run.to_string(), self.scope.session, owner],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, record_json) in rows {
+            if !seen.insert(id) {
+                continue;
+            }
+            let record: PublishedArtifact = serde_json::from_str(&record_json)?;
+            out.push(record.artifact);
+        }
+        Ok(out)
+    }
+}
 pub(super) fn producer_scope(
     c: &Connection,
     session: SessionScope,
