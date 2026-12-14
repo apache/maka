@@ -96,6 +96,7 @@ await new Promise((resolve, reject) => {
   socket.once('error', reject);
 });
 let resumeRequest;
+let closeRequest;
 let job = null,
   thread = null,
   turn = null,
@@ -573,6 +574,10 @@ async function acp(id, method, params) {
   }
   if (method === 'session/close' && params.sessionId === thread) {
     if (job?.label === 'ACP-stuck-close') return record('close_pending');
+    if (job?.label === 'ACP-delayed-close') {
+      closeRequest = id;
+      return record('close_pending');
+    }
     await reply(id, {});
     finished = true;
     socket.end(() => process.exit(0));
@@ -663,13 +668,21 @@ createInterface({ input: socket }).on('line', (line) => {
       }
       if (command.action === 'release_resume' && resumeRequest !== undefined)
         return reply(resumeRequest, {});
+      if (command.action === 'release_close' && closeRequest !== undefined) {
+        const id = closeRequest;
+        closeRequest = undefined;
+        await reply(id, {});
+        finished = true;
+        socket.end(() => process.exit(0));
+        return;
+      }
       if (command.action === 'release_cancel' && ['ACP-handoff', 'ACP-manual'].includes(job?.label))
         return reply(turn, { stopReason: 'cancelled' });
       if (command.action === 'challenge' && job && !finished)
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (
         command.action === 'complete' &&
-        ['ACP-schedule', 'ACP-peer', 'ACP-child'].includes(job?.label)
+        ['ACP-schedule', 'ACP-peer', 'ACP-child', 'ACP-delayed-close'].includes(job?.label)
       )
         return reply(command.promptId, { stopReason: 'end_turn' });
       if (command.action === 'complete' && ['B', 'D'].includes(job?.label))

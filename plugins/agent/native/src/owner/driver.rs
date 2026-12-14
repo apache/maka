@@ -342,6 +342,12 @@ pub(super) struct BoundStepTools {
     pub(super) config: maka_agent_api::session::ResolvedConfiguration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Finish {
+    Confirmed,
+    Pending,
+}
+
 #[expect(
     clippy::large_enum_variant,
     reason = "A driver owns one selected backend; keep the backend value inline"
@@ -833,17 +839,27 @@ impl NativeDriver {
         .await
         .map(PreparedDispatch::ordinary)
     }
-    pub(super) async fn finish(&self) -> Result<(), RunError> {
+    pub(super) fn is_normal_pending_executor_teardown(&self, terminal_exit: bool) -> bool {
+        terminal_exit
+            && matches!(&self.backend, NativeBackend::Executor(_))
+            && self.cleanup.confirmed()
+            && !self.workers.is_empty()
+    }
+
+    pub(super) async fn finish(&self, terminal_exit: bool) -> Result<Finish, RunError> {
         if let Some(cells) = self.run_cells() {
             cells.join_original_workers().await;
         }
-        if !self.original_cleanup_confirmed().await? {
-            return Err(RunError::CleanupUnconfirmed);
+        if self.original_cleanup_confirmed().await? {
+            if !self.cleanup.confirmed() {
+                tracing::warn!("Original sources settled after historical cleanup errors");
+            }
+            return Ok(Finish::Confirmed);
         }
-        if !self.cleanup.confirmed() {
-            tracing::warn!("Original sources settled after historical cleanup errors");
+        if self.is_normal_pending_executor_teardown(terminal_exit) {
+            return Ok(Finish::Pending);
         }
-        Ok(())
+        Err(RunError::CleanupUnconfirmed)
     }
 
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
@@ -851,12 +867,16 @@ impl NativeDriver {
             cells.coordinator.cancel();
         }
         self.workers.close();
-        self.workers.wait().await;
         match &self.backend {
-            NativeBackend::Model { model, .. } => model.original_worker_join().await?,
+            NativeBackend::Model { model, .. } => {
+                self.workers.wait().await;
+                model.original_worker_join().await?;
+            }
             NativeBackend::Executor(executor) => {
+                // External executors share `self.workers` with child-process teardown,
+                // Host effects, and publications; never block shutdown on a wedged worker.
+                executor.retire_root_observation().await?;
                 executor.workers.close();
-                executor.workers.wait().await;
             }
         }
         if let Some(cells) = self.run_cells() {

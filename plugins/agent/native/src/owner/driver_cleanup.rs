@@ -25,6 +25,13 @@ use futures_util::{
 };
 use maka_event_log::root_store::{RetainedWorkSettlement, SessionWorkLease, WorkEffects};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopeCleanup {
+    Confirmed,
+    Pending,
+    Unconfirmed,
+}
+
 pub(super) enum OriginalScope {
     Driver {
         driver: Option<Arc<driver::NativeDriver>>,
@@ -35,9 +42,13 @@ pub(super) enum OriginalScope {
     },
     Preparation(Option<Box<driver_model::DriverModel>>),
 }
+enum SettlementOwner {
+    Pending(SessionWorkLease),
+    Unconfirmed(RetainedWorkSettlement),
+}
 struct RetainedMaterial {
     original: Arc<OriginalScope>,
-    settlement: RetainedWorkSettlement,
+    settlement: SettlementOwner,
 }
 pub(super) struct RetainedScope {
     material: std::sync::Mutex<Option<RetainedMaterial>>,
@@ -54,13 +65,7 @@ struct ObserverExitGuard {
 
 impl Drop for ObserverExitGuard {
     fn drop(&mut self) {
-        if self
-            .retained
-            .material
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
+        if self.retained.mark_unconfirmed_if_present() {
             self.retained
                 .observer_exited
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -74,12 +79,50 @@ impl RetainedScope {
         self.observer_exited
             .load(std::sync::atomic::Ordering::Acquire)
     }
+    /// Escalate a pending teardown lease to unconfirmed retention; returns true when transitioned.
+    fn mark_unconfirmed(&self) -> bool {
+        let mut guard = self.material.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(material) = guard.take() else {
+            return false;
+        };
+        let (transitioned, settlement) = match material.settlement {
+            SettlementOwner::Pending(lease) => (
+                true,
+                SettlementOwner::Unconfirmed(
+                    lease.retain_original_material(material.original.clone()),
+                ),
+            ),
+            unconfirmed @ SettlementOwner::Unconfirmed(_) => (false, unconfirmed),
+        };
+        *guard = Some(RetainedMaterial {
+            original: material.original,
+            settlement,
+        });
+        transitioned
+    }
+    fn mark_unconfirmed_if_present(&self) -> bool {
+        let mut guard = self.material.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(material) = guard.take() else {
+            return false;
+        };
+        let settlement = match material.settlement {
+            SettlementOwner::Pending(lease) => SettlementOwner::Unconfirmed(
+                lease.retain_original_material(material.original.clone()),
+            ),
+            unconfirmed @ SettlementOwner::Unconfirmed(_) => unconfirmed,
+        };
+        *guard = Some(RetainedMaterial {
+            original: material.original,
+            settlement,
+        });
+        true
+    }
     async fn release(self: &Arc<Self>, owner: &Arc<Owner>, session: &str) {
-        let mut runs = owner.runs.state().await;
-        if let Some(material) = self.material.lock().unwrap().take() {
+        let settlement = self.material.lock().unwrap().take().map(|material| {
             drop(material.original);
-            material.settlement.confirm_cleanup();
-        }
+            material.settlement
+        });
+        let mut runs = owner.runs.state().await;
         if let Some(scopes) = runs.retained_cleanup.get_mut(session) {
             scopes.retain(|candidate| !Arc::ptr_eq(candidate, self));
             if scopes.is_empty() {
@@ -87,6 +130,15 @@ impl RetainedScope {
             }
         }
         drop(runs);
+        if let Some(settlement) = settlement {
+            match settlement {
+                SettlementOwner::Pending(lease) => lease.finish(),
+                SettlementOwner::Unconfirmed(settlement) => settlement.confirm_cleanup(),
+            }
+        }
+        if let Err(error) = owner.mcp_projects.prune().await {
+            tracing::warn!(error = %error, "MCP snapshot prune failed after retained Run cleanup");
+        }
         owner.physical_availability_changed();
     }
 }
@@ -137,6 +189,22 @@ impl OriginalScope {
                 ..
             } => cells.original_cleanup_signals(),
             _ => Vec::new(),
+        }
+    }
+    fn is_pending_executor_teardown(&self) -> bool {
+        match self {
+            Self::Driver {
+                driver: Some(driver),
+                pending: None,
+                ..
+            } => driver.is_normal_pending_executor_teardown(true),
+            _ => false,
+        }
+    }
+    fn effects_clean(&self) -> bool {
+        match self {
+            Self::Driver { effects, .. } => effects.seal().is_ok(),
+            Self::Preparation(_) => true,
         }
     }
     fn is_unrecoverable(&self) -> bool {
@@ -249,11 +317,24 @@ impl Owner {
         lease: SessionWorkLease,
         original: OriginalScope,
     ) {
-        if let OriginalScope::Driver { effects, .. } = &original {
+        self.retain_scope(session, lease, original, false).await;
+    }
+    pub(super) async fn retain_scope(
+        self: &Arc<Self>,
+        session: String,
+        lease: SessionWorkLease,
+        original: OriginalScope,
+        pending_teardown: bool,
+    ) {
+        if !pending_teardown && let OriginalScope::Driver { effects, .. } = &original {
             let _historical_failure = effects.seal();
         }
         let original = Arc::new(original);
-        let settlement = lease.retain_original_material(original.clone());
+        let settlement = if pending_teardown {
+            SettlementOwner::Pending(lease)
+        } else {
+            SettlementOwner::Unconfirmed(lease.retain_original_material(original.clone()))
+        };
         let scope = Arc::new(RetainedScope {
             material: std::sync::Mutex::new(Some(RetainedMaterial {
                 original,
@@ -397,8 +478,14 @@ impl RetainedScope {
                     ),
                 };
                 let unrecoverable = panicked || original.is_unrecoverable();
+                let effects_clean = original.effects_clean();
+                let still_pending_teardown =
+                    effects_clean && original.is_pending_executor_teardown();
                 drop(original);
                 if matches!(&confirmed, Ok(true)) {
+                    if !effects_clean {
+                        retained.mark_unconfirmed();
+                    }
                     physical.clear();
                     cells.clear();
                     retained.release(&owner, &session).await;
@@ -406,8 +493,21 @@ impl RetainedScope {
                 }
                 match confirmed {
                     Ok(true) => unreachable!("confirmed scope handled"),
-                    Ok(false) => {}
-                    Err(error) => tracing::error!(%error, "original cleanup remains unconfirmed"),
+                    Ok(false) => {
+                        if (close_round || unrecoverable || !still_pending_teardown)
+                            && retained.mark_unconfirmed()
+                            && !close_round
+                        {
+                            tracing::error!(
+                                session = %session,
+                                "Original executor cleanup remained unconfirmed after teardown"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        retained.mark_unconfirmed();
+                        tracing::error!(%error, "original cleanup remains unconfirmed");
+                    }
                 }
                 if unrecoverable {
                     retained
@@ -428,7 +528,15 @@ impl RetainedScope {
                     changed = async { notices.as_mut().expect("SQL receiver branch enabled").changed().await }, if notices.is_some() => if changed.is_err() { notices = None; },
                     _ = physical.next(), if !physical.is_empty() => {},
                     _ = cells.next(), if !cells.is_empty() => {},
-                    else => return,
+                    else => {
+                        if retained.mark_unconfirmed() {
+                            tracing::error!(
+                                session = %session,
+                                "Original cleanup observer exhausted signals while teardown remained unconfirmed"
+                            );
+                        }
+                        return;
+                    }
                 }
             }
         });

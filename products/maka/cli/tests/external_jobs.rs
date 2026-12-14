@@ -4305,3 +4305,137 @@ rl.on('line', (line) => {
         Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn antigravity_delayed_close_completes_without_unconfirmed_cleanup_errors() {
+    let mut rig = Rig::new().await.expect("isolated ACP Host");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = rig.start().await?;
+        rig.configure(&mut anchor, &bootstrap, "antigravity")
+            .await?;
+        bootstrap.close().await?;
+        rig.clients.pop();
+        let sdk = connect_sdk(&mut rig, &anchor).await?;
+        let (session, run) = phase(
+            "launch delayed-close ACP run",
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-delayed-close",
+                "Delayed close",
+                true,
+                "antigravity",
+            ),
+        )
+        .await?;
+        let started = phase(
+            "delayed-close worker is live",
+            rig.controller.event("ACP-delayed-close", "ready"),
+        )
+        .await?;
+        let pid = started["pid"].as_u64().ok_or("missing worker pid")?;
+        let original = rig.resource(pid).await?;
+
+        rig.controller.send(
+            pid,
+            json!({"action":"complete","promptId":started["promptId"]}),
+        )?;
+        phase(
+            "worker enters session/close",
+            rig.controller.event("ACP-delayed-close", "close_pending"),
+        )
+        .await?;
+        phase(
+            "run commits terminal completed state before worker close finishes",
+            terminal_state(&sdk, &session, &run, "completed"),
+        )
+        .await?;
+
+        // Let original driver finish + retained cleanup observer run while child is still closing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            isolated::cleanup_evidence(&original)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none(),
+            "worker process must still be alive before close is released"
+        );
+        let while_closing = query(
+            &sdk,
+            "agent",
+            "workReadiness",
+            json!({"sessionId": session, "target": {"kind": "run", "runId": run}}),
+        )
+        .await?;
+        assert_eq!(
+            while_closing["kind"], "pending",
+            "original work lease must stay pending during normal teardown: {while_closing}"
+        );
+
+        rig.controller
+            .send(pid, json!({"action":"release_close"}))?;
+        phase("worker seals after delayed close", sealed(original)).await?;
+        phase(
+            "work readiness settles to ready after teardown",
+            readiness(&sdk, &session, &run),
+        )
+        .await?;
+
+        let follow_up = phase(
+            "send follow-up turn on same session",
+            send_native(
+                &sdk,
+                &session,
+                "ACP-steer-after-delayed-close",
+                "Follow-up after delayed close",
+                true,
+            ),
+        )
+        .await?;
+        phase(
+            "follow-up turn completes cleanly",
+            terminal_state(&sdk, &session, &follow_up, "completed"),
+        )
+        .await?;
+        phase(
+            "follow-up work readiness settles cleanly",
+            readiness(&sdk, &session, &follow_up),
+        )
+        .await?;
+
+        sdk.close().await?;
+        rig.clients.pop();
+        phase("quit Host cleanly", rig.hosts[0].quit(&mut anchor)).await?;
+
+        let resolved =
+            maka_event_log::root::resolve(&rig.sandbox.root).map_err(|e| e.to_string())?;
+        let namespaces = RootNamespaces::for_current_account().map_err(|e| e.to_string())?;
+        let log_source = maka_host_runtime::logs::Source::for_root(resolved.root_id(), &namespaces)
+            .map_err(|e| e.to_string())?;
+        let host_logs = std::fs::read_to_string(log_source.path()).map_err(|e| e.to_string())?;
+        assert!(
+            !host_logs.trim().is_empty(),
+            "isolated Host must write diagnostics to {}",
+            log_source.path().display()
+        );
+        for forbidden in [
+            "Original driver finish left cleanup unconfirmed",
+            "queue_cleanup_unconfirmed",
+            "Original executor cleanup remained unconfirmed after teardown",
+        ] {
+            assert!(
+                !host_logs.contains(forbidden),
+                "normal delayed ACP teardown must not log {forbidden}:\n{host_logs}"
+            );
+        }
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
+}
