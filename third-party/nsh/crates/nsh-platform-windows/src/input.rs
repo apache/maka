@@ -1265,9 +1265,30 @@ fn over_link(view: &NshView, x: f32, y: f32) -> bool {
 /// The cursor over `(x, y)` (root coordinates): the hosted item's there,
 /// else the innermost view's that has one.
 pub(crate) fn cursor(surface: &Rc<Surface>, x: f32, y: f32) -> Cursor {
+    // A scroll bar is the window's chrome, not the content's: dragging its
+    // thumb shows an arrow wherever the pointer goes.
+    if surface
+        .input
+        .pointers
+        .borrow()
+        .iter()
+        .any(|p| !p.touch && matches!(p.mode, Mode::Thumb(..)))
+    {
+        return Cursor::Arrow;
+    }
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return Cursor::Arrow;
     };
+    // Over a thumb the mouse would grab, an arrow too (as a press there
+    // drags the thumb, see `down`), whatever the content's cursor is.
+    if hit.item.is_none()
+        && chain(&hit.view).iter().any(|v| {
+            let (lx, ly) = local(v, x, y);
+            crate::scroll::grabs_thumb(v, lx, ly)
+        })
+    {
+        return Cursor::Arrow;
+    }
     if let Some(native) = &hit.item {
         let (lx, ly) = local(&hit.view, x, y);
         if let Some(c) = native
@@ -4985,6 +5006,49 @@ mod tests {
         assert!(!surface.input.window_parts.borrow().is_empty());
         reset(&surface);
         assert!(surface.input.window_parts.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_scroll_bar_thumb_shows_an_arrow_over_text_content() {
+        // #6001: content with an I-beam must not lend it to the thumb,
+        // neither under the pointer nor while dragging it off the bar.
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let scroll = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        {
+            let mut s = scroll.state_mut();
+            let st = s.scroll.as_mut().unwrap();
+            st.indicator = true;
+            st.content = nsh_core::geometry::size(Points(200.0), Points(1000.0));
+        }
+        let text = view(&scroll, 4, ViewKind::View, rect(0.0, 0.0, 200.0, 1000.0));
+        text.state_mut().style.cursor = nsh_core::Cursor::Text;
+        assert!(crate::scroll::grabs_thumb(&scroll, 197.0, 10.0));
+
+        assert_eq!(cursor(&surface, 50.0, 10.0), Cursor::Text);
+        assert_eq!(cursor(&surface, 197.0, 10.0), Cursor::Arrow);
+
+        down(
+            &surface,
+            Key::Mouse,
+            197.0,
+            10.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        assert!(matches!(
+            surface.input.pointers.borrow()[0].mode,
+            Mode::Thumb(..)
+        ));
+        assert_eq!(cursor(&surface, 50.0, 100.0), Cursor::Arrow);
+        up(&surface, Key::Mouse, Some((50.0, 100.0)), 0.1, false);
+        assert_eq!(cursor(&surface, 50.0, 100.0), Cursor::Text);
     }
 
     #[test]

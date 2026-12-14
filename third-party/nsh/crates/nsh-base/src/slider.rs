@@ -424,12 +424,16 @@ impl Ctl {
     }
 
     /// The user asks for `next`: the slider keeps it when the app does not
-    /// control the value, and reports it.
+    /// control the value, and reports it — unless nobody hears changes, in
+    /// which case building and routing each drag step's event is waste the
+    /// kept value does not need.
     fn request(self, next: SliderValue) {
         if self.controlled.get_untracked().is_none() {
             self.own.set(next);
         }
-        self.cx.emit(SliderEvent::Change(next));
+        if self.cx.has_listeners() {
+            self.cx.emit(SliderEvent::Change(next));
+        }
     }
 
     /// A key or a screen reader's step on `thumb`: a whole change, so it

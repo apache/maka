@@ -1282,10 +1282,8 @@ fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
 /// True for the characters that end a line (DirectWrite gives them
 /// glyphs of their own, which draw nothing).
 fn is_break(unit: Option<&u16>) -> bool {
-    matches!(
-        unit,
-        Some(0x0A | 0x0B | 0x0C | 0x0D | 0x85 | 0x2028 | 0x2029)
-    )
+    unit.and_then(|&u| char::from_u32(u32::from(u)))
+        .is_some_and(nsh_core::TextLineBreak::is_mandatory)
 }
 
 /// True for whitespace stripped before a trimming ellipsis so an end

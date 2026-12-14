@@ -1669,7 +1669,7 @@ fn handle(
                 crate::popup::press_beyond(surface, hwnd)
             }
             WM_ACTIVATE
-                if !activation_active(wparam)
+                if (wparam.0 & 0xFFFF) == 0
                     && !crate::popup::is_popup_of_host(surface, hwnd, HWND(lparam.0 as _)) =>
             {
                 crate::popup::press_beyond(surface, hwnd)
@@ -3996,6 +3996,7 @@ mod tests {
     #[test]
     fn wm_activate_dismisses_popups_once_and_checks_host_ownership() {
         use nsh_core::desktop::DesktopCommand;
+        use windows::Win32::UI::WindowsAndMessaging::WA_INACTIVE;
 
         let _ = crate::popup::take_press_beyond_for_test();
         let app = crate::AppView::new(None, Default::default()).unwrap();

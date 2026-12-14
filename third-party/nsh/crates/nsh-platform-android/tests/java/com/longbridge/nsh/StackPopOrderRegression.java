@@ -74,7 +74,8 @@ public final class StackPopOrderRegression extends Instrumentation {
                 order("the back button slides the page off over the list", PAGE, LIST);
             });
             settled(LIST);
-            result.putString("stream", "StackPopOrderRegression: PASS (push, pop, setRoutes shorter by two, pop during a push, back)\n");
+            depthCues();
+            result.putString("stream", "StackPopOrderRegression: PASS (push, pop, setRoutes shorter by two, pop during a push, back, depth cues)\n");
         } catch (Throwable error) {
             result.putString("stream", "StackPopOrderRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -82,6 +83,56 @@ public final class StackPopOrderRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /**
+     * Two pages of one background stay apart while one slides over the other (#5980): during a push and a pop the stack draws a
+     * scrim and an edge shadow between them, and mid back gesture the page below is dimmed, darkest right at the
+     * upper page's leading edge. Once a page settles none is left.
+     */
+    private void depthCues() throws Exception {
+        // The emulator may draw only one or two frames of a 300 ms slide: what each drawn frame showed, not polling.
+        float[] drawn = {0};
+        android.view.ViewTreeObserver.OnDrawListener record =
+                () -> drawn[0] = Math.max(drawn[0], host.stack.depthAmount());
+        onMain(() -> host.stack.getViewTreeObserver().addOnDrawListener(record));
+        try {
+            routes(LIST, PAGE);
+            settled(PAGE);
+        } finally {
+            onMain(() -> host.stack.getViewTreeObserver().removeOnDrawListener(record));
+        }
+        onMain(() -> {
+            require(drawn[0] > 0, "a push dims the page it covers in a frame it draws");
+            require(host.stack.depthAmount() == 0, "a settled push leaves no scrim");
+        });
+
+        onMain(() -> {
+            host.stack.backStarted();
+            host.stack.backProgressed(0.5f);
+            android.graphics.Bitmap shot = android.graphics.Bitmap.createBitmap(host.stack.getWidth(),
+                    host.stack.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+            host.stack.draw(new android.graphics.Canvas(shot));
+            int edge = Math.round(host.screens[PAGE].getTranslationX()), y = shot.getHeight() / 2;
+            require(edge > 20 && edge < shot.getWidth() - 20, "the back gesture moves the page part of the way (" + edge + ")");
+            int below = red(shot, edge / 2, y), atEdge = red(shot, edge - 1, y), upper = red(shot, edge + 2, y);
+            // Both pages have the theme's background: the one below shows darker than the sliding one.
+            require(below < upper, "mid back gesture the page below is dimmed (" + below + " vs " + upper + ")");
+            require(atEdge < below, "the sliding page casts a shadow at its leading edge (" + atEdge + " vs " + below + ")");
+            host.stack.backCancelled();
+        });
+        await(() -> host.stack.depthAmount() == 0 && host.screens[PAGE].getTranslationX() == 0);
+
+        onMain(() -> {
+            host.stack.pop();
+            require(host.stack.depthAmount() > 0, "a pop dims the page it reveals");
+        });
+        settled(LIST);
+        onMain(() -> require(host.stack.depthAmount() == 0, "a settled pop leaves no scrim"));
+    }
+
+    private static int red(android.graphics.Bitmap shot, int x, int y) {
+        return android.graphics.Color.red(shot.getPixel(x, y));
     }
 
     /** Sets the app's routes, as the core does for a push, a pop or `setRoutes`. */

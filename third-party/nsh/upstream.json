@@ -142,8 +142,8 @@
     "crates/nsh-base/src/diff/review.rs": "303a9cdf4a4300f3f2aa6013e5e2aef84eed975e6f4cb03df2391ef6eee248e8",
     "crates/nsh-base/src/diff/view.rs": "f70ad237cceb48dedb144f1f12648d1362bf3e1755b25071238cb64e1e409b36",
     "crates/nsh-base/src/dock/area.rs": "2a10dcea949f6e64db4f5aaa2bd62f8a025949364906b8cb2783d26d108b7698",
-    "crates/nsh-base/src/dock/compact.rs": "996ddbb6cb1c38854faf616ff92099ebe7688bb9c6971ecdf5bf3fcd8baceb66",
-    "crates/nsh-base/src/dock/dock_area.rs": "16255b5f706818208d9ec4bcd622a02be9ed8924715ffbef014f4829bc27a970",
+    "crates/nsh-base/src/dock/compact.rs": "a3e4614d3f653a4aee44ec1f4cb353a595198462cc0d263b85b2cf2bc7bf769d",
+    "crates/nsh-base/src/dock/dock_area.rs": "0756a1c4b0b8cf4e330b77ff7461fb328007a7ba1cd73cf8af005cb8e1cf72d0",
     "crates/nsh-base/src/dock/dock_placement.rs": "422f6cd737857425f15fb05b025d30cae3f793cc88d631e702d32dd7902e4547",
     "crates/nsh-base/src/dock/drag.rs": "cb71e56d9c38fe703bc59f67ff6b2f2514f9ea6076a225e19e6f0caf7d7ca0b2",
     "crates/nsh-base/src/dock/fixtures/bare_tab_panel_root.json": "3e6a100a3870a5b2aeac1d14eb312432515cc9ae529253bf9be13e8c48179e04",
@@ -219,10 +219,10 @@
     "crates/nsh-base/src/plot/appear.rs": "0a404849c8beed59767ceb209df936b7f3081512a695964f89f8ff803dc6a201",
     "crates/nsh-base/src/plot/area.rs": "a3a7662031cbe2aa6261893427293ab5cd12b051fcd36615f6f031101161403f",
     "crates/nsh-base/src/plot/axis.rs": "60612f0e049afa42e87defe23e06be61e41e3365c522508965e25d682768418a",
-    "crates/nsh-base/src/plot/bar.rs": "814dc912e1d1738a8a83d276236462ea31a719a41fd290885567ee6d463b23f6",
+    "crates/nsh-base/src/plot/bar.rs": "0e2ccb21f344e6995f1cbd02a0aba41ac24e28bd8e06551b500c17a2eeee36c0",
     "crates/nsh-base/src/plot/cell.rs": "94078b1958fe2cf3aa698e33c85f908ddc1543c49c055ec5972ffa650026fe90",
     "crates/nsh-base/src/plot/class.rs": "25a7f54dc06bdfe414b0d0e61dcafb8a65f27453f460e1e4253a4d98e474646c",
-    "crates/nsh-base/src/plot/dot.rs": "5acf018f2b630aea0b63c5ad7164f4f78054944188b868f36f824284e4a5a546",
+    "crates/nsh-base/src/plot/dot.rs": "ee3a91e50abea1a9746ae7c3e96255c96d059716f412e58a29357a5ed523df00",
     "crates/nsh-base/src/plot/grid.rs": "76aaca00a9a2676cc732d281ea9ee33c4b628b41f2910227a7a868c8ce78920b",
     "crates/nsh-base/src/plot/keys.rs": "9152699dc40d95c515019ac80d30083f0b9ecfc0905f8f902b7dfdaeccecb3ab",
     "crates/nsh-base/src/plot/label.rs": "688689e43c39d54210c532c75e80adeaa5b65cf737afc60e330b398bf188a6f4",
@@ -230,14 +230,14 @@
     "crates/nsh-base/src/plot/mod.rs": "c6ae062519e24202e21a60bece1af36d1b4ba3e208c69fb667f1a76a8f4ee570",
     "crates/nsh-base/src/plot/moves.rs": "5460c065daef711851fa845c83e4c4bd33b326dc3c7db1a6bfaedbf80dcf40ab",
     "crates/nsh-base/src/plot/pie.rs": "86757ab9ea0afb15d9ab97640228ea59c7f2ec8b2194f4a10928fd50e0c4e24d",
-    "crates/nsh-base/src/plot/radial_line.rs": "93b60fc2a7c8890944cfa35a7104d936e88c6a17ff2f2f7776eafcaf9d193a2c",
-    "crates/nsh-base/src/plot/rule.rs": "8e696dcb4a149df339994bf9d942f4cb0513f3cacfaffc8b025588c52d4776b3",
+    "crates/nsh-base/src/plot/radial_line.rs": "4ba6624d160dffbc1cb61335eeb076d67ec93e55d657da593e7abf5f2617c125",
+    "crates/nsh-base/src/plot/rule.rs": "8d7c43dfdae76efb73ce2409412df5003f8bd0bf134ee5be11daab4b3bf21fc2",
     "crates/nsh-base/src/plot/sankey/label.rs": "fe6d0595788f79462f69dfad313b6fef3d17304350b06c6f05e12fd7357b9016",
     "crates/nsh-base/src/plot/sankey/layout.rs": "754d707090ebed49e5e7f017a9358cb24bfb3861a0519834690c296bed244a1f",
     "crates/nsh-base/src/plot/sankey/mod.rs": "f4df9855712ed1ba3eed6d6d3e1fc4506e5c55a89ad32e9fce0011c47037af96",
     "crates/nsh-base/src/plot/sankey/pose.rs": "9bb9ffb4221f614eb1b0e6fc581d3aeb46e227950301829cd1b54200fea77ea5",
-    "crates/nsh-base/src/plot/scale.rs": "9d0a5e9e577e4dfb13b0950b4bff5495a5994529610a354e9d96018bac7f7ae1",
-    "crates/nsh-base/src/plot/series.rs": "9ccaa18aaf4f742e4764ff73345d237a19451ba5922f9192f8249c98eabbf276",
+    "crates/nsh-base/src/plot/scale.rs": "eb5f2d3592d136195464569f42deb91c38ab8a598b0b6652d5256b80227b2790",
+    "crates/nsh-base/src/plot/series.rs": "27100e6882b9bfefe8d7806d258b43268a4f2536d288a8bcd17142889b974f55",
     "crates/nsh-base/src/plot/treemap/label.rs": "d651ce91d1b11da57e177b3afeb0d89b290f6188b6d3c416201ce0987ee58400",
     "crates/nsh-base/src/plot/treemap/layout.rs": "9b5939fe65acc30d2c7c8be819eaa549dc4593de4ed4d298c9cfc20d36b5f17b",
     "crates/nsh-base/src/plot/treemap/mod.rs": "63ffe6ff462108e4325b248d576a83c756821290176f9cc7db8049e2749815c3",
@@ -331,14 +331,14 @@
     "crates/nsh-base/src/rich_editor/transform/step.rs": "41039ad30f581b0b02f5cb78782950324268af147baefe53e40f7467876aa651",
     "crates/nsh-base/src/rich_editor/transform/structure.rs": "09568a82c09bb4829e390dc8954c21894fe5952e8aa91063b3d383930e9612fe",
     "crates/nsh-base/src/rich_editor/transform/transform.rs": "ed9b53bd4dcd1f775c89893c39c9a0e2ab3ffd264e69c1649bc76b4be6ff2159",
-    "crates/nsh-base/src/rich_editor/view/controller.rs": "f591c21890674abe276ebaa2664fc3010ab852ee7f6f9151b6a55a2a3c42c276",
-    "crates/nsh-base/src/rich_editor/view/geometry.rs": "f1d3bbfd272ad07fd2b5f316c96b9bf7d3299dcebbb72234f8bbf9061462da72",
+    "crates/nsh-base/src/rich_editor/view/controller.rs": "f3e82092cd685a67ae1d6bd1feb239230accc7c8202a9f057511114f3a3b411b",
+    "crates/nsh-base/src/rich_editor/view/geometry.rs": "295e6979363a10a899686c4e6b67949559b9dadc2ecebc8b366537b32142f5b2",
     "crates/nsh-base/src/rich_editor/view/geometry_handle.rs": "ee57ab66bf3b7d2d9d118a38778005a397bfbc387afb458997121da0287c9918",
     "crates/nsh-base/src/rich_editor/view/keys.rs": "4e07091fe0cbd5cb1d845b13337c8a8f06603905ca3434d04411ed4d23b92dea",
     "crates/nsh-base/src/rich_editor/view/mod.rs": "9f9243dec7e59f319efcedc5dae81fcc2dac0712281f4081dee29dda6c1c5416",
     "crates/nsh-base/src/rich_editor/view/node_view.rs": "e5bdbb7bcbf0cb640032386e803d0a2fc48af61857136e09d6cb1c4d46ad21f5",
     "crates/nsh-base/src/rich_editor/view/parts.rs": "61d4e3cf853ead021dcb1c7bc9b2f755eeaf5a9889b4c7130fcf6d34a57ce0a8",
-    "crates/nsh-base/src/rich_editor/view/render.rs": "c96c19d77b80d72f4e300c5459da4b8175d0b42613c2b62d99da7079f039bd6d",
+    "crates/nsh-base/src/rich_editor/view/render.rs": "97b46eba29cf688951100399226da3f75cbe43188567ccee2f84ca29843c6460",
     "crates/nsh-base/src/rich_editor/view/session.rs": "9586629f25583f6a2468ce51978fe43ed1403f6bd58fc13e127122b8d3e982a5",
     "crates/nsh-base/src/rich_editor/view/table.rs": "b7415be982eb4fc74decde449230464fcd679c6a4ac145cb3bb348f756adcc72",
     "crates/nsh-base/src/rich_editor/view/touch.rs": "8890f504b5567704a64818aac8c3f4da00085557f0127556e1f61c102aa1be58",
@@ -347,7 +347,7 @@
     "crates/nsh-base/src/select.rs": "d1596777106b8a51e12a4089a8cd9b14359165dac8de20e0bc80d57476e5e44e",
     "crates/nsh-base/src/sheet.rs": "b309b59d2619edd40010d4e737f96bf55324351a17e49f692803e4f47d846bf5",
     "crates/nsh-base/src/sink_text.rs": "9fb274a5bd638ca0ce5dfabe50a1d45be79812a1e322e7fa82866d92a2cf969a",
-    "crates/nsh-base/src/slider.rs": "631e48fe2ffe1f79f2095dca9cab42a072ec85a52875609904346f8714ccba36",
+    "crates/nsh-base/src/slider.rs": "d5ac3878e1b295437d5d9cc3443c2d552039934a9ab56f3a83ac3da203ca25ab",
     "crates/nsh-base/src/sort.rs": "423e5984ca94bfa04b66e7b724f55f0a7d9495aa38e04ffcb872000dc698738f",
     "crates/nsh-base/src/split_view.rs": "be314c78162a38479bca325f061c881f5e99128155f2f649ef0cf4220dab7718",
     "crates/nsh-base/src/status_line.rs": "a95336175a92d70b5ef7acbcdce60af70b43506ec2418f9a77bc339953b2ba97",
@@ -414,7 +414,7 @@
     "crates/nsh-base/tests/base/dialog.rs": "d142159a68a2f66ea3ec0d6e6413197ce903972ef153f76ffbe0d7ae74707f8d",
     "crates/nsh-base/tests/base/diff.rs": "f970511584267186de37f135e8b92f1abba618613f13a89e46aabb3a2f56bfbf",
     "crates/nsh-base/tests/base/diff_highlight.rs": "462bdfc1365195a7c06e38e94f36fc2464f17555c60d274ba658d79d36cb2d1b",
-    "crates/nsh-base/tests/base/dock.rs": "8d3c6aba3cfacf2762ed2c188b629485bc20e9169abe5a0e97412efef188dac4",
+    "crates/nsh-base/tests/base/dock.rs": "9347089da1d70f6e8b50e22f24b0a921d22b629658a53d2a9b75fa9fa91997e9",
     "crates/nsh-base/tests/base/dropdown_presence.rs": "d6a83943db5edac574b5f71af7c85176e0a3f7d4a9ca4537deabb94b720fa478",
     "crates/nsh-base/tests/base/editor.rs": "7369aea5144719ff19aa8b6c52ccd88784e3a40302d970e48c163c32ed6eb787",
     "crates/nsh-base/tests/base/editor_completion.rs": "e07e714b7132505125070b2c0e8d9cbea0c34bbd1bf147f5b2c4e8c7d1a1fc4f",
@@ -450,7 +450,7 @@
     "crates/nsh-base/tests/base/rich_editor/edit_cost.rs": "ac3bf2f5f0f76fa5828649083c7a4fb0458eee4474f0e4e75f784a3454bb825b",
     "crates/nsh-base/tests/base/rich_editor/extensions.rs": "2b9c47ced15a727e5bc14a0bdb480f58d41589bdf04a5c9049d0fdeac1abd2b0",
     "crates/nsh-base/tests/base/rich_editor/layout_hits.rs": "688c4c14e1ce7359a91798dff70dda1c140eeacbad6f2c7fc1ead41f86a3a56d",
-    "crates/nsh-base/tests/base/rich_editor/marks_clipboard_history.rs": "67eb639bb021d3594644a02c4d8b2d89d14d3c0cc124d3398a6f37a2a5ab82ed",
+    "crates/nsh-base/tests/base/rich_editor/marks_clipboard_history.rs": "59586525a9cdc33a136c46b25e6cbcb07176b6387b12f79180b69e2b73dbc475",
     "crates/nsh-base/tests/base/rich_editor/mod.rs": "266e59ba0ee928c2eb87f1f55c7111b5e691396dd729840905cc62cc2f19a769",
     "crates/nsh-base/tests/base/rich_editor/node_view_presses.rs": "eede6256d4db31c4128a4e26df061120e14fde7ca5e2040b50a517df0cafa451",
     "crates/nsh-base/tests/base/rich_editor/selection.rs": "ad026a53190a668295c7c24a20cc7830b6ebdacc74038314a81784a3381412bd",
@@ -467,7 +467,7 @@
     "crates/nsh-base/tests/base/scrollbar.rs": "791ba3f813b149c256e25951fc0959ac8c63fa151ad0880a67368af0f22a7f3a",
     "crates/nsh-base/tests/base/select.rs": "085e51b38e5c6b7a44cb1e473271efd9ff498b590510a1b8918fb1c2ad36a725",
     "crates/nsh-base/tests/base/sheet.rs": "e163ac36be9f8bc513d26fd68edb3942013cc58703de63c005abb1f131de0cfe",
-    "crates/nsh-base/tests/base/slider.rs": "380fc9c2829a8e69b6294a1a8c1a144123c89856f427c8a647bcd6f49b72d687",
+    "crates/nsh-base/tests/base/slider.rs": "9c9098dd815277b190c3edd176d8b7df0252b82f730ef574f010b81545028d76",
     "crates/nsh-base/tests/base/split_view.rs": "74d77b63ad2bab955f5d8c00c215aa8d335153dcabcbc311e355729da5f18a11",
     "crates/nsh-base/tests/base/submenu.rs": "9d7f7a278173a3a21f7a340d89eb21517badb7f8d354c58522341a0efff985d5",
     "crates/nsh-base/tests/base/switch.rs": "7ec14a6d5201b11ec21c3055a13ec39a0977035a0220030d23592d06242668cd",
@@ -507,12 +507,12 @@
     "crates/nsh-bundler/src/types.rs": "c089a92f73f997d25733a5eb0bbd29eaa0a584a8848ee6c9a45df1992f6ccbf1",
     "crates/nsh-cli/Cargo.toml": "45e6f9a762353fd7f1a1cc4f3e0044f9238f7645337873dd4ba1f7379b39d999",
     "crates/nsh-cli/build.rs": "3cfbc2ac3e90411f0e7198e3c13f89029748fa95e79b8c412aeaa2f805085e46",
-    "crates/nsh-cli/src/android.rs": "ca131b93d1c1b016a66048f31a910ad3efa9cc42a9f8d611e703aa2146a1b029",
+    "crates/nsh-cli/src/android.rs": "aee38ffc7a673008731c9cbe63616b8d21ad39115fbc5369934e7ad9162c09a6",
     "crates/nsh-cli/src/android/class_file.rs": "0d9f5faae6d69b5181f9bcff96869af3516dd5fd70115d7bd2b300810fb3d469",
     "crates/nsh-cli/src/android/libraries.rs": "afef4505358bf62966ee6b7c2bbe13f936331fd163b9ac923162c7d6dd09acc9",
-    "crates/nsh-cli/src/android/library_manifest.rs": "efc3e522f3b76081ec5bcce4b98092a8b47679113be16ea7cd6507b1f18241b7",
+    "crates/nsh-cli/src/android/library_manifest.rs": "ea3238bdb8aa52a7f634962faa7caa86bb409905227771fbd833bc48b4662992",
     "crates/nsh-cli/src/android/library_resources.rs": "ad5c9e0db4fc4fbbb9eb2532ae454405f02506071822232a2ee5134f2bf07c64",
-    "crates/nsh-cli/src/app_extensions.rs": "ff53642c76ad2d3b0d840d20337a2516ad7d6c079d407fe59f261596995e3d02",
+    "crates/nsh-cli/src/app_extensions.rs": "7e9def328fb289ca2f333d4d1893b3f15174a320249f2ccce573652b98b0cdb6",
     "crates/nsh-cli/src/apple.rs": "cbe9bbf5ef1037c40b5c237c44d9295b3461ac0bc99356da781af247bfdd7ff2",
     "crates/nsh-cli/src/bindgen.rs": "79c13c61b113eacd3d8f2caaada4e6605acc7f4dab9ce376f41ee9205d345b2e",
     "crates/nsh-cli/src/bindgen/wasm-bindgen-0.2.129.js": "5823060057ea5de1326121c1132d558d8f96d1fa8c23fb1270a132b07ac9af06",
@@ -527,12 +527,12 @@
     "crates/nsh-cli/src/icon_resize.rs": "a0b5dd3a25a03124787503d3d4128df73c97e813d85752de9b538eccb05336e6",
     "crates/nsh-cli/src/init.rs": "985088415107cc7efdced03a1cf0146ca7fcfc9103f6370105e8ce3a75a7a86f",
     "crates/nsh-cli/src/linux_pkg.rs": "73df97fcf57fabd8bc127299cc75e8008f9d04709503c9443df4e559a9a931b7",
-    "crates/nsh-cli/src/linux_store.rs": "1effb4e946cad759c72fd7bd21b2720a35dade46daa34868c48497fa96e7ef0c",
+    "crates/nsh-cli/src/linux_store.rs": "016e6a1661f459a242ddd1ae558ade59a448da50abf5fcfa448cf32a31826484",
     "crates/nsh-cli/src/logger.rs": "ba3c001dd0bbbbd9d68200f19299ea1002ebab8e14842eba1b5cc6c69ada10f0",
     "crates/nsh-cli/src/main.rs": "949fcde22c37535b64506a319d04179f02b3306a422598c81b1aa0e2a3f64685",
     "crates/nsh-cli/src/module_meta.rs": "84dc16b1a3383741cd719c276a518b7b75e88613908c751802c1ad3d1a4d659b",
     "crates/nsh-cli/src/msix.rs": "46454b87e3293def4499e204d9fc1816614c31dd7947168a9c368b4ad779ef58",
-    "crates/nsh-cli/src/native_features.rs": "3fdbfd170e2574d72a9a2aabcb2d46ec65a650f39cc63be707bccf4edf903b9f",
+    "crates/nsh-cli/src/native_features.rs": "0a3012641173539c9e6f954e110f6fd48a0eebc248ad661e5787c9084027ca12",
     "crates/nsh-cli/src/nsh_lock.rs": "2cd12a33481cfaef0b21c3cb6c6c36dfae7d12588d02978ae7118cc58d2dbf84",
     "crates/nsh-cli/src/nshm/cargo_toml.rs": "3cab8e43caaa8f5db73618ec27bc51215dfd6574eda5dd3c74736c6973aa9819",
     "crates/nsh-cli/src/nshm/dep.rs": "0eeda3e5b6b0629bd3cb1043bbd1e07fc77d4e1b9ff4df35a7f4a18806dd2544",
@@ -540,17 +540,17 @@
     "crates/nsh-cli/src/nshm/manifest.rs": "9b78173ae395cf6d6aa1d1e4462ff09534d1227febd6433969a50b412be3b241",
     "crates/nsh-cli/src/nshm/mod.rs": "1fd747e5b6fd5b7b49b85ab5da7570578362ac4c6cdf6fb1121c65a3faef222a",
     "crates/nsh-cli/src/nshm/resolve.rs": "6a08db7ff6506f49ed4d7903f485a9819807fd490a44075c01fedbb41b4c62a7",
-    "crates/nsh-cli/src/package.rs": "fa9e6e596c294d7c745856454186c3c14fe2f0c231cd5132ae2787f95e917734",
+    "crates/nsh-cli/src/package.rs": "4e2db9dfee6b66d24f8ae4205970a75d1b46be8484928ba7e9a86cb6eff40ee7",
     "crates/nsh-cli/src/platforms.rs": "071d331a051c675f8d0d960593d4203e37905d0e43baac5cb63a7ce01ee78956",
     "crates/nsh-cli/src/play.rs": "ae1bfe34385cd1d9c4e492f8ff5a815355a620072dfd92ac19a12e0731867000",
     "crates/nsh-cli/src/provisioning.rs": "6e52294447f88f40a0ee57d045080019a209bdca9ad62edef413d30c947a4a66",
     "crates/nsh-cli/src/publish_ios.rs": "22830de430935f8c53e334a03c65ae9a1c0f23e5203b78ddc844f160dcd53ca5",
     "crates/nsh-cli/src/publish_windows.rs": "b3185f0de73effecc76a74349c7668050a46e57f738e505ff497654f00cc7882",
-    "crates/nsh-cli/src/run.rs": "7be2d0ea2d1355d0766160e5e002cbfaf3e545915cb7f9fb5ea438c392679e38",
+    "crates/nsh-cli/src/run.rs": "fca54e7cd868ed755025fa6b2e42417c90f8b0d64bb1573175fe9ccb14b26ae7",
     "crates/nsh-cli/src/runner_link.rs": "c18e2e1eea92c33abf6b631dbdac9cbb9277c0ac2b206199b6a2f667ef90ba1d",
     "crates/nsh-cli/src/runtime.rs": "5850df28b7880409e886b44e93700a4c7f9c6e2674733196fac7b35a3336cc5a",
     "crates/nsh-cli/src/runtime_nshm.rs": "17de21d65c077e46b41d2a6b0aaed81041e8f7915bdd20895649de3365c6e529",
-    "crates/nsh-cli/src/rust_app.rs": "094a7c3a945835d14e6f9a0fdcc06d69a136950eefce55569616fe1d9ad06d8f",
+    "crates/nsh-cli/src/rust_app.rs": "94bc4e00b4e3cf02adaa2d583bf8bfad45eee22c59ebafaf6f902ce55d9ff8e9",
     "crates/nsh-cli/src/self_update.rs": "f8df65de656e97ac2838a6a9a2275887ef61800332eacb19563999f9f740a549",
     "crates/nsh-cli/src/sign.rs": "50d1afbfffffddf8ba9062cfd00ca17adfa9f998c9c277aa5dc9d41b01fa13f0",
     "crates/nsh-cli/src/store.rs": "26166c2627199fbd0e633cc4becd13635783bdb330837e913c24c79241b4cbd4",
@@ -576,7 +576,7 @@
     "crates/nsh-cli/src/test_web.rs": "417616969fb6b49e2cf6b127b5a8d598eeab600cbe8ad66ae137260fef06363a",
     "crates/nsh-cli/src/ui.rs": "2b431e11f1cb9b98a7b95cff02b0feb28b5949b3b2dc93f6bd14d049aa754851",
     "crates/nsh-cli/src/updater.rs": "39117138900c34a98d08c830fc1f3a73dd274deb49705b20c1132271b27466b4",
-    "crates/nsh-cli/src/web.rs": "f1906fd8c316cb345094db61cc1c5addfd2fcf5d5cb86155ef4a8ec2fd31a11c",
+    "crates/nsh-cli/src/web.rs": "33cdccd0dddce52875543a0b6183b54099f4d3740952d98a20194c2d83e76f63",
     "crates/nsh-cli/src/web/compress.rs": "c7f2d3fe1b404cc32c62c950debc2f8fe4ac61993c2c7e7232ac75ab977165f0",
     "crates/nsh-cli/src/web/dev.html": "45e1017481d876a6546c8689cca20f118a620562517b91cf727447370f7b0888",
     "crates/nsh-cli/src/web/index.css": "607eb77db75e9a97ae6f092b7694a1941b1fad9667329e30381c254b394ef6c5",
@@ -588,7 +588,7 @@
     "crates/nsh-cli/src/web/start.js": "df96592e3db62013504c8df3a5d37e5fe953b0a06917b316e5f061b6d5aa9a04",
     "crates/nsh-cli/src/web/start.test.mjs": "3c904dd6f723d6987fa90fff087ea453e73437b6de04394a22ead48d13889703",
     "crates/nsh-cli/src/windows.manifest": "8a40af548012a36f23103a575ab973b4efcffdf6b5f03d0c03d7a4c83ed964a8",
-    "crates/nsh-cli/src/windows.rs": "a0ce102b950f13e2178b9ddf52158f0a52ea8585a6cc3ed5542bd173b2e9fac0",
+    "crates/nsh-cli/src/windows.rs": "0e1d98959af40880709ad417d2fffc6c1bd326431d308da591d0e3f60b68be9a",
     "crates/nsh-cli/src/xar.rs": "edc17b3a8afacc5afa3d8e1daecc707e0b365cf15c01910d059cd5b10b514fb6",
     "crates/nsh-cli/tests/cli/check.rs": "67f492be1f953e5212c92de0890b4c4963e66b38fcfcff9a81d0de8166f6b614",
     "crates/nsh-cli/tests/cli/check_json.rs": "0ce01a77a9d9d803c8e6e129b5f36edd80ad93cc77a5ec84a4e9f541ebc47028",
@@ -617,7 +617,7 @@
     "crates/nsh-core/src/app_dirs.rs": "9805792d7e168b301051ce4ff9408602852609f8ba6dfb7cd9f5a4d1a3b3c2a5",
     "crates/nsh-core/src/audio.rs": "786d4f7ef23d421e9198ffc8e27435b18bd6aac2e455519e80287556f42ea3a2",
     "crates/nsh-core/src/byte_size.rs": "9cbaa27c69a16eadbc40b898a0ed683362a7c1c1bce39b7f2fabf8b26e46db43",
-    "crates/nsh-core/src/canvas.rs": "bca8ba76091fe8270a09b0f1be62800068f3e30c62f956e27f1d01cea56328c3",
+    "crates/nsh-core/src/canvas.rs": "d5083438aab62bfb7e12dbd1183ca811efff73268bf8ce0ce4e0d0952309af9c",
     "crates/nsh-core/src/canvas/damage.rs": "8031ba32162562a37aff42b14ae68f51866eecc61481b8e144e57eb338c6aed7",
     "crates/nsh-core/src/canvas/hit.rs": "2e3528e7f911e5d4ab735b19e8f79a54a037748598edc88dd9309195106b8e36",
     "crates/nsh-core/src/canvas/render.rs": "17b5130a52cfe2f4c2de0f190657eda799c3c24aa9c95e924114f092eda4173c",
@@ -629,7 +629,7 @@
     "crates/nsh-core/src/core/canvas_render.rs": "0e54b8fd19e2aa4f049f165879902053fe7aa1009b00b9c36f456aa327d697d5",
     "crates/nsh-core/src/core/classes.rs": "517f8ed7a721186c2799b2759a79735e45375299b696cceb8a49a22e187fc1f5",
     "crates/nsh-core/src/core/component_host_tests.rs": "4328cfa841edce5ee5dcb4cb547d89a398a51f7aa98c432a434e0b72ea53df39",
-    "crates/nsh-core/src/core/components.rs": "db65b571551b8cd53614b2078c073f15f6b70b01e2a349de74295a9554422108",
+    "crates/nsh-core/src/core/components.rs": "2af60c060a88ff807559bbd77eb6aaf09f63257de6258b48c0b4ef60330677dc",
     "crates/nsh-core/src/core/cull.rs": "1c69aa582298e97e877ee70c0795ed04e5bcaa3519d08b3f1f75823290ed56e2",
     "crates/nsh-core/src/core/each_placeholder_tests.rs": "b893a7a87c01a4c64c694f1612cd80c177ada22ca655cde924c0ce791c50ce4e",
     "crates/nsh-core/src/core/edge_pin.rs": "69bcf79d3e2f8fe811e3ec5645843f9084c8a9500a63a9ac6d117e51b6c85eaf",
@@ -639,10 +639,10 @@
     "crates/nsh-core/src/core/layout_cache.rs": "3bfc463f5ebd7cd1a50d931aa2bf5f1085df7f168f62cf53515f7a261408dea2",
     "crates/nsh-core/src/core/layout_scope.rs": "dc507cd84060194b8684238d991a31328576591d7bb84fec43c4283c862b3b5f",
     "crates/nsh-core/src/core/layout_tree.rs": "a28be33b132f5be8fa39d741f17997ae3b67b414f75be96506cf0316af7d114d",
-    "crates/nsh-core/src/core/list.rs": "42e579ed6492459cca99b3803badaf18ad0e3c8c37578391ff96ebd42d32452a",
+    "crates/nsh-core/src/core/list.rs": "5d9a36361ea1056ddbfd768a54ccee0556a107bc366d058d6ddfb357e35d7aed",
     "crates/nsh-core/src/core/list_motion.rs": "97bfa026cb2b53f2afc08f31ae4c097719a7675569a5a177bb6556687ba58b6e",
     "crates/nsh-core/src/core/measure.rs": "9183d4bdd01f742199dc67117dea8965d040600ade7235e7378ead7b8e5e623b",
-    "crates/nsh-core/src/core/mod.rs": "6feb89edc9bea8554717b10994913cfa86159b7b92ccbe885ce50e38e66be81c",
+    "crates/nsh-core/src/core/mod.rs": "2046d982bfb984b147e2cd390663eca1ca634137e936d1d65f381cd5c419eb32",
     "crates/nsh-core/src/core/overlay.rs": "0eb0c63de73948c13bfd5bd3d45efd0807b66862dd29c47dbf8cae5c9d87c6b2",
     "crates/nsh-core/src/core/pace.rs": "884aefe8c0a8a10c2ddd7ba68b09d776204379d3b4d0523df1a556a122228d27",
     "crates/nsh-core/src/core/parent_viewport.rs": "a7b8b992cbbee216c7cfd6bd3dd9bceadbee338da6700515bfda63c2e722ae70",
@@ -659,9 +659,9 @@
     "crates/nsh-core/src/core/slots.rs": "4ae583a56b21e93cefd9d73ac83ed1f409b70d1b0c6ea8f9622ac1ddf164667d",
     "crates/nsh-core/src/core/sticky.rs": "a2f3f4bd0345585ed1e86e2de83800c5b2040cde1ac8a79bedf80ba87112d361",
     "crates/nsh-core/src/core/terminal_layout.rs": "74268b6bcbfab06d19cad17fa2865152fadf3826db800f4d4cc6d93b68593600",
-    "crates/nsh-core/src/core/tests.rs": "fec17444dc19e56b1cd2d4ecfc7936e24add1ad8f3256806fe9db616683822b7",
+    "crates/nsh-core/src/core/tests.rs": "fb59462e07ff7d11f7adeb43c94e80224167998cff347bd72409eb4562ecde62",
     "crates/nsh-core/src/core/touch.rs": "c468d27aca9d8dbe8a2087482de4c376775a08464d840f33364ee67898d3f498",
-    "crates/nsh-core/src/core/views.rs": "ee84283bf8eda4df0d3b77b579d3b058a860efb87c453501a23aed550f4ebf3a",
+    "crates/nsh-core/src/core/views.rs": "01ac76ce960ad875ece1d2c91c2340a1f6deb9c8c1e68f5c55ab0e108785587a",
     "crates/nsh-core/src/core/watch.rs": "672e5ffd8792a786166c1773f57f5c2458a1fff05eea7bb63af1118d2c92441f",
     "crates/nsh-core/src/core/web_evaluation.rs": "a1a0db177aa46c853918081692efac325576c371cbd81d090bb7289e496698f6",
     "crates/nsh-core/src/css.rs": "8365e3bbfb36d8b5cea17abc23aeb10070a3aef104ef78b5ad7fcd5e59bee262",
@@ -675,7 +675,7 @@
     "crates/nsh-core/src/desktop/window_state.rs": "898223eb88cc886216ec919b8031bb13607e5d7e8d3527b91c86a65de53fd273",
     "crates/nsh-core/src/effects.rs": "de6cd7e2cad659570b17baa25679133dae54bb0e8b1eb41ba4597880ecb99ae9",
     "crates/nsh-core/src/element/accessor.rs": "e4fb20edfb928be45ef5e4bfb6449ac58339ba15ef9a99d48c2f326136e4c7c1",
-    "crates/nsh-core/src/element/ambient.rs": "a5dc55709b710580e483148d95c32f9cefb79dbe4225c517b3765543ab87caa6",
+    "crates/nsh-core/src/element/ambient.rs": "53ef911b2e4005e8627ba69b82a68714c2a9297d7b4359276938387c8b0e06d8",
     "crates/nsh-core/src/element/animated.rs": "4366800c036b46387c41c970759e0a2c0a474f7636869f8312da0757b48154f2",
     "crates/nsh-core/src/element/asset.rs": "ea49f6e5a1ac75ce771ea3199b38d12cea69a0c09acc655e22a727c32c3592c4",
     "crates/nsh-core/src/element/audio.rs": "26ee001d7f68d973bbc7494632dcedc31dae6b3e40f3f76a7fbfcf3a7d9becd0",
@@ -698,15 +698,15 @@
     "crates/nsh-core/src/element/js.rs": "ba79bc9fe0a1287bd65a11f05fa481959f2d3a327fa7287b723cefd654722e95",
     "crates/nsh-core/src/element/json_host.rs": "afec69dda6dadc8c391c73a050b9780efa1142ec330c1477ffb800ea72fdc4f5",
     "crates/nsh-core/src/element/keyboard.rs": "6758cd822f942af1fffb0827ed50a6beac8b8c1e17137a60704100adec769898",
-    "crates/nsh-core/src/element/keys.rs": "dacbf5105cc3e085c292637a07323b3cf14d25f2e19daac95a203b8fa28549f8",
+    "crates/nsh-core/src/element/keys.rs": "101e40e4fcb5aeb696119f165d21e91a6b6aef8697d3183278288feedead9706",
     "crates/nsh-core/src/element/menus.rs": "44568e63e63f6a7e202a5677e2c0af1f0055e470573da7a0824fa9218ddd4f46",
     "crates/nsh-core/src/element/mod.rs": "48763195a5afe2affcc07318b89cb136b077c5e759b84fd9d63ee1394772dfea",
     "crates/nsh-core/src/element/module.rs": "6a46f83159c0205b9c90ea6b75b46f674bccce80cf57e4b42758fe79e422fbf1",
-    "crates/nsh-core/src/element/once.rs": "d6b74f9a1d7fd822d9b3ff43cde810ebef993d2411d22de0d8e2582d5f4194f3",
+    "crates/nsh-core/src/element/once.rs": "03687eec207fd7c77180b6ab0b497a2859d8cee6286abca1bbdfd640784ad5dc",
     "crates/nsh-core/src/element/palette.rs": "56a631d4e5bb3ffe02241618a7f16f999049946017de61a29606c12ca6b1c325",
     "crates/nsh-core/src/element/prop.rs": "bb58cf591356a6c5cd8e9ffc1698285ea46ecf4948c23020d597b4840c06a96f",
     "crates/nsh-core/src/element/quit.rs": "6baa76d07b4ad9c8b078c19675a19e40ae175da4088991f3b906218968ea28f6",
-    "crates/nsh-core/src/element/reactive.rs": "b507d3153c583675a67e9301f2c512e8325ed72a1cf2f7f92adb8098e8e14d7c",
+    "crates/nsh-core/src/element/reactive.rs": "f8db96645707a00a20f2f1a53be59963e7936c6bf4cd5c85d892e30b9520312a",
     "crates/nsh-core/src/element/reactive/tests.rs": "5e532d9d2d5e7f62fe3fd15a5ad2c08982dfbf94d7a560794544559d42c6f2e9",
     "crates/nsh-core/src/element/renderer.rs": "e0012d12183945e535ed0d5056d107d9d1b21884fb26795a781668edc15bc291",
     "crates/nsh-core/src/element/resource.rs": "eb8ecc943f67d93ebfd121b30ec109f3fdeea12749af76afe848fb49d84d2075",
@@ -726,8 +726,8 @@
     "crates/nsh-core/src/file_dialog.rs": "45ebe4bb2698960c80930a8fdc47b11776a07d30a881a63f6efedb7078601f86",
     "crates/nsh-core/src/file_type.rs": "127a862ed9d4249a0a800d93f9e7160810dd9d28d157390764be0c56a82770a6",
     "crates/nsh-core/src/filesystem.rs": "b6211b899a5601b7d989e540775a611ea4650875aa4a0440029bba737dee145a",
-    "crates/nsh-core/src/flatten.rs": "22a50a7c303be1d5fe18cc47989880dc409ee6c7cffd5203f92081242dc98aaa",
-    "crates/nsh-core/src/flatten_tests.rs": "058f44de0435365ffbf8ee1da5aee9680e453bb636c953fb222c3f3cd8cedc9a",
+    "crates/nsh-core/src/flatten.rs": "54785f77ec7ce04678e0b483cbe92bd194f2b57225733c30f02f42b3088c5a2f",
+    "crates/nsh-core/src/flatten_tests.rs": "77a6bff24e5e0025a34c1020a75c500002fcc34333be3f39043576dce6ba509f",
     "crates/nsh-core/src/geometry/length.rs": "ca5057f8fc5f3c8ba291e218e944321376a93326a4cf718b347fbb7880f7332a",
     "crates/nsh-core/src/geometry/mod.rs": "1facd3aa45ba022bbf3c3b68fae51479e5033b1ef6e16bfb69e294c6a2a39373",
     "crates/nsh-core/src/geometry/shapes.rs": "cb80b4e070331c90d2966a5d498434ec7b1a725e42c5ded37d6020e10fc795a9",
@@ -739,7 +739,7 @@
     "crates/nsh-core/src/gpu.rs": "ff32812d37fec519df6f7a97ceb4c94d81072c7cb443555fc246f45e43753aa0",
     "crates/nsh-core/src/grid.rs": "7f668a1df008f999f223fbda6e8d308e0fc7a6e32d279bc22e53ff17c05a6e4b",
     "crates/nsh-core/src/host_channel.rs": "4e4e83fc0445fd1cfeac95ebc7ad53786fb3671b6b719c3e5e5cc376ca9a3212",
-    "crates/nsh-core/src/i18n.rs": "1c64734213f2c0c6f6d4b53a7bb72a37575c2d674199d0e2d0fc894008f9e9be",
+    "crates/nsh-core/src/i18n.rs": "b63dd6236d2863ff8383963e13b6b798bb2708f62bdd8ce66d15c0d55982eb0f",
     "crates/nsh-core/src/id_table.rs": "8f1a4be3ad74597557910bc460acd42be4fd1268607a15115e82cef19a894792",
     "crates/nsh-core/src/image.rs": "fde482a252d1738a96a7011292df2ed8d26c3899a37d192e1a1002b440115b03",
     "crates/nsh-core/src/image/animation.rs": "5c334b5b29489e842fc5ca17f44bb67c7f0f6e0f25ee8e6013a0cfca7474dc1f",
@@ -763,19 +763,19 @@
     "crates/nsh-core/src/js/style.rs": "9981c1f7f89e87253ef3bbadd10ac751cb1bb44afa3bf32eab2a3d39e6296b3f",
     "crates/nsh-core/src/keyboard.rs": "5457c39081146deaa5232ac4fb2bc8bde4a95109a6b90362d8ab49fe111ed660",
     "crates/nsh-core/src/keymap.rs": "d90b3d3698a27aba80fdc88f0b55917edf5e04f5e21f6dae0517979be968d072",
-    "crates/nsh-core/src/lib.rs": "011beb63f55a162a61e6e1b5a4a7b8aa15bb95d6ee00d1041ccde2ebee1690d8",
+    "crates/nsh-core/src/lib.rs": "9ca35d49fb4e3f765591d036fcb2b84a1fcecd9362682dcff0515af068dfdbd5",
     "crates/nsh-core/src/list_diff.rs": "b3d6089a94df9b3ddd4aa7e35c7761afa8674f56c61dd6eaa1806569104214bf",
     "crates/nsh-core/src/log_file.rs": "d7f70dd5a1ffe2e1e016ebf96f4c668bd5e1abc297b7467040085f9aeb692910",
     "crates/nsh-core/src/main_thread.rs": "4bfe39ea4977b8a5e3941bd7901b0c4410906a18b54ea42f7cd73f5be8b167c7",
-    "crates/nsh-core/src/mobile.rs": "8c7d348cdea2560d86c1c7e83f9307c66ce7caac4359a1b8897d7bdf4e3c71aa",
+    "crates/nsh-core/src/mobile.rs": "3e333155a3adbb08292d3fa9e3584643b1d724dcc279a6280c912ee9faf7d800",
     "crates/nsh-core/src/mount.rs": "9b415fc7c96d248f194f618f96f240ddc77c60605cdbb65c4018ba4858a0fa35",
     "crates/nsh-core/src/navigation.rs": "b7a3bb9169e474ba867b34161faf8742ebd8ae487572aa6fad706737178843b8",
     "crates/nsh-core/src/notifications.rs": "b2a958b5220f95bebe9828dff709c53047882bd4b342cae64eabf4e53217a14a",
     "crates/nsh-core/src/open_url.rs": "dfa98506983b279af27665f9201c577aba3605403fa08726e5b4d89e08fda7b0",
-    "crates/nsh-core/src/ops.rs": "07998f844742312a35eb0fd2de62118db01e745fc49ae984df4dcd8bf373db99",
+    "crates/nsh-core/src/ops.rs": "d48c51ee8e88936d4388dd491a49c2464c882cc30532b63fa528c1bef223547e",
     "crates/nsh-core/src/overlay.rs": "78d46eb196114320630efe8eba2e0fb079f659a93e2c1b38802bdd1c11f59f2a",
     "crates/nsh-core/src/picker.rs": "e8970a1528c8d9023d9a570d1b58bb64df9a72b2ab8968a948cab7ab2207ac36",
-    "crates/nsh-core/src/platform.rs": "1ca7cbd14f5a84a4df7f504fb8dd09931a07ce4b8b865d756ac652cc2617b44a",
+    "crates/nsh-core/src/platform.rs": "5f2589a2cbe50be7d2b2a5c920e674bf8393dd2cbd1db589219c90634982afb8",
     "crates/nsh-core/src/platform/clipboard.rs": "a8f309fbab8d19cde19d5fbe44577d8990fe012eb1f3a3edd98e1f418b3d4d13",
     "crates/nsh-core/src/platform/web_evaluation.js": "53fd91e63a9e3537343e00814a9582dfa44dd76e5b2d7259299d32419fbfcd4d",
     "crates/nsh-core/src/platform/web_evaluation.rs": "b4c9ec345a30d35ce0713d2e1cec0a6bbc89559fe4939d9d1e1643f4194b2d9e",
@@ -839,7 +839,7 @@
     "crates/nsh-core/src/tailwind/tests.rs": "e5ab65c7d195611687868dc8d838b202a236477d1ac865a57ae21d687a10d5b1",
     "crates/nsh-core/src/tailwind/theme.rs": "97552220fce2e61d719c42e165a0c99457c5ea60bdba117505c0bc0a40a329c7",
     "crates/nsh-core/src/tailwind/utilities.rs": "c7c6fe13571addcf675c01792c1ae5b108169487a6014819cd045e2dc7a3970b",
-    "crates/nsh-core/src/text.rs": "e7c2f35c969a65d903ab5c2af0c6de33820c300c6ef781b668244bdfe764c6c9",
+    "crates/nsh-core/src/text.rs": "35820be1a78d881c9f083362971f49d46fcaf76d2538de1c69c21e708617be2c",
     "crates/nsh-core/src/text/woff.rs": "b1443ec1db12a353fa1a6f756a08cce4c4e2e3f2d874acc1f45a55b10af0f949",
     "crates/nsh-core/src/text_edit.rs": "faaa2fd217d781ce85091ad5098766055fe4e9cd4b35e371d59c1146da72cc91",
     "crates/nsh-core/src/text_source.rs": "d32bc6e9f66f085b7ae838a0f1dc9275be9fde648ae34af98de1e061813ba5a6",
@@ -878,7 +878,7 @@
     "crates/nsh-engine/src/gpu.rs": "99f8d1bac63597562e5424376a8258c9fdd1de7a2acc983d876150481eebc1d2",
     "crates/nsh-engine/src/gpu_off.rs": "a20d303e2093023f1226f990f3ee8f1c6b9607b97b385cb3eff2b923d41518c5",
     "crates/nsh-engine/src/host_channel.rs": "7b958ecd9bb4c9e7e0acb44f8fa2d823c88659d16ad302feff0ae9a4566500ad",
-    "crates/nsh-engine/src/lib.rs": "af3d426218270f71138828eeb1c37598d463da95f771d475b2ba41f013fa78d8",
+    "crates/nsh-engine/src/lib.rs": "02556c9119b1f00a8892dc2c0554b8efcfc98514b5cd0d9d622b33f07ad5bcdb",
     "crates/nsh-engine/src/local_storage.rs": "bf75d06d4d917a14b6d4f08abb10d385c68ed4ab50b6c70c4851cbc72ad3f631",
     "crates/nsh-engine/src/logging.rs": "5b12d14db31b4be422a80b1a18425fd1bdfc92fe46b2d9a93cdb2497eafe2818",
     "crates/nsh-engine/src/net.rs": "a7161001ff83d41868e612d017efe894b31844193665276e7bd5683bd4202211",
@@ -889,7 +889,7 @@
     "crates/nsh-engine/src/shader_off.rs": "cc3a626d2013fb3c4492e163c2c105c7986b3148235e97b7dbe2dec12353f76e",
     "crates/nsh-engine/src/shader_surfaces.rs": "af05069bce90c7dbe8fa2b14476a1edb88759ee4a2fb152962ad5071e5b0a715",
     "crates/nsh-engine/src/shader_surfaces_windows.rs": "056df17df7c0000b2a2d8a8c26e2617945deb3dabb3e93748e4a6c164fdd6a82",
-    "crates/nsh-engine/src/storage.rs": "2b489841e99965d970c433bd3f0978d0d1cc06bcf5b72774538792dcd4af6b41",
+    "crates/nsh-engine/src/storage.rs": "96ee885a142013f2c7076c3828b11696e2ac6b97dc4965196ddce1c74388544a",
     "crates/nsh-engine/src/symbolicate.rs": "7218c028c81ebf574d95c4ec9c24c78039077a467e26a1b1490ecac08d53c684",
     "crates/nsh-engine/src/updates.rs": "45dc6c6d70c4f3d961e9df320c29d85e071ca0b0c3410edf8afa372ec0ef39b6",
     "crates/nsh-engine/tests/engine/assets.rs": "746aff12757a3a9d05841dee595fbdc04ccc6c9db640e72e0e2ea4351884597e",
@@ -898,7 +898,7 @@
     "crates/nsh-engine/tests/engine/clock.rs": "c97794ad1dca511686f77e623e63cc74a3bc1f929f0a318a9026793d51b8db0a",
     "crates/nsh-engine/tests/engine/compiled.rs": "7f695fa99b75464d720afda1fab11cbc1e3dfd4ee092686461edcd865c9410c3",
     "crates/nsh-engine/tests/engine/component_bench.rs": "aed84d1662d1a1b02015b899bad219ec5c5754b2f910a7960125dddf9dba9bee",
-    "crates/nsh-engine/tests/engine/components.rs": "10763d98fa053807312d4e24cc211d01ee50ef7e209408ca0d416feaf8236757",
+    "crates/nsh-engine/tests/engine/components.rs": "4efcb16f6cfcc132acd19cdb22ca1fc1d0fbabc115ab388929c5cd970e51d16c",
     "crates/nsh-engine/tests/engine/counter.rs": "0fa1717513dab9cc8b566c6fad47413801748e2ddc7bb4d6b2b31e816f677196",
     "crates/nsh-engine/tests/engine/desktop_files.rs": "3e81565b5a7a47f3b34845bae36c401be159a3fc7fe31240257f04b402a14cc2",
     "crates/nsh-engine/tests/engine/errors.rs": "88bee6a22051a41668ed5a3a1d4231de812733a2a054ee38efbf2882089beeb2",
@@ -908,7 +908,7 @@
     "crates/nsh-engine/tests/engine/first_poll.rs": "2d13b3387c37b2335844a4e11fbd2bd02eb1e9510e257a7afcce51fa39a4c0b1",
     "crates/nsh-engine/tests/engine/focus.rs": "8afec0ef6cbd34114241cecd5aa8635ca3cb13cb5cf8ca7f9fde98909d88228d",
     "crates/nsh-engine/tests/engine/fs.rs": "ac55e97cfe8aeff4f81e2fa3c008c80ac023423db006dbd02e947e1b882d3562",
-    "crates/nsh-engine/tests/engine/gc_bench.rs": "4a2b95baef198af577127bfc928d6a4cbdbf7003e41954e56437f5d0a12cfde0",
+    "crates/nsh-engine/tests/engine/gc_bench.rs": "a54d9591ca5c4e8e4f672cd3fedac12fe0cb3b588b235fa71babf52cadce75e3",
     "crates/nsh-engine/tests/engine/handle_bench.rs": "a555b84dd0c4319e1a15e4876cbd0ea405f2b1f02e867f02540d178b567ba7d3",
     "crates/nsh-engine/tests/engine/host.rs": "62e3ece4f1eacc663dc0d6d0183ce15ac4331355d5bb703a0ef3b80954f29699",
     "crates/nsh-engine/tests/engine/host_channel.rs": "6a27cdde5f4dc91754e0b90f21ccc5d181d1d70550ec252b6fd94d83b41019c9",
@@ -945,7 +945,7 @@
     "crates/nsh-engine/tests/engine/rust_inputs.rs": "a04b80547a24734661d91b75101ef033e3eb123d85fef2f39486fedbbdea36fa",
     "crates/nsh-engine/tests/engine/rust_lists.rs": "32dceef3c4e0140b103b51a785a0e439b4f92fc81ae58239c951a7f98c1cc9cc",
     "crates/nsh-engine/tests/engine/rust_media.rs": "e8a28acaa79baba9453c10167dfd41dcf2c27c61b34aeecdb0c86c664ba82e2a",
-    "crates/nsh-engine/tests/engine/rust_platform.rs": "378b65e34ff285c400eec13806e04cbc57313f00910af867d538013bc439842d",
+    "crates/nsh-engine/tests/engine/rust_platform.rs": "471750ddf72a0228fcc03e1e3bf219202eb27940ce62707c8abd9b2399258287",
     "crates/nsh-engine/tests/engine/rust_popups.rs": "6d5012881b50868a7f5ef4a1e079c76a03d770fdb03c5be889c8566d7b54469a",
     "crates/nsh-engine/tests/engine/rust_renderers.rs": "efecd448e0cb399e6e5f07bc8eee020ea0799948b6e4ca6cdced5608b2ddb15f",
     "crates/nsh-engine/tests/engine/rust_scrolling.rs": "d2a0bd9d737a9ecbf1b7c3e8b2635f880360f705bd5739c7829cde4fe8099b9c",
@@ -959,7 +959,7 @@
     "crates/nsh-engine/tests/engine/system.rs": "3923b34a2b5f657496964be8188fb3e377cd4cc2e2ba5c19da64f152ddff6723",
     "crates/nsh-engine/tests/engine/test_ui.rs": "27329ecd2c4df02847e908638f1a5c210f5665faf954a9806dc748d238792ad0",
     "crates/nsh-engine/tests/engine/theme.rs": "8f6fd81de844940479c0080d8fd4a35c2a519fe30b96560a87a11432fe54853a",
-    "crates/nsh-engine/tests/engine/url_scheme.rs": "d72c27d8919636f499165851116e984f0666b34398226980f4220dc820247ff3",
+    "crates/nsh-engine/tests/engine/url_scheme.rs": "675ebf7ca64dd1c6333b9cd106567c57b10c67926dc3abbfa1703ab5f956147f",
     "crates/nsh-engine/tests/engine/websocket.rs": "69665038a0476beafb42b0ab41c15cb89d920e66c745210d55173e401e043013",
     "crates/nsh-engine/unitless.txt": "6ddf2e26fd99ead654bd28ab59e5ed534cd1dbc546b1d1e7fa1912fe91639aa9",
     "crates/nsh-engine/untyped.txt": "0e94c66fb47844aa29a7b5deab131001f3ab89ea46e79c1d75679bf618788c10",
@@ -1043,7 +1043,7 @@
     "crates/nsh-js/src/chunks.rs": "8697663ddc97ab27ef76289be9c89ca517e2e73a5775dffa27e596edd55d0c03",
     "crates/nsh-js/src/classes.rs": "9e9ce0a517e1a8d295105804f7530821ef712b3023710211f7d7f18b3e613075",
     "crates/nsh-js/src/clock.rs": "06c083117a5eaa2d2deddcb41e52ab9e1a9f48efa72d6e9a0f27135bd237b161",
-    "crates/nsh-js/src/components.rs": "c84d2abeaec82814698025464d02533ac0d56672c6852fef2be5a5d087f298d8",
+    "crates/nsh-js/src/components.rs": "b4969e54431c9a59e5a5dc6d1b706e11e1ef116242b3478eea9a4d377b168815",
     "crates/nsh-js/src/console.rs": "2bb26f43b5326680cbaf9ab1fcc58fa0ab049c349feff6dafd39c99d4240f6a3",
     "crates/nsh-js/src/coverage.rs": "c1a94d89f084a33bc5d33cafc0f2c30a11f193f52c8998bef78d0ee720ba722c",
     "crates/nsh-js/src/declarations.rs": "8ed7cdaf8f0432bb601372305fb5256f8bae09e61be4e73d47a2444a8d6bcd08",
@@ -1055,7 +1055,7 @@
     "crates/nsh-js/src/host.rs": "1aa057b156da418197747639020ae47d02b09097d9e210651635abb44f748bd1",
     "crates/nsh-js/src/host_channel.rs": "1a2c9050ce5d3dfa24b0803654dff41c78ad32193e4305323b1e9702609d29f1",
     "crates/nsh-js/src/hot.rs": "600987604b541b84bd8eee45f9bdb24038ae77cc125dfcaec7de37bf4d5cfa49",
-    "crates/nsh-js/src/i18n.rs": "bface8075a6f881d8af2c04ead5c89504d738475c941abec5b5d8039e27b2cde",
+    "crates/nsh-js/src/i18n.rs": "4cce4539ec8e35284447639d4fc68a0234ef5c04c59bb2f88ddf48c7601d6184",
     "crates/nsh-js/src/input_action.rs": "eb70b0792eff82ccda139f63700656167ac04753872fca2aa63485673d9ab047",
     "crates/nsh-js/src/keymap.rs": "48f93793cea460fda48edc841b1ce694db0f4295005bc18a659e11c9f7db5072",
     "crates/nsh-js/src/lib.rs": "811003c2993196d7719815455197c52594a6e4f16848ad4a6be656b2ffa12eaa",
@@ -1184,7 +1184,7 @@
     "crates/nsh-platform-android/java/com/longbridge/nsh/AppFocus.java": "9cad2cbe0da381b2668d937eff26bbbd9663f0571cc5beb43fd9d0f9252b310e",
     "crates/nsh-platform-android/java/com/longbridge/nsh/ArrowEntry.java": "9960f6a7d64c3d09766b89d6d55b2fb8b551d19080d33a9acb78fd8b6744a209",
     "crates/nsh-platform-android/java/com/longbridge/nsh/Audio.java": "5dadcbfc99864bb628e76346726fa6762bad248f3bc2330a86f0b12102a48924",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/BackCallbacks.java": "aea37492e5bb3067e90e4090a283812609871c506dd13bf86cbab760ec329c46",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/BackCallbacks.java": "3499a9ea1ab500307e27095534c02dd8681d1dda2612874282b6b58a1269b84d",
     "crates/nsh-platform-android/java/com/longbridge/nsh/BackRelease.java": "b44fe1524e58f8ecd660108733c7d93cff26ed9419edd480c74e83e866341e9b",
     "crates/nsh-platform-android/java/com/longbridge/nsh/Backdrop.java": "859d282c9a594b010f2b5620eb6a2227c2631931e36b3d61ca3a3c17a96d3d82",
     "crates/nsh-platform-android/java/com/longbridge/nsh/Blur.java": "15df052732317b00c8f873e53a041a2e079296f9fb8842e00af77958ae6c7d5b",
@@ -1221,8 +1221,8 @@
     "crates/nsh-platform-android/java/com/longbridge/nsh/MemoryTrim.java": "7aaff0814e78cfb734bf63e9ca2652cfd883f7e3f0489654d3e13a18c91cc8b3",
     "crates/nsh-platform-android/java/com/longbridge/nsh/MenuButtonComponent.java": "9a54a3fb0cf9a7fda3427c934d5f7a1cbfaaa7bc180a3205b8ae1bcab23149de",
     "crates/nsh-platform-android/java/com/longbridge/nsh/MenuOutsideTouch.java": "65afae0e5c5d03324e631f57ae08d2246e13aeaaa55adcddc1f46edd44bc49cb",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/ModalHost.java": "3df88828d4a68d8c6c17b7e7943c644110d845e75d71b053852ec56a6053602b",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java": "a2863226ccaa3b37cf7347820eabb772475ee8957bf6f46e9a25c97a52cccd3f",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/ModalHost.java": "760cab6ef07d6cb1a8c51818fbb48c3556e17b4840d4db0cec4cdd740c0cdf9c",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java": "8e72c6e485aafdd04bef732e43720085792805f31d71a9e976b188d329d7b71d",
     "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java": "9ad7a7543fcaf322423b077c8299b3ab45ce1b863652aaafaa5105ffec336e3a",
     "crates/nsh-platform-android/java/com/longbridge/nsh/NativeProxy.java": "610afc978398b8b9a8a7491463275a79fcfd0c135d11971531bf91dce6363427",
     "crates/nsh-platform-android/java/com/longbridge/nsh/NativeReceiver.java": "8a2e05d81d61226818b4aaeeae1a0a2e6e25225b944ae9190a86161b2e4095f8",
@@ -1250,22 +1250,22 @@
     "crates/nsh-platform-android/java/com/longbridge/nsh/RustComponent.java": "4a9113d6609d809bf86d10867af40be6840bf901e151fac313b288111d1857f7",
     "crates/nsh-platform-android/java/com/longbridge/nsh/SafeInsets.java": "9d6c968e51c72766782c3beda6b3041ba7b857efd0b1cd80791bef545c245a0a",
     "crates/nsh-platform-android/java/com/longbridge/nsh/ScreenTheme.java": "1cfff0584cf0ce28a42027aae4859eb140a2517166068e41fe8b551f0b345802",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java": "ce1bf5d1c334c7ca9547c4922dd3be6fac5c30912c9cd34002d88da702532c84",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java": "22342c8f33f5489b15360251f80c9059a388df01303eb10d85bea423b4dbce2c",
     "crates/nsh-platform-android/java/com/longbridge/nsh/SelectableView.java": "bc13fb5a58c8d833753b40ebf33c20880a2dace7b2228d1932d21dfdf27dde0e",
     "crates/nsh-platform-android/java/com/longbridge/nsh/SelectionHandle.java": "5e727b9cc4c264f06d72d7167de15e68adea62aa7a4264e70bf6022935272fb6",
     "crates/nsh-platform-android/java/com/longbridge/nsh/ShareReceiver.java": "878595aad12a2053df0a5f3ba3cb0d9d7f26efd3d7c2f6a21bb4348e0afa548a",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/StackBox.java": "600d3fb7569563432fa74cfc3e3a678ea219a1feea6ac94a1c63b47bfc86d26b",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/StackBox.java": "b7b84eed494be3b0126ab34f5badcc8c063de40c7248e9d1ad298dcef6e59c09",
     "crates/nsh-platform-android/java/com/longbridge/nsh/SystemMenus.java": "d652a315b734e90ca6b920c08d1c277d4195b608c2253f82e0e395b765f3fd38",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/SystemUi.java": "f29c0f096ce5975fe64356e9c449ea888ca674d2510564417480191e62dc6144",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/TabBarComponent.java": "6d560f1142280154702697d0e07eea71bcb60f9c7a6de072337b7f47ddcc6c28",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/SystemUi.java": "8ffd4c5c4b715c1594720dcbd3a19631d5c12d28409e22a221455eae8d7d4ee7",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/TabBarComponent.java": "217eaae57c180c772f7abf7b98a3b14d6dac62de8c22e17333c50e3110f2b2bb",
     "crates/nsh-platform-android/java/com/longbridge/nsh/TabOrder.java": "f7426b177d6ae8d64d518f43cb3a6fcab0b06e941795d42b533fa1df03489c78",
     "crates/nsh-platform-android/java/com/longbridge/nsh/TestAgent.java": "6d12c23fe9660bb420d8240581a4fe71fb65679bebca7add52c49d20a0ce8960",
     "crates/nsh-platform-android/java/com/longbridge/nsh/TestData.java": "665bae576e4e6a483167628f485b2858a785e6bf1f34b162de1dafa02e98c16d",
     "crates/nsh-platform-android/java/com/longbridge/nsh/TextBox.java": "a7e4c9d2b1c63fa95673731d40dd4254516dfb59ec6fadab3b2915cf3d560c70",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/TextLayouts.java": "cdd2b813d823032c2eb60cb096a3f31c5b09cdb9427d9c42c6105c2ba7415439",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/TextLayouts.java": "67a43fafc44a09d5d786586c5834e740ad42ab2d56b675ef643b5951bf15fb43",
     "crates/nsh-platform-android/java/com/longbridge/nsh/TouchTracker.java": "1f604b231549417c047715fd145ae60239ce38a4b6b786216e72c1984016c722",
     "crates/nsh-platform-android/java/com/longbridge/nsh/VideoBox.java": "bb793d81c881f29a4e986305af923758585a97687b62688f7147361ebcc58479",
-    "crates/nsh-platform-android/java/com/longbridge/nsh/WebBox.java": "ef1fca3e4dac06a8a56ef190d2fcc89c55cbb71c61ee20980892dde86edf52f5",
+    "crates/nsh-platform-android/java/com/longbridge/nsh/WebBox.java": "3d8e0cc16ec418fdd4945649978f0a5c8f1d2390a56bf39974ace40518d717f1",
     "crates/nsh-platform-android/java/com/longbridge/nsh/WidgetBox.java": "f26ec563cbb0ddbc79fe62a6702044e232d698fc8a5610c909a0101db5cbdbe1",
     "crates/nsh-platform-android/java/com/longbridge/nsh/WindowFocus.java": "25ce384238e427f54b2b2d78ac966e82d201a1fedc4d4acbbf2f1045fba827f5",
     "crates/nsh-platform-android/java/com/longbridge/nsh/WindowGaps.java": "5fae3bc3f4c81bc1c42d6883da8f2a58544fb997de5c7d887dbe160e7f64f6b9",
@@ -1366,8 +1366,8 @@
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/PickedPathsTest.java": "92b87cff2db714b8ab25ad5e0b3e15e4b66817b1fd8c0c1ab89d7dd55458b7ea",
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/SafeInsetsTest.java": "3334dbae9733394d2bedc29cdfc4aacf12d8304d78828d51d30c64e6b995e912",
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/ScreenThemeTest.java": "b770bce873923c08be9d630818a035842b247cec468488e1d86d9561d0ab04e3",
-    "crates/nsh-platform-android/tests/java/com/longbridge/nsh/SelectionGeometryTest.java": "0dc89e506d1df8f97e52ae0ed2671826c6c473f2b5764692816728d7d17b756b",
-    "crates/nsh-platform-android/tests/java/com/longbridge/nsh/StackPopOrderRegression.java": "a3be1e80390f0ab055dccf0c339816697610ce707e0d89eb88ed9c0f0d450ff9",
+    "crates/nsh-platform-android/tests/java/com/longbridge/nsh/SelectionGeometryTest.java": "2612b88b22a82f4a4bc3f0692858e1c7487c25c94bb5a5c87d1c8bf4af827965",
+    "crates/nsh-platform-android/tests/java/com/longbridge/nsh/StackPopOrderRegression.java": "124a93391dba951f884c8ae3a8a780a557b0b53d767991ecd6e9d720636f5388",
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/StrutLineHeightTest.java": "060cf6e08bfcf369692f37d3b12ed9e4463f884736c0f248cb49446d6bb260ae",
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/TabOrderTest.java": "88339ae2997f9957facac533ae3ccc01a35a77e3eb72f3ed2220b36816512a51",
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/TestDataTest.java": "388514d8eaa4536484d0c91b5b39acbae41085cf40f1f695763531a189dae638",
@@ -1475,16 +1475,16 @@
     "crates/nsh-platform-ios/src/system.rs": "55069ec800481556b98e92078bba0ab1065a3decfb9f18a103b39fa64ff35a7a",
     "crates/nsh-platform-ios/src/system_context_menu.rs": "7a53b8c60babc28063c04e45007540b7eff6704261c86b2b73197cc891721c99",
     "crates/nsh-platform-ios/src/system_menu_button.rs": "c73f29022455f9cc325007802597d920ca0fa59ab6e3a065290daaff16a5b638",
-    "crates/nsh-platform-ios/src/system_tab_bar.rs": "5b480bd9b1d5f78852f07c141e82a08cada742c90ca04db6185f48f1a63876aa",
+    "crates/nsh-platform-ios/src/system_tab_bar.rs": "6d41c2bd4157097370c034bbc5d5567ce76dbcdcb68ad9348280058413492946",
     "crates/nsh-platform-ios/src/target.rs": "9af519afb0aa5f90553a5a4ab73a384e0f85c062b44bdf308dfa3939544ca3c5",
-    "crates/nsh-platform-ios/src/text.rs": "ba031674c7196c7d966246f1dea21a44b850463b1a0bb925aacfc4444a0253ff",
+    "crates/nsh-platform-ios/src/text.rs": "96d4bc3569566269bea5b47752975c078b7a8c421afc63deb53bfae3452c2d99",
     "crates/nsh-platform-ios/src/text_access.rs": "d188c5f9b53e419b30c9d5bc907bfe60b9075138b472a3c6ed0794c0a9698ada",
     "crates/nsh-platform-ios/src/text_selection.rs": "0de9e842a8aa6bf4a75f9ae0bb55cb373ee6866bbc5d37a326edbbaa8b600aeb",
     "crates/nsh-platform-ios/src/text_view.rs": "6faf162850ff45884f5bbac34da156d81f4b14d70b452d30f3e1a9a5a4df13df",
     "crates/nsh-platform-ios/src/touch.rs": "890521dda944b7baa1eb9c1f9b7bec0cc1667c1394707e150f8b9c713fc480e7",
     "crates/nsh-platform-ios/src/video.rs": "bb203dbb6bbd47b47612601411a6d2a9847a41e410e58d7b4cd8bc274553bc53",
     "crates/nsh-platform-ios/src/view.rs": "14aa6a4d0f06b76ced62603ed8a25822e297c2645e24af2b8ca4972dc50fed85",
-    "crates/nsh-platform-ios/src/visual.rs": "e566c01b0e3d5ac78cc00f0174de469f27d80028217ef3f0c25e936ee31261b7",
+    "crates/nsh-platform-ios/src/visual.rs": "09d4e02d29250d6b4abb93379e3d136e1df497d11cb9a2d663b1a0fc58271136",
     "crates/nsh-platform-ios/src/web.rs": "f0e6a5dd0a9c9c2961610b7664924824ca343ad98cabde488154ea803b25626c",
     "crates/nsh-platform-ios/src/zoom.rs": "ac345acaf45f64d894bed42e2e4c5db0b339b5eb24cbc582c55d69c88921859c",
     "crates/nsh-platform-ios/swift/NativeShell.swift": "d0a105c3d4a8f5cc58632087d13fcd4192ec8be97a9881857312d506037157bf",
@@ -1618,7 +1618,7 @@
     "crates/nsh-platform-linux/src/gst.rs": "2b1ad97c29a6cddb8781045017a04b150a64ab709d2701ccecf9e19f87d046a5",
     "crates/nsh-platform-linux/src/gtk_test.rs": "0986b9fd8117ad0947393a0931050d08a29ca8c09cd2aa38b5e1952340a00e4c",
     "crates/nsh-platform-linux/src/image.rs": "0a6676d8c6baccac006438fb1984dc23e218468bfb928b4f20f2e0c7b3e4550f",
-    "crates/nsh-platform-linux/src/input.rs": "062e851cb38522e63c4d7dd8ef3e9913451d2e96a4ff37e7e150d674a2771dd0",
+    "crates/nsh-platform-linux/src/input.rs": "987c9f38332799cf65b40890cfb17732d2e78b89aaf3be04f280f55967014c61",
     "crates/nsh-platform-linux/src/key_focus.rs": "5374842ab7fe784564f8b963ce2b663b32777c297f92d14350d74071875cf572",
     "crates/nsh-platform-linux/src/keyboard.rs": "90d979a9f186107ca9ff01a93de650bd029c48d561929c2bcb2af85e96a44ae8",
     "crates/nsh-platform-linux/src/keymap.rs": "47142b88f046ee7bbf15d34f90e77be2f75df145d91c6b8f15f037c7191f3f3a",
@@ -1634,7 +1634,7 @@
     "crates/nsh-platform-linux/src/native/webkit.rs": "fa8e991e86d37dadf51cf8ed0d5534ce7576f72edec4e49b56b741c065a77e42",
     "crates/nsh-platform-linux/src/navigation.rs": "d685c4775c7985b99a3697d44ab872cd364656898991544956401f02387b04ed",
     "crates/nsh-platform-linux/src/notifications.rs": "cbfc542ffc3cd53f5dffce4da140cab9d4a5c2e637e83b280299e1b2e851d5ff",
-    "crates/nsh-platform-linux/src/popup.rs": "b40ab0128db27a4a81c68495e3583d708792a01fe3b22ec523c0f3694a7adcc0",
+    "crates/nsh-platform-linux/src/popup.rs": "9f8a2c33fbff8cda28ea734456c258849b8794a358dd3655487040ee96f5f2c4",
     "crates/nsh-platform-linux/src/presenting.rs": "ff77d8aa03553618081c60334801a30104263c88222b0edd8b8f77f828713e51",
     "crates/nsh-platform-linux/src/quit_request.rs": "9cf74db84cd0dd23346910712118fcff4795c4a98c9e7a882395ac22545a15af",
     "crates/nsh-platform-linux/src/scroll.rs": "34027711e47318950d54f948c1213268d67cace567469bdda7ec0de6a7abe785",
@@ -1646,7 +1646,7 @@
     "crates/nsh-platform-linux/src/surface.rs": "67f4364d9abf5248d1b1ac1f20115cbc8b056002a5ca2c3ae8179eefdf3a608a",
     "crates/nsh-platform-linux/src/synth.rs": "d42201160741e41b50188390700ce6811687ee4ac72d69ab39a933b8c61db8d5",
     "crates/nsh-platform-linux/src/system.rs": "2f6f183672e493b4181eb8e5066c9563b0e87a10090c0583b4c84a33532e3593",
-    "crates/nsh-platform-linux/src/text.rs": "25d72544d923ab6c2fd55ac5d04d6e4e675ff3dd765421b133b47aec3bee5e6b",
+    "crates/nsh-platform-linux/src/text.rs": "334c4019df41f39ba0eb64b0b6b65438037feb415d1ff7eef711190eb33aa164",
     "crates/nsh-platform-linux/src/text_input.rs": "410e410927741104b12aab2d5ec6e015ff2799af869eef5f2bd32fa7371f0d18",
     "crates/nsh-platform-linux/src/transition.rs": "fe67142826268c7ed28ef72c32e6bc50ea4dd155375bdda160fc2be4908f8d8e",
     "crates/nsh-platform-linux/src/tray.rs": "a855891c5eb002b6c241ec91a721ad71a40e112c9b210d84370f07407352fe9c",
@@ -1681,7 +1681,7 @@
     "crates/nsh-platform-macos/src/gpu.rs": "46e103515db651c57316c351d7345dbc812f513c28d5d0e0489aaf2d8c59d599",
     "crates/nsh-platform-macos/src/gpu_view.rs": "51408e9ffb8733f76f2a7ffc5d17fab6febbf6fa40fded4e146335236424db91",
     "crates/nsh-platform-macos/src/image.rs": "f4f04b874a39d556315f4415ebf4e6f63ef689b9bb44377a636905be1acc30c9",
-    "crates/nsh-platform-macos/src/input.rs": "7fb4aadbea685bbcb009ca35e5b528dc7f4ddfea92ff6b390b4cf4e50cf6debe",
+    "crates/nsh-platform-macos/src/input.rs": "a49bcc5a959df0e01f06fc38b60101d590b5a533dbfd8e9cf1dbb5f160495025",
     "crates/nsh-platform-macos/src/keyboard.rs": "15264b83d41fb670f6edec3fb8275748e743cd9e0b3f3598b33f84ccac1e2a94",
     "crates/nsh-platform-macos/src/keymap.rs": "c47a0fa5ee17378bbfead7b4ccc20011db57efb43e55e9175a4de29c0a8e24c2",
     "crates/nsh-platform-macos/src/lib.rs": "0ad138fd33516022a7784ac1fa3d7a5ec5b21a4aac3e6c16253cd7552ff2708b",
@@ -1692,7 +1692,7 @@
     "crates/nsh-platform-macos/src/net.rs": "512b7358fbd4b3f319d41e50ce33935a424e7d889c6e188ab8cb6ddb473cb3e9",
     "crates/nsh-platform-macos/src/panels.rs": "6fe67378c1ababdc82bf6693d4b05e85d1f8356a4fcb98002796fc5869b5c3a0",
     "crates/nsh-platform-macos/src/picker.rs": "bc2754a8108d890c1ace08d177f8284f183e3fada236c3db54d1a36162a7f4bb",
-    "crates/nsh-platform-macos/src/popup.rs": "ee5555bb69f71d09107df443ed3051fa76db6c0473f7924df22cab78a89e4c00",
+    "crates/nsh-platform-macos/src/popup.rs": "f6c8865b7e6d068112d8d32538433ffb6ba27de52b73e4b67da908b1b7916369",
     "crates/nsh-platform-macos/src/presenting.rs": "be09c8c457808da72615143c1c592c5dec9be09f26c2d9a84cc0942b94eeb8c7",
     "crates/nsh-platform-macos/src/screen_color.rs": "2e27815ed77d3b4de5c15a2f6c7b1c9a8649dff2218daa95505a38994b5a6f6c",
     "crates/nsh-platform-macos/src/scroll.rs": "f53d15012a747833f9e58702b2cc8f85c123530cf9065abbc9a1eb3a510c1204",
@@ -1701,8 +1701,8 @@
     "crates/nsh-platform-macos/src/sight.rs": "06ce3ec22606e6ad0ebacea14701c0f1ce1bbd3c3f6b274744ab964eb9ead5e9",
     "crates/nsh-platform-macos/src/surface.rs": "d82e14662ef6f8a4023e82b85d5bdf8c44be4d1bebc57077bef7681fc850a7ba",
     "crates/nsh-platform-macos/src/synth.rs": "500bd229612c727785a2f2e8ce19c1843630d6a20ba60ba93363c45f801746c5",
-    "crates/nsh-platform-macos/src/system.rs": "1eff937864654e613e32cf4221e1e85223a8e5f2334ad6326d3f096b9a05315d",
-    "crates/nsh-platform-macos/src/text.rs": "f7b8a8a0ff4426189627b079c210b5ce6bb506cc0dd97412c642cdd407d2a833",
+    "crates/nsh-platform-macos/src/system.rs": "24ad051f82867997cb2513209adf41d30b13bdfc4d692b556aa35951719360f2",
+    "crates/nsh-platform-macos/src/text.rs": "3d42b1f73a84fbd08d9b9f1d22fa47f58e5c2246b8ee1ab1c542129316645764",
     "crates/nsh-platform-macos/src/text/raster.rs": "8850db09497f725e02c8e33061c69f84a97dcd927f313b323687f7112a5e17a1",
     "crates/nsh-platform-macos/src/text_input.rs": "2b70dd5c7a9351618012801536b1cb37f79cf650166264833912f8f506a26cfd",
     "crates/nsh-platform-macos/src/transition.rs": "1917221cb318f888c2b7b1d0ae8eff93580599902f127a19ea5a1b2be27517e6",
@@ -1809,7 +1809,7 @@
     "crates/nsh-platform-macos/tests/native/keyboard.rs": "ab14a8b63adb68dfc1b2f5de020256d6ba680b64342ad8fe83963412f9da9d8a",
     "crates/nsh-platform-macos/tests/native/keymap_ime.rs": "c37ac77a68f126cee332560efa65f0477d6393c332b027ea4f9566d85e26a566",
     "crates/nsh-platform-macos/tests/native/layout_animation_bench.rs": "12abd7a6542a916ea3b25b9985b0cb0927cd7476383a66e6d171f5de12229492",
-    "crates/nsh-platform-macos/tests/native/main.rs": "beb9566f67a068ff9c2b7b388f101f7592a4292bc03e4a6cf3afd70c0f9391c1",
+    "crates/nsh-platform-macos/tests/native/main.rs": "57c5e746b06bf7879b08adecae78c864e47f4a6194b52ba1f3faa1563f45108a",
     "crates/nsh-platform-macos/tests/native/mask_corners.rs": "230ba21295ea13befd2bcab4c9b026db918c1892583b550b01f3b42ca10a2ecc",
     "crates/nsh-platform-macos/tests/native/menu_copy.rs": "a3f2679c8589ab103cd5e195a3f302c1c7010b7cb358f2108d8f06a92fd94a21",
     "crates/nsh-platform-macos/tests/native/menu_labels.rs": "a84729336cce1da867b4e0e2b7ee7aedc1cb3a7d859ba985faa87bb3020933f7",
@@ -1824,6 +1824,7 @@
     "crates/nsh-platform-macos/tests/native/nested_run_loop.rs": "539ad496fdead572f6e9e75be7f502e4f2abd24a79c0622e39faea00879c2856",
     "crates/nsh-platform-macos/tests/native/pan_input.rs": "c3b18700c026b41514a3a15e6748b2e713ebec62394781854a907c49126e1ac9",
     "crates/nsh-platform-macos/tests/native/popover_input.rs": "11c22468cdbb8a4c866b9357837fd301b42722dbb99793c45e3147e494062474",
+    "crates/nsh-platform-macos/tests/native/popup_key_appearance.rs": "92054be01f8fc0e87b2dc114595a642bb8a95c6ece4c2791f8e2cb42f15f57c2",
     "crates/nsh-platform-macos/tests/native/presenting.rs": "cd512ef25ef756ea45da4d0e4fb7ef3b939afbe73975957a552f0cad3de96b75",
     "crates/nsh-platform-macos/tests/native/press_momentum.rs": "d11a59f0d2f600fb429fa5453f4dd44fb9554a1d18c28b7ba8f0a62dad73372c",
     "crates/nsh-platform-macos/tests/native/quit_requests.rs": "c61186281bee6e0b58c8092eb7e47da21507e5764266addc440d46e550e61ccc",
@@ -1836,6 +1837,7 @@
     "crates/nsh-platform-macos/tests/native/scroll_hover.rs": "8de4cd41ed33260a6d5499c93c070d5b6383c2212be5913c20f792b85759318d",
     "crates/nsh-platform-macos/tests/native/scroll_indicator_hold.rs": "a663369b7a8b6434e57ca13dac73009a40c5b3d1a505740d961a4cace9d202ab",
     "crates/nsh-platform-macos/tests/native/scroll_indicator_layout.rs": "f0e01272351557fdc8e68cfd6f91f6d7aa72054cd7a0b024fdcea82a36c9434a",
+    "crates/nsh-platform-macos/tests/native/scroll_thumb_cursor.rs": "7318f4b915ecaaacb43f9ffe6b291eaf96151b3214f4942eca92cecfea4d7b39",
     "crates/nsh-platform-macos/tests/native/scroll_thumb_press.rs": "b04d0f5b5f6eb90fd489459e40c9f4edf6f8b80795b0c67b2edc41f0f00b3106",
     "crates/nsh-platform-macos/tests/native/scrollbar_pinning.rs": "8bded2e9e6d0f98bdf6a87145b0ed3dc313fd4b8a3b4b28f95a3e2323046281e",
     "crates/nsh-platform-macos/tests/native/selection_autoscroll.rs": "4c64f36204e0a905715d67f8be4d7880cbc9f122808c5c4aaf2d34cfff4a84d7",
@@ -1964,7 +1966,7 @@
     "crates/nsh-platform-web/src/net.rs": "b2c6cbfea1318defbc6d09dccb27033ea0937903b6ef1491fb69a8b32dfc2e71",
     "crates/nsh-platform-web/src/shader.rs": "43fb95c4986cf989e3ebe40e332c414e74eac80d65172cd1a1f8bd8f430f0128",
     "crates/nsh-platform-web/src/storage.rs": "0bc45c3a3b6bece1690159e3e788b947d33ff027335500d3a96f5b3b30209f91",
-    "crates/nsh-platform-web/src/text.rs": "faef27490de5cec4ac80d9be91ec4debcc8782f5f1017c0a8d02fd321f886bd4",
+    "crates/nsh-platform-web/src/text.rs": "6d7a315b19ce94013f71a812d6c75647fd7c5f6d5786ef4c4cc2f05bd136ea49",
     "crates/nsh-platform-web/src/text/bidi.rs": "fc7d082bbde4ef7b9742045b814a8ea24aae660b755d8d61959dec7e4b78b81c",
     "crates/nsh-platform-web/src/text/css.rs": "87df3ce21b33f20f3c44154cf365c165c423f90a5e099cca3287df7e4fa5ee6c",
     "crates/nsh-platform-web/src/text/hit.rs": "9750e0f434001c6cd91672d3e19dc7840f1f4db0ed4dc0e090ca4f0c8aa3477e",
@@ -1998,7 +2000,7 @@
     "crates/nsh-platform-web/tests/text_engine/clamp.rs": "696d1f1315f033c5139137637831ce0277804eb284caa01e583460aa07828dd2",
     "crates/nsh-platform-web/tests/text_engine/edits.rs": "584686dab9f606eb4e4c86a89c6d83790960a3703df3a6172e9afc0e820dcaeb",
     "crates/nsh-platform-web/tests/text_engine/fit_content.rs": "cb07638bfdb87eaf047b45947d19d81b6bf4c3fd1c6784bad936d215aed76d21",
-    "crates/nsh-platform-web/tests/text_engine/line_box.rs": "63ca2910aaaec05f321e1d2e2b780ddce65bc83f93f980eb912bcf6eea20ec2d",
+    "crates/nsh-platform-web/tests/text_engine/line_box.rs": "c105dce210edb9f29922a4d86f39631a1f9c6a0dc7e214d52195894238022736",
     "crates/nsh-platform-web/tests/text_engine/main.rs": "ee347b96c2372394ba96e3f5c04af00fa8185050971cda39f5a80414754c6de8",
     "crates/nsh-platform-web/tests/text_engine/padding_glue.rs": "0a527b23c2e1b1f87fd97f7850af3fec772a8cef45f53cfd04da0749ad5bc727",
     "crates/nsh-platform-web/tests/text_engine/register_font.rs": "78b319e26ec59d813842e1297a89a0fc9a0de4b06fc99287d6c0f648835bc508",
@@ -2088,12 +2090,13 @@
     "crates/nsh-platform-web/web/viewport-browser.test.mjs": "d510c4468dadfdec932b73a5a3963b152a9a9ef34330bf2bdde862d2ece7247c",
     "crates/nsh-platform-windows/Cargo.toml": "8e0a29a39eedd470560f98aa3056bf2fec63611f1e31cc32afacbe6a5796f90d",
     "crates/nsh-platform-windows/examples/transparent.rs": "08a6fc3132f9d06f4568efe0b5e7f13ea3c7056228719237bff5df35b51acdcf",
-    "crates/nsh-platform-windows/src/access.rs": "da7b43f288100c02416b57ea3bb69983607130be57cbe365444a79ae559a6723",
-    "crates/nsh-platform-windows/src/access/uia.rs": "ffa1a8d24cde30088022900275217f69ce5ee52a30779895532bbcdbe5d3ef55",
+    "crates/nsh-platform-windows/src/access.rs": "14564aa4aa92cc22b0315d582f483c4db01a437bd92c3087f02486732ffa804e",
+    "crates/nsh-platform-windows/src/access/uia.rs": "55dea57d8dce9150a4b2122e1d005a1994a630c455155cc7090d1b9749bb5827",
+    "crates/nsh-platform-windows/src/access/uia/text.rs": "1e827a9a7579d9e4bf65a9a5ffe399b5ab497e63bf84705bdc17d5816d958a1d",
     "crates/nsh-platform-windows/src/agent.rs": "8420ef3d5972ffa8685b21923bbe96ea9169ebf6eeba7c5e0f4276975ebe84fa",
     "crates/nsh-platform-windows/src/animation.rs": "bf4e11ebc2b60059f76695f3f3ab8ab4666b6987eadb4db160ffd179820b9350",
     "crates/nsh-platform-windows/src/app.rs": "9e91a84921bf6e81f494ba47ae83b5b76c45016fe86ae457cc75f39c0c4d10d6",
-    "crates/nsh-platform-windows/src/app_window.rs": "d3259bb98bdea0656330b650a49c01bfbbd2c0f1397c6982165405b757731718",
+    "crates/nsh-platform-windows/src/app_window.rs": "600bfb6575e19fcc31987c80f80554c0a723b68c7ab5d0513d341d8d6d811bb4",
     "crates/nsh-platform-windows/src/audio.rs": "9eb948ff412ab433cc777f63080b38f323db07a3aadd0eb9def50caaad7b00c9",
     "crates/nsh-platform-windows/src/audio_off.rs": "00c660d5c452f4a4e7430c60b121bfe70996fcbbf58a2ee55c167ffb27adade9",
     "crates/nsh-platform-windows/src/backdrop.rs": "8a9519ac070196dc59ed6161f1f432db83d69d6d1f431974463addf9a067faf4",
@@ -2115,7 +2118,7 @@
     "crates/nsh-platform-windows/src/global_shortcut.rs": "566da4fdeaa613edba1c06fb189b043d7699587ffadec12e20337650df4bf21b",
     "crates/nsh-platform-windows/src/gpu_view.rs": "9d714ebd028c81588e35c3c57603bb63225cb513e9048d9c1aebdf4547d5f54f",
     "crates/nsh-platform-windows/src/image.rs": "c68ad56af209fa8e10ccc0125d0661906d73135b85c4cc10211144938ec00721",
-    "crates/nsh-platform-windows/src/input.rs": "a649824a18ccb2387444c7a3895635213388001691e1ef7fdefe99379b029453",
+    "crates/nsh-platform-windows/src/input.rs": "c99ec1adf0b7067b6b1b68ca469effd02644fdabaa4fd4f5c7217ad2f8d91c9c",
     "crates/nsh-platform-windows/src/keyboard.rs": "10447a95be5c6899155726d2de2a1b0618f95c13962629caeb447daa1264352f",
     "crates/nsh-platform-windows/src/keymap.rs": "07263bbca93f9df6a8a8fb2e28151d5fddbdf77690a50fd31f5568df287fa696",
     "crates/nsh-platform-windows/src/lib.rs": "0730f2bab6ecce6c7c6b2f457f61a47ce93614dcc1a7c2bbfa85db4784fa1269",
@@ -2128,14 +2131,14 @@
     "crates/nsh-platform-windows/src/native/web_evaluation.rs": "669783e5a9622dc2a337b22e18de2504134cd946d7a31ca1e389ddb2588e5c97",
     "crates/nsh-platform-windows/src/native/web_input.rs": "e12fc0cb64e688fbacc3d6268b6388b8eda69116bbe4d983524b6d901a077817",
     "crates/nsh-platform-windows/src/native/web_scheme.rs": "316bd9135bf57094b32cafab0dcc068bbc2668d0fa4871d4d6552e40a622e690",
-    "crates/nsh-platform-windows/src/navigation.rs": "f3799ad15503ad792e88094d69df3f3ad4d2938da2b46b89a904b3ed07d9a3ed",
+    "crates/nsh-platform-windows/src/navigation.rs": "02dea48e2990de48fbb8d938a779f5d65225539d4601f08632c25e60d2916615",
     "crates/nsh-platform-windows/src/notifications.rs": "bf15ecdedede2b3d39e539d6c7974de6594af8a648a94df99a15d3d6f930fbc3",
     "crates/nsh-platform-windows/src/picker.rs": "40563556d595e9f33858ecadf83d8d3fd2e147251c3dafec28ea77f744047714",
-    "crates/nsh-platform-windows/src/popup.rs": "6de612815e7e682f1b0c65e9798289a9f33af3e70a317d67f2615ff30e404555",
+    "crates/nsh-platform-windows/src/popup.rs": "288e3f2bfbb370d0415931917d05835600104c1ce72a71c7ba294c208de5b605",
     "crates/nsh-platform-windows/src/presence.rs": "e919b799248e2e1577bb2371a62b46d66b601cf6181d2a151fb6784422b29744",
     "crates/nsh-platform-windows/src/presenting.rs": "40d3782d9b3d2f8133045677081022672be00e8a29fab5ef6abf733bfe53451f",
     "crates/nsh-platform-windows/src/quit_request.rs": "79ca1b88cc8d76bc68ceb4b2444234d86c68f36ca57cf33ec659ac572f479e45",
-    "crates/nsh-platform-windows/src/render.rs": "622bc842232fb5d8378b992cf0bb6974d8f93dd64d88525d3c17bdfc2f07513e",
+    "crates/nsh-platform-windows/src/render.rs": "a24cd678174a6d1e8bf0cdbb6557f51d1d6bb840d8479a2b44b67bbdaf0befc0",
     "crates/nsh-platform-windows/src/render/motion_cache.rs": "6caea6d10da2721c9c8233ee9a331f3c97cdf1feaf7ba89a7cbdbca052ef533a",
     "crates/nsh-platform-windows/src/render/tests/capture.rs": "0cc6145fd2008c070203e5a7c0272c2893267c21efd29d7a8c10e36517468992",
     "crates/nsh-platform-windows/src/richedit.rs": "b342684000cd828a37148aa3d485ceea21f2bd2d909db0c80fb5c7e7dfb12398",
@@ -2144,16 +2147,16 @@
     "crates/nsh-platform-windows/src/session.rs": "9da6d299abd1ddfc36cdca54c880fadd648ecbb5b9f4bda454c52cf09787ecfa",
     "crates/nsh-platform-windows/src/shader.rs": "be8beb3e9e22c23d4d96aacb5f2c2a9dc498cd686fe5f38a8dffc72091b2af20",
     "crates/nsh-platform-windows/src/shell.rs": "4ec1adba433e227220327684134d0bc38fac4203da2343ff521a92953470edf1",
-    "crates/nsh-platform-windows/src/surface.rs": "7de79326a9f34ca51d019a316e10007046c1101f0a92275f2ecccfd03fff64e6",
+    "crates/nsh-platform-windows/src/surface.rs": "496a932180506fc69b6e7ea99dc6a7ce92e605fa51eb5652b5d7b90b49a34e39",
     "crates/nsh-platform-windows/src/synth.rs": "7aad22d3b1f17300b98f85ebc80f17347bcbd013cc4b4b832805d1b41a314620",
-    "crates/nsh-platform-windows/src/system.rs": "288064c92a1ba1dbb7895721cea7e8db875b08082884c3f50445c8c5bd222838",
-    "crates/nsh-platform-windows/src/text.rs": "821af195c01fbacf470164c9241d002c09cee32aabde4c32b3d9443198bbd9ed",
+    "crates/nsh-platform-windows/src/system.rs": "7830916b56e71c58160d9b9ecd04560978df40ad3b3d1bfc379ce21a3c651288",
+    "crates/nsh-platform-windows/src/text.rs": "2a5d651dc2730e7c9fca68af1e38b9c6689dec7fbb54e6e4956cbe70b5255cf2",
     "crates/nsh-platform-windows/src/text/grown.rs": "ed0b6a35cacd5918a425879b65b2d3ae455b76649395c212ab46ca0bf0c57c4a",
-    "crates/nsh-platform-windows/src/text_input.rs": "3e13c8f0c5b1d299ddd684defb765a3857181d4c7adf96a7e86ae750bd0aa7d5",
+    "crates/nsh-platform-windows/src/text_input.rs": "078a88cff7f6a711dbd60c0755af9b8b623bd7508cf70ee440750b9d828160c7",
     "crates/nsh-platform-windows/src/transition.rs": "7f78cd32fb6e891d2cfc531798a3ff38134237cbb4518b103bd12d832aab9691",
     "crates/nsh-platform-windows/src/tray.rs": "f61a10b3701216d8ed108fadc83e2db19372bf3f6994e87d00d4c1c072592e10",
     "crates/nsh-platform-windows/src/view.rs": "fe354a174666353a541a43a24da6767bc011a9991e3b575381482208dabf1d6e",
-    "crates/nsh-platform-windows/src/window.rs": "9c1e8b09cb37099f8c66d1b1d6356603244419af92735353e49153496f46db41",
+    "crates/nsh-platform-windows/src/window.rs": "2700963b42baf8c4f717c671f6a399700fb7e75b20223ded84eb2c66e48f051f",
     "crates/nsh-platform-windows/src/window_close.rs": "f823eda5e95ab0ead9cbd60e5cd8a4789380e4386835b1330b7a671bed1a2106",
     "crates/nsh-platform-windows/src/window_state.rs": "f2747c61f062cb47678f009edf5016c7a4b0a9ecb5a46f2274e2fd185ed0b778",
     "crates/nsh-platform-windows/src/window_state/screens.rs": "23e046ddbf28a988cb42fd9094f1ad16e9362e87e6b101e87319199f1b7941cc",
@@ -2463,7 +2466,7 @@
     "docs/benchmarks/linux-memory-baseline-2026-11-05.json": "6e95a16dec8978d41bb181f191c0d6a4bbc615a1ad48c05b8fb8e46c180a34e8",
     "docs/dev/README.md": "e4fd30f7832acb391999c9f2f334af4879d1087ad7b79049dc93fbedbae1c4ac",
     "docs/dev/animation.md": "1b4dda817252263512085944def54001a0ae6c5212bb74c277b06418ec3634c8",
-    "docs/dev/api-naming.md": "759eb66d5e76852e6d9d7f32d36c6602a5196bb9023d031d76b07200d6036647",
+    "docs/dev/api-naming.md": "d046752b7d99f1a807164c2979f89a2b1dc3120e1dc133a78b17e47f96045ddb",
     "docs/dev/architecture.md": "dc623120bb5c2614267450731ad3a56583985b0faa1c14e84b4d1621fbe6c3b4",
     "docs/dev/audio-design.md": "68441f2e25705458652bbe62d86eb9365af3de5c7d9f09e32ca84974048bc100",
     "docs/dev/browser-js-size.md": "b737a9d5ee1d0631955ba16f20ce819452b9f7f71bbd61b6f78a019b2c2caeee",
@@ -2475,11 +2478,11 @@
     "docs/dev/diff.md": "7c11e16513737a50ecf0f8dfd993c476a0e8270e0f9bd9ed495d35f9a36f2280",
     "docs/dev/dock.md": "2ff0c45f94f85c672887fc1dcaa415fac98d253723f206c91e26a6788cd7f592",
     "docs/dev/editor.md": "409345a3e86aa76e8dd3e207285058d1fa7c60668d7241ae375453ea915ffd69",
-    "docs/dev/elements.md": "8683ee1937a776dd9c957ab826246bf634ef37ec6e4e4ca2f7f9d0a5b5f7bb5b",
+    "docs/dev/elements.md": "8c8ac80deb5426d0754ecb5a6ebc32716ccad741d8b32bfec329cd381fa6d68a",
     "docs/dev/embedding.md": "50266797426e9e92d57753a627646175725a107aa85b7f28c5b6b4f5ddbed0ae",
     "docs/dev/engineering.md": "432def83d7d6a8ec661083a5462e60c6ddea40ee4f349fe2f5a64b3cd332d0e1",
     "docs/dev/extensions.md": "07bf574ea1a637921700d920d2e914aabd90fc152f03528072cb023bab83c5de",
-    "docs/dev/features.md": "3f5e90b21edfc23219349b0dd93e9a55534775bc99a31b5864f704c88901b748",
+    "docs/dev/features.md": "1438dee8a6119a609377c3d49756f787ab1bf76376f67f7a843314ad107fc505",
     "docs/dev/file-drop.md": "013af1247f06b799d8037ee776fbb406ab4ea4b55dcf8fdbf3402a256dd7323a",
     "docs/dev/geometry.md": "1f38bbc6be67efae645352fe652eaff2f86d9c0f8171092f32082b2413c4e325",
     "docs/dev/gpu-views.md": "65b128ecb178a27eca0a56ac078f0e1c4cab7fa188510b04ea0ac0739e3d5400",
@@ -2487,15 +2490,15 @@
     "docs/dev/image-loading-design.md": "24cc50cfbeb0ed0364c12da61cb1411d80aa564fe9d520dd34487fc5d626a016",
     "docs/dev/images.md": "519c7f1ca15efb4ab36fa4e11e7aef3ae407fa3afee88dbe9b62a91db6d02a26",
     "docs/dev/js-modules.md": "b58801ed0619a28f3a16426a4d76b0bac8550b6058832849158c524dcf045efc",
-    "docs/dev/linux.md": "719a16fb28344bad432036943706ad74d24a93ad09f643eda3e30ccf807ae9af",
-    "docs/dev/macos.md": "a3220338bf57263d349b18605e1a31acaa2cd1abe4de1ecbb99fcf981a3257f8",
+    "docs/dev/linux.md": "16b1a72ce22270fac7dc4d66f6711229f85212b3b587fae1c2c3bfd41cdcd249",
+    "docs/dev/macos.md": "ea6ba943663c78ea70e4dcf1ec4d47ccf355c67e7d9d76286b427d06cd26157f",
     "docs/dev/native-pipeline.md": "a47ecdad2c19d561bfce658b6e53df5ed70f32789f96168189d7e230c74168c8",
     "docs/dev/performance.md": "4f14074e9319244d737531462d4506c69d7258dc1cbcd8390a89675de257cf8b",
     "docs/dev/pitfalls.md": "e3d3837575cc117e082d9dab45cd4af2d4d3fd24a2daf49f564782a14202b014",
     "docs/dev/platforms.md": "bae01537c28cd6f48105befb76002be3d8043cd0eb5dfa95877ef6d90b43a405",
     "docs/dev/reactive-components.md": "8df12e06dc15bd86c4ae5a3b61efd715512dabbab1c38bebf18d2c09b398eff5",
     "docs/dev/repository-map.md": "f6f43dcb7220e3e96ad52056303e5176443b5043184aa0f30ecc9ea131fac135",
-    "docs/dev/rich-editor.md": "f5a09281830ff3f5c6d7d6d31451eb4f5655da3ee30a1389b0d40f62f4c4113e",
+    "docs/dev/rich-editor.md": "d0e7623fdc8983d97b907f8d56de5bcf502bfc74ab9ab81c666976a55fdf00cd",
     "docs/dev/rust-classes.md": "43e3116b4a7e6b0d6d647c6996d66a89240481c0baa4566f19c86a9384790699",
     "docs/dev/rust-modules.md": "1c33ef4ef0d00a57d630acbdf7c6a9ea4802af8b8e3d6ce22a6c2bf500a8327a",
     "docs/dev/sandbox.md": "bf911cdd46324316f7f0d8070e0f2fd5ea1f4c5c8d665775c8a81c77ce5b0baf",
@@ -2505,7 +2508,7 @@
     "docs/dev/styles.md": "a7b9fbd66befa3f75f01e93a9dd29d304e206e72f3e4ff650217cdad75ddec41",
     "docs/dev/text-view.md": "d1172e6e621e800ed4507a518dbc11f2d461dd4c99a624de3afb03178afafab6",
     "docs/dev/text.md": "f4d18ad747f22d3cb972c41c01307c37f7808500713e8f4d19d3b202ca1dd8ec",
-    "docs/dev/tooling.md": "8e93e21914365ad8425f862dda920bd88ce7a5e15c8d92ef4100326d02188f0e",
+    "docs/dev/tooling.md": "ec97e73bb5bbbc2fb3dfc1ba9270559f8ae1cf512e8f150df1b6742e139adec1",
     "docs/dev/tui.md": "5f3d712a299471dfb2f9437bd3389a424fae90ed204559a255cd7262bb3f9997",
     "docs/dev/updater.md": "903be9c15f441abbd0363e75befdc4a2ed2a0eae8fa53de37230fd0cbfb9cc0b",
     "docs/dev/web.md": "8c807fec7d220dff059b5fe984287202a2661a6dee67825a811438cdf541cf2f",
@@ -3156,7 +3159,7 @@
     "skills/nsh/references/rust-testing.md": "1f896e370ced82a9564f745d400de58c16334e3638cfb00d572a9050006846a8",
     "skills/nsh/references/rust-ui.md": "1fbb543c698c3ad151faff1de8b5dd43bab30128264f7359647ba6ff697c66f0",
     "skills/nsh/references/rust.md": "6ccd10838de819ec88d2009653792efe86e4593ea1761d25718be6b4052d3a7a",
-    "skills/nsh/references/tooling.md": "fbddf14495a2718633aae3528f5e4c1ddd6a8b2318e1a80d910196f1b1ac3ea0",
+    "skills/nsh/references/tooling.md": "bbde2ae17569911860e704f92ce4417b9e74db02cfd6e16cbaf8f766006240cb",
     "skills/nsh/references/tsx-recipe.md": "550383c9d3839a6d77003e8689f81c536f284b55db1256a4e0f064c1769ad0e8",
     "skills/nsh/references/tsx.md": "c900bac88a50929781c6c858b1f70471beb40d10f60453842ef334c43346a6cd",
     "tests/compat/cases/android/App.tsx": "0a6103c2fdb77443c4d841e61ee08aef8c95d2aaa8c1fa213c12e819cf2d4d74",
@@ -3432,7 +3435,7 @@
     "tests/compat/cases/modules/mod-input-modality.tsx": "872d657da1f00cb6d316af8b6a8a38bd8fb40f34950245884f6c779a1f85bcf3",
     "tests/compat/cases/modules/mod-ios.tsx": "19ca5a52606eed935701564f8936cd364c8b41c95b5edf8c4f10693f7669e3de",
     "tests/compat/cases/modules/mod-keymap.tsx": "a61e7feca418bc7f4d21814e17b8b38d8f5df24227620ac44e7c6ea65a889aa4",
-    "tests/compat/cases/modules/mod-mobile.tsx": "19ea669cc89363d8de97460727d28351d0b8187cdc061b8d4eb5077deef40cb2",
+    "tests/compat/cases/modules/mod-mobile.tsx": "2eb3fcd51eef60908f242bdc1e63d26ea723c0fa171b59394beba468f10fba28",
     "tests/compat/cases/modules/mod-notifications.tsx": "81f4405ec50c1647bc9477f53d22f684c81134dc7d5b6fcc02e70bb3f151be4f",
     "tests/compat/cases/modules/mod-perf-stats.tsx": "1000c68b229f2f09f92dec15ce6da507d1c27a57bc07b22722bca48ed797b2b6",
     "tests/compat/cases/modules/mod-picker.tsx": "9e6b4b1b34d220acf04e865f452e070bf9f5940126058dc77c25da467632f186",
@@ -3442,7 +3445,7 @@
     "tests/compat/cases/modules/mod-url-scheme.tsx": "ffa251120c091518d5658b06cf330a0c2d3f65f136a4dc88962dd217a62a1d23",
     "tests/compat/cases/modules/mod-web.tsx": "9cd49e749629bbe01c39f37d63013d1e436e84b577f1ad8309d7c5d76dad50a0",
     "tests/compat/cases/modules/nsh.json": "634e1730512c5bb589cff81096ee4a20e3676cf4488b1dfeb638af793fa176e1",
-    "tests/compat/cases/modules/script.txt": "9d93f211ff0ac2126c5e06a59e87c40baea081865a26a55323fc8612f8194195",
+    "tests/compat/cases/modules/script.txt": "e0d96ce43f9db6dff848762f54af08a97c3b5c5f02df30066564a5071a20b257",
     "tests/compat/cases/modules/sounds/click.wav": "c726d333dd159a31423f3480dbb1c5c4a9dfcd30efe1f7e12ade390dc92e8908",
     "tests/compat/cases/paint/App.tsx": "72dd2366da62b5251671ff60de034fc113b8b5bfcf833f25b9d92e44384d3af9",
     "tests/compat/cases/paint/nsh.json": "56f891ce05e7aefa7949e3445a603cb477313be037897c75acb12f136c1a85a8",
@@ -3641,7 +3644,7 @@
     "website/demos/tsconfig.json": "9cc30d6cb1f4394c49a8aaf0e4e0126a9a137ff98e2e102ba38a8cd405689dea",
     "website/demos/ui-navigation.tsx": "d74267fd72b1939d9b1d1c16a0eb7662119400976466c6e38ee2509c9cf96b4a",
     "website/docs/accessibility.md": "4bc5be8973a24811c8e6a7d59d05ca962f8dd121d4602c7cfb90f12fdbc3dae5",
-    "website/docs/android.md": "33211d13a376732f713f49e3442eebd17bb4218242d1a247e829aaa74ee53dab",
+    "website/docs/android.md": "29193a0ff543699d55931f066bfdb4fecd8277e60f4df16fa190d60aa1c3464c",
     "website/docs/animation.md": "d9f32288e046c127c6dd37eb967a698fad18e7bb763b63ea0938c31960599879",
     "website/docs/app-updates.md": "dd6ef562cc4ae7ec13e269e87bc62873d811f31f6f8685ea83839d7e7503f64d",
     "website/docs/architecture.md": "03fd3f0b9b408f5b58f8fc73575994e1279999113c4e2b51bf2105e1ff088788",
@@ -3651,8 +3654,8 @@
     "website/docs/comparison.md": "927b08f159c46c8c94c31a315685cf1539070da5480ecd87fdcc13eb728df423",
     "website/docs/compatibility.md": "431c24b579dd57baeb7957c7dea8c56a0a4d1252e5fae26c6e67d1c76bab0f0d",
     "website/docs/design-guides.md": "e4ae5f3c5e06fe2ce033bccacc22e271728de7faf59ae94ca4d94fbdc5120091",
-    "website/docs/dev-server-and-debugging.md": "220a5fec6eab9d057aadd5d91771c140966cbaef9a694c956bbacc4a680c39bd",
-    "website/docs/device-and-environment.md": "0128f782f60444ccf35370ea5f0100d382fe57a421ae0367ff84db45d6a4e630",
+    "website/docs/dev-server-and-debugging.md": "8d10a3f4fd3921c0dbe05dd59f23ef291c9f5a1f07ce2b9a5ba56c9cdd552751",
+    "website/docs/device-and-environment.md": "bbcdc100aca919ea22d36d1b15c63e638a5bbf5a8c1c972573e70869f5f14530",
     "website/docs/embedding.md": "eb738612f00144a442ab03df44d91c8be26d3d4c6943fb729b20282da2a58a07",
     "website/docs/extensions.md": "16bed3ec3ce431ab3e35b30487e511c44529f16f8afccefa362b04f82284527d",
     "website/docs/fonts.md": "58db59c35c8c908899b2667506217ed2f2bffb1fb4a1525299a2b913d751325a",
@@ -3660,11 +3663,11 @@
     "website/docs/getting-started.md": "f5c3a99ba21473fb941f05c2b0d9334a391ea3ac2a5c824934072def73d77812",
     "website/docs/goals.md": "e4f190dc54d297fdb16b2712933a48d3c5a0d7c73ec1395e3ac9b282e77768ce",
     "website/docs/gpui.md": "9d5cd403d7f58db0e4bac51f565dc3273d7c16ff0e0222a300a82348995da221",
-    "website/docs/i18n.md": "9a4f8d1e5c59ef13797eb86c581508824c94252c1d1967c97a7084d7b58d5fce",
+    "website/docs/i18n.md": "927cbe20c48a9feb004705f58a80472b099a692c39689c7e1f5861453a512f95",
     "website/docs/images-and-assets.md": "cacfb8a2fd3549c6e2db2f9f6a12beda93f55973ba8611093c6fbadf428c0f13",
     "website/docs/index.md": "88d3427228c9cb6e597706dee995681f778185dff37df13d6fd1ad24f14723bf",
     "website/docs/installation.md": "c0241f262ae103acc2043558c169fb3f7117ba9ab13dc78f8d96afb66f130a00",
-    "website/docs/ios.md": "27addac14309c8107063c95d3d8ff56d8cc44f3349ca7bfbc72f0acd30947be2",
+    "website/docs/ios.md": "a815a68b815a9853d5d21d99cbe29341ad6b27ae63c4e672bbeb577fc3881273",
     "website/docs/jsx-and-components.md": "1b64c19213b1e8a354df371c45821d33cc17d799f9489dd59ce063f35ff09e31",
     "website/docs/layout.md": "e7ee66f8e2cebb3459b5bd128ce7dfdcbef933d379d623863827b50a257b2b96",
     "website/docs/linux.md": "f2ea05e0fa503aa109fabc32af251d2631d7619e3f9582a358a52f4859685406",
@@ -3677,26 +3680,26 @@
     "website/docs/nshm.md": "cda0624dac6db105f6b7a1c4009146753515ff4be58a008f923f9f9864f4713d",
     "website/docs/nshpkg.md": "19d516f3e0d288570480ce89c907e544e1cbfd2ff9f5328aa6d3a732ff8b3f45",
     "website/docs/ota-updates.md": "778521a70679a4c894462d3d1c8793d2e4b875d107ac62c883f157afd854b281",
-    "website/docs/packaging.md": "02cb1c58421036780f32ec254abadbdcb917dbd267a696d7a64f0b03290ebb6c",
+    "website/docs/packaging.md": "e1398b8b25aa49211e7b84eb25bea0df0e2ecec44607c7bbc01aebc44aa3a6db",
     "website/docs/performance-report.md": "2c8da7fe935403a7cd7a1381c3254bc78d690d4d654fd4fee7194b8b1cc3c2b1",
     "website/docs/performance.md": "a04e129aed1f8076ce8825d04c9c31ae3ef5dcfaadd3cd585776e3712af71f88",
     "website/docs/platform-extensions.md": "f1767fe3cee9e9f42c313f60d3511dadde7ac384d5d983dda990a3fc9a7f7a11",
     "website/docs/platform-specific.md": "a29a5a4dc78ccd2de584090a83a8cc06ad0f7842d6956c98c6770c34016e47f0",
     "website/docs/platforms.md": "9ea9073721f7f721ac90573705d0d71cde0b53f0007e679abd8d7bcbecb6227a",
-    "website/docs/project-structure.md": "b15eac7738e3de2531864f3d799c4c9712d1e9f187491f7f172c162daa13b5ac",
+    "website/docs/project-structure.md": "9055ee57c0f04abdefba7a1f910d89c65d73b2a1bd5ec71aed25e8187cad7e79",
     "website/docs/publish.md": "69598d3688ea079fcf915c8eaa9fefe2ed1535b54d0ce4253b4e934b44720a56",
     "website/docs/reactivity.md": "327a262e8cd8fa18db4bc869010018a859569a16456e825a01b52356ec8c33e7",
     "website/docs/rust.md": "5b0f636ebbaa76bf6a4b07c99913efbb12e49be7b553f19d3cb60974d9f4af8a",
     "website/docs/sandbox-and-capabilities.md": "04a66decc0f80bc21658deaf5051a1a678cb46f0be3f5dd1d97ae282da598eab",
     "website/docs/scrolling.md": "d57fcf18a5fcb85c5c68e017c1425e0e02499036a99c5b71e4236301f98a4172",
-    "website/docs/signed-packages.md": "c0f6373cdf35c0bce196a8b44fcc42d0588df2d1aed068581c1e62a8753c6af6",
+    "website/docs/signed-packages.md": "6011c08d683e6e74078fbb47a14a5bd0aca755b2545143645345b9adf65c1604",
     "website/docs/styling.md": "934b0f469485c0c962945ad582493d320a1c19f7cdd64963caf1163a0077831f",
     "website/docs/tailwind.md": "5d5381437b609a6d0f9eae03233bd930269739a997669bd3792e82811efbdfae",
     "website/docs/testing-and-trace.md": "9062b50ef46d008910ab15a2d0593724f0f81e3641a5832c90782d8b5a747bdc",
     "website/docs/text.md": "54b8f9d05a1ad1b70865ef417572ad6b10eaa096e4dcd640db6faa2406d0e02f",
     "website/docs/touch-and-gestures.md": "58043960f851b372544fb6d7222ce24806e899df09f110f3b919ccf19406af00",
     "website/docs/tui.md": "9e62d08e0c65fda4b56065ee5fd03a7a7beb51ed668a9544c9eea0e82b9d46cb",
-    "website/docs/web-view-and-video.md": "9d6a77f8b8466cb37ba3c1c68dc69ea8ccab4509357a9e0da92e9905d96d5fa6",
+    "website/docs/web-view-and-video.md": "ea8d045074aad45afd9a8ea59b36cebde92b0e950322a62c6e106462ed35a668",
     "website/docs/web.md": "e596e59603da4884cc0f7e8978c0d14ba5cc46f71878fc178c2c849cf6a17b2d",
     "website/docs/windows.md": "8444bd94b74d87105ad7f2f495240ff156aada60d97569a16cfdba6d740495b5",
     "website/elements/accordion.md": "287f03c205073572b726b47d73d28d8a3e74aa4ea946e3525519ccfbb38f7016",
@@ -3716,7 +3719,7 @@
     "website/elements/date-picker.md": "31e7c1050ee40fad0a530f5c013effe9479f6dc5c3bd79d83174bd2ad3c41942",
     "website/elements/dialog.md": "e7513cbf6dcdee294ff5355814d178d328fb90bf4cf20e3183bc20ac991a601f",
     "website/elements/diff-view.md": "a0788c43deb611d573d544df69ddb5cbb181ad3762fe8d94719027eb2dac0100",
-    "website/elements/dock.md": "e712a5795f62b33f8697e76708bc8242be937becdf7910b8f3d5e85843932546",
+    "website/elements/dock.md": "5336abe1fb5e07643567a0c88ad3f5221e54fffa8749f6b255a89853601210de",
     "website/elements/editor.md": "0497763b8a7ebb02e2660f101d8c8308771e3e3cba6dd4401efa9ef87f3e887f",
     "website/elements/emoji-picker.md": "6f50364bd2837753e4740c01ac1a98510d2e54ba9be3d20add7f578aee1440b0",
     "website/elements/hover-card.md": "9d968325a14f2f675214a11b33df269e684b6e8d45b6ab2139a50a3305603211",
@@ -3768,15 +3771,15 @@
     "website/modules/nsh-base.md": "7d904d94dee75f5c5b427da220f65d9fdacbd6caa37dabc8e7830372ce29a301",
     "website/modules/nsh-canvas.md": "d353c537a329c6b057d6fac8f570289e21ef26c501559c42497920e31837201e",
     "website/modules/nsh-desktop.md": "482d2e0b99535fa64f614fb1a5ae7441d0761615dc81bd3a0d8d2f9255cd6bb1",
-    "website/modules/nsh-i18n.md": "0e5b5d4feefdc91297611b416278933b6e0aa145fe74c41e566ff6a98826506b",
+    "website/modules/nsh-i18n.md": "c169668372aff0323162ed067d6a45aca11437db2fc7d0dd1e0a3aea060d4813",
     "website/modules/nsh-image.md": "dfaae9ef8d13f17450f0f1ae3e9e53df96f7e87121bde5fde78b2d165963eae8",
     "website/modules/nsh-list.md": "ae192ee2ef0e240b4673970da76ca191c158a7cd693d84471c2656ce66bcc6a5",
-    "website/modules/nsh-mobile.md": "22446be1008a1dfd32fdae654cc67e7ac800932562f8d952be98d749c4d8a5f4",
+    "website/modules/nsh-mobile.md": "ec24abf25f7a005e9cf4ba9784f22f2d12c127ad7df448382211e3c5f048d080",
     "website/modules/nsh-updater.md": "7b70e84c8e35faaad2cbff6ed2b4d321fe6f8ef7ac78ac676121de378dbb272f",
     "website/modules/nsh-video.md": "2110b38a4a63256ce7e6f72dc89c3e8bf9beb17dec9205544ab1f9258b600527",
     "website/modules/nsh-web.md": "cf3408e16bed26fc9634ca76de009191433a1370dbe1697e8d0d4b4cb6e52b45",
     "website/modules/nsh-webview.md": "95561a5659d0569784fe3e7d0e397ee75faf715f98e44f4057e472999c05885e",
-    "website/modules/nsh.md": "ac64b83ba1eaae4526957203bcf2bcf3a0b99baf57be9c0ff5f706522d98af8e",
+    "website/modules/nsh.md": "5511f59e6fad478335fbd14ddd6359efeb04eecbf7a649f31263ae8617123a6f",
     "website/modules/standard-modules.md": "6f3b15349540fcb8fb433a1b70d8f57c460426875983810f4e874fe8a4e4bb88",
     "website/modules/style-reference.md": "5b9a033e464a9804552a7ef348cf6454c5f30b224d94751a1cf72007011f96ef",
     "website/modules/tailwind-reference.md": "09f072616d5128644382c6c2d3c9fae4a21f9cf760fd3e078bae567f1bd0212e",
@@ -3958,7 +3961,7 @@
     "website/tests/versions.test.ts": "2989879b5d4e0d87714d8d7c0c0baeb7893434764020c91209483ade496bbcdf",
     "website/tsconfig.json": "7b292fd267352f901284513544cd818de4a8a8fe15880f662b3a0900b2a93c99",
     "website/zh-CN/docs/accessibility.md": "865c20163e93e43edfa60254ea17949e3458ce8b1cf259c0d2f8d170925b4e78",
-    "website/zh-CN/docs/android.md": "bd82113cc6666e61d30cbb86dd560de0465447b507e1ab0a1bad9be58367010d",
+    "website/zh-CN/docs/android.md": "d64c5b777abe0328cc15d04ed84be5c53dddfe430c20027d4a258b5ea78ae454",
     "website/zh-CN/docs/animation.md": "ac3afb1b85e4f08068027e91f5494ba412439762daf578da3f2319ec47f1d6a0",
     "website/zh-CN/docs/app-updates.md": "4aa3237b86df958d6ab1a0844a9e17dcdb418a7ffba72c1b0a5953b3ee896782",
     "website/zh-CN/docs/architecture.md": "30c3fb780f7bd9750b095b9a851e2b201e859e5c198d24cfa301542f76f1cfad",
@@ -3968,7 +3971,7 @@
     "website/zh-CN/docs/comparison.md": "2dee45d023e9c085ac8bf96451a2d1639c070c1f707f3e8837f84d69eed26185",
     "website/zh-CN/docs/compatibility.md": "4857cd153b77a731dfb1efa0ea51edfd56294eadfb489c8e6e6f64d0133acfa5",
     "website/zh-CN/docs/design-guides.md": "77dd6a8a5850239f53eccdd3295e4ee79944ca4e15e31910ebfb455e1aeb9e57",
-    "website/zh-CN/docs/dev-server-and-debugging.md": "a54e9a08e1f71971c3e2a993669a9f3ce920500bea10fca13ee591466a156e09",
+    "website/zh-CN/docs/dev-server-and-debugging.md": "64c49ae400f18a446d190e392e3993d1097801040a0f73d8725b525abaabc878",
     "website/zh-CN/docs/device-and-environment.md": "d932d1edacd5da19be8a98c92452b35ba29d11161d46ad5bf74365bd2d76249c",
     "website/zh-CN/docs/embedding.md": "69b7adf720caa11cf9c7414966be433cf333f9be3bbd20d06061a5124648c038",
     "website/zh-CN/docs/extensions.md": "c51573e007e29dbc16667fffd964927582e2748006517bed041d7b1873633799",
@@ -3981,7 +3984,7 @@
     "website/zh-CN/docs/images-and-assets.md": "1e6f9f3d246a632293d2f85cab8ad697b856934d4ecf44fbd78051fdbaa609ca",
     "website/zh-CN/docs/index.md": "eef6b3eda3d7654522e21a8bbe54b265a55ae2b743dab098da43af7afd23fd2b",
     "website/zh-CN/docs/installation.md": "1553ebcfaffd64857b71b960a09c896338028f9f263eff07966f2eaa1716d52c",
-    "website/zh-CN/docs/ios.md": "ce42671a816fffe566931b6fd37adb8d4391afb337d4c943db744b901e356cbe",
+    "website/zh-CN/docs/ios.md": "e853c5e26ee70fd06df5cf68c7402e38617237725e9c873c87d2dc6d7af2d81a",
     "website/zh-CN/docs/jsx-and-components.md": "6cec7e6b06b956dab43634e8642ee2554f2797e7b4f701941f4b2723ccce2fd8",
     "website/zh-CN/docs/layout.md": "294ed9febfb9a265deac2044060951b7cd28d2c763750fc708b44b2a6898ef3e",
     "website/zh-CN/docs/linux.md": "876c5abbee61fecc2f30ebf0f92c29857a4c0b09d029a6a8c074f0b81ab075bb",
@@ -3994,26 +3997,26 @@
     "website/zh-CN/docs/nshm.md": "2119ed94a94ea72cda17e215b28d39a4be70d0a87a0bb130d91eb0d80b73a42b",
     "website/zh-CN/docs/nshpkg.md": "c2afa2bbb537b0acbee09007abd0b31a2fda83fb958818e54cb79fb9dd64e1b8",
     "website/zh-CN/docs/ota-updates.md": "e22b7279b3e9638f06e3bbf13e0327e688196e508ff1c0d3f5c1a8371e957890",
-    "website/zh-CN/docs/packaging.md": "1ccee40050551b59dc11adc6c1c096de968b11408afa6b6ea39e9acec4a84467",
+    "website/zh-CN/docs/packaging.md": "24fa08041306708a045e7cbab84cc189c28f27601b740d4f6e389240b99528d2",
     "website/zh-CN/docs/performance-report.md": "79ba574ab57025d0070ee1b56e889ba6b0d6627808dcc275ceb8e347ba43b23f",
     "website/zh-CN/docs/performance.md": "5d6b2f81d5e940a39bde3b63aa3e60921a8d94e79bdec9783ab509f82191dc80",
     "website/zh-CN/docs/platform-extensions.md": "8cc0633eab8fe6a12708d40c3099f3389b3de124b792bdc63f598a816da1cfc9",
     "website/zh-CN/docs/platform-specific.md": "482ace7345c3ce2df6537749e12e4d5789a7465223ff3d8a3bad65aad76145d9",
     "website/zh-CN/docs/platforms.md": "e957ab90049fd8db872dd967bff6d0777812f56616deaba74401b1110a71a768",
-    "website/zh-CN/docs/project-structure.md": "c53c31eaabad5bbc7bab6f61e643943b4358f3a5fbe43d86e1e088acbb464eb0",
+    "website/zh-CN/docs/project-structure.md": "55bd3d65bcfed2e2d0caf8525b15532fdc64a216979479768bca2992b78def3a",
     "website/zh-CN/docs/publish.md": "e0bbc996967cf53f3d29d2e3f67385fd2ce7b7605c5b6ecca8be7ad9e3d61ec6",
     "website/zh-CN/docs/reactivity.md": "8a0ad23feece041eaf0193b44245b99872bcc85b84906c37bdf95abf71e4c6a0",
     "website/zh-CN/docs/rust.md": "22b04c1b0fbadee65e4133838804633b6e400fb01ff03a1cd5b11a373acaf7df",
     "website/zh-CN/docs/sandbox-and-capabilities.md": "cb8e41db218dae9bd71d4181e45ed28c138e76817cd6a4433b14fc939e7c8f99",
     "website/zh-CN/docs/scrolling.md": "d61ea498aa61f6f713fefed00825f64acce94ee11d34045fa343a08d98186d8f",
-    "website/zh-CN/docs/signed-packages.md": "3d1b8e56bc7709957d3b186c5142ede862e53e8b322d0ed84213a431701a0d26",
+    "website/zh-CN/docs/signed-packages.md": "666760b5a24a094a49c0f9800e9199e74d5daf871008b826b724391dce287ce4",
     "website/zh-CN/docs/styling.md": "8fda64d329c39885c0a709d215db6bbc674eca9a503e9042129f39223489adc1",
     "website/zh-CN/docs/tailwind.md": "1f39a06fb78678ee39134c4788528b4e175af9e28ae74e82d8dccd52c1e4432a",
     "website/zh-CN/docs/testing-and-trace.md": "3333ac75381f0931932342ca15d3d7620deb2e7397a94bf845cd381f686d079a",
     "website/zh-CN/docs/text.md": "8218aeeb1a3badfaefb8d2e21e4bd0d4be53641ac597ba2b6e272b9c98251ecd",
     "website/zh-CN/docs/touch-and-gestures.md": "0fbb5dcb8b9b894e9a0d475b54b8226d4988b9b2c72aaf162fb1538fc80f10a9",
     "website/zh-CN/docs/tui.md": "66c0d06d386989cd2ea156d901dd69937a616b02b9855265284d5b93753b72f0",
-    "website/zh-CN/docs/web-view-and-video.md": "34d06c0a77b9f5bf27a82e8ac8c5a68f3437b55f946b733d17a01ad77b86c490",
+    "website/zh-CN/docs/web-view-and-video.md": "eb72322b405562e640a71e279306e403395dc470c47640c19c2778830a260ea2",
     "website/zh-CN/docs/web.md": "232abafe148ddd4e217ed856041f6f149147bca251898c47fae63ebb5ddec733",
     "website/zh-CN/docs/windows.md": "df7182a07de835e5dd2d95a65eaad3a6f4c8fd71af57e4dc898752d2fcf0842f",
     "website/zh-CN/elements/accordion.md": "4f8fa017d087112bdce12a49bb5eb52edf7be4f68385249dfdc177bb730fade9",
@@ -4033,7 +4036,7 @@
     "website/zh-CN/elements/date-picker.md": "f41fad003270b6d7427eabe477db00f9c9ee9580bd0881bef2f132ac7eb474c0",
     "website/zh-CN/elements/dialog.md": "108ecb41ae65856f0815c9c338161356c00b17fde5a3f67fcc95893ce4924052",
     "website/zh-CN/elements/diff-view.md": "c5f3147a1091ed41996962b958074418a5caeab200e2b650ee073a1765ebb22f",
-    "website/zh-CN/elements/dock.md": "fe4d95292b4fd1e9632572b90ff8f154dedb25093a280da087f2cd6466d94c27",
+    "website/zh-CN/elements/dock.md": "0690e7e4ec7def4d8f3350e8a0c1b2f97c790cd13b16ad318a99b51ece72d235",
     "website/zh-CN/elements/editor.md": "cc54240bcafeedc3f4139daca2c4df7585065e6111adf7b2aba7e52811f04102",
     "website/zh-CN/elements/emoji-picker.md": "013b796215bc2be9984f5521984452ab27cbaad96d23e9859d1df78ee20bd571",
     "website/zh-CN/elements/hover-card.md": "b043b606045d5eea5f3528839c9b4b670923ac2a1be8da8f0610065c6e42e0da",
@@ -4088,18 +4091,18 @@
     "website/zh-CN/modules/nsh-i18n.md": "22ded8c35d7716540b76bc69be2d005459dbe3553bb31fdd79818b9db5a68ef6",
     "website/zh-CN/modules/nsh-image.md": "ba4590f012e0a1ad0718831a64c03bca8d556e134a799745d66fb760fd974156",
     "website/zh-CN/modules/nsh-list.md": "d2738bc1add79befffb5ebdc38be2d69eb99eadd7d85c921cf3bced19f2fd038",
-    "website/zh-CN/modules/nsh-mobile.md": "1f6c24d03aa16fe369ca00f76f5f3cbfa131b05a8eb480268c7dcbf48f39ff71",
+    "website/zh-CN/modules/nsh-mobile.md": "2f13c2c68552caf1152a3f98a86d37ef3d2835173273d7a86be45b61a0f67b6f",
     "website/zh-CN/modules/nsh-updater.md": "6aef14afde27f8ca99d4880abf12e5b7f5d4a130e98a93af0ec14b7b8cd237f7",
     "website/zh-CN/modules/nsh-video.md": "720542216daf1df3687f8fb759ad78085240aa4a821aadeb9acd2bf0e0d316d8",
     "website/zh-CN/modules/nsh-web.md": "afcf16fb115496b6fe9ae249ea749b638f2f7a182b3724ca6e9021bae3a5c2f6",
     "website/zh-CN/modules/nsh-webview.md": "d79cd3b536e41877345d4e5cc21f057496d9b98b144de4ce57565ece347596be",
-    "website/zh-CN/modules/nsh.md": "f66150b97273f57f97bfedfc7de72ca7699dec6c795cd07b866253282ef294aa",
+    "website/zh-CN/modules/nsh.md": "d1270c311bdfc45c3954074a957b206edb4c2504b835a5bdfa9624f92e6d0aed",
     "website/zh-CN/modules/standard-modules.md": "5e031bdc53cfb93656a3fd2e477860bea336359f8d40f4a4ea97c513f0b36310",
     "website/zh-CN/modules/style-reference.md": "caa666eeae2d3902c7d1249fa3dd0bc30a9e2011ff064a3f96a0d0eb8056d84f",
     "website/zh-CN/modules/tailwind-reference.md": "1d0730f2fa9725ecfb71a47cf5bafef9fc2db509e32586f47a0e8f11a21b18ba"
   },
   "upstream_repository": "https://github.com/longbridge/nsh",
-  "upstream_revision": "f5cbc77258bf011e2cc331349369e2a89fd0d6f2",
+  "upstream_revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0",
   "file_sources": {
     ".cargo/config.toml": {
       "repository": "https://github.com/longbridge/nsh",
@@ -4652,11 +4655,11 @@
     },
     "crates/nsh-base/src/dock/compact.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/dock/dock_area.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/dock/dock_placement.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -4960,7 +4963,7 @@
     },
     "crates/nsh-base/src/plot/bar.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/plot/cell.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -4972,7 +4975,7 @@
     },
     "crates/nsh-base/src/plot/dot.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/plot/grid.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5004,11 +5007,11 @@
     },
     "crates/nsh-base/src/plot/radial_line.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/plot/rule.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/plot/sankey/label.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5028,11 +5031,11 @@
     },
     "crates/nsh-base/src/plot/scale.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/plot/series.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/plot/treemap/label.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5408,11 +5411,11 @@
     },
     "crates/nsh-base/src/rich_editor/view/controller.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/rich_editor/view/geometry.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/rich_editor/view/geometry_handle.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5436,7 +5439,7 @@
     },
     "crates/nsh-base/src/rich_editor/view/render.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/rich_editor/view/session.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5472,7 +5475,7 @@
     },
     "crates/nsh-base/src/slider.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/src/sort.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5740,7 +5743,7 @@
     },
     "crates/nsh-base/tests/base/dock.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/tests/base/dropdown_presence.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5884,7 +5887,7 @@
     },
     "crates/nsh-base/tests/base/rich_editor/marks_clipboard_history.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/tests/base/rich_editor/mod.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -5952,7 +5955,7 @@
     },
     "crates/nsh-base/tests/base/slider.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-base/tests/base/split_view.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6112,7 +6115,7 @@
     },
     "crates/nsh-cli/src/android.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/android/class_file.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6124,7 +6127,7 @@
     },
     "crates/nsh-cli/src/android/library_manifest.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/android/library_resources.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6132,7 +6135,7 @@
     },
     "crates/nsh-cli/src/app_extensions.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/apple.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6192,7 +6195,7 @@
     },
     "crates/nsh-cli/src/linux_store.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/logger.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6212,7 +6215,7 @@
     },
     "crates/nsh-cli/src/native_features.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/nsh_lock.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6244,7 +6247,7 @@
     },
     "crates/nsh-cli/src/package.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/platforms.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6268,7 +6271,7 @@
     },
     "crates/nsh-cli/src/run.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/runner_link.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6284,7 +6287,7 @@
     },
     "crates/nsh-cli/src/rust_app.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f5cbc77258bf011e2cc331349369e2a89fd0d6f2"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/self_update.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6388,7 +6391,7 @@
     },
     "crates/nsh-cli/src/web.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/web/compress.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6436,7 +6439,7 @@
     },
     "crates/nsh-cli/src/windows.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-cli/src/xar.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6552,7 +6555,7 @@
     },
     "crates/nsh-core/src/canvas.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/canvas/damage.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6600,7 +6603,7 @@
     },
     "crates/nsh-core/src/core/components.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/core/cull.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6640,7 +6643,7 @@
     },
     "crates/nsh-core/src/core/list.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/core/list_motion.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6652,7 +6655,7 @@
     },
     "crates/nsh-core/src/core/mod.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/core/overlay.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6720,7 +6723,7 @@
     },
     "crates/nsh-core/src/core/tests.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/core/touch.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6728,7 +6731,7 @@
     },
     "crates/nsh-core/src/core/views.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/core/watch.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6784,7 +6787,7 @@
     },
     "crates/nsh-core/src/element/ambient.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/element/animated.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6876,7 +6879,7 @@
     },
     "crates/nsh-core/src/element/keys.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d0b7aff3f29c5b11fe50768da7b8a1e170b57d79"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/element/menus.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6892,7 +6895,7 @@
     },
     "crates/nsh-core/src/element/once.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/element/palette.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6908,7 +6911,7 @@
     },
     "crates/nsh-core/src/element/reactive.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/element/reactive/tests.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -6988,11 +6991,11 @@
     },
     "crates/nsh-core/src/flatten.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/flatten_tests.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/geometry/length.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7040,7 +7043,7 @@
     },
     "crates/nsh-core/src/i18n.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/id_table.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7136,7 +7139,7 @@
     },
     "crates/nsh-core/src/lib.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/list_diff.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7152,7 +7155,7 @@
     },
     "crates/nsh-core/src/mobile.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/mount.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7172,7 +7175,7 @@
     },
     "crates/nsh-core/src/ops.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/overlay.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7184,7 +7187,7 @@
     },
     "crates/nsh-core/src/platform.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/platform/clipboard.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7440,7 +7443,7 @@
     },
     "crates/nsh-core/src/text.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-core/src/text/woff.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7596,7 +7599,7 @@
     },
     "crates/nsh-engine/src/lib.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-engine/src/local_storage.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7640,7 +7643,7 @@
     },
     "crates/nsh-engine/src/storage.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-engine/src/symbolicate.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7676,7 +7679,7 @@
     },
     "crates/nsh-engine/tests/engine/components.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-engine/tests/engine/counter.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7714,7 +7717,10 @@
       "repository": "https://github.com/longbridge/nsh",
       "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
     },
-    "crates/nsh-engine/tests/engine/gc_bench.rs": "https://github.com/longbridge/nsh@a901baa2e2d82a17066abb589b542b0a90890e0a",
+    "crates/nsh-engine/tests/engine/gc_bench.rs": {
+      "repository": "https://github.com/longbridge/nsh",
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
+    },
     "crates/nsh-engine/tests/engine/handle_bench.rs": {
       "repository": "https://github.com/longbridge/nsh",
       "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
@@ -7861,7 +7867,7 @@
     },
     "crates/nsh-engine/tests/engine/rust_platform.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d0b7aff3f29c5b11fe50768da7b8a1e170b57d79"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-engine/tests/engine/rust_popups.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -7917,7 +7923,7 @@
     },
     "crates/nsh-engine/tests/engine/url_scheme.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-engine/tests/engine/websocket.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -8253,7 +8259,7 @@
     },
     "crates/nsh-js/src/components.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-js/src/console.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -8301,7 +8307,7 @@
     },
     "crates/nsh-js/src/i18n.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "a30a1df275f5043c8cc357bca3c1f605a592b4ad"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-js/src/input_action.rs": {
       "repository": "https://github.com/M4n5ter/nsh",
@@ -8817,7 +8823,7 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/BackCallbacks.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/BackRelease.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -8965,11 +8971,11 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/ModalHost.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/Mounter.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9081,7 +9087,7 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/ScrollBox.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/SelectableView.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9097,7 +9103,7 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/StackBox.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/SystemMenus.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9105,11 +9111,11 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/SystemUi.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "79cdf201c902501d60cb01e786373207c05e33af"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/TabBarComponent.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/TabOrder.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9129,7 +9135,7 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/TextLayouts.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/TouchTracker.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9141,7 +9147,7 @@
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/WebBox.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/java/com/longbridge/nsh/WidgetBox.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9542,11 +9548,11 @@
     },
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/SelectionGeometryTest.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/StackPopOrderRegression.java": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-android/tests/java/com/longbridge/nsh/StrutLineHeightTest.java": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9978,7 +9984,7 @@
     },
     "crates/nsh-platform-ios/src/system_tab_bar.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-ios/src/target.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -9986,7 +9992,7 @@
     },
     "crates/nsh-platform-ios/src/text.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-ios/src/text_access.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10011,7 +10017,7 @@
     },
     "crates/nsh-platform-ios/src/visual.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-ios/src/web.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10547,7 +10553,7 @@
     },
     "crates/nsh-platform-linux/src/input.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-linux/src/key_focus.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10608,7 +10614,7 @@
     },
     "crates/nsh-platform-linux/src/popup.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-linux/src/presenting.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10656,7 +10662,7 @@
     },
     "crates/nsh-platform-linux/src/text.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-linux/src/text_input.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10793,7 +10799,7 @@
     },
     "crates/nsh-platform-macos/src/input.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-macos/src/keyboard.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10837,7 +10843,7 @@
     },
     "crates/nsh-platform-macos/src/popup.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-macos/src/presenting.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -10873,11 +10879,11 @@
     },
     "crates/nsh-platform-macos/src/system.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-macos/src/text.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-macos/src/text/raster.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -11299,7 +11305,7 @@
     },
     "crates/nsh-platform-macos/tests/native/main.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-macos/tests/native/mask_corners.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -11357,6 +11363,10 @@
       "repository": "https://github.com/longbridge/nsh",
       "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
     },
+    "crates/nsh-platform-macos/tests/native/popup_key_appearance.rs": {
+      "repository": "https://github.com/longbridge/nsh",
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
+    },
     "crates/nsh-platform-macos/tests/native/presenting.rs": {
       "repository": "https://github.com/longbridge/nsh",
       "revision": "b45522851121a4802aca9979928f0d08c337a427"
@@ -11401,6 +11411,10 @@
     "crates/nsh-platform-macos/tests/native/scroll_indicator_layout.rs": {
       "repository": "https://github.com/longbridge/nsh",
       "revision": "d0b7aff3f29c5b11fe50768da7b8a1e170b57d79"
+    },
+    "crates/nsh-platform-macos/tests/native/scroll_thumb_cursor.rs": {
+      "repository": "https://github.com/longbridge/nsh",
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-macos/tests/native/scroll_thumb_press.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -11913,7 +11927,7 @@
     },
     "crates/nsh-platform-web/src/text.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-web/src/text/bidi.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12049,7 +12063,7 @@
     },
     "crates/nsh-platform-web/tests/text_engine/line_box.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-web/tests/text_engine/main.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12409,11 +12423,15 @@
     },
     "crates/nsh-platform-windows/src/access.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/access/uia.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
+    },
+    "crates/nsh-platform-windows/src/access/uia/text.rs": {
+      "repository": "https://github.com/longbridge/nsh",
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/agent.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12429,7 +12447,7 @@
     },
     "crates/nsh-platform-windows/src/app_window.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/audio.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12517,7 +12535,7 @@
     },
     "crates/nsh-platform-windows/src/input.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/keyboard.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12569,7 +12587,7 @@
     },
     "crates/nsh-platform-windows/src/navigation.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/notifications.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12581,7 +12599,7 @@
     },
     "crates/nsh-platform-windows/src/popup.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/presence.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12597,7 +12615,7 @@
     },
     "crates/nsh-platform-windows/src/render.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/render/motion_cache.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12633,7 +12651,7 @@
     },
     "crates/nsh-platform-windows/src/surface.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/synth.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12641,11 +12659,11 @@
     },
     "crates/nsh-platform-windows/src/system.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/text.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/text/grown.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12653,7 +12671,7 @@
     },
     "crates/nsh-platform-windows/src/text_input.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/transition.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -12669,7 +12687,7 @@
     },
     "crates/nsh-platform-windows/src/window.rs": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "crates/nsh-platform-windows/src/window_close.rs": {
       "repository": "https://github.com/longbridge/nsh",
@@ -13900,7 +13918,7 @@
     },
     "docs/dev/api-naming.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/architecture.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -13948,7 +13966,7 @@
     },
     "docs/dev/elements.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/embedding.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -13964,7 +13982,7 @@
     },
     "docs/dev/features.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "79cdf201c902501d60cb01e786373207c05e33af"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/file-drop.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -13996,11 +14014,11 @@
     },
     "docs/dev/linux.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/macos.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/native-pipeline.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -14028,7 +14046,7 @@
     },
     "docs/dev/rich-editor.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/rust-classes.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -14068,7 +14086,7 @@
     },
     "docs/dev/tooling.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "docs/dev/tui.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -16666,7 +16684,7 @@
     },
     "skills/nsh/references/tooling.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "79cdf201c902501d60cb01e786373207c05e33af"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "skills/nsh/references/tsx-recipe.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -17770,7 +17788,7 @@
     },
     "tests/compat/cases/modules/mod-mobile.tsx": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "tests/compat/cases/modules/mod-notifications.tsx": {
       "repository": "https://github.com/longbridge/nsh",
@@ -17810,7 +17828,7 @@
     },
     "tests/compat/cases/modules/script.txt": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "tests/compat/cases/modules/sounds/click.wav": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18603,7 +18621,7 @@
     },
     "website/docs/android.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/animation.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18643,11 +18661,11 @@
     },
     "website/docs/dev-server-and-debugging.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/device-and-environment.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/embedding.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18679,7 +18697,7 @@
     },
     "website/docs/i18n.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/images-and-assets.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18695,7 +18713,7 @@
     },
     "website/docs/ios.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/jsx-and-components.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18747,7 +18765,7 @@
     },
     "website/docs/packaging.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/performance-report.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18771,7 +18789,7 @@
     },
     "website/docs/project-structure.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/publish.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18795,7 +18813,7 @@
     },
     "website/docs/signed-packages.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/styling.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18823,7 +18841,7 @@
     },
     "website/docs/web-view-and-video.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d0b7aff3f29c5b11fe50768da7b8a1e170b57d79"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/docs/web.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -18903,7 +18921,7 @@
     },
     "website/elements/dock.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/elements/editor.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -19111,7 +19129,7 @@
     },
     "website/modules/nsh-i18n.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "b45522851121a4802aca9979928f0d08c337a427"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/modules/nsh-image.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -19123,7 +19141,7 @@
     },
     "website/modules/nsh-mobile.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/modules/nsh-updater.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -19140,7 +19158,7 @@
     },
     "website/modules/nsh.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/modules/standard-modules.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -19868,7 +19886,7 @@
     },
     "website/zh-CN/docs/android.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/animation.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -19908,7 +19926,7 @@
     },
     "website/zh-CN/docs/dev-server-and-debugging.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/device-and-environment.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -19960,7 +19978,7 @@
     },
     "website/zh-CN/docs/ios.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "e5dddd00330542ae7f1d0543913ec7e40a168841"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/jsx-and-components.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20012,7 +20030,7 @@
     },
     "website/zh-CN/docs/packaging.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/performance-report.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20036,7 +20054,7 @@
     },
     "website/zh-CN/docs/project-structure.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "f850a2cff93403216cbb6b9bc237fe44d89018dc"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/publish.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20060,7 +20078,7 @@
     },
     "website/zh-CN/docs/signed-packages.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d01cd3cce6645391c65a379d6230c2d2e651d55f"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/styling.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20088,7 +20106,7 @@
     },
     "website/zh-CN/docs/web-view-and-video.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "d0b7aff3f29c5b11fe50768da7b8a1e170b57d79"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/docs/web.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20168,7 +20186,7 @@
     },
     "website/zh-CN/elements/dock.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/elements/editor.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20388,7 +20406,7 @@
     },
     "website/zh-CN/modules/nsh-mobile.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/modules/nsh-updater.md": {
       "repository": "https://github.com/longbridge/nsh",
@@ -20405,7 +20423,7 @@
     },
     "website/zh-CN/modules/nsh.md": {
       "repository": "https://github.com/longbridge/nsh",
-      "revision": "ca5e3ec5a5375f62b813e8cdd7d6c81964353b03"
+      "revision": "5d7c37b268119ba23f282ad4245dc8bb477836a0"
     },
     "website/zh-CN/modules/standard-modules.md": {
       "repository": "https://github.com/longbridge/nsh",

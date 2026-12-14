@@ -102,35 +102,15 @@ impl ViewKeys {
         Some(self.list.remove(i))
     }
 
-    /// Clears cached host-window resolutions when no view keys are active.
-    pub(crate) fn clear_host_windows(&mut self) {
-        self.host_windows.clear();
-    }
-
-    /// Whether any active view keys belong to a component host whose tree
-    /// attachment or window can change on `Op::Insert` / `Op::Remove`.
-    pub(crate) fn has_tracked_hosts(&self) -> bool {
-        !self.host_windows.is_empty()
-    }
-
-    /// Whether `host` owns active view keys.
-    pub(crate) fn tracks_host(&self, host: crate::NodeId) -> bool {
-        self.host_windows.iter().any(|&(h, _)| h == host)
-    }
-
-    /// Whether any tracked component host's attached window state changed since
-    /// the last [`Self::bindings`] call (for example, detached via `Op::Remove`
-    /// before `Op::Release`, re-inserted via `Op::Insert`, or moved across
-    /// windows).
-    pub(crate) fn hosts_changed(
-        &self,
-        mut window_of_host: impl FnMut(crate::NodeId) -> Option<crate::NodeId>,
-    ) -> bool {
-        self.host_windows
-            .iter()
-            .any(|&(host, prev)| window_of_host(host) != prev)
-    }
-
+    /// The bindings as the platform matches them, each in its window's
+    /// root node; those of a window not mounted yet are left out (and
+    /// [`Self::unplaced`] set). One bound outside a window's own context
+    /// is in the window `owner_host_window` gives for its owner: a component JS
+    /// placed in a window of its own sees no such context, yet its keys
+    /// are that window's. One whose owner resolves to [`crate::ROOT_ID`] is
+    /// app-wide, as a binding made in the app root in JS is; one whose owner
+    /// resolves to `None` belongs to a detached host and is omitted until
+    /// re-attached. Those of typed characters ([`ViewKey::typed`]) come second.
     pub(crate) fn bindings(
         &mut self,
         mut owner_host_window: impl FnMut(
@@ -191,6 +171,35 @@ impl ViewKeys {
         )
     }
 
+    /// Clears cached host-window resolutions when no view keys are active.
+    pub(crate) fn clear_host_windows(&mut self) {
+        self.host_windows.clear();
+    }
+
+    /// Whether any active view keys belong to a component host whose tree
+    /// attachment or window can change on `Op::Insert` / `Op::Remove`.
+    pub(crate) fn has_tracked_hosts(&self) -> bool {
+        !self.host_windows.is_empty()
+    }
+
+    /// Whether `host` owns active view keys.
+    pub(crate) fn tracks_host(&self, host: crate::NodeId) -> bool {
+        self.host_windows.iter().any(|&(h, _)| h == host)
+    }
+
+    /// Whether any tracked component host's attached window state changed since
+    /// the last [`Self::bindings`] call (for example, detached via `Op::Remove`
+    /// before `Op::Release`, re-inserted via `Op::Insert`, or moved across
+    /// windows).
+    pub(crate) fn hosts_changed(
+        &self,
+        mut window_of_host: impl FnMut(crate::NodeId) -> Option<crate::NodeId>,
+    ) -> bool {
+        self.host_windows
+            .iter()
+            .any(|&(host, last)| window_of_host(host) != last)
+    }
+
     /// Binding `id`'s keystroke as written and its handler.
     pub(crate) fn handler(&self, id: u32) -> Option<(Rc<str>, KeyHandler)> {
         self.list
@@ -236,7 +245,7 @@ mod tests {
         assert_eq!(published[0].id, id);
         assert!(!published[0].pass_through);
 
-        // Removing and re-adding allocates a fresh id rather than reusing stale ids.
+        // Removing and re-adding allocates a fresh id.
         assert!(keys.remove(id).is_some());
         let id2 = keys.add(
             |id| KeyBinding::new(id, key, When::Always, false),

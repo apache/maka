@@ -143,6 +143,7 @@ Every other key is optional; a TSX app may also leave out the four. A TSX app's 
 | Key | Type | Used by | Description |
 |---|---|---|---|
 | `name` | string | `package` | The display name under the app icon. Default: the name of `nsh.json`'s directory. |
+| `localizedNames` | object | `package` | The display name in other languages, by language as Xcode names them (`{ "zh-Hans": "示例", "zh-HK": "示例" }`), which iOS, macOS, Android and Linux packages show to users of those languages; `name` stays the name of every other language ([The app's name in other languages](./packaging.md#the-apps-name-in-other-languages)). |
 | `entry` | string | every command | The TSX entry module, relative to `nsh.json` and inside its directory, e.g. `"app/App.tsx"` ([An app in a larger project](#an-app-in-a-larger-project)). Default: `App.tsx` beside `nsh.json`. An entry named on the command line (`nsh run app/Other.tsx`) takes precedence. |
 | `id` | string | `package`, `publish`, `Storage` | Bundle identifier / application id in reverse-DNS form, e.g. `com.yourcompany.app`; required by `package` and `publish`. `nsh run` uses `com.example.<name>` without one. |
 | `version` | string | `package`, `publish` | The user-visible version, e.g. `1.2.0` (`CFBundleShortVersionString`, Android `versionName`). |

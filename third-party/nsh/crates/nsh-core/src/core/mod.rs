@@ -4208,6 +4208,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 result
             }
+            Op::SetListened { host, listened } => {
+                self.components.runtime.set_listened(host, listened);
+                Ok(())
+            }
             Op::Listen { id, event, enabled } => {
                 let key = self.key(id)?;
                 let node = &mut self.nodes[key as usize];

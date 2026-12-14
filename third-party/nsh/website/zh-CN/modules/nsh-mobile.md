@@ -122,6 +122,7 @@ fn sections() -> impl IntoElement {
 | `items` | `.items(..)` | `TabBarItem[]` | `[]` | 各个标签，按顺序。 |
 | `selectedIndex` | `.selected_index(..)` | `number` | `0` | 选中的标签的索引；超出标签数量的索引不选中任何标签。 |
 | `hidden` | `.hidden(..)` | `boolean` | `false` | iOS 和 Android：立即隐藏标签栏。应用在页面推入和弹出期间持有这个值；在 iOS 上当它和当前可见导航栈的 `hidesBottomBarWhenPushed` 请求都为 false 时，标签栏显示。不在视野中时它不接收触摸。 |
+| `labelVisibility` | `.label_visibility(..)` | `"visible" \| "hidden"` | `"visible"` | 每个标签的文字（它的 `title`）是否显示在图标下方。设为 `"hidden"` 时只显示图标，每个图标在自己的标签里居中，适合图标本身已经能说明用途的标签栏。标签栏高度不变，VoiceOver 和 TalkBack 仍会读出每个标签的标题。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 标签栏的位置和尺寸。外观是系统的，选中的标签使用主题的 `primary`。在 Android 上，背景色（`bg-*`、`backgroundColor`）就是标签栏的颜色：设成当前显示页面的颜色，它会随之变化。 |
 | `testID` | `.test_id(..)` | `string` | 无 | 在测试和 `nsh test --trace` 中找到标签栏。 |
 

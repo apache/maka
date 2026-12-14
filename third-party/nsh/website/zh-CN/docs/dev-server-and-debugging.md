@@ -63,6 +63,13 @@ nsh dev App.tsx --server-only       # server only
 安装它的一个包。对 TSX，这些宿主是通用的：服务器发来的任何 NSH 应用都能运行，因此不需要为每个应用单独构建宿主（带有自己 crate
 的应用会得到用它构建的宿主）。
 
+开发宿主仍以应用的身份运行：它从 `nsh.json` 取应用的 `id`、`name` 和 `icon`，主屏幕、启动器、Dock 和应用切换器显示的都是这个应用，
+它存下的内容也都归在应用自己的 id 下。在 iOS 和 Android 上，宿主以应用的 id 安装（Android 上和打包时一样转换成包名），带着应用的名称和
+该平台的 `icon`；其中任何一项变了，宿主都会重新安装。它的钥匙串项（iOS）、数据和权限属于这个 id，两个应用不会共用，宿主更新时也会保留。
+`nsh.json` 里没有 `id` 的应用运行在共用的宿主 `com.longbridge.nsh.host` 中，名为 NshDev；没写 `name` 或 `icon` 时宿主沿用 NSH
+自己的，图标文件读不了只会警告，不会报错。macOS 和 Windows 宿主没有应用包，同样显示应用的名称和图标。`nsh test` 让测试打开的所有
+应用都在共用宿主中运行；`--target catalyst` 保留共用身份，以免和应用的 Mac 包冲突。
+
 ## `nsh dev`
 
 ```sh

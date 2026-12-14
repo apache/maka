@@ -833,6 +833,22 @@ impl Locale {
         // What follows the language is a script (4 letters) or a region.
         self.as_str().split('-').skip(1).find(|s| s.len() != 4)
     }
+
+    /// Whether the language is written right to left (`ar`, `he`, `fa`,
+    /// `ur`): by its script subtag when it has one (`az-Arab`, `pa-Arab`
+    /// are; `ku-Latn` is not), else by the language's usual script. Close to
+    /// the web runtime's `rightToLeft`, which also reads a region's script
+    /// (`pa-PK`); this one does not.
+    pub fn right_to_left(&self) -> bool {
+        const SCRIPTS: [&str; 7] = ["Arab", "Hebr", "Thaa", "Syrc", "Nkoo", "Adlm", "Rohg"];
+        const LANGUAGES: [&str; 13] = [
+            "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ckb", "syr", "ks",
+        ];
+        match self.as_str().split('-').skip(1).find(|s| s.len() == 4) {
+            Some(script) => SCRIPTS.contains(&script),
+            None => LANGUAGES.contains(&self.language()),
+        }
+    }
 }
 
 impl Default for Locale {
@@ -2239,6 +2255,17 @@ mod tests {
         env.font_weight_offset = 0;
         HostEnvironment::default().apply(&mut env);
         assert_eq!(env.font_weight_offset, 0);
+    }
+
+    #[test]
+    fn locales_know_their_writing_direction() {
+        let rtl = |tag: &str| Locale::parse(tag).unwrap().right_to_left();
+        for tag in ["ar", "he-IL", "fa-IR", "ur", "ckb", "az-Arab", "pa-Arab-PK"] {
+            assert!(rtl(tag), "{tag}");
+        }
+        for tag in ["en-US", "zh-Hans-CN", "ja", "ku-Latn", "uz-Latn", "arn"] {
+            assert!(!rtl(tag), "{tag}");
+        }
     }
 
     #[test]

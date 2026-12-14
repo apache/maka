@@ -348,13 +348,14 @@ out, and stacks then read `at n (<null>:0:1)`, with nothing to map.
 
 ## Trying a package in development
 
-The development hosts that `nsh run` installs can run a package the way an embedding app would.
+The development hosts that `nsh run` installs can run a package the way an embedding app would. They are installed
+under the app's `nsh.json` `id` (here `com.example.counter`; `com.longbridge.nsh.host` for an app without one).
 
 On iOS, the host executable takes `--package <file>` and one or more `--root <root.pub>`. After `nsh run` has
 installed the host in the simulator (`--target ios`):
 
 ```sh
-xcrun simctl launch booted com.longbridge.nsh.host \
+xcrun simctl launch booted com.example.counter \
   --package "$PWD/.nsh/out/com.example.counter-2.nshpkg" --root "$PWD/keys/root.pub"
 ```
 
@@ -362,9 +363,9 @@ On Android, the development host (`DevActivity`, installed by `nsh run --target 
 (a path on the device) and `root` (base64 public keys, comma-separated):
 
 ```sh
-adb push .nsh/out/com.example.counter-2.nshpkg /sdcard/Android/data/com.longbridge.nsh.host/files/app.nshpkg
-adb shell am start -S -n com.longbridge.nsh.host/com.longbridge.nsh.DevActivity \
-  --es package /sdcard/Android/data/com.longbridge.nsh.host/files/app.nshpkg \
+adb push .nsh/out/com.example.counter-2.nshpkg /sdcard/Android/data/com.example.counter/files/app.nshpkg
+adb shell am start -S -n com.example.counter/com.longbridge.nsh.DevActivity \
+  --es package /sdcard/Android/data/com.example.counter/files/app.nshpkg \
   --es root "$(cat keys/root.pub)"
 ```
 

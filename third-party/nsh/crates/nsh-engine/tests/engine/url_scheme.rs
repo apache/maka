@@ -504,19 +504,17 @@ fn startup_url_scheme_is_counted_in_events_handled() {
     )
     .unwrap();
 
-    assert_eq!(engine.control().events_sent(), 2);
     assert_eq!(
         handled.load(Ordering::SeqCst),
-        engine.control().events_sent(),
+        2,
         "early startup UrlScheme events must be acknowledged via MountSink::handled"
     );
 
     open(&engine.control(), "myapp://third");
     let _ = engine.pump();
-    assert_eq!(engine.control().events_sent(), 3);
     assert_eq!(
         handled.load(Ordering::SeqCst),
-        engine.control().events_sent(),
-        "subsequent events must stay aligned with events_sent"
+        3,
+        "subsequent events must stay aligned with total dispatched events"
     );
 }

@@ -477,3 +477,38 @@ fn a_released_subtree_deletes_children_before_the_parent() {
     );
     assert!(f.nodes.is_empty());
 }
+
+#[test]
+fn a_modal_under_a_flat_node_keeps_its_window_frame() {
+    // A Sheet declared inside a row (a flat node at 20, 30): its modal root is
+    // placed against the window, not the host, so the row's offset is not
+    // added to it (#5904).
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    assert_eq!(
+        show(&run(
+            &mut f,
+            vec![
+                create(6, ViewKind::Modal),
+                create(7, ViewKind::Text),
+                insert(6, 7, None),
+                insert(3, 6, None),
+                place(6, 0.0, 0.0),
+                place(7, 1.0, 2.0),
+            ],
+        )),
+        [
+            "create 6",
+            "create 7",
+            "insert 7 in 6",
+            "insert 6 in 2",
+            "frame 6 0 0",
+            "frame 7 1 2",
+        ]
+    );
+    // The row moving leaves the modal where it is.
+    assert_eq!(
+        show(&run(&mut f, vec![place(3, 0.0, 100.0)])),
+        ["frame 4 1 102", "frame 5 3 104"]
+    );
+}

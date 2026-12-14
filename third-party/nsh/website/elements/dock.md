@@ -358,7 +358,8 @@ pane becomes a bottom sheet:
   sheet as tall as the dock. One shows at a time, when the app presents it (`toggleDock`, `setDockOpen`, which
   dismiss the other); it slides in and out inside the area's own frame (a narrow pane beside a sidebar leaves the
   sidebar alone), and a press on its backdrop, Escape or back dismiss it. Entering the
-  compact presentation shows none.
+  compact presentation shows none, except a dock opened in the same change (an app whose `compact` turns on while
+  that dock is open presents it at once).
 - A tab dragged (a finger after a long press, a pointer at once) moves within the tab bar to reorder it.
 
 Every panel stays placed in both presentations, so switching keeps its content. The drawer or sheet shown is the

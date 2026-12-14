@@ -352,9 +352,10 @@ pub(crate) fn may_make_web_view(app: &RustApp) -> bool {
 /// What the app's own Rust code may use that no bundle import tells
 /// about, by what a source file under one of its crates' directories
 /// spells: a web view (`WebView`, `web_view`, anywhere in a name), a GPU
-/// view (`gpu_view`), or the functions that make the rest, `load_sound`,
-/// `audio_player` and `video` (called, or named by a path). Its runner
-/// keeps their features then.
+/// view (`gpu_view`), the functions that make the rest, `load_sound`,
+/// `audio_player` and `video` (called, or named by a path), or
+/// `prompt_for_update`. Its runner keeps their features then, and the
+/// update prompt's window.
 /// Those count only as whole names, not the types they return: `Sound`
 /// and `Video` are common in other names (`Win32_SoundDevice`, an icon
 /// set's `Icon::Video`).
@@ -382,6 +383,7 @@ pub(crate) fn rust_code_use(app: &RustApp) -> crate::native_features::RustCodeUs
                         || name == "audio_player"
                         || name == "video"
                             && (before.ends_with("::") || after.trim_start().starts_with('('));
+                    found.prompt_for_update |= name == "prompt_for_update";
                 }
             }
         }
@@ -706,8 +708,11 @@ pub(crate) struct RustApp {
 struct IosSimulatorConfig {
     /// The app's bundle identifier for `ios-app` and `rust-ios` (from
     /// `nsh.json` `"id"` or derived from the app's name/directory; overridden
-    /// by `nsh package --id`). `ios-host` always uses [`crate::run::BUNDLE_ID`].
+    /// by `nsh package --id`).
     app_id: String,
+    /// `nsh.json` `"id"`, which `ios-host`'s is ([`crate::run::dev_host_id`]):
+    /// `nsh run` installs the development host as the app.
+    id: Option<String>,
     /// `nsh.json` `ios.entitlements`.
     entitlements: serde_json::Map<String, serde_json::Value>,
     /// `nsh.json` `links`, whose web hosts become `applinks:<host>` in
@@ -738,6 +743,7 @@ impl IosSimulatorConfig {
         let links = config.and_then(|c| c.get("links")).cloned();
         Self {
             app_id,
+            id: minimal.id,
             entitlements,
             links,
         }
@@ -3681,7 +3687,8 @@ const SIMULATOR_ENTITLEMENTS_FILE: &str = "simulator.xcent";
 /// Which generated iOS binary package is being linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IosBinary {
-    /// Development host (`ios-host`, `CFBundleIdentifier = com.longbridge.nsh.host`).
+    /// Development host (`ios-host`, `CFBundleIdentifier = app id`, or
+    /// `com.longbridge.nsh.host` for an app without one).
     Host,
     /// Packaged release runner (`ios-app`, `CFBundleIdentifier = app id`).
     App,
@@ -4491,13 +4498,17 @@ incremental = false
     /// runners of the desktops and iOS ([`Self::write_rust_runner`]), the
     /// Android library and the web runtime, each mounting the app's root
     /// with no JS runtime linked (their nsh crates without the feature
-    /// `js`).
+    /// `js`). The desktops' runners of an app whose code may call
+    /// `prompt_for_update` ([`rust_code_use`]) register the prompt's window
+    /// ([`Self::rust_sets`]); iOS and Android ask in the system's alert.
     fn write_rust_runners(&self, ws: &Path, root: &RootConfig) -> anyhow::Result<()> {
+        let prompts = rust_code_use(self).prompt_for_update;
         for dir in ["rust-linux", "rust-macos", "rust-windows", "rust-ios"] {
-            self.write_rust_runner(ws, dir, root)?;
+            let update_window = prompts && dir != "rust-ios";
+            self.write_rust_runner(ws, dir, root, update_window)?;
         }
         let app = self.dependencies();
-        let sets = self.rust_sets();
+        let sets = self.rust_sets(false);
         let android = "#[cfg(target_os = \"android\")]\n";
         write(
             &ws.join("rust-android/Cargo.toml"),
@@ -4690,10 +4701,17 @@ incremental = false
     /// Writes the crate `<ws>/<dir>` (`rust-linux`, `rust-macos`,
     /// `rust-windows`, `rust-ios`): the platform's release
     /// runner (`nsh-linux-app`, ...) without the feature `js`, whose
-    /// `run_rust` mounts the app's root.
-    fn write_rust_runner(&self, ws: &Path, dir: &str, root: &RootConfig) -> anyhow::Result<()> {
+    /// `run_rust` mounts the app's root; `update_window`: with the update
+    /// prompt's window ([`Self::rust_sets`]).
+    fn write_rust_runner(
+        &self,
+        ws: &Path,
+        dir: &str,
+        root: &RootConfig,
+        update_window: bool,
+    ) -> anyhow::Result<()> {
         let app = self.dependencies();
-        let sets = self.rust_sets();
+        let sets = self.rust_sets(update_window);
         let (os, lib, platform, exit) = match dir {
             "rust-linux" => (
                 "target_os = \"linux\"",
@@ -5500,7 +5518,7 @@ opt-level = \"s\"
         let xcent = dir.join(SIMULATOR_ENTITLEMENTS_FILE);
         if crate::apple::is_ios_simulator_triple(triple) {
             let bundle_id = match kind {
-                IosBinary::Host => crate::run::BUNDLE_ID,
+                IosBinary::Host => crate::run::dev_host_id(self.ios_simulator.id.as_deref()),
                 IosBinary::App | IosBinary::RustApp => {
                     package_id.unwrap_or(&self.ios_simulator.app_id)
                 }
@@ -6077,10 +6095,17 @@ impl RustApp {
     /// `nsh/base` has, and the built-in scroll bars, the core part's.
     /// Registering every part would link every component into the module,
     /// the ones the app never makes included (`nsh_base::registry_of`).
-    fn rust_sets(&self) -> String {
-        let mut sets = vec![
-            "nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])".to_owned(),
-        ];
+    ///
+    /// `update_window`: the `text_view` part too, whose setup installs the
+    /// window of `prompt_for_update` (it shows the notes in a `TextView`).
+    /// Without it the core asks in the system's alert.
+    fn rust_sets(&self, update_window: bool) -> String {
+        let parts = if update_window {
+            vec!["text_view".to_owned()]
+        } else {
+            Vec::new()
+        };
+        let mut sets = vec![base_set_of(&parts)];
         sets.extend(self.crates.iter().map(|c| format!("{}()", set_fn(c))));
         format!("vec![{}]", sets.join(", "))
     }
@@ -8021,6 +8046,7 @@ mod tests {
         let mut app = app(&dir, &[("app_native", native)], None);
         app.ios_simulator = super::IosSimulatorConfig {
             app_id: "com.acme.notes".to_owned(),
+            id: None,
             entitlements: serde_json::json!({
                 "com.apple.security.application-groups": ["group.com.acme.notes"],
                 "keychain-access-groups": ["TEAMID.com.acme.shared"]
@@ -8035,8 +8061,9 @@ mod tests {
         meta.ios_entitlements
             .insert("aps-environment".to_owned(), "development".into());
 
-        // 1. `ios-host` on arm64 simulator uses `com.longbridge.nsh.host`,
-        //    ignores `--id` overrides and package-only crate entitlements/links.
+        // 1. `ios-host` on arm64 simulator of an app without an `nsh.json`
+        //    id uses `com.longbridge.nsh.host`, ignores `--id` overrides and
+        //    package-only crate entitlements/links.
         let host_dir = dir.join("ios-host");
         app.prepare_ios_link_in(
             &host_dir,
@@ -8071,6 +8098,34 @@ mod tests {
         assert!(host_script.contains("cargo:rerun-if-changed=simulator.xcent"));
         assert!(host_script.contains("\"-sectcreate\""));
         assert!(host_script.contains("\"-ObjC\""));
+
+        // An app with an id runs its host under it (`nsh run`): the keychain
+        // is the app's own.
+        app.ios_simulator.id = Some("com.acme.notes".to_owned());
+        app.prepare_ios_link_in(
+            &host_dir,
+            super::IosBinary::Host,
+            "aarch64-apple-ios-sim",
+            Some("com.override.ignored"),
+            &meta,
+        )
+        .unwrap();
+        let host_xcent = plist::Value::from_file(host_dir.join("simulator.xcent"))
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            host_xcent["application-identifier"].as_string(),
+            Some("FAKETEAMID.com.acme.notes")
+        );
+        assert_eq!(
+            host_xcent["keychain-access-groups"],
+            plist::Value::Array(vec![
+                "TEAMID.com.acme.shared".into(),
+                "FAKETEAMID.com.acme.notes".into(),
+            ])
+        );
+        app.ios_simulator.id = None;
 
         // 2. `ios-app` on x86_64 simulator uses `--id` override and merges
         //    crate `ios.entitlements` + `links` associated domains.
@@ -8352,6 +8407,13 @@ mod tests {
             case("nsh_core::element::gpu_view().renderer(make)"),
             RustCodeUse {
                 gpu_view: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            case("spawn(prompt_for_update(UpdatePromptOptions::default()));"),
+            RustCodeUse {
+                prompt_for_update: true,
                 ..Default::default()
             }
         );
@@ -9381,6 +9443,75 @@ mod tests {
         assert!(android.contains("nsh::root!(app_root());"), "{android}");
         let web = read("web/lib.rs");
         assert!(web.contains("nsh_platform_web::rust_app!(vec![nsh_base::registry(), set_app_app_native()], app_root());"), "{web}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Rust app whose code calls `prompt_for_update` registers
+    /// `nsh/base`'s `text_view` part in its desktop runners, whose setup
+    /// installs the prompt's window; without it the core asks in the
+    /// system's alert. iOS and Android ask there anyway, and an app that
+    /// never prompts keeps the core part alone.
+    #[test]
+    fn a_rust_app_that_prompts_for_update_keeps_the_window_on_the_desktops() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(native.join("src")).unwrap();
+        let app = app(
+            &dir,
+            &[("app-native", native.clone())],
+            Some(super::RootConfig {
+                component: "App".into(),
+                theme: None,
+                appearance: None,
+                app_id: None,
+                status_bar: None,
+                url_schemes: Vec::new(),
+                links: None,
+                window: None,
+                application: None,
+                capabilities: None,
+                translations: None,
+                app_info: "{}".into(),
+            }),
+        );
+        let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
+        let core = "vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_app_native()]";
+        let with_window = "vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part, \
+                           nsh_base::parts::text_view as nsh_base::parts::Part]), set_app_app_native()]";
+        let generated = |code: &str| {
+            std::fs::write(native.join("src/lib.rs"), code).unwrap();
+            app.write_workspace().unwrap();
+            [
+                "rust-linux/main.rs",
+                "rust-macos/main.rs",
+                "rust-windows/main.rs",
+                "rust-ios/main.rs",
+                "rust-android/lib.rs",
+            ]
+            .map(read)
+        };
+        let [linux, macos, windows, ios, android] = generated(
+            "use nsh_core::runtime::{UpdatePromptOptions, prompt_for_update};\n\
+             fn start() { spawn(prompt_for_update(UpdatePromptOptions::default().quiet(true))); }",
+        );
+        for main in [&linux, &macos, &windows] {
+            assert!(
+                main.contains(&format!("::set_ui_sets({with_window});")),
+                "{main}"
+            );
+        }
+        assert!(ios.contains(&format!("::set_ui_sets({core});")), "{ios}");
+        assert!(
+            android.contains(&format!("nsh::ui_sets!({core});")),
+            "{android}"
+        );
+        // Only the function, by its whole name.
+        let [linux, macos, windows, ..] =
+            generated("fn view() -> View { text(\"my_prompt_for_update_label\") }");
+        for main in [&linux, &macos, &windows] {
+            assert!(main.contains(&format!("::set_ui_sets({core});")), "{main}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

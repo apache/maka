@@ -14,7 +14,8 @@
 //!   wide as the dock, and **the bottom dock** a sheet as tall, within the
 //!   area's own frame (not the window's). One at a
 //!   time is presented (`AreaCx::presented`), none when the area becomes
-//!   compact, whatever the layout's `open` says: `toggleDock` /
+//!   compact, whatever the layout's `open` says (but a dock opened in the
+//!   same turn, as when the app's `compact` follows that dock): `toggleDock` /
 //!   `setDockOpen` present one (dismissing the other) or dismiss it, and
 //!   a press on its backdrop, Escape and back dismiss it. That is the
 //!   compact presentation's own state: the layout's `open` (the full

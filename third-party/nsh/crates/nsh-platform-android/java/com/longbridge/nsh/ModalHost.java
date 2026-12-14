@@ -399,6 +399,8 @@ final class ModalHost {
     void backPressed() {
         backKeyDown = false;
         if (closing) return;
+        // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
+        if (mounter.leaveWebFullScreen()) return;
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();

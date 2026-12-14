@@ -10,8 +10,26 @@ use serde::Deserialize;
 
 use crate::{dev::DevSession, runtime::Platform, ui};
 
+/// The development host's name and bundle id (iOS) or package (Android)
+/// when it runs no one app: `nsh test`'s, which runs every app its tests
+/// open, and `nsh run`'s for an app whose `nsh.json` does not say.
 const APP_NAME: &str = "NshDev";
 pub(crate) const BUNDLE_ID: &str = "com.longbridge.nsh.host";
+
+/// The iOS bundle id the development host runs the app as: its `nsh.json`
+/// `"id"`, so the simulator holds it as the app (its keychain items and
+/// data under its own id, apart from other apps'), else [`BUNDLE_ID`].
+/// Android derives its package from the same id
+/// ([`crate::android::derive_application_id`]).
+pub(crate) fn dev_host_id(id: Option<&str>) -> &str {
+    id.unwrap_or(BUNDLE_ID)
+}
+
+/// The name the development host shows for the app (`nsh.json` `"name"`)
+/// on the home screen and in the launcher, else [`APP_NAME`].
+fn dev_host_name(config: &crate::package::AppConfig) -> &str {
+    config.name.as_deref().unwrap_or(APP_NAME)
+}
 
 /// Where `nsh dev` and `nsh run` run the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -277,11 +295,13 @@ pub(crate) fn run(
     }
     // The host a previous session left running would connect to this one
     // until it is replaced.
-    let udid = match target {
+    let ios = match target {
         Target::Ios => {
+            let config = crate::package::read_config(entry)?;
             let udid = simulator(device, SimulatorWindow::Front)?;
-            let _ = simctl(&["terminate", &udid, BUNDLE_ID]);
-            Some(udid)
+            let id = dev_host_id(config.id.as_deref()).to_owned();
+            let _ = simctl(&["terminate", &udid, &id]);
+            Some((udid, id, config))
         }
         Target::Catalyst
         | Target::Android
@@ -381,13 +401,12 @@ pub(crate) fn run(
             run_local(&session, &mut command, "the GPUI host")
         }
         Target::Ios => {
-            let config = crate::package::read_config(entry)?;
+            let (udid, id, config) = ios.expect("the simulator is picked before the session");
             let app = package_ios(&work, &host, &config)?;
-            let udid = udid.expect("the simulator is picked before the session");
             let step = ui::Step::start("installing the development host in the simulator");
             simctl(&["install", &udid, &app.to_string_lossy()])?;
             step.finish();
-            let mut launch = vec!["launch", "--terminate-running-process", &udid, BUNDLE_ID];
+            let mut launch = vec!["launch", "--terminate-running-process", &udid, &id];
             launch.extend(args.iter().map(String::as_str));
             let env = simctl_app_env(&config);
             let step = ui::Step::start("launching the development host");
@@ -398,7 +417,7 @@ pub(crate) fn run(
             // of any app: Ctrl-C stops it too.
             let stoppable = ui::Stoppable::new();
             let result = session.watch(|| Ok(false));
-            let _ = simctl(&["terminate", &udid, BUNDLE_ID]);
+            let _ = simctl(&["terminate", &udid, &id]);
             drop(stoppable);
             result
         }
@@ -473,25 +492,7 @@ fn exec_argument(arg: &str) -> String {
         }
     }
     quoted.push('"');
-    desktop_entry_string(&quoted)
-}
-
-fn desktop_entry_string(value: &str) -> String {
-    let start = value.len() - value.trim_start_matches(' ').len();
-    let end = value.trim_end_matches(' ').len().max(start);
-    let mut out = String::with_capacity(value.len());
-    for (i, c) in value.char_indices() {
-        let edge = i < start || i >= end;
-        match c {
-            '\\' => out.push_str("\\\\"),
-            ' ' if edge => out.push_str("\\s"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out
+    crate::package::desktop_entry_string(&quoted)
 }
 
 fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
@@ -968,6 +969,10 @@ fn run_android(
         &abis,
         Some(&AndroidHostConfig {
             package,
+            label: dev_host_name(&config),
+            icon: config
+                .android_icon()
+                .filter(|&icon| android_icon_found(icon)),
             libraries: &config.android.libraries,
             placeholders: &config.android.manifest_placeholders,
             target_sdk: config.android.target_sdk()?,
@@ -1002,6 +1007,10 @@ fn run_android(
 pub(crate) struct AndroidHostConfig<'a> {
     /// The package the host is installed as.
     package: &'a str,
+    /// The name the launcher shows ([`dev_host_name`]).
+    label: &'a str,
+    /// The launcher icon (`nsh.json` `icon`'s for Android), if any.
+    icon: Option<crate::android::Icon<'a>>,
     /// `nsh.json` `android.libraries`, which go before its crates'.
     pub(crate) libraries: &'a [crate::android::Library],
     /// `nsh.json` `android.manifestPlaceholders`.
@@ -1054,6 +1063,13 @@ fn android_host_version(
     if package != BUNDLE_ID {
         version.push_str(&format!("\npackage {package}"));
     }
+    let label = app.map_or(APP_NAME, |app| app.label);
+    if label != APP_NAME {
+        version.push_str(&format!("\nlabel {label}"));
+    }
+    if let Some(icon) = app.and_then(|app| app.icon) {
+        version.push_str(&format!("\nicon {}", android_icon_version(icon)));
+    }
     for line in meta
         .android_permissions
         .iter()
@@ -1101,6 +1117,58 @@ fn android_host_version(
         "\ncleartext loopback"
     });
     version
+}
+
+/// The PNGs of the launcher icon `icon`.
+fn android_icon_files(icon: crate::android::Icon<'_>) -> Vec<&Path> {
+    use crate::android::{Icon, IconBackground};
+    match icon {
+        Icon::Image(path) => vec![path],
+        Icon::Adaptive(adaptive) => {
+            let mut files = vec![adaptive.foreground.as_path()];
+            if let IconBackground::Image(path) = &adaptive.background {
+                files.push(path);
+            }
+            files.extend(adaptive.monochrome.as_deref());
+            files
+        }
+    }
+}
+
+/// Whether the files of the app's launcher icon `icon` are there: the
+/// development host does without one that is not, with a warning, as the
+/// desktop hosts do, rather than stop the run (a package refuses it).
+fn android_icon_found(icon: crate::android::Icon<'_>) -> bool {
+    let missing: Vec<_> = android_icon_files(icon)
+        .into_iter()
+        .filter(|path| !path.is_file())
+        .map(|path| path.display().to_string())
+        .collect();
+    if !missing.is_empty() {
+        ui::warn(format!(
+            "the app's icon (nsh.json icon): no {}; the development host keeps its own",
+            missing.join(", ")
+        ));
+    }
+    missing.is_empty()
+}
+
+/// Identifies the launcher icon `icon` by its PNGs' contents and its
+/// background color, so the host is built again when it changes.
+fn android_icon_version(icon: crate::android::Icon<'_>) -> String {
+    let mut version: Vec<String> = android_icon_files(icon)
+        .into_iter()
+        .map(|path| {
+            let sha256 = crate::android::file_sha256(path).unwrap_or_default();
+            format!("{} {sha256}", path.display())
+        })
+        .collect();
+    if let crate::android::Icon::Adaptive(adaptive) = icon
+        && let crate::android::IconBackground::Color(color) = &adaptive.background
+    {
+        version.push(format!("{color:?}"));
+    }
+    version.join("; ")
 }
 
 /// Builds the Android development host (when its runtime changed) into
@@ -1164,7 +1232,8 @@ pub(crate) fn install_android_host(
             sdk,
             &Apk {
                 package,
-                label: APP_NAME,
+                label: app.map_or(APP_NAME, |app| app.label),
+                localized_labels: &Default::default(),
                 version_name: "0.1.0",
                 version_code: 1,
                 target_sdk,
@@ -1193,7 +1262,7 @@ pub(crate) fn install_android_host(
                 fixed_appearance: false,
                 runtime,
                 abis,
-                icon: None,
+                icon: app.and_then(|app| app.icon),
                 launch_screen: None,
                 assets: Vec::new(),
                 sounds: Vec::new(),
@@ -1359,6 +1428,7 @@ fn package_ios_with(
     let strings = dev_host_strings(config, meta)?;
     let localized = localized_files(&strings);
     let info = dev_host_info(info_plist(Target::Ios), meta, config, &strings)?;
+    let (info, icon_changed) = as_the_app(info, config, &app, &work.join("ios"))?;
     let info_changed = fs::read_to_string(&plist).ok().as_deref() != Some(info.as_str());
     if info_changed {
         fs::write(&plist, &info)?;
@@ -1391,6 +1461,7 @@ fn package_ios_with(
     };
     if installed
         || info_changed
+        || icon_changed
         || strings_changed
         || extensions_changed
         || entitlements_changed
@@ -1401,11 +1472,114 @@ fn package_ios_with(
     Ok(app)
 }
 
+/// The development host's `Info.plist` (`info`) as the app's (`config`), so
+/// the simulator shows and keeps the host as the app: its id
+/// ([`dev_host_id`]), its name ([`dev_host_name`]) and its iOS icon
+/// (`nsh.json` `icon`), which `actool` compiles into `app` as it does into
+/// a package, again only when the icon changed (`dir` keeps what it was
+/// compiled from and the keys it gave). Returns the `Info.plist` and
+/// whether the icon in `app` changed, which the host's signature seals.
+fn as_the_app(
+    info: String,
+    config: &crate::package::AppConfig,
+    app: &Path,
+    dir: &Path,
+) -> anyhow::Result<(String, bool)> {
+    let id = dev_host_id(config.id.as_deref());
+    let name = dev_host_name(config);
+    let icon = config.icon(crate::package::PackageTarget::Ios);
+    if icon.is_none() {
+        let removed = remove_ios_host_icon(app, dir)?;
+        if id == BUNDLE_ID && name == APP_NAME {
+            return Ok((info, removed));
+        }
+    }
+    let mut value = plist::Value::from_reader_xml(info.as_bytes())?;
+    let dict = value
+        .as_dictionary_mut()
+        .context("the host's Info.plist is a dictionary")?;
+    dict.insert("CFBundleIdentifier".into(), id.into());
+    dict.insert("CFBundleName".into(), name.into());
+    dict.insert("CFBundleDisplayName".into(), name.into());
+    let mut icon_changed = false;
+    if let Some(icon) = icon {
+        let minimum = crate::package::minimum_os(dict).to_owned();
+        match ios_host_icon(icon, app, dir, &minimum) {
+            Ok((keys, changed)) => {
+                dict.extend(keys);
+                icon_changed = changed;
+            }
+            // As the desktop hosts do: the run goes on (a package refuses
+            // it).
+            Err(e) => {
+                ui::warn(format!(
+                    "the app's icon (nsh.json icon): {e:#}; the development host keeps its own"
+                ));
+                icon_changed = remove_ios_host_icon(app, dir)?;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    value.to_writer_xml(&mut out)?;
+    Ok((String::from_utf8(out)?, icon_changed))
+}
+
+/// Compiles `icon` into the development host `app` (`Assets.car` and the
+/// icon files `actool` writes beside it) for iOS `minimum`, unless `dir`
+/// records that it already did for this very image, and returns the
+/// `Info.plist` keys naming it and whether it compiled anew.
+fn ios_host_icon(
+    icon: &Path,
+    app: &Path,
+    dir: &Path,
+    minimum: &str,
+) -> anyhow::Result<(plist::Dictionary, bool)> {
+    let stamp = dir.join("icon.stamp");
+    let keys_file = dir.join("icon.plist");
+    let sha256 = crate::android::file_sha256(icon)
+        .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
+    let key = format!("{}\n{sha256}\n{minimum}", icon.display());
+    if fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
+        && app.join("Assets.car").exists()
+        && let Some(keys) = plist::Value::from_file(&keys_file)
+            .ok()
+            .and_then(plist::Value::into_dictionary)
+    {
+        return Ok((keys, false));
+    }
+    let step = ui::Step::start("compiling the app's icon into the development host");
+    let keys = crate::package::compile_assets(Some(icon), None, app, "iphonesimulator", minimum)?;
+    step.finish();
+    plist::Value::Dictionary(keys.clone()).to_file_xml(&keys_file)?;
+    fs::write(&stamp, key)?;
+    Ok((keys, true))
+}
+
+/// Removes an icon [`ios_host_icon`] compiled into the development host
+/// `app` (the app's `nsh.json` no longer has one, or another app runs in
+/// it): returns whether there was one.
+fn remove_ios_host_icon(app: &Path, dir: &Path) -> anyhow::Result<bool> {
+    let _ = fs::remove_file(dir.join("icon.stamp"));
+    let _ = fs::remove_file(dir.join("icon.plist"));
+    let Ok(entries) = fs::read_dir(app) else {
+        return Ok(false);
+    };
+    let mut removed = false;
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name == "Assets.car" || (name.starts_with("AppIcon") && name.ends_with(".png")) {
+            fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
 /// The app's extensions (`nsh.json` `ios.extensions`, `config`) copied into
-/// the development host `app` (whose `Info.plist` is `info`) afresh, under
-/// the host's identifier: iOS installs an extension only under its
-/// containing app's, and the host runs any app. Returns them, to sign, and
-/// whether `PlugIns/` changed (it had or has some).
+/// the development host `app` (whose `Info.plist` is `info`, under the
+/// app's id: [`as_the_app`]) afresh. Returns them, to sign, and whether
+/// `PlugIns/` changed (it had or has some).
 fn dev_host_extensions(
     config: &crate::package::AppConfig,
     app: &Path,
@@ -1419,15 +1593,15 @@ fn dev_host_extensions(
     if config.ios.extensions.is_empty() {
         return Ok((Vec::new(), had));
     }
-    let app_id = config.id.as_deref().context(
+    // iOS installs an extension only under its containing app's id, which
+    // their identifiers start with: the host's is the app's.
+    config.id.as_deref().context(
         "nsh.json ios.extensions need the app's \"id\", which their identifiers start with",
     )?;
-    let mut info = plist::Value::from_reader_xml(info.as_bytes())?
+    let info = plist::Value::from_reader_xml(info.as_bytes())?
         .into_dictionary()
         .context("the host's Info.plist is a dictionary")?;
-    info.insert("CFBundleIdentifier".to_owned(), app_id.into());
-    let extensions =
-        crate::app_extensions::embed(&config.ios.extensions, app, &info, true, Some(BUNDLE_ID))?;
+    let extensions = crate::app_extensions::embed(&config.ios.extensions, app, &info, true)?;
     Ok((extensions, true))
 }
 
@@ -2948,6 +3122,74 @@ mod tests {
         );
     }
 
+    /// The simulator holds the host as the app: its id and name, or the
+    /// shared host's when `nsh.json` has none; a change signs it again.
+    #[test]
+    fn ios_host_is_the_app() {
+        let dir = std::env::temp_dir().join(format!("nsh-ios-host-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host").unwrap();
+        let work = dir.join("work");
+        let meta = crate::module_meta::ModuleMeta::default();
+        let signs = std::cell::Cell::new(0usize);
+        let package = |cfg: &crate::package::AppConfig| {
+            let app = super::package_ios_with(&work, &host, cfg, &meta, false, |app, _, _| {
+                signs.set(signs.get() + 1);
+                std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                Ok(())
+            })
+            .unwrap();
+            plist::Value::from_file(app.join("Info.plist"))
+                .unwrap()
+                .into_dictionary()
+                .unwrap()
+        };
+        let text = |info: &plist::Dictionary, key: &str| {
+            info.get(key)
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned)
+        };
+
+        let shared = package(&crate::package::AppConfig::default());
+        assert_eq!(
+            text(&shared, "CFBundleIdentifier").as_deref(),
+            Some(super::BUNDLE_ID)
+        );
+        assert_eq!(
+            text(&shared, "CFBundleName").as_deref(),
+            Some(super::APP_NAME)
+        );
+        assert_eq!(text(&shared, "CFBundleDisplayName"), None);
+        assert_eq!(signs.get(), 1);
+
+        let notes: crate::package::AppConfig =
+            serde_json::from_value(serde_json::json!({ "id": "com.acme.notes", "name": "Notes" }))
+                .unwrap();
+        let app = package(&notes);
+        assert_eq!(
+            text(&app, "CFBundleIdentifier").as_deref(),
+            Some("com.acme.notes")
+        );
+        assert_eq!(text(&app, "CFBundleName").as_deref(), Some("Notes"));
+        assert_eq!(text(&app, "CFBundleDisplayName").as_deref(), Some("Notes"));
+        assert_eq!(signs.get(), 2);
+        package(&notes);
+        assert_eq!(signs.get(), 2);
+
+        // A name alone keeps the shared id.
+        let named: crate::package::AppConfig =
+            serde_json::from_value(serde_json::json!({ "name": "Notes" })).unwrap();
+        let app = package(&named);
+        assert_eq!(
+            text(&app, "CFBundleIdentifier").as_deref(),
+            Some(super::BUNDLE_ID)
+        );
+        assert_eq!(text(&app, "CFBundleDisplayName").as_deref(), Some("Notes"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn package_ios_skips_rewrite_and_resign_when_info_plist_is_unchanged() {
         let dir = std::env::temp_dir().join(format!("nsh-package-ios-{}", std::process::id()));
@@ -3086,6 +3328,8 @@ mod tests {
         let placeholders = std::collections::BTreeMap::new();
         let config = |uses_cleartext_traffic: bool| super::AndroidHostConfig {
             package: super::BUNDLE_ID,
+            label: super::APP_NAME,
+            icon: None,
             libraries: &[],
             placeholders: &placeholders,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
@@ -3122,6 +3366,8 @@ mod tests {
         let placeholders = std::collections::BTreeMap::new();
         let host = |screen_orientation| super::AndroidHostConfig {
             package: super::BUNDLE_ID,
+            label: super::APP_NAME,
+            icon: None,
             libraries: &[],
             placeholders: &placeholders,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,
@@ -3161,12 +3407,54 @@ mod tests {
         );
     }
 
+    /// The host takes the app's name and icon: another of either builds it
+    /// again, as does a new image under the same path.
+    #[test]
+    fn android_host_stamp_tracks_the_apps_label_and_icon() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-android-host-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("icon.png");
+        std::fs::write(&png, "v1").unwrap();
+        let meta = crate::module_meta::ModuleMeta::default();
+        let placeholders = std::collections::BTreeMap::new();
+        let host = |label, icon| super::AndroidHostConfig {
+            package: "com.acme.notes",
+            label,
+            icon,
+            libraries: &[],
+            placeholders: &placeholders,
+            target_sdk: crate::android::DEFAULT_TARGET_SDK,
+            min_sdk: crate::android::MIN_SDK,
+            screen_orientation: None,
+            extract_native_libs: None,
+            schemes: &[],
+            uses_cleartext_traffic: false,
+        };
+        let stamp = |config: &super::AndroidHostConfig<'_>| {
+            super::android_host_version("runtime-v1".to_owned(), &meta, &[], Some(config))
+        };
+        let default = stamp(&host(super::APP_NAME, None));
+        assert!(!default.contains("\nlabel "), "{default}");
+        let named = stamp(&host("Notes", None));
+        assert!(named.contains("\nlabel Notes\n"), "{named}");
+        let icon = Some(crate::android::Icon::Image(&png));
+        let with_icon = stamp(&host("Notes", icon));
+        assert_ne!(with_icon, named);
+        std::fs::write(&png, "v2").unwrap();
+        assert_ne!(stamp(&host("Notes", icon)), with_icon);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn android_host_stamp_records_extract_native_libs_only_when_set() {
         let meta = crate::module_meta::ModuleMeta::default();
         let placeholders = std::collections::BTreeMap::new();
         let host = |extract_native_libs| super::AndroidHostConfig {
             package: super::BUNDLE_ID,
+            label: super::APP_NAME,
+            icon: None,
             libraries: &[],
             placeholders: &placeholders,
             target_sdk: crate::android::DEFAULT_TARGET_SDK,

@@ -384,11 +384,16 @@ impl Flattener {
     }
 
     /// The offset of `id`'s frame origin in its host: the summed origins of
-    /// the flat nodes between them.
+    /// the flat nodes between them. A modal's root is placed against its
+    /// window, not its parent, so it has no offset (#5904).
     fn offset(&self, id: NodeId) -> Point<Points> {
         let mut x = 0.0;
         let mut y = 0.0;
-        let mut at = self.nodes.get(&id).and_then(|n| n.parent);
+        let mut at = self
+            .nodes
+            .get(&id)
+            .filter(|n| n.kind != ViewKind::Modal)
+            .and_then(|n| n.parent);
         while let Some(p) = at {
             let Some(node) = self.nodes.get(&p) else {
                 break;

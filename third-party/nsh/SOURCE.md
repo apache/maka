@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `f5cbc77258bf011e2cc331349369e2a89fd0d6f2`.
+synchronized through revision `5d7c37b268119ba23f282ad4245dc8bb477836a0`.
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -147,16 +147,23 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   guard (#5941), macOS reparent in-tree pad & composition finish (#5942),
   macOS hidden leaf test-agent bounds suppression (#5943), Windows single-line
   RichEdit vertical centering (#5944), Windows IME window targeting & composing
-  shortcut yield (#5945), Windows per-window modal focus scope (#5947), and
-  cross-desktop pointer release invalidation guards (#5948).
+  shortcut yield (#5945), Windows per-window modal focus scope (#5947),
+  cross-desktop pointer release invalidation guards (#5948),
+  startup `UrlScheme` `MountSink::handled` accounting (#5988),
+  `RichEditor` coalesced copy binding stability (#5989),
+  detached component shortcut eviction before `Op::Release` (#5991),
+  Windows popup swap-chain device-loss recovery (#5994),
+  Windows clipboard paste file/image deduplication (#5995),
+  Windows `pointerEvents: none` non-layered popup pass-through (#5996),
+  Windows multi-window popup dismissal on `WM_ACTIVATE` (#5997), and
+  Windows `CF_DIB` alongside `PNG` clipboard image export (#5998).
   Declined upstream `Image.retainPrevious` (#4200) is
   removed; Maka's `LiveImage` uses keyed `<Image>` frame slots instead.
   Retained local extensions include `nsh-updater` `Staged::scratch_dir()`,
   video `captureFrame`, global `font_weight_offset`, desktop UI hot-reload
   fences, overlay focus-loss dismissal, macOS optional `ControlsOffset.y`,
-  Windows per-root single instance / tray handoff, macOS/Windows passive-shift
-  press recovery, and in-place `pass_through` updates on `RichEditor` copy
-  bindings for coalesced `SelectAll`+`Copy` key bursts.
+  Windows per-root single instance / tray handoff, and macOS/Windows
+  passive-shift press recovery.
 - **Localization and TUI:** Maka's CJK locale and international formatting
   support and bandless selection and focus marks remain local extensions.
 - **Native lifecycle:** terminal surfaces keep host ownership of windows and
@@ -175,7 +182,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not
   drop the bar update. (Earlier backports `#5502`, `#5326`, and `#5316` are
-  now part of the synced upstream baseline `f5cbc7725`, including Android
+  now part of the synced upstream baseline `5d7c37b26`, including Android
   `CoverDecode.java`.)
 - **iOS image decoding:** ImageIO selects a bounded single-frame raster size
   and uses a 64 MiB decoded-frame budget. Animations that don't fit show their

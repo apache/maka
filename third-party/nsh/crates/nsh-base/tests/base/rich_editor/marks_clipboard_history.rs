@@ -546,19 +546,6 @@ fn copy_writes_markdown() {
     );
 }
 
-#[test]
-fn copy_after_coalesced_select_all_keeps_copy_binding_alive() {
-    let mut app = start(paragraphs(&["hello world"]));
-    focus(&mut app);
-    // Queue select-all and copy in one burst without settling between keys so
-    // the copy command still carries the binding id published while empty.
-    app.press_keys(&["mod+a", "mod+c"]).unwrap();
-    let _ = app.wait_until("coalesced copy", Duration::from_secs(5), |s| {
-        s.clipboard().is_some()
-    });
-    assert_eq!(app.screen().clipboard(), Some("hello world"));
-}
-
 /// Copies the selection: the clipboard's text and HTML.
 fn copied(app: &mut Headless) -> (String, String) {
     keys(app, &["mod+c"]);
@@ -808,4 +795,17 @@ fn new_typing_clears_redo() {
     keys(&mut app, &["mod+shift+z"]);
     app.wait(Duration::from_millis(50)).unwrap();
     tree(&mut app, r#"doc(paragraph("c"))"#);
+}
+
+#[test]
+fn copy_after_coalesced_select_all_keeps_copy_binding_alive() {
+    let mut app = start(paragraphs(&["hello world"]));
+    focus(&mut app);
+    // Queue select-all and copy in one burst without settling between keys so
+    // the copy command still carries the binding id published while empty.
+    app.press_keys(&["mod+a", "mod+c"]).unwrap();
+    let _ = app.wait_until("coalesced copy", Duration::from_secs(2), |s| {
+        s.clipboard().is_some()
+    });
+    assert_eq!(app.screen().clipboard(), Some("hello world"));
 }

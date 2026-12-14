@@ -412,6 +412,7 @@ pub fn Dot(props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         extent: computed(move || values.with(|v| extent(v.as_deref()?.iter().copied()))),
         value_axis,
         points: computed(|| Arc::from([])),
+        points_index: None,
         dot_x: animated_value(0.0),
         dot_y: animated_value(0.0),
         dot: None,

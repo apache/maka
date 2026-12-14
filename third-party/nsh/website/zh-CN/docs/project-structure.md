@@ -143,6 +143,7 @@ pub fn App() -> impl IntoElement {
 | 键 | 类型 | 使用者 | 说明 |
 |---|---|---|---|
 | `name` | string | `package` | 应用图标下显示的名称。默认：`nsh.json` 所在目录的名称。 |
+| `localizedNames` | object | `package` | 其他语言的显示名称，按 Xcode 的语言代码给出（`{ "zh-Hans": "示例", "zh-HK": "示例" }`），iOS、macOS、Android 和 Linux 包对这些语言的用户显示它；其余语言仍显示 `name`（见[其他语言的应用名](./packaging.md#其他语言的应用名)）。 |
 | `entry` | string | 每个命令 | TSX 入口模块，路径相对于 `nsh.json` 且在它的目录之内，例如 `"app/App.tsx"`（[放在更大项目里的应用](#放在更大项目里的应用)）。默认：`nsh.json` 旁边的 `App.tsx`。命令行上指定的入口（`nsh run app/Other.tsx`）优先。 |
 | `id` | string | `package`, `publish`, `Storage` | Bundle identifier / application id，反向 DNS 形式，例如 `com.yourcompany.app`；`package` 和 `publish` 必须提供。没有时 `nsh run` 使用 `com.example.<name>`。 |
 | `version` | string | `package`, `publish` | 用户可见的版本号，例如 `1.2.0`（`CFBundleShortVersionString`，Android 的 `versionName`）。 |

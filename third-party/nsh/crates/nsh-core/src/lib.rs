@@ -124,12 +124,12 @@ pub use ops::{Template, TemplateProp};
 /// The values registered native components take and emit (props, events,
 /// command arguments): JSON.
 pub use serde_json::Value as JsonValue;
-#[doc(hidden)]
-pub use text::ApproxPrepared;
 /// The WOFF and WOFF2 decoder's slot, which a web runtime fills from a gate
 /// of its own.
 #[doc(hidden)]
 pub use text::woff;
+#[doc(hidden)]
+pub use text::{ApproxPrepared, TextLineBoundary, TextLineBreak};
 
 pub use crate::{
     app_dirs::{cache_dir, data_dir},

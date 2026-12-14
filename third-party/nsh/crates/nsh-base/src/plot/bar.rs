@@ -606,6 +606,7 @@ pub fn Bar(props: BarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
             _ => Axis::from(scale.get()),
         }),
         points: computed(|| Arc::from([])),
+        points_index: None,
         dot_x: animated_value(0.0),
         dot_y: animated_value(0.0),
         dot: None,

@@ -17,7 +17,7 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityValue, PropertyValue, StyleDecl, StyleKey,
+    AccessibilityValue, PropertyValue, StyleDecl, StyleKey, TextLineBreak,
     element::{EventKind, EventPayload, Style},
     keymap::Modifiers,
     platform::Idiom,
@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, HARD_BREAKS, InlineMap, Run, slot_id},
+    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -1852,11 +1852,11 @@ fn inline_of(
         .rev()
         .find(|p| !matches!(p, Piece::Widget { .. }));
     let ends_in_break = match last {
-        Some(Piece::Text { text, .. }) => text.ends_with(HARD_BREAKS),
+        Some(Piece::Text { text, .. }) => text.ends_with(TextLineBreak::is_mandatory),
         Some(Piece::Leaf { node, text, .. }) => text
             .as_deref()
             .or(node.ty().spec().leaf_text.as_deref())
-            .is_some_and(|t| t.ends_with(HARD_BREAKS)),
+            .is_some_and(|t| t.ends_with(TextLineBreak::is_mandatory)),
         _ => false,
     };
     if text_at == 0 || ends_in_break {

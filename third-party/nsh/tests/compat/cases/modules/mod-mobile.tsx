@@ -8,7 +8,7 @@
 // the frame the app's style gives it, as a native view does; its script
 // checks the frame and the app's side of the selection, and the
 // `accentColor` style, which a native component gets as its `accentColor`
-// prop.
+// prop. `labelVisibility="hidden"` shows the icons alone, in the same frame.
 import { Text, View, signal } from "nsh";
 import { Icon, TabBar, isAvailable, type TabBarItem } from "nsh/mobile";
 
@@ -21,6 +21,7 @@ const brain = { title: "Brain", icon: <Icon symbol="brain" /> };
 
 function App() {
   const selected = signal(0);
+  const labels = signal<"visible" | "hidden">("visible");
   const items = signal<TabBarItem[]>([
     records,
     { title: "Stats", ...chart, badge: "3" },
@@ -31,6 +32,7 @@ function App() {
       <Text>{`Mobile: ${isAvailable}`}</Text>
       <Text>{`Tab: ${selected()}`}</Text>
       <Text testID="tab-next" onPress={() => selected.set(1)}>Next tab</Text>
+      <Text testID="tab-labels" onPress={() => labels.set("hidden")}>Hide labels</Text>
       <Text testID="tab-rename" onPress={() => items.set([records, { title: "Statistics", ...chart, badge: "" }, brain])}>
         Rename
       </Text>
@@ -38,6 +40,7 @@ function App() {
         testID="tab-bar"
         items={items()}
         selectedIndex={selected()}
+        labelVisibility={labels()}
         onChange={({ index }) => selected.set(index)}
         style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: 60, accentColor: "#34c759" }}
       />

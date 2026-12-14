@@ -37,6 +37,8 @@ struct HarnessProps {
     refusing: bool,
     /// The slider owns the value, from `defaultValue`.
     uncontrolled: bool,
+    /// The app hears the slider's changes (and their ends).
+    listens: bool,
     disabled: bool,
     vertical: bool,
 }
@@ -47,6 +49,7 @@ fn controlled(value: impl Into<SliderValue>) -> HarnessProps {
         value: value.into(),
         refusing: false,
         uncontrolled: false,
+        listens: true,
         disabled: false,
         vertical: false,
     }
@@ -101,14 +104,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             Axis::Horizontal => s.h(px(4.0)),
             Axis::Vertical => s.w(px(4.0)).h_full(),
         })
-        .thumb_style(|s| s.size(px(10.0)))
-        .on_change(move |v: &SliderValue| {
+        .thumb_style(|s| s.size(px(10.0)));
+    let el = if props.listens {
+        el.on_change(move |v: &SliderValue| {
             changes.update(|c| c.push(show(*v)));
             if follows {
                 value.set(*v);
             }
         })
-        .on_change_end(move |v: &SliderValue| ends.update(|e| e.push(show(*v))));
+        .on_change_end(move |v: &SliderValue| ends.update(|e| e.push(show(*v))))
+    } else {
+        el
+    };
     let el = if props.uncontrolled {
         el.default_value(props.value)
     } else {
@@ -436,6 +443,40 @@ fn an_uncontrolled_slider_keeps_its_own_value() {
     app.press_key("tab").unwrap();
     app.press_key("right").unwrap();
     app.wait_for("text:Ends 60, 70, 75").unwrap();
+}
+
+#[test]
+fn an_unlistened_uncontrolled_slider_still_moves_without_reporting() {
+    let mut props = controlled(40.0);
+    props.uncontrolled = true;
+    props.listens = false;
+    let (mut app, sent) = start_watching(props);
+    app.drag(
+        "label:Volume",
+        point(px(40.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    // No change was reported (the Changes text stays empty) …
+    assert!(!app.shows("Changes 45"));
+    // … but the thumb moved along the track and keeps its own value for
+    // the next drag, as an unlistened slider must.
+    let first = sent.lock().unwrap().lefts.first().copied();
+    let rose = sent
+        .lock()
+        .unwrap()
+        .lefts
+        .iter()
+        .max_by(|a, b| a.partial_cmp(b).unwrap())
+        .copied();
+    assert!(rose > first, "thumb lefts rose from {first:?} to {rose:?}");
+    app.drag(
+        "label:Volume",
+        point(px(20.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(!app.shows("Changes 45"));
 }
 
 /// What the thumb `Volume` was sent: where its frame starts along the

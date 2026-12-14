@@ -57,6 +57,10 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// Hosts with at least one event handler registered (the core keeps
+    /// this in step with its handler lists; see
+    /// [`super::Scope::has_listeners`]).
+    listened: rustc_hash::FxHashSet<crate::NodeId>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -151,6 +155,12 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
+}
+
+/// Whether any handler is registered for the component on `host` (the core
+/// records it as handlers register and go).
+pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
+    graph().data.listened.contains(&host)
 }
 
 thread_local! {
@@ -344,6 +354,17 @@ impl Runtime {
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
         std::mem::take(&mut graph().data.emits)
+    }
+
+    /// Records whether the component on `host` has any handler, as the
+    /// core registers and drops them.
+    pub(crate) fn set_listened(&self, host: crate::NodeId, listened: bool) {
+        let _entered = self.enter();
+        if listened {
+            graph().data.listened.insert(host);
+        } else {
+            graph().data.listened.remove(&host);
+        }
     }
 
     /// The graph's slots in use.

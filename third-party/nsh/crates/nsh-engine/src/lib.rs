@@ -5723,6 +5723,12 @@ fn apply_environment<M: TextEngine>(
     // The app's language and text size (`set_locale`, `set_font_scale`)
     // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
+    // The language the app picked lays it out in its direction, as the
+    // user's own would. An embedding app's language does not: the direction
+    // stays the system's there.
+    if let Some(locale) = state.app_environment.locale {
+        env.rtl = locale.right_to_left();
+    }
     state.core.set_font_scale(env.font_scale);
     state.core.set_font_weight_offset(env.font_weight_offset);
     state.core.set_class_environment(class_environment(&env));

@@ -246,6 +246,16 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   SIGINT / SIGTERM instead of ending the process, the dev session's watch loop returns, the command undoes what it set
   up, and `main` then ends the process by the same signal; a second signal ends it at once. `nsh dev --server-only` serves hosts started separately. Mobile targets
   use an explicit `--target ios` or `--target android`.
+- The development host is the app on the device (`run.rs`): `nsh run --target ios` installs it under the app's
+  `nsh.json` `id` (`run::dev_host_id`), with its `name` as `CFBundleName` / `CFBundleDisplayName` and its iOS `icon`
+  compiled into the bundle by `package::compile_assets`, as a package's (again only when the image changes:
+  `icon.stamp` and `icon.plist` in `.nsh/ios`); `--target android` installs it under the package derived from that id
+  (`android::derive_application_id`), with the `name` as its label and the Android `icon`, both in the APK's build
+  stamp (`android_host_version`). Its extensions keep their identifiers under the app's. An app without an `id`, and
+  `nsh test` (`test_ios.rs`, `test_android.rs`), which runs every app its tests open, use the shared host
+  (`run::BUNDLE_ID`, `NshDev`); so does `--target catalyst`, whose bundle would otherwise share its id with the app's
+  Mac package on the same Mac. The desktop hosts have no bundle: macOS and Windows take `--name`, `--icon` and
+  `--app-id`, Linux `--app-id`. A missing or unreadable icon warns and leaves the host's own, as the desktop hosts do.
 - Hosts that cannot run the app: several hosts on one session is intended (a phone joining), but a host serves only the
   UI sets it was built with, and dev hosts keep reconnecting, so a host built for another app (an Android host left on
   the emulator, whose `adb reverse` still reaches this port) can connect. The hello reports the host's platform and
@@ -1359,7 +1369,9 @@ than linking without what a crate needs.
 For iOS Simulator triples (`aarch64-apple-ios-sim` and `x86_64-apple-ios`, never physical iOS devices
 or Mac Catalyst), `RustApp::build_with` also writes `simulator.xcent` beside the generated `build.rs`
 and links it into Mach-O `__TEXT,__entitlements` via `-Xlinker -sectcreate`, matching Xcode's simulated
-entitlements. The plist unifies `application-identifier` (`FAKETEAMID.<bundle_id>`), default or merged
+entitlements. The plist unifies `application-identifier` (`FAKETEAMID.<bundle_id>`; the development host's
+`<bundle_id>` is the one `nsh run` installs it as, `run::dev_host_id`, which `nsh test` does not use: its keychain
+group is still the app's there), default or merged
 `keychain-access-groups`, `nsh.json` `ios.entitlements` (and crate `ios.entitlements` plus `links`
 associated domains for packaged apps), so Rust crates and `nshm` using Apple Keychain work without
 `-34018` (`errSecMissingEntitlement`). Because the unified entitlements live in `__TEXT,__entitlements`,

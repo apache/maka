@@ -1181,9 +1181,12 @@ mod tests {
 
     /// An app's package without anything else.
     fn test_apk() -> super::super::Apk<'static> {
+        static NO_LABELS: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         super::super::Apk {
             package: "com.example.app",
             label: "App",
+            localized_labels: &NO_LABELS,
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::super::DEFAULT_TARGET_SDK,

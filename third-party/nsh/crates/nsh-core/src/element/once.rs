@@ -44,6 +44,17 @@ impl<E> Scope<E> {
     pub fn __host(&self) -> NodeId {
         self.host
     }
+
+    /// Whether at least one handler is registered for any of this
+    /// component's events (by a Rust `.on_(…)` builder or a TSX `on…`
+    /// prop): whole event type, not one variant — a host hearing only
+    /// `onChangeEnd`, say, still counts. Check it once when a gesture's
+    /// per-frame reporting starts, so hosts with no readout pay nothing
+    /// for it: geometry inside the component follows either way, only
+    /// the reporting is skipped.
+    pub fn has_listeners(&self) -> bool {
+        super::reactive::has_listeners(self.host)
+    }
 }
 
 impl<E: Event> Scope<E> {

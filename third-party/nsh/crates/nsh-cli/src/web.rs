@@ -1290,6 +1290,12 @@ impl GatePlan {
     /// that names one otherwise. A font the app registers while it runs
     /// ([`registers_fonts`]) loads the gate on demand ([`GatePlan::lazy`]).
     /// An app that does neither leaves the decoder out.
+    ///
+    /// A Rust app's runtime (`rust_root`) has every gate in `main`, its
+    /// code's use not being known, but only the fonts it ships need the
+    /// decoder as it starts: any of its code may register one while it
+    /// runs, as a UI set's Rust code may, so the gate loads on demand
+    /// otherwise.
     fn place_woff(
         &mut self,
         built: &Built,
@@ -1297,6 +1303,9 @@ impl GatePlan {
         app_sets: &[AppSet],
         per_chunk: bool,
     ) {
+        if built.rust_root {
+            self.main.retain(|g| g != WOFF_GATE);
+        }
         if self.main.iter().any(|g| g == WOFF_GATE) {
             return;
         }
@@ -1320,7 +1329,7 @@ impl GatePlan {
                 gates.push(WOFF_GATE.to_owned());
             }
         }
-        self.woff_later = uses.iter().any(|u| registers_fonts(u, app_sets));
+        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.
@@ -2893,6 +2902,27 @@ mod tests {
         built.entry_native_use = None;
         built.native_use = None;
         assert_eq!(split(&built), linked);
+
+        // A Rust app, whose use is not known either: its code may register
+        // a font while it runs, so the runtime asks for the decoder with the
+        // first WOFF font, and the page does not load it before the start.
+        let mut rust_app = crate::build::rust_root();
+        rust_app.assets.clear();
+        let plan = GatePlan::of(&rust_app);
+        assert!(!plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), on_demand);
+        assert!(plan.entry_sides(&published, true).is_empty());
+        // A TrueType font of its own changes nothing.
+        rust_app.assets.push(asset("fonts/Body.ttf", &ttf));
+        assert_eq!(split(&rust_app), on_demand);
+        // One that ships a WOFF2 font registers it as it starts: the decoder
+        // is in the main module.
+        rust_app.assets.push(asset("fonts/Brand.woff2", &woff2));
+        let plan = GatePlan::of(&rust_app);
+        assert!(plan.main.iter().any(|g| g == WOFF_GATE));
+        assert!(!plan.lazy().contains(&WOFF_GATE));
+        assert_eq!(split(&rust_app), linked);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -413,6 +413,13 @@ impl SparseSizes {
 
 /// How far beyond the viewport cells are kept rendered, in viewports.
 const OVERSCAN: f32 = 1.0;
+/// The most overscan on each side, in points. A tall desktop list (a 4K
+/// window, a zoomed-out table) would otherwise keep two more full
+/// viewports of rows mounted, tripling the native layers of a dense table
+/// (#5523), while a fling's next frames only reach [`URGENT_STEPS`] steps
+/// ahead. Phone and ordinary window lists are shorter and keep a full
+/// viewport.
+const MAX_OVERSCAN: f32 = 1000.0;
 /// How many of the scroll's recent steps ahead of the viewport bind with
 /// the window, not paced: the rows a commit binds show a frame after the
 /// report at best (the engine's turn, then the main thread's), two or three
@@ -2962,7 +2969,7 @@ impl ListState {
             return false;
         };
         !self.sizes.items.contains_key(&last)
-            && self.item_at(last) < self.natural_offset() + self.viewport * (1.0 + OVERSCAN)
+            && self.item_at(last) < self.natural_offset() + self.viewport + self.overscan()
     }
 
     /// The platform is about to scroll to `offset` (a command): the window
@@ -3111,10 +3118,15 @@ impl ListState {
         Some((first, last))
     }
 
+    /// How far beyond the viewport, on each side, items stay rendered.
+    fn overscan(&self) -> f32 {
+        (self.viewport * OVERSCAN).min(MAX_OVERSCAN)
+    }
+
     /// The span of content (main axis, content coordinates) whose items
     /// are rendered: the viewport and the overscan around it.
     pub(super) fn render_window(&self) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         (
             self.offset - overscan,
             self.offset + self.viewport + overscan,
@@ -3129,7 +3141,7 @@ impl ListState {
     /// an end binds cells made in the idle frames before it rather than
     /// making new ones as it goes.
     fn item_window(&self, at: f32) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         let (start, end) = (at - overscan, at + self.viewport + overscan);
         // In a page, the window is where the page's viewport meets the
         // list: what lies outside the list is the page's, not empty.
@@ -3395,7 +3407,7 @@ impl ListState {
     fn urgent_span(&self, at: f32) -> (f32, f32) {
         let step = self.lead.abs();
         let ahead = if step <= self.viewport {
-            (URGENT_STEPS * step).min(self.viewport * OVERSCAN)
+            (URGENT_STEPS * step).min(self.overscan())
         } else {
             0.0
         };
@@ -3643,6 +3655,29 @@ mod tests {
         assert_eq!(indices.first(), Some(&976));
         assert_eq!(indices.last(), Some(&999));
         assert_eq!(l.slots.len(), 25);
+    }
+
+    /// A tall desktop list (#5523: a 4K window, a table zoomed out to a
+    /// 3300 pt list of 26 pt rows) keeps at most [`MAX_OVERSCAN`] on each
+    /// side, not two more viewports: at the end it binds the viewport and
+    /// the capped overscan folded before it, not all 300 rows.
+    #[test]
+    fn tall_viewport_caps_overscan() {
+        let mut l = list(300, 26.0, 3300.0);
+        l.offset = 300.0 * 26.0 - 3300.0;
+        let mut binds = Vec::new();
+        l.update_window(&mut binds, None);
+        // 3300 + 2 * 1000 = 5300 pt -> about 204 rows, not 300.
+        let n = binds.len();
+        assert!((200..=210).contains(&n), "{n} rows bound");
+        assert_eq!(binds.iter().map(|b| b.1).max(), Some(299));
+        // Every visible row is bound.
+        let first_visible = (l.offset / 26.0) as u32;
+        assert!(binds.iter().any(|b| b.1 == first_visible));
+
+        // A phone-sized list keeps a full viewport each side.
+        let l = list(1000, 50.0, 800.0);
+        assert_eq!(l.render_window(), (-800.0, 1600.0));
     }
 
     #[test]

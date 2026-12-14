@@ -31309,6 +31309,89 @@ mod views {
         );
     }
 
+    #[derive(Event)]
+    enum WatchedEvent {
+        Heard(bool),
+    }
+
+    /// Reports on a press whether anyone hears it, and shows it.
+    #[component]
+    fn Watcher(cx: Scope<WatchedEvent>) -> impl IntoElement {
+        let heard = signal(None::<bool>);
+        view()
+            .child(text("watch"))
+            .on_press(move || {
+                let listened = cx.has_listeners();
+                heard.set(Some(listened));
+                cx.emit(WatchedEvent::Heard(listened));
+            })
+            .child(text(move || match heard.get() {
+                Some(listened) => format!("listened {listened}"),
+                None => "listened ?".to_owned(),
+            }))
+    }
+
+    /// A [`Watcher`] with a listener on its event.
+    #[component]
+    fn Heard() -> impl IntoElement {
+        view().child(watcher().on_heard(move |_: &bool| {}))
+    }
+
+    /// A [`Watcher`] nobody listens to, and the same watched again once a
+    /// listener comes and goes ([`ToggleWatched`]).
+    #[component]
+    fn Unheard() -> impl IntoElement {
+        view().child(watcher())
+    }
+
+    #[component]
+    fn ToggleWatched() -> impl IntoElement {
+        let on = signal(true);
+        view()
+            .child(dynamic(move || {
+                if on.get() {
+                    watcher().on_heard(move |_: &bool| {}).into_element()
+                } else {
+                    watcher().into_element()
+                }
+            }))
+            .child(text("toggle").on_press(move || on.update(|v| *v = !*v)))
+    }
+
+    #[test]
+    fn has_listeners_tracks_the_registered_handlers() {
+        let mut c = core();
+        c.mount_root(&Root::new::<Heard>(|| ()));
+        let batch = c.commit().unwrap();
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened true".to_owned()));
+
+        let mut c = core();
+        c.mount_root(&Root::new::<Unheard>(|| ()));
+        let batch = c.commit().unwrap();
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
+
+        let mut c = core();
+        c.mount_root(&Root::new::<ToggleWatched>(|| ()));
+        let batch = c.commit().unwrap();
+        let toggle = text_node(&batch, "toggle");
+        let watch = native_parent(&c, text_node(&batch, "watch")).unwrap();
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened true".to_owned()));
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        // The toggle took the listener away (and remade the watcher): the
+        // new watcher's press now finds none.
+        let watch = match c.commit() {
+            Some(batch) => native_parent(&c, text_node(&batch, "watch")).unwrap_or(watch),
+            None => watch,
+        };
+        assert!(c.component_event(watch, EventKind::Press, &EventPayload::None));
+        assert!(texts(&c.commit().unwrap()).contains(&"listened false".to_owned()));
+    }
+
     /// A region made again with what it read: its pressable text is kept
     /// (the same node), its listener the new run's.
     #[component]
@@ -37067,8 +37150,16 @@ mod views {
     }
 
     #[component]
-    fn EscapeOwner() -> impl IntoElement {
+    fn DetachedShortcutOwner() -> impl IntoElement {
         on_key("escape", |_| {});
+        on_key_with(
+            "mod+k",
+            KeyOptions {
+                scope: KeyScope::App,
+                ..Default::default()
+            },
+            |_| {},
+        );
         view()
     }
 
@@ -37087,7 +37178,7 @@ mod views {
         };
         let mut c = core();
         let mut reg = Registry::new();
-        reg.register::<EscapeOwner>();
+        reg.register::<DetachedShortcutOwner>();
         c.set_components(reg);
         let js_esc = KeyBinding::new(
             7,
@@ -37117,7 +37208,7 @@ mod views {
                 },
                 Op::SetProp {
                     id: 11,
-                    prop: Prop::Component(std::any::type_name::<EscapeOwner>().into()),
+                    prop: Prop::Component(std::any::type_name::<DetachedShortcutOwner>().into()),
                 },
                 Op::Insert {
                     parent: 10,
@@ -37127,17 +37218,18 @@ mod views {
             ],
         );
         let mounted = tables(&c.commit().unwrap());
-        let last = mounted.last().expect("table with mounted component key");
+        let last = mounted.last().expect("table with mounted component keys");
         assert_eq!(
             last.len(),
-            2,
-            "expected JS + Rust Escape bindings: {last:?}"
+            3,
+            "expected JS + window-scoped + app-scoped bindings: {last:?}"
         );
         assert_eq!(last[0], 7);
         assert!(last[1] >= crate::element::keys::FIRST_ID);
+        assert!(last[2] >= crate::element::keys::FIRST_ID);
 
         // Detach the wrapper without Op::Release (as JS unmount before GC does):
-        // the component's Rust shortcut must immediately leave the active table.
+        // both window-scoped and App-scoped Rust shortcuts must leave the active table.
         apply(
             &mut c,
             vec![Op::Remove {
@@ -37148,7 +37240,7 @@ mod views {
         let detached = tables(&c.commit().unwrap());
         assert_eq!(detached.last().map(Vec::as_slice), Some(&[7][..]));
 
-        // Re-inserting restores the component's shortcut.
+        // Re-inserting restores both component shortcuts.
         apply(
             &mut c,
             vec![Op::Insert {
@@ -37159,9 +37251,10 @@ mod views {
         );
         let reinserted = tables(&c.commit().unwrap());
         let last = reinserted.last().expect("table after reinsert");
-        assert_eq!(last.len(), 2);
+        assert_eq!(last.len(), 3);
         assert_eq!(last[0], 7);
         assert!(last[1] >= crate::element::keys::FIRST_ID);
+        assert!(last[2] >= crate::element::keys::FIRST_ID);
     }
 
     #[test]

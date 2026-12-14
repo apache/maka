@@ -18,15 +18,17 @@
 //! overlay that takes the keyboard focus is its panel's first responder,
 //! and the panel the key window while the keyboard is in the window's
 //! group, as a popover's window is; the window stays the main window and
-//! looks active. [`make_first_responder`] moves the focus within a window
-//! and its panels, [`focus_window`] tells which of them holds it. The host
-//! hands the pointer's events to the window's
-//! root view, which picks among its overlays first ([`overlays_of`]) at the
-//! same point ([`event_point`]). The panel lets the pointer through
-//! where it shows only the overlay's shadow (`ignoresMouseEvents`, as the
-//! pointer moves), and a press elsewhere than the window's root view or
-//! its panels (its title bar, another window, another app) is a press
-//! beyond the root view, which closes the menus that watch presses.
+//! looks active (the panel shares its parent's key state,
+//! `_sharesParentKeyState`, as a popover's window does).
+//! [`make_first_responder`] moves the focus within a window and its panels,
+//! [`focus_window`] tells which of them holds it. The host hands the
+//! pointer's events to the window's root view, which picks among its
+//! overlays first ([`overlays_of`]) at the same point ([`event_point`]).
+//! The panel lets the pointer through where it shows only the overlay's
+//! shadow (`ignoresMouseEvents`, as the pointer moves), and a press
+//! elsewhere than the window's root view or its panels (its title bar,
+//! another window, another app) is a press beyond the root view, which
+//! closes the menus that watch presses.
 
 use std::{
     cell::{Cell, RefCell},
@@ -816,6 +818,18 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main_window(&self) -> bool {
             false
+        }
+
+        /// The panel's key state is its parent window's: while the panel
+        /// is the key window, the window keeps its key appearance (its
+        /// title bar buttons colored), as under AppKit's own popover
+        /// windows, which answer the same. Without it, each menu item the
+        /// pointer focuses and leaves greyed the window and colored it
+        /// again (#5958). AppKit asks this private method; nothing public
+        /// gives a child window's key state to its parent.
+        #[unsafe(method(_sharesParentKeyState))]
+        fn shares_parent_key_state(&self) -> bool {
+            true
         }
 
         #[unsafe(method(becomeKeyWindow))]

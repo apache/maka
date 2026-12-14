@@ -57,6 +57,7 @@ use windows::{
             BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
             MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
+        System::Threading::GetCurrentThreadId,
         UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
@@ -117,11 +118,16 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
 }
 
 /// Each popup that shows takes the pointer over its overlay's frame and
-/// passes it elsewhere (`WS_EX_TRANSPARENT` on its layered window): a press
-/// on its shadow or the room around reaches the window below it, of any
-/// process, as on a system menu's shadow. `WM_NCHITTEST`'s `HTTRANSPARENT`
-/// does this for the windows of this thread alone. A press held stays with
-/// the window it went to.
+/// passes it elsewhere: a press on its shadow or the room around reaches
+/// the window below it, of any process, as on a system menu's shadow.
+/// `WM_NCHITTEST`'s `HTTRANSPARENT` does this for the windows of this
+/// thread (its own window most of the time). Over another process's window
+/// it takes `WS_EX_TRANSPARENT`, which needs a layered window: the popup is
+/// layered only then ([`set_crossing`]). A layered window on the screen
+/// makes the system compose the whole monitor another way; with a window
+/// presenting its own frames (a GPU view's) it flashed the monitor as the
+/// popup opened and closed (#5979). A press held stays with the window it
+/// went to.
 fn pass_around() {
     if crate::box_none::button_held() {
         return;
@@ -141,12 +147,54 @@ fn pass_around() {
         // SAFETY: a plain read of a window of this thread's style.
         let passing =
             unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0;
-        crate::box_none::set_passing(hwnd, !takes);
+        set_crossing(hwnd, !takes && over_other_thread(hwnd, cursor));
         // It passed the pointer until now: the move that brought it over
         // the overlay went to the window below, so it reports it itself.
         if passing && takes {
             report_pointer(hwnd, cursor);
         }
+    }
+}
+
+/// Whether `cursor` is over popup `hwnd` with a window of another thread
+/// under it there: one its `HTTRANSPARENT` cannot pass the pointer to.
+fn over_other_thread(hwnd: HWND, cursor: POINT) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain reads; the hit test skips this popup where it answers
+    // `HTTRANSPARENT` (or has `WS_EX_TRANSPARENT`), finding the window below.
+    unsafe {
+        if GetWindowRect(hwnd, &mut rect).is_err()
+            || cursor.x < rect.left
+            || cursor.y < rect.top
+            || cursor.x >= rect.right
+            || cursor.y >= rect.bottom
+        {
+            return false;
+        }
+        let below = WindowFromPoint(cursor);
+        if below.is_invalid() || below == hwnd {
+            return false;
+        }
+        GetWindowThreadProcessId(below, None) != GetCurrentThreadId()
+    }
+}
+
+/// Makes popup `hwnd` pass the pointer to any process's window
+/// (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) or be a plain window again.
+fn set_crossing(hwnd: HWND, crossing: bool) {
+    let bits = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    // SAFETY: plain reads and writes of a window of this thread's styles.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next = if crossing { ex | bits } else { ex & !bits };
+        if next == ex {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+    }
+    if crossing {
+        // A layered window shows nothing until it is given an opacity.
+        crate::shell::opaque_layer(hwnd);
     }
 }
 
@@ -267,7 +315,6 @@ struct PopupData {
     owner: HWND,
     /// A mouse button went down in it and has not come up.
     pressed: Cell<bool>,
-    /// Last mouse button down for double/triple-click counting.
     last_press: Cell<Option<crate::window::MousePress>>,
 }
 
@@ -443,9 +490,6 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
 /// rectangle no longer does (or is much larger than it); it is drawn whole
 /// again then.
 fn follow(surface: &Surface, popup: &Popup) {
-    if popup.view.state().props.pointer_events == nsh_core::PointerEvents::None {
-        crate::box_none::set_passing(popup.hwnd, true);
-    }
     let scale = popup.host.scale(surface);
     let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
     let current = popup.rect.get();
@@ -577,7 +621,8 @@ pub(crate) fn device_lost(surface: &Surface) {
 
 /// Whether the overlay of popup `hwnd` is at `screen` (a point on the
 /// screen): its frame, where its views take the pointer. Elsewhere (its
-/// shadow, the room for motion) the popup lets the pointer through.
+/// shadow, the room for motion, or `pointerEvents: none`) the popup lets
+/// the pointer through.
 fn popup_takes_point(view: &NshView, origin: POINT, scale: f32, screen: POINT) -> bool {
     let state = view.state();
     if state.props.pointer_events == nsh_core::PointerEvents::None {
@@ -837,18 +882,13 @@ fn open(
     scale: f32,
 ) -> Option<Rc<Popup>> {
     register();
-    let mut ex_style =
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED;
-    if view.state().props.pointer_events == nsh_core::PointerEvents::None {
-        ex_style |= WS_EX_TRANSPARENT;
-    }
     // SAFETY: the class is registered. Its data is set once it is made
     // (its creation messages need none), so a failed creation leaks none.
     let hwnd = unsafe {
         CreateWindowExW(
-            // Layered: around its overlay (or everywhere for `pointerEvents: "none"`)
-            // it passes the pointer to any window below ([`pass_around`]).
-            ex_style,
+            // Not layered: only while it passes the pointer to another
+            // process's window ([`pass_around`]).
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             CLASS,
             w!(""),
             WS_POPUP,
@@ -869,8 +909,6 @@ fn open(
             return None;
         }
     };
-    // A layered window shows nothing until it is given an opacity.
-    crate::shell::opaque_layer(hwnd);
     let data = Box::new(PopupData {
         surface: Rc::downgrade(surface),
         root: host.root,
@@ -1037,21 +1075,58 @@ unsafe extern "system" fn popup_proc(
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{PointerEvents, ViewKind};
-
     use super::*;
 
+    fn ex(hwnd: HWND) -> u32 {
+        // SAFETY: a plain read of a window of this thread's style.
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+    }
+
+    // A popup is layered only while it passes the pointer to another
+    // process: a layered window flashed the monitor of a window presenting
+    // a GPU view's frames as it opened and closed (#5979).
     #[test]
-    fn pointer_events_none_popup_never_takes_point() {
-        let view = NshView::new(10, ViewKind::View);
-        view.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
-        let origin = POINT { x: 100, y: 200 };
-        let inside = POINT { x: 140, y: 230 };
-
-        assert!(popup_takes_point(&view, origin, 1.0, inside));
-
-        view.state_mut().props.pointer_events = PointerEvents::None;
-        assert!(!popup_takes_point(&view, origin, 1.0, inside));
+    fn a_popup_is_layered_only_while_it_passes_the_pointer_to_another_process() {
+        register();
+        // SAFETY: the class is registered; the window is destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                40,
+                40,
+                None,
+                None,
+                Some(crate::window::instance()),
+                None,
+            )
+        }
+        .expect("a popup window");
+        let both = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        assert_eq!(ex(hwnd) & both, 0);
+        set_crossing(hwnd, true);
+        assert_eq!(ex(hwnd) & both, both);
+        let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        // SAFETY: out values for a layered window of this thread.
+        unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }
+            .expect("its opacity");
+        assert_eq!((alpha, flags), (255, LWA_ALPHA));
+        set_crossing(hwnd, false);
+        assert_eq!(ex(hwnd) & both, 0);
+        // Not over the popup: nothing to pass.
+        assert!(!over_other_thread(
+            hwnd,
+            POINT {
+                x: -10_000,
+                y: -10_000
+            }
+        ));
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]
@@ -1062,7 +1137,7 @@ mod tests {
         unsafe {
             let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
         }
-        let overlay = NshView::new(42, ViewKind::View);
+        let overlay = NshView::new(42, nsh_core::ViewKind::View);
         overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
         overlay.state_mut().props.beyond_root = true;
         overlay.insert_before(&surface.root, None);
@@ -1114,7 +1189,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
 
-        let overlay = NshView::new(43, ViewKind::View);
+        let overlay = NshView::new(43, nsh_core::ViewKind::View);
         overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
         overlay.state_mut().props.beyond_root = true;
         overlay.insert_before(&surface.root, None);
@@ -1147,13 +1222,11 @@ mod tests {
 
         // Pump the scheduled retry timer and verify recovery resets the budget.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (popup.swap.borrow().is_none()
-            || surface.swap.borrow().is_none()
-            || surface.retry_state_for_test().0 != 0)
+        while (popup.swap.borrow().is_none() || surface.retry_state_for_test().0 != 0)
             && std::time::Instant::now() < deadline
         {
             let mut msg = MSG::default();
-            // SAFETY: pumps messages for this test thread's windows and timers.
+            // SAFETY: pumps this thread's own timer/paint messages.
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 // SAFETY: standard message dispatch on this thread.
                 unsafe {
@@ -1175,6 +1248,76 @@ mod tests {
 
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    #[test]
+    fn pointer_events_none_popup_never_takes_point() {
+        let view = NshView::new(10, nsh_core::ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+        let origin = POINT { x: 100, y: 200 };
+        let inside = POINT { x: 140, y: 230 };
+
+        assert!(popup_takes_point(&view, origin, 1.0, inside));
+
+        view.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        assert!(!popup_takes_point(&view, origin, 1.0, inside));
+    }
+
+    #[test]
+    fn pointer_events_none_popup_nchittest_passes_through_without_forcing_layered() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+
+        let overlay = NshView::new(44, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        overlay.insert_before(&surface.root, None);
+
+        sync(&surface);
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+
+        // Must stay non-layered over its own window (#5984) while passing hits through.
+        let both = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+        assert_eq!(ex(popup.hwnd) & both, 0);
+
+        let origin = client_origin(view.hwnd());
+        let scale = popup.scale.get();
+        let screen_x = origin.x + (50.0 * scale).round() as i32;
+        let screen_y = origin.y + (35.0 * scale).round() as i32;
+        let lparam = LPARAM(
+            ((screen_y as i16 as u16 as u32) << 16 | (screen_x as i16 as u16 as u32)) as isize,
+        );
+
+        // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
+        let hit_none = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
+        assert_eq!(hit_none, LRESULT(HTTRANSPARENT as isize));
+
+        // Restoring interactivity makes WM_NCHITTEST accept hits over the frame again.
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::Auto;
+        // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
+        let hit_auto = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
+        assert_eq!(hit_auto, LRESULT(HTCLIENT as isize));
+
+        // Switching back to `PointerEvents::None` immediately resumes pass-through.
+        overlay.state_mut().props.pointer_events = nsh_core::PointerEvents::None;
+        // SAFETY: sends WM_NCHITTEST directly to the test popup owned by this thread.
+        let hit_none_again = unsafe { SendMessageW(popup.hwnd, WM_NCHITTEST, None, Some(lparam)) };
+        assert_eq!(hit_none_again, LRESULT(HTTRANSPARENT as isize));
+
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test host window owned by this thread.
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 }

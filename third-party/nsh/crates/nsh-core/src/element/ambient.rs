@@ -1936,6 +1936,16 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
     on_key_with(keystroke, KeyOptions::default(), handler);
 }
 
+/// [`on_key`] that fires as `options` say.
+///
+/// # Panics
+///
+/// As [`on_key`].
+#[track_caller]
+pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let _ = on_key_with_handle(keystroke, options, handler);
+}
+
 /// Handle to an active [`on_key_with_handle`] binding for updating
 /// `pass_through` in place without churning its binding id.
 #[doc(hidden)]
@@ -1953,16 +1963,6 @@ impl KeyBindingHandle {
             keys.borrow_mut().set_pass_through(self.id, pass_through);
         }
     }
-}
-
-/// [`on_key`] that fires as `options` say.
-///
-/// # Panics
-///
-/// As [`on_key`].
-#[track_caller]
-pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
-    let _ = on_key_with_handle(keystroke, options, handler);
 }
 
 /// [`on_key_with`] returning a handle that can update `pass_through` in place.

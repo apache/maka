@@ -2879,15 +2879,9 @@ fn break_len(string: &CFAttributedString, range: CFRange) -> CFIndex {
         // SAFETY: an index within the string.
         Some(unsafe { chars.character_at_index(i) })
     };
-    let is_break = |c: u16| matches!(c, 0x0a..=0x0d | 0x85 | 0x2028 | 0x2029);
-    match at(end - 1) {
-        Some(c) if is_break(c) => {
-            if c == 0x0a && at(end - 2) == Some(0x0d) {
-                2
-            } else {
-                1
-            }
-        }
+    match at(end - 1).and_then(|u| char::from_u32(u.into())) {
+        Some('\n') if at(end - 2) == Some(0x0d) => 2,
+        Some(c) if nsh_core::TextLineBreak::is_mandatory(c) => 1,
         _ => 0,
     }
 }

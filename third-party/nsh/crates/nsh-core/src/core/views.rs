@@ -1285,7 +1285,9 @@ impl<M: TextEngine> Core<M> {
         // elements in them that take the slots' props).
         let live = |id: &NodeId| self.keeps_view_node(host, *id);
         inst.handlers.retain_nodes(live);
+        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.retain(|(id, _)| live(id));
+        self.sync_listened(inst, &heard);
         inst.responders.retain(|(id, _)| live(id));
         inst.bound.retain(|id, _| live(id));
         inst.regions

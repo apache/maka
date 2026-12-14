@@ -172,7 +172,8 @@ Geometry (`geometry.rs`): maps document positions to laid-out coordinates and ba
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
 internally), so the caret, selection boxes, inline leaves, and hit tests follow the app's real fonts, mixed styles,
 attachments, and padding without re-shaping. A position at a wrap shows at the upper line's end with
-`Affinity::Upstream`.
+`Affinity::Upstream`. `TextGeometry::line_boundary` supplies both edges; the editor skips trailing break
+spaces only on a soft wrap. The platform still places the caret and draws the selection.
 The view reports `contentSizeChange({ contentSize })` (as `Input`'s `onContentSizeChange`) when the laid-out
 document's size changes, at most once per engine frame. `contentSize` is the full flow extent in points, including
 offscreen blocks and independent of the viewport's minimum height; it excludes the `content` part's padding.

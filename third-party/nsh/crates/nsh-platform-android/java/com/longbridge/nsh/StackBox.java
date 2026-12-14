@@ -172,6 +172,8 @@ final class StackBox extends FrameLayout implements Node {
             s.setTranslationX(0);
             s.setAlpha(1);
         }
+        // The shader draws its own motion: no scrim or edge shadow from a back gesture's preview.
+        depthCue(null, 0);
         View[] both = {lower, upper}, one = {lower};
         navLeaving = leaving;
         navPending = new android.view.ViewTreeObserver.OnPreDrawListener() {
@@ -260,6 +262,7 @@ final class StackBox extends FrameLayout implements Node {
             s.setLayerType(LAYER_TYPE_NONE, null);
             s.setVisibility(top ? VISIBLE : GONE);
         }
+        depthCue(null, 0);
         transition = null;
         mounter.updateBack();
     }
@@ -337,15 +340,86 @@ final class StackBox extends FrameLayout implements Node {
      * part of their position, so a fractional offset each frame blurs every
      * shadow the screens draw again, frame after frame.
      */
-    private static void place(View lower, View upper, float t, float w, boolean fade) {
+    private void place(View lower, View upper, float t, float w, boolean fade) {
         if (fade) {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
             upper.setAlpha(1 - t);
+            depthCue(null, 0);
         } else {
             upper.setTranslationX(Math.round(t * w));
             lower.setTranslationX(Math.round(-(1 - t) * w * 0.25f));
+            depthCue(upper, t);
         }
+    }
+
+    // --- Depth ----------------------------------------------------------------
+
+    /** The darkest the scrim over the page below a sliding page gets (`t` 0). */
+    static final float SCRIM_ALPHA = 0.12f;
+    /** The edge shadow's darkest alpha, right at the sliding page's leading edge. */
+    static final float EDGE_SHADOW_ALPHA = 0.2f;
+    /** How far the edge shadow reaches over the page below, in dp. */
+    static final float EDGE_SHADOW_DP = 12;
+
+    /** The page sliding over the one below (null: none), and how far it is off (`t` as in {@link #place}). */
+    private View depthUpper;
+    private float depthT;
+    private final android.graphics.Paint scrimPaint = new android.graphics.Paint();
+    private final android.graphics.Paint edgePaint = new android.graphics.Paint();
+    private float edgeShadowWidth = -1;
+    /** The display density the edge shadow's gradient was built for. */
+    private float edgeShadowDensity;
+
+    /**
+     * Marks where a sliding page ends, as the platform's own page motion
+     * does: the page below dims under a scrim and the sliding page casts a
+     * shadow along its leading edge, both fading as it goes. Without them two
+     * pages of one background read as a single surface cut in half (#5980).
+     * The stack draws them between the two pages ({@link #drawChild}), so the
+     * pages keep their layers and only the stack redraws each frame.
+     */
+    private void depthCue(View upper, float t) {
+        if (depthUpper == upper && depthT == t) return;
+        depthUpper = upper;
+        depthT = t;
+        invalidate();
+    }
+
+    /** The scrim and edge shadow's strength now (0: none), for tests. */
+    float depthAmount() {
+        return depthUpper == null ? 0 : 1 - Math.max(0, Math.min(1, depthT));
+    }
+
+    @Override
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        if (child == depthUpper && child.getVisibility() == VISIBLE) drawDepth(canvas, child);
+        return super.drawChild(canvas, child, drawingTime);
+    }
+
+    private void drawDepth(Canvas canvas, View upper) {
+        float amount = depthAmount();
+        float edge = upper.getLeft() + upper.getTranslationX();
+        if (amount <= 0 || edge <= 0) return;
+        float top = upper.getTop() + upper.getTranslationY(), bottom = upper.getBottom() + upper.getTranslationY();
+        scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * SCRIM_ALPHA * amount), 0, 0, 0));
+        canvas.drawRect(0, top, edge, bottom, scrimPaint);
+        float density = getResources().getDisplayMetrics().density;
+        if (edgeShadowWidth < 0 || density != edgeShadowDensity) {
+            edgeShadowDensity = density;
+            edgeShadowWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, EDGE_SHADOW_DP,
+                    getResources().getDisplayMetrics());
+            int dark = android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA), 0, 0, 0);
+            // Eases off rather than fading linearly, like a soft shadow's falloff.
+            edgePaint.setShader(new android.graphics.LinearGradient(-edgeShadowWidth, 0, 0, 0,
+                    new int[] {0, android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA * 0.3f), 0, 0, 0), dark},
+                    new float[] {0, 0.6f, 1}, android.graphics.Shader.TileMode.CLAMP));
+        }
+        edgePaint.setAlpha(Math.round(255 * amount));
+        int saved = canvas.save();
+        canvas.translate(edge, 0);
+        canvas.drawRect(-Math.min(edgeShadowWidth, edge), top, 0, bottom, edgePaint);
+        canvas.restoreToCount(saved);
     }
 
     /** Whether any shown screen in this stack hides the bottom tab bar. */

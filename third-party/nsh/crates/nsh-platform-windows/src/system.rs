@@ -83,7 +83,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
     rc::Rc,
     time::Duration,
 };
@@ -2351,9 +2350,6 @@ pub(crate) fn set_clipboard_item(owner: HWND, text: &str, html: Option<&str>) ->
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 6;
 /// Delay between `OpenClipboard` retry attempts (at most ~25 ms total).
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(5);
-/// Maximum uncompressed 32bpp `CF_DIB` pixel buffer (256 MiB, aligned with
-/// `image.rs` so tall exports succeed while crafted PNG headers return `None`).
-const MAX_CLIPBOARD_DIB_BYTES: usize = 256 * 1024 * 1024;
 
 /// Opens the system clipboard with bounded retries to survive transient locks
 /// held by clipboard managers or other processes.
@@ -2478,6 +2474,10 @@ pub(crate) fn clipboard_html() -> Option<String> {
     clipboard_bytes(html_format()).and_then(|bytes| clipboard::cf_html_fragment(&bytes))
 }
 
+/// Maximum uncompressed 32bpp `CF_DIB` pixel buffer (256 MiB, aligned with
+/// `image.rs` so tall exports succeed while crafted PNG headers return `None`).
+const MAX_CLIPBOARD_DIB_BYTES: usize = 256 * 1024 * 1024;
+
 /// Puts `bytes` on the clipboard as `format`, replacing what it holds.
 fn set_clipboard_bytes(owner: HWND, format: u32, bytes: &[u8]) -> bool {
     set_clipboard_formats(owner, &[(format, bytes)])
@@ -2498,7 +2498,7 @@ fn write_dib_header(dib: &mut Vec<u8>, width: i32, height: i32, image_size: u32)
 /// `BI_RGB` `CF_DIB` ignores alpha in legacy GDI targets) and flips rows
 /// in place to bottom-up order.
 fn finalize_pbgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
-    for px in pixels.chunks_exact_mut(4) {
+    for px in pixels.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a < 255 {
             let bg = 255 - a;
@@ -2720,10 +2720,9 @@ fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// The `file:` URLs of the files on the clipboard (`CF_HDROP`: files
-/// copied in Explorer).
-fn clipboard_paths() -> Vec<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+/// The absolute file paths on the clipboard (`CF_HDROP`: files copied in Explorer).
+fn clipboard_paths() -> Vec<std::path::PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 
     use windows::Win32::{
         System::{
@@ -2759,17 +2758,22 @@ fn clipboard_paths() -> Vec<PathBuf> {
     files
 }
 
-fn file_urls(paths: Vec<PathBuf>) -> Vec<String> {
+fn file_urls(paths: Vec<std::path::PathBuf>) -> Vec<String> {
     paths
         .into_iter()
         .map(|path| clipboard::file_url(&path.to_string_lossy()))
         .collect()
 }
 
+/// The `file:` URLs of the files on the clipboard (`CF_HDROP`: files
+/// copied in Explorer).
 pub(crate) fn clipboard_files() -> Vec<String> {
     file_urls(clipboard_paths())
 }
 
+/// File URLs and fallback image for `onPaste`: avoids duplicating a copied
+/// image file as both a file URI and an inline bitmap, while still falling
+/// back to the clipboard image when a `CF_HDROP` path cannot be read.
 pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<Vec<u8>>) {
     let paths = clipboard_paths();
     let (paths, image) = if paths.is_empty() || clipboard_has_image() {
@@ -2781,9 +2785,9 @@ pub(crate) fn clipboard_paste_files() -> (Vec<String>, Option<Vec<u8>>) {
 }
 
 fn select_paste_files(
-    mut paths: Vec<PathBuf>,
+    mut paths: Vec<std::path::PathBuf>,
     mut read_image: impl FnMut() -> Option<Vec<u8>>,
-) -> (Vec<PathBuf>, Option<Vec<u8>>) {
+) -> (Vec<std::path::PathBuf>, Option<Vec<u8>>) {
     if paths.is_empty() {
         return (paths, read_image());
     }
@@ -2913,38 +2917,6 @@ mod tests {
         )
         .expect("select valid encoded image");
         assert_eq!(picked, gif);
-    }
-
-    #[test]
-    fn paste_prefers_readable_files_to_a_clipboard_image() {
-        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let (paths, image) = select_paste_files(vec![file.clone()], || {
-            panic!("a readable file does not need the clipboard image")
-        });
-        assert_eq!((paths, image), (vec![file], None));
-    }
-
-    #[test]
-    fn paste_replaces_unreadable_paths_only_if_the_image_is_available() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let file = dir.join("Cargo.toml");
-        let missing = file.join("unavailable.png");
-        let paths = vec![missing, file.clone(), dir.clone()];
-        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
-        assert_eq!(
-            select_paste_files(paths.clone(), || Some(gif.clone())),
-            (vec![file, dir], Some(gif))
-        );
-        assert_eq!(select_paste_files(paths.clone(), || None), (paths, None));
-    }
-
-    #[test]
-    fn paste_keeps_an_image_without_file_paths() {
-        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
-        assert_eq!(
-            select_paste_files(vec![], || Some(gif.clone())),
-            (vec![], Some(gif))
-        );
     }
 
     #[test]
@@ -3261,6 +3233,38 @@ mod tests {
         assert_eq!(
             mix(Color(0x0000_00ff), Color(0xffff_ffff), 0.5),
             Color(0x8080_80ff)
+        );
+    }
+
+    #[test]
+    fn paste_prefers_readable_files_to_a_clipboard_image() {
+        let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let (paths, image) = select_paste_files(vec![file.clone()], || {
+            panic!("a readable file does not need the clipboard image")
+        });
+        assert_eq!((paths, image), (vec![file], None));
+    }
+
+    #[test]
+    fn paste_replaces_unreadable_paths_only_if_the_image_is_available() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let file = dir.join("Cargo.toml");
+        let missing = file.join("unavailable.png");
+        let paths = vec![missing, file.clone(), dir.clone()];
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        assert_eq!(
+            select_paste_files(paths.clone(), || Some(gif.clone())),
+            (vec![file, dir], Some(gif))
+        );
+        assert_eq!(select_paste_files(paths.clone(), || None), (paths, None));
+    }
+
+    #[test]
+    fn paste_keeps_an_image_without_file_paths() {
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        assert_eq!(
+            select_paste_files(vec![], || Some(gif.clone())),
+            (vec![], Some(gif))
         );
     }
 

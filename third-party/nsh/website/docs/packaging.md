@@ -61,6 +61,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 | Key | Type | Default | Used for |
 |---|---|---|---|
 | `name` | string | the entry's directory name | The display name under the icon (`CFBundleDisplayName`, Android `android:label`) and the output file name, so it is not empty, `.` or `..` and has no `/`, `\` or control character: `nsh.json` leaves out one that does and warns. |
+| `localizedNames` | object | none | The display name in other languages, by language: `{ "zh-Hans": "示例", "zh-HK": "示例" }` ([below](#the-apps-name-in-other-languages)). `name` stays the name of every other language. |
 | `id` | string | required | The bundle identifier / Android package name, in reverse-DNS form under a domain you own. It also names where the app keeps its [storage](../modules/nsh.md#storage), so each app has its own. `nsh package` and `nsh publish` warn about the `com.example.` placeholder. |
 | `version` | string | `"1.0.0"` | The user-visible version (`CFBundleShortVersionString`, `versionName`). |
 | `build` | number | `1` | The build number (`CFBundleVersion`, `versionCode`). Raise it for every release you upload. |
@@ -74,11 +75,52 @@ of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` a
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
 still builds with an older one, and the warning catches a typo.
 
-Every key above can be overridden on the command line, which is handy in CI:
+Every key above but `localizedNames` can be overridden on the command line, which is handy in CI:
 
 ```sh
 nsh package --target android --app-version 1.4.0 --build 42
 ```
+
+### The app's name in other languages
+
+`localizedNames` gives the name under the app's icon in other languages, by language. The system shows the name of the
+user's language, and `name` to users of every other language:
+
+```json
+{
+  "name": "Example",
+  "localizedNames": {
+    "zh-Hans": "示例",
+    "zh-Hant": "示例",
+    "zh-HK": "示例（香港）"
+  }
+}
+```
+
+Languages are named as Xcode names them, as in [`infoPlistStrings`](#infoplist-text-in-other-languages): a language,
+then a script or a region if needed, joined with `-` (`ja`, `zh-Hans`, `zh-Hant`, `zh-HK`, `pt-BR`). Each package
+writes them in its platform's own form:
+
+| Platform | Where the name goes | `zh-Hans` / `zh-Hant` / `zh-HK` / `pt-BR` |
+|---|---|---|
+| iOS, macOS | `<language>.lproj/InfoPlist.strings`: `CFBundleDisplayName` and `CFBundleName` | `zh-Hans.lproj` / `zh-Hant.lproj` / `zh-HK.lproj` / `pt-BR.lproj` |
+| Android | `android:label="@string/nsh_app_name"`, the name in each language's `res/values-<qualifier>/` | `values-b+zh+Hans` / `values-b+zh+Hant` / `values-zh-rHK` / `values-pt-rBR` |
+| Linux | the `.desktop` entry's `Name[<locale>]` and the AppStream metainfo's `<name xml:lang>` | `zh_CN` / `zh_TW` / `zh_HK` / `pt_BR` |
+
+- **Scripts and regions** match as each system matches them: on Apple systems and Android 7+, a user of `zh-CN` gets
+  the `zh-Hans` name and users of `zh-TW` and `zh-HK` the `zh-Hant` one, unless a name of their own region is given.
+  Linux names a language by its locale (`lang_COUNTRY`): a Chinese script stands for the regions that write it
+  (`zh-Hans` is `zh_CN` and `zh_SG`, `zh-Hant` `zh_TW`, `zh_HK` and `zh_MO`) unless one of them has a name of its own,
+  Latin and Cyrillic are modifiers (`sr-Latn` is `sr@latin`), and a language with another script or a numeric region
+  (`es-419`) keeps `name` there.
+- **iOS and macOS** take the names as `infoPlistStrings`' `CFBundleDisplayName` and `CFBundleName`, so a language
+  with a name is declared to the system (`CFBundleLocalizations`), as one with `infoPlistStrings` is. A translation of
+  either key in `ios.infoPlistStrings` or `macos.infoPlistStrings` wins over the language's name.
+- **Windows and the web** show `name`.
+- **An entry NSH cannot use**, a language spelled another way (`zh_TW`, `zh-hans`) or an empty name or one of several
+  lines, is reported as a warning and left out.
+- **`--name`** replaces `name` only: the other languages keep their names from `nsh.json`. A white-label app that
+  builds one package per brand writes each brand's `name` and `localizedNames` into `nsh.json` before packaging.
 
 ## Options
 
@@ -175,8 +217,7 @@ Each package copies the extensions into `PlugIns/` and gives them the app's `ver
 version should match its app's (App Store Connect flags a mismatch). An extension's identifier must start with the app's (`com.example.app.Widget` for
 `com.example.app`). The simulator package signs them ad hoc; the device package signs each one with the profile for its
 identifier, which it carries as `embedded.mobileprovision`, before it signs the app. `nsh run --target ios` carries them
-too: the simulator's development host runs every TSX app, so each extension takes the host's identifier in place of
-the app's (`com.longbridge.nsh.host.Widget`).  Pass one `--profile` for the app
+too, under their own identifiers: the simulator's development host runs as the app, under its `id`.  Pass one `--profile` for the app
 and one for each extension; a profile that names a bundle's identifier is taken before a wildcard that covers it:
 
 ```sh
@@ -1271,7 +1312,8 @@ development host's.
   [crate](./nshm.md#what-the-packaged-app-needs). A translation of a key the package's `Info.plist` does not have as a
   string stops `nsh package` with an error naming it: the system would never show it.
 - **Translated keys** are the app's own and, of NSH's, only `CFBundleDisplayName` and `CFBundleName`; values are
-  strings. A macOS package whose name is translated also says so to Finder (`LSHasLocalizedDisplayName`).
+  strings. A macOS package whose name is translated also says so to Finder (`LSHasLocalizedDisplayName`). The app's
+  name in other languages is best given once for every platform, in [`localizedNames`](#the-apps-name-in-other-languages).
 - **The languages are declared** to the system with the app's [`locales`](./i18n.md) (`CFBundleLocalizations`),
   English first: users of a language the app has no translation for see the `Info.plist` text, and the system's own UI
   in the app shows in the translated languages too. A language given as an empty `{}` has no file and is not declared;

@@ -704,6 +704,16 @@ final class ScrollBox extends FrameLayout implements Node {
             }
         }
 
+        @Override
+        protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
+                int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
+            // The platform fling moves the content past the end by the overfling distance and springs it back, on top
+            // of the edge effect: a bump, and a drag starting during it jumps by the overshoot. At the end only the
+            // edge effect shows, as in NestedScrollView: computeScroll still absorbs into it, from the scroller's
+            // position, and the clamp ends the fling
+            return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, 0, 0, isTouchEvent);
+        }
+
         void stop() {
             glide.stop();
             // Bypass snapping: a zero-velocity native fling replaces the
@@ -793,6 +803,13 @@ final class ScrollBox extends FrameLayout implements Node {
                 int left = glide.absorb(getScrollX());
                 if (left != 0) super.fling(left);
             }
+        }
+
+        @Override
+        protected boolean overScrollBy(int deltaX, int deltaY, int scrollX, int scrollY, int scrollRangeX,
+                int scrollRangeY, int maxOverScrollX, int maxOverScrollY, boolean isTouchEvent) {
+            // As VScroll.overScrollBy: the edge effect alone at the end, no overfling
+            return super.overScrollBy(deltaX, deltaY, scrollX, scrollY, scrollRangeX, scrollRangeY, 0, 0, isTouchEvent);
         }
 
         void stop() {

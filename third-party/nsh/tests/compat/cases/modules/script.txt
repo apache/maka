@@ -349,6 +349,12 @@ tap id:tab-next
 expect Tab: 1
 tap id:tab-rename
 frame id:tab-bar 0 784 390 60
+# Icons alone: the bar keeps the frame its style gives it. No `covers` for
+# `TabBar.labelVisibility`, as for the bar's other props: the runner does
+# not see a native component's props (the engine's tests check they reach
+# the platform).
+tap id:tab-labels
+frame id:tab-bar 0 784 390 60
 # A native component's accent, from its style.
 style id:tab-bar accentColor #34c759ff
 covers [nsh/mobile] isAvailable

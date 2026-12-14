@@ -1715,6 +1715,20 @@ pub(crate) fn focus_scope(surface: &Surface) -> NshView {
     surface.nav.borrow().focus_scope(surface)
 }
 
+/// The newest modal presented in window `window` (`ROOT_ID`: the main
+/// one): what the window's accessibility tree is limited to while it is
+/// open, as its keyboard focus is.
+pub(crate) fn modal_of(surface: &Surface, window: NodeId) -> Option<NshView> {
+    let host = if window == ROOT_ID {
+        None
+    } else {
+        Some(crate::app_window::root_view(surface, window)?.id())
+    };
+    let nav = surface.nav.try_borrow().ok()?;
+    let id = nav.newest(host)?;
+    nav.modals.get(&id)?.view.clone()
+}
+
 /// Whether `view` is within the active modal scope of the window it is in
 /// (or no modal is active). Focus also comes from outside an event in that
 /// window (`focus()`, `autoFocus`), where the input root is the main window.

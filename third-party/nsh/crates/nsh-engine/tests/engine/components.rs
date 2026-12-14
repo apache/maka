@@ -3590,6 +3590,40 @@ fn locale_and_font_scale_follow_the_environment() {
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
 }
 
+/// An app that shows itself in Urdu, whatever the user's language.
+const URDU: &str = r#"import { mount, Text, View } from "nsh";
+import { setLocale } from "nsh/i18n";
+
+setLocale("ur-IN");
+
+mount(() => (
+  <View style={{ flexDirection: "row" }}>
+    <Text>urdu</Text>
+  </View>
+));
+"#;
+
+#[test]
+fn set_locale_lays_a_js_app_out_in_its_languages_direction() {
+    let (_engine, rx) = start(URDU);
+    // The user's English would lay it out left to right; Urdu's direction
+    // reaches the root.
+    let batches = until(&rx, |b| {
+        b.items
+            .iter()
+            .any(|item| matches!(item, MountItem::LayoutDirection { rtl: true }))
+    });
+    let last = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::LayoutDirection { rtl } => Some(*rtl),
+            _ => None,
+        })
+        .next_back();
+    assert_eq!(last, Some(true));
+}
+
 /// Persian's data, as the bundle of an app listing it carries it: numbers
 /// and dates in its own digits, which `resolvedOptions()` names. The date
 /// is written in UTC, so the test holds in every machine's zone.
@@ -7897,7 +7931,53 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             "{os:?}"
         );
         assert_eq!(value("selectedIndex"), Some(serde_json::json!(0)), "{os:?}");
+        // Labels show unless the app hides them.
+        assert_eq!(
+            value("labelVisibility"),
+            Some(serde_json::json!("visible")),
+            "{os:?}"
+        );
     }
+}
+
+/// `labelVisibility="hidden"` reaches the system's bar as its name, which the
+/// platforms read to show the icons alone; the tabs keep their titles.
+#[test]
+fn a_tab_bar_can_hide_its_labels() {
+    let (_engine, rx) = start_in(
+        r##"import { mount } from "nsh";
+import { TabBar } from "nsh/mobile";
+
+mount(() => (
+  <TabBar items={[{ title: "Records", icon: "list.bullet" }]} labelVisibility="hidden" />
+));
+"##,
+        Environment {
+            os: nsh_core::platform::Os::Ios,
+            ..Environment::default()
+        },
+    );
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    let props = batches
+        .iter()
+        .find_map(|batch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ComponentProps { props, .. } => Some(props.clone()),
+                _ => None,
+            })
+        })
+        .expect("its props reach it");
+    let value = |key: &str| {
+        props
+            .iter()
+            .find(|(name, _)| &**name == key)
+            .and_then(|(_, value)| value.clone())
+    };
+    assert_eq!(value("labelVisibility"), Some(serde_json::json!("hidden")));
+    assert_eq!(
+        value("items"),
+        Some(serde_json::json!([{ "title": "Records", "icon": "list.bullet" }]))
+    );
 }
 
 /// Choosing a tab sends the bar only its new `selectedIndex`: the tabs,

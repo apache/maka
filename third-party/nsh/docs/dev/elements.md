@@ -945,6 +945,17 @@ as the document starts and when the prop changes, never by keeping moves from th
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
 
+A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
+button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'
+`elementFullscreenEnabled` and WebKit takes the screen. Android's `WebBox` puts the view
+WebView hands to `WebChromeClient.onShowCustomView` over the root view of the web view's
+window (the activity's, or a modal's dialog) and hides the system bars
+(`SystemUi.hideBars`) until `onHideCustomView`. While it is up, Back leaves it before
+anything else (`Mounter.handleBack`, `ModalHost.backPressed`) and the status bar the app
+asks for waits until it ends. Windows and Linux do not handle the request yet: WebView2
+shows the element at the web view's own size, and WebKitGTK's default handler is left as
+it is.
+
 
 
 ### Size classes

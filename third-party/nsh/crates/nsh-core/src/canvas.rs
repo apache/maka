@@ -561,7 +561,8 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
         engine.measure(&prepared, None).width
     };
     // A line break ends the line: what follows it is not on it.
-    let hangs = text.ends_with(|c: char| c.is_whitespace() && !is_line_break(c));
+    let hangs =
+        text.ends_with(|c: char| c.is_whitespace() && !crate::TextLineBreak::is_mandatory(c));
     if !hangs {
         return width(text);
     }
@@ -569,14 +570,6 @@ fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str)
     marked.push_str(text);
     marked.push_str(MARK);
     (width(&marked) - width(MARK)).max(Points::ZERO)
-}
-
-/// Whether `c` breaks a line (Unicode's mandatory breaks).
-fn is_line_break(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
 }
 
 /// How `text` sits on one line in a canvas font ([`line_metrics`]): its

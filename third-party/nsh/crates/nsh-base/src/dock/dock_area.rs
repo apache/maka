@@ -758,6 +758,9 @@ pub(crate) struct AreaCx {
     pub(crate) indicator_shown: Signal<u32>,
     /// The last edit of a controlled area, until the app passes a layout.
     pending: Stored<Option<Area>>,
+    /// A dock opened in the full presentation in this turn: presented if
+    /// the area becomes compact in the same turn (#5386).
+    opened: Stored<Option<DockPlacement>>,
     /// The size of the area's root view (the window's content, a modal),
     /// whose coordinates a drag's pointer is in: a release past it is
     /// outside the window. Zero until it is laid out.
@@ -847,6 +850,7 @@ impl AreaCx {
             dock_drag: signal(None),
             indicator_shown: signal(0),
             pending: stored(None),
+            opened: stored(None),
             root: stored(Size::default()),
             window: stored(current_window()),
             bounds,
@@ -1061,7 +1065,17 @@ impl AreaCx {
     /// at compact width the presented dock.
     pub(crate) fn set_dock_open(self, placement: DockPlacement, open: bool) {
         if !self.compact.get_untracked() {
-            self.edit(|area| area.set_dock_open(placement, open));
+            if self.edit(|area| area.set_dock_open(placement, open)) {
+                // An app whose `compact` follows the dock being open
+                // flips it in this turn: carry the open across.
+                self.opened.replace(open.then_some(placement));
+                if open {
+                    let opened = self.opened;
+                    set_timeout(std::time::Duration::ZERO, move || {
+                        opened.replace(None);
+                    });
+                }
+            }
             return;
         }
         let has = self
@@ -1115,7 +1129,8 @@ impl AreaCx {
             self.area.with(|_| ());
             self.pending.replace(None);
         });
-        // Entering or leaving the compact presentation presents nothing.
+        // Entering or leaving the compact presentation presents nothing,
+        // but a dock opened in the turn it becomes compact (#5386).
         let was_compact = stored(None::<bool>);
         effect(move || {
             let compact = self.compact.get();
@@ -1123,7 +1138,13 @@ impl AreaCx {
                 .replace(Some(compact))
                 .is_some_and(|was| was != compact)
             {
-                untracked(|| self.presented.set(None));
+                let carried = self.opened.replace(None).filter(|placement| {
+                    compact
+                        && self
+                            .area
+                            .with_untracked(|area| area.dock(*placement).is_some())
+                });
+                untracked(|| self.presented.set(carried));
             }
         });
         // A presented drawer whose last panel left it is dismissed, so

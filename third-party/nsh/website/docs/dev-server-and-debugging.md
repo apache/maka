@@ -70,6 +70,16 @@ its output in the terminal; iOS and Android a package of it, installed. For TSX 
 NSH app the server sends, so there is nothing to build per app (an app with a crate of its own gets hosts built with
 it).
 
+The development host still runs as the app: it takes the app's `id`, `name` and `icon` from `nsh.json`, so the home
+screen, the launcher, the Dock and the app switcher show the app, and what it stores stays under its own id. On iOS
+and Android the host is installed under the app's id (on Android adapted to a package name as its packages are), with
+the app's name and its `icon` for that platform; changing one of them reinstalls the host. Its keychain items (iOS),
+data and permissions belong to that id, so two apps never share them, and they stay when the host is updated. An app
+whose `nsh.json` has no `id` runs in the shared host, `com.longbridge.nsh.host`, named NshDev; without a `name` or an
+`icon` the host keeps NSH's, and an icon file it cannot read is a warning, not an error. The macOS and Windows hosts
+run without an app bundle and show the app's name and icon too. `nsh test` runs every app its tests open in the shared
+host, and `--target catalyst` keeps the shared identity, so it does not collide with the app's Mac package.
+
 ## `nsh dev`
 
 ```sh

@@ -84,3 +84,64 @@ fn a_shifted_run_moves_and_its_line_holds_it() {
     // Lowered: the line grows below.
     assert_eq!(shifted(-3.0), (19.0, vec![0.0, 3.0], Some(Points(12.0))));
 }
+
+#[test]
+fn an_odd_leading_puts_its_extra_point_below_the_glyphs() {
+    // The browser floors the half-leading above the glyphs (Chrome lays
+    // 14/20 out with its baseline at 15, not 15.5). Laid out at the exact
+    // half, the DOM run was offset half a point and drawn a pixel lower
+    // than its line (#5974).
+    let engine = WebTextEngine::default();
+    let ys = |h: f32| {
+        let mut t = AttributedText::default();
+        t.push(
+            "one",
+            ResolvedTextStyle {
+                line_height: Points(h),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let p = engine.prepare(&t);
+        let size = engine.measure(&p, None);
+        let baseline = engine.first_baseline(&p, size.width).unwrap();
+        let layout = engine.layout(&p, size);
+        let y = layout.downcast::<WebLayout>().unwrap().runs[0].y;
+        (y, baseline.0)
+    };
+    // The stub's font is 12 + 4 high.
+    assert_eq!(ys(21.0), (2.0, 14.0));
+    assert_eq!(ys(20.0), (2.0, 14.0));
+    assert_eq!(ys(13.0), (-2.0, 10.0));
+}
+
+#[test]
+fn a_lines_ascender_reaches_its_baseline() {
+    // `TextLine::ascender` is measured from the line's top, as on the
+    // other backends: `y + ascender` is the baseline, half-leading
+    // included, so an app can place things on it from `onTextLayout`
+    // (#5974). It used to be the font's own ascent.
+    let engine = WebTextEngine::default();
+    let line = |h: Option<f32>| {
+        let mut style = ResolvedTextStyle::default();
+        if let Some(h) = h {
+            style.line_height = Points(h);
+        }
+        let mut t = AttributedText::default();
+        t.push("one two", style);
+        let p = engine.prepare(&t);
+        let size = engine.measure(&p, Some(Points(30.0)));
+        let baseline = engine.first_baseline(&p, size.width).unwrap();
+        let layout = engine.layout(&p, size);
+        let lines = engine.lines(&layout);
+        assert_eq!(lines.len(), 2);
+        let second = &lines[1];
+        assert_eq!(second.y + second.ascender, lines[0].height + baseline);
+        let l = &lines[0];
+        (l.y.0 + l.ascender.0, l.descender.0, l.height.0, baseline.0)
+    };
+    // The stub's font is 12 + 4 high.
+    assert_eq!(line(None), (12.0, 4.0, 16.0, 12.0));
+    // Leading 4 (2 above), and an odd leading floored above.
+    assert_eq!(line(Some(20.0)), (14.0, 6.0, 20.0, 14.0));
+    assert_eq!(line(Some(21.0)), (14.0, 7.0, 21.0, 14.0));
+}

@@ -1739,50 +1739,6 @@ mod tests {
         (hwnd, view)
     }
 
-    fn make_test_window(surface: &Rc<Surface>, id: NodeId) -> (HWND, NshView) {
-        let view = NshView::new(id, ViewKind::Modal);
-        view.set_invalidate(Rc::new(|_| {}));
-        let attributes = WindowAttributes::default();
-        let hwnd = crate::window::create_app_window(
-            surface,
-            id,
-            WindowKind::Normal,
-            &attributes,
-            None,
-            false,
-        )
-        .unwrap();
-        surface.windows.borrow_mut().push(Rc::new(AppWindow {
-            id,
-            hwnd,
-            view: view.clone(),
-            owner: None,
-            modal: false,
-            composition: None,
-            web: RefCell::default(),
-            placed: RefCell::default(),
-            composed: RefCell::default(),
-            swap: RefCell::new(None),
-            target_scale: Cell::new(0.0),
-            pixels: Cell::new((0, 0)),
-            scale: Cell::new(1.0),
-            prepared_size: Cell::new(None),
-            invalid: Cell::new(false),
-            painting: Cell::new(false),
-            pending_release: Cell::new(false),
-            retry_count: Cell::new(0),
-            retry_armed: Cell::new(false),
-            damage: crate::surface::Damage::new_full(id),
-            positioned: Cell::new(true),
-            reported: Cell::new(None),
-            show_state: Cell::new(ShowState::Waiting { focus: false }),
-            closed: Cell::new(false),
-            hidden: Cell::new(false),
-            state: Cell::new(None),
-        }));
-        (hwnd, view)
-    }
-
     #[test]
     fn only_the_window_of_the_focused_field_takes_the_ime() {
         use nsh_core::InputConfig;
@@ -3795,6 +3751,7 @@ mod tests {
         .unwrap();
         surface.windows.borrow_mut().push(Rc::new(AppWindow {
             id: 104,
+            name: String::new(),
             hwnd,
             view: win_root.clone(),
             owner: None,

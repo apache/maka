@@ -135,6 +135,7 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 | `items` | `.items(..)` | `TabBarItem[]` | `[]` | The tabs, in order. |
 | `selectedIndex` | `.selected_index(..)` | `number` | `0` | The selected tab, by index; an index past the tabs selects none. |
 | `hidden` | `.hidden(..)` | `boolean` | `false` | iOS and Android: hides the bar without a transition. The app owns this value across pushes and pops; on iOS it shows when both this prop and the visible stack’s `hidesBottomBarWhenPushed` request are false. Out of sight, it takes no touches. |
+| `labelVisibility` | `.label_visibility(..)` | `"visible" \| "hidden"` | `"visible"` | Whether each tab's label (its `title`) shows under its icon. `"hidden"` shows the icons alone, each centered in its tab, for a bar whose icons say enough on their own. The bar keeps its height, and each tab's title is still what VoiceOver and TalkBack say for it. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Where the bar is: its position and size. Its look is the system's, with the selected tab in the theme's `primary`. On Android a background color (`bg-*`, `backgroundColor`) is the bar's color: give it the color of the page shown, and it changes with it. |
 | `testID` | `.test_id(..)` | `string` | none | Finds the bar in tests and `nsh test --trace`. |
 

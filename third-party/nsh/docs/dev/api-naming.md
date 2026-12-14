@@ -502,6 +502,7 @@ and `Input`'s React Native names follow the rules as well.
 | `android.backgroundColor`; Android's `setStatusBarBackgroundColor` | (dropped) | | Edge-to-edge (API 35) has no bar color |
 | **TabBar** (`nsh/mobile`) | | | |
 | (new) | `TabBarItem.selectedIcon` (Rust `selected_icon`, `.selected_icon(..)`) | UIKit `UITabBarItem.image` / `selectedImage`; Android's `state_selected` drawable; `TabBarItem.icon` | UIKit's `image` is NSH's `icon`, so its selected form is `selectedIcon`, `selected` as the state word above; it takes every `TabIcon` `icon` takes |
+| (new) | `TabBar.labelVisibility: "visible" \| "hidden"` (Rust `label_visibility`, `TabLabelVisibility`) | Android Material's `labelVisibilityMode` (`labeled` / `unlabeled`); Flutter's `NavigationBar.labelBehavior`; React Navigation's `tabBarShowLabel`; `SplitView.columnVisibility` | The platforms that have the setting call the text under a tab's icon its label, so the setting is `labelVisibility`, a visibility as `columnVisibility` is; the text itself stays `TabBarItem.title`. One value for the bar, as Material's mode is; an enum, so Material's `selected` mode can join it when an app needs it. UIKit has no setting: iOS leaves the item's title empty and makes the title its accessibility label |
 | **Keyboard** | | | |
 | `keyboard` (accessor) | `keyboardFrame` | none (UIKit's `keyboardFrameEndUserInfoKey` and animation duration arrive together) | Differed from `Keyboard` by case only; `Keyboard.dismiss()` unchanged |
 | **List, Scroll** | | | |

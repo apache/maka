@@ -543,9 +543,11 @@ fn trim_background(background: bool) {
 /// occluded: unleased decoded images (L4), idle text-raster surfaces and
 /// cached canvas shadows.
 fn trim_background_caches() {
-    nsh_core::image::budget().clear();
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    // Last, so the memory it hands back (`Budget::clear`) includes what the
+    // trims above freed (as on iOS, #5117).
+    nsh_core::image::budget().clear();
 }
 
 /// Releases rebuildable caches under OS memory pressure
@@ -553,10 +555,10 @@ fn trim_background_caches() {
 /// (L4), encoded image bytes and cached failures (L3), idle text-raster
 /// surfaces and cached canvas shadows.
 fn trim_on_memory_pressure() {
-    nsh_core::image::budget().clear();
     nsh_core::image::loader::loader().clear();
     crate::text::trim_raster_pool();
     nsh_platform_apple::canvas_shadow::trim();
+    nsh_core::image::budget().clear();
 }
 
 /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` callback (runs on a utility queue).

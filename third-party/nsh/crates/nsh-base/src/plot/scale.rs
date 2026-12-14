@@ -651,9 +651,19 @@ pub(crate) fn point_tick(index: usize, len: usize, range: [f32; 2]) -> Option<f3
 /// place).
 pub(crate) fn categories(domain: Vec<SharedString>) -> Arc<[SharedString]> {
     let mut out: Vec<SharedString> = Vec::with_capacity(domain.len());
-    for c in domain {
-        if !out.contains(&c) {
-            out.push(c);
+    if domain.len() <= 8 {
+        for c in domain {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    } else {
+        let mut seen =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(domain.len(), Default::default());
+        for c in domain {
+            if seen.insert(c.clone()) {
+                out.push(c);
+            }
         }
     }
     out.into()

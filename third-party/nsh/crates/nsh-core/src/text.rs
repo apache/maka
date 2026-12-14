@@ -1730,7 +1730,9 @@ pub trait TextEngine {
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout;
 
     /// The lines of a final layout (`onTextLayout`); `text` is left empty
-    /// (the core fills it in).
+    /// (the core fills it in). Consecutive ranges meet at a soft wrap; a
+    /// hard separator may end its line or occupy the gap before the next
+    /// one.
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
         let _ = layout;
         Vec::new()
@@ -1902,6 +1904,45 @@ pub struct TextLine {
     pub cap_height: Points,
     /// Height of lowercase letters.
     pub x_height: Points,
+}
+
+/// What follows a visual line in [`TextGeometry::lines`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TextLineBreak {
+    /// The next line continues the text at the same offset.
+    Soft,
+    /// A mandatory separator, in UTF-16 units (two for CRLF).
+    Hard(u32),
+    /// The last reported line, without a separator.
+    End,
+}
+
+impl TextLineBreak {
+    /// Whether a character forces a line break (Unicode BK, CR, LF or NL).
+    #[doc(hidden)]
+    pub const fn is_mandatory(c: char) -> bool {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    }
+}
+
+/// The two logical caret edges of a visual line, in source UTF-16 offsets.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextLineBoundary {
+    /// The first caret on the line.
+    pub start: TextPosition,
+    /// The last caret before any separator (equal to `start` on an empty line).
+    /// Trailing spaces on a soft wrap are kept here; callers that want to skip
+    /// them (such as `RichEditor`) strip them themselves.
+    pub end: TextPosition,
+    /// How the line ends.
+    pub kind: TextLineBreak,
 }
 
 /// Which side a caret offset is on where one offset is two places on
@@ -3449,6 +3490,94 @@ mod tests {
     }
 
     #[test]
+    fn line_boundaries_agree_with_and_without_separators_in_the_ranges() {
+        use Affinity::{Downstream, Upstream};
+        for separator in [
+            "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let mut text = AttributedText::default();
+            text.push(&format!("😀 {separator}{separator}xy"), Default::default());
+            let text = Arc::new(text);
+            let n = utf16_len(separator);
+            let second = 3 + n;
+            let third = second + n;
+            for included in 0..=n {
+                let engine = std::rc::Rc::new(LinesOnly(vec![
+                    line(0, 3 + included, 0.0),
+                    line(second, second + included, 20.0),
+                    line(third, third + 1, 40.0),
+                    line(third + 1, third + 2, 60.0),
+                ]));
+                let layout = engine.layout(&(), Size::default());
+                let g = TextGeometry::new(engine, layout, text.clone(), &[]);
+                let lines = g.lines();
+                let boundary = |i| TextGeometry::line_boundary(&lines, i).unwrap();
+                assert_eq!(boundary(0).end, TextPosition::new(3, Upstream));
+                assert_eq!(boundary(0).kind, TextLineBreak::Hard(n));
+                assert_eq!(boundary(1).start, TextPosition::new(second, Downstream));
+                assert_eq!(boundary(1).end, boundary(1).start);
+                assert_eq!(boundary(1).kind, TextLineBreak::Hard(n));
+                assert_eq!(boundary(2).kind, TextLineBreak::Soft);
+                assert_eq!(boundary(2).end.offset, boundary(3).start.offset);
+                assert_eq!(boundary(3).kind, TextLineBreak::End);
+                for i in 0..lines.len() {
+                    assert_eq!(boundary(i).start.line(&lines), Some(i));
+                    assert_eq!(boundary(i).end.line(&lines), Some(i));
+                }
+                assert_eq!(TextGeometry::line_boundary(&lines, lines.len()), None);
+            }
+        }
+    }
+
+    #[test]
+    fn line_boundaries_handle_the_last_reported_line() {
+        let mut lines = [line(0, 1, 0.0)];
+        lines[0].text = "\n".into();
+        let boundary = TextGeometry::line_boundary(&lines, 0).unwrap();
+        assert_eq!(boundary.kind, TextLineBreak::Hard(1));
+        assert_eq!(boundary.end, boundary.start);
+        lines[0].text = " ".into();
+        let boundary = TextGeometry::line_boundary(&lines, 0).unwrap();
+        assert_eq!(boundary.kind, TextLineBreak::End);
+        assert_eq!(boundary.end.offset, 1);
+        assert!(TextGeometry::line_boundary(&[], 0).is_none());
+        for start in [0, 4] {
+            let inconsistent = [lines[0].clone(), line(start, start, 20.0)];
+            let boundary = TextGeometry::line_boundary(&inconsistent, 0).unwrap();
+            assert_eq!(boundary.start, TextPosition::new(0, Affinity::Downstream));
+            assert_eq!(boundary.end, TextPosition::new(1, Affinity::Upstream));
+            assert_eq!(boundary.kind, TextLineBreak::End);
+        }
+        let mut short = [line(2, 3, 0.0)];
+        short[0].text = "\r\n".into();
+        let boundary = TextGeometry::line_boundary(&short, 0).unwrap();
+        assert_eq!(boundary.start, TextPosition::new(2, Affinity::Downstream));
+        assert_eq!(boundary.end, TextPosition::new(3, Affinity::Upstream));
+        assert_eq!(boundary.kind, TextLineBreak::End);
+    }
+
+    #[test]
+    fn line_boundaries_use_source_positions_around_padding() {
+        let mut text = AttributedText::default();
+        text.push(
+            &format!("{ATTACHMENT_CHAR}a{ATTACHMENT_CHAR}\r\nb"),
+            Default::default(),
+        );
+        let engine = std::rc::Rc::new(LinesOnly(vec![line(0, 5, 0.0), line(5, 6, 20.0)]));
+        let layout = engine.layout(&(), Size::default());
+        let g = TextGeometry::new(engine, layout, Arc::new(text), &[0, 2]);
+        let lines = g.lines();
+        assert_eq!(lines[0].text, "a\r\n");
+        let first = TextGeometry::line_boundary(&lines, 0).unwrap();
+        assert_eq!(first.end.offset, 1);
+        assert_eq!(first.kind, TextLineBreak::Hard(2));
+        assert_eq!(
+            TextGeometry::line_boundary(&lines, 1).unwrap().start.offset,
+            3
+        );
+    }
+
+    #[test]
     fn line_only_engines_estimate_hits_carets_and_ranges() {
         let engine = LinesOnly(vec![line(0, 4, 0.0), line(4, 8, 20.0)]);
         let layout = engine.layout(&(), Size::default());
@@ -3797,6 +3926,44 @@ impl TextGeometry {
             line.end = self.to_source(line.end);
         }
         lines
+    }
+
+    /// The caret edges of line `index` and what ends it. Takes the lines
+    /// returned by [`Self::lines`] so repeated queries need no new layout
+    /// or allocation. Trailing spaces before the break stay in the line
+    /// (callers strip them on soft wraps if needed). Returns `None` only
+    /// when `index` is out of bounds; inconsistent ranges fall back to
+    /// `line.start..line.end`.
+    #[doc(hidden)]
+    pub fn line_boundary(lines: &[TextLine], index: usize) -> Option<TextLineBoundary> {
+        let line = lines.get(index)?;
+        let next = lines.get(index + 1);
+        let included = if line.text.ends_with("\r\n") {
+            2
+        } else {
+            u32::from(line.text.ends_with(TextLineBreak::is_mandatory))
+        };
+        let after = next.map_or(line.end, |n| n.start);
+        let fallback = || (line.end.max(line.start), TextLineBreak::End);
+        let (end, kind) = match line.end.checked_sub(included) {
+            Some(end) if end >= line.start && after >= line.end => match (after - end, next) {
+                (0, None) => (end, TextLineBreak::End),
+                (0, Some(_)) => (end, TextLineBreak::Soft),
+                (n @ 1..=2, _) => (end, TextLineBreak::Hard(n)),
+                _ => fallback(),
+            },
+            _ => fallback(),
+        };
+        let affinity = if end == line.start {
+            Affinity::Downstream
+        } else {
+            Affinity::Upstream
+        };
+        Some(TextLineBoundary {
+            start: TextPosition::new(line.start, Affinity::Downstream),
+            end: TextPosition::new(end, affinity),
+            kind,
+        })
     }
 
     /// The caret position nearest `point` (content box).

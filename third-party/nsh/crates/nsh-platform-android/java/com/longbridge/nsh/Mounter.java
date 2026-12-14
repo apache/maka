@@ -104,6 +104,8 @@ final class Mounter {
      * follows the app's appearance. Embedded in another app's activity, its bars stay the host's until the app asks.
      */
     boolean ownsSystemBars;
+    /** The web view whose page has the screen ({@code element.requestFullscreen()}), or null. */
+    private WebBox fullScreenWeb;
 
     /**
      * Sets the system bars the app has: the status bar it asked for last, else, where it owns the bars, the default,
@@ -112,6 +114,8 @@ final class Mounter {
      * system's.
      */
     void applySystemBars() {
+        // The page's full screen keeps the bars hidden; it applies them as it ends (webFullScreen).
+        if (fullScreenWeb != null) return;
         int style = Math.max(barStyle, 0);
         boolean night = night();
         if (ownsSystemBars) DevActivity.systemBars(SystemUi.activity(context), night);
@@ -2659,7 +2663,7 @@ final class Mounter {
      * by asking JS: the system asks synchronously.
      */
     boolean wantsBack() {
-        if (!shownModals.isEmpty() || hasSelection()) return true;
+        if (fullScreenWeb != null || !shownModals.isEmpty() || hasSelection()) return true;
         return backStack() != null || wants(1, Native.BACK_PRESS);
     }
 
@@ -2669,6 +2673,34 @@ final class Mounter {
 
     boolean hasShownModal() {
         return !shownModals.isEmpty();
+    }
+
+    /** Whether a web view's page has the screen: Back leaves it before anything else. */
+    boolean hasFullScreenWeb() {
+        return fullScreenWeb != null;
+    }
+
+    /**
+     * A web view's page took the screen ({@code full}) or gave it back ({@link WebBox#leaveFullScreen}). While it has
+     * it, Back leaves it, and the status bar the app asks for waits until it ends.
+     */
+    void webFullScreen(WebBox web, boolean full) {
+        if (full) {
+            fullScreenWeb = web;
+        } else if (fullScreenWeb == web) {
+            fullScreenWeb = null;
+            applySystemBars();
+        } else {
+            return;
+        }
+        updateBack();
+    }
+
+    /** Ends a page's full screen, if one has the screen (Back in a modal's window). Whether one did. */
+    boolean leaveWebFullScreen() {
+        if (fullScreenWeb == null) return false;
+        fullScreenWeb.leaveFullScreen();
+        return true;
     }
 
     /** The windows of the dialogs shown, bottom to top (the test agent's screenshots). */
@@ -2749,6 +2781,8 @@ final class Mounter {
      * alerts come back in {@link #enterWindows}; menus close, as when the user leaves them.
      */
     void leaveWindows() {
+        // Its view is in the window that goes.
+        leaveWebFullScreen();
         moving = true;
         movedKeyboard = fieldWithKeyboard();
         movedFocus = host.findFocus();
@@ -2762,11 +2796,13 @@ final class Mounter {
 
     /**
      * The view is destroyed ({@link NshView#destroy}): its dialogs go now, as when the activity goes
-     * ({@link ModalHost#leaveWindow}), and do not come back. No {@code DELETE} closes them any more, so their windows
-     * would otherwise stay over the activity until it goes, and a window still laid out reports its insets
-     * ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has released.
+     * ({@link ModalHost#leaveWindow}), and do not come back; so does a page's full screen. No {@code DELETE} closes
+     * them any more, so their windows would otherwise stay over the activity until it goes, and a window still laid
+     * out reports its insets ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has
+     * released.
      */
     void closeModals() {
+        leaveWebFullScreen();
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
     }
 
@@ -2811,7 +2847,7 @@ final class Mounter {
      * takes the gesture. The stacks then leave it to the app.
      */
     boolean followsBack() {
-        return shownModals.isEmpty() && wants(1, Native.BACK_PROGRESS);
+        return fullScreenWeb == null && shownModals.isEmpty() && wants(1, Native.BACK_PROGRESS);
     }
 
     /**
@@ -2834,6 +2870,8 @@ final class Mounter {
      * listeners hear it (and send {@code Command::Back} when none takes it),
      * else the innermost stack pops. Returns false if nothing did. */
     boolean handleBack() {
+        // A page's full screen covers everything else: back leaves it first.
+        if (leaveWebFullScreen()) return true;
         // A selection goes first, as TextView's: back ends it and goes no further.
         if (endSelection()) return true;
         if (!shownModals.isEmpty()) {
@@ -3338,6 +3376,8 @@ final class Mounter {
                 b.getInt(); // animated: the system animates bar changes
                 barStyle = style;
                 barHidden = hidden;
+                // Applied as a page's full screen ends (webFullScreen).
+                if (fullScreenWeb != null) break;
                 SystemUi.statusBar(context, style, hidden, night());
                 for (ModalHost m : shownModals) m.statusBar(style, hidden, night());
                 break;

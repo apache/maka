@@ -2107,3 +2107,91 @@ fn a_compact_drawer_and_its_backdrop_stay_inside_the_area_beside_a_sidebar() {
     assert!(app.shows("Sidebar pressed 1"));
     assert!(app.shows("Panel files"));
 }
+
+/// An area whose `compact` the app turns on only while its left dock is
+/// open (a narrow pane that collapses into a drawer), with a button that
+/// toggles that dock and one that narrows it without opening it.
+#[component]
+fn CompactWhileOpen() -> impl IntoElement {
+    let mut files = DockRegion::new(DockLayout::tabs().panel("files"));
+    files.open = Some(false);
+    let layout = signal(two_groups().with_dock(DockPlacement::Left, files));
+    let narrow = signal(false);
+    let area = component_ref::<DockArea>();
+    let left_open = move || {
+        layout.with(|l| {
+            l.dock(DockPlacement::Left)
+                .is_some_and(|d| d.open.unwrap_or(true))
+        })
+    };
+    view()
+        .child(
+            view().w(px(800.0)).h(px(600.0)).child(
+                dock_area()
+                    .layout(move || layout.get())
+                    .compact(move || Some(narrow.get() || left_open()))
+                    .render_tab(|tab: &DockTab| {
+                        view()
+                            .w(px(80.0))
+                            .h(px(24.0))
+                            .child(text(format!("Tab {}", tab.panel)))
+                    })
+                    .render_panel(|panel: &DockPanel| text(format!("Panel {}", panel.id)))
+                    .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
+                    .component_ref(&area)
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("open-left")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = area.api::<DockAreaApi>() {
+                        api.set_dock_open(DockPlacement::Left, true);
+                    }
+                }),
+        )
+        .child(
+            view()
+                .test_id("narrow")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || narrow.set(true)),
+        )
+}
+
+fn start_compact_while_open() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CompactWhileOpen>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app
+}
+
+#[test]
+fn a_dock_opened_in_the_turn_the_area_becomes_compact_is_presented() {
+    let mut app = start_compact_while_open();
+    assert!(!app.shows("Panel files"));
+    // The open makes the app's `compact` true in the same turn: the
+    // first press presents the drawer.
+    app.press("id:open-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+}
+
+#[test]
+fn an_area_that_only_becomes_compact_presents_no_dock() {
+    let mut app = start_compact_while_open();
+    app.wait_for("Panel c").unwrap();
+    // Compact: the center shows one group, and no dock is presented.
+    app.press("id:narrow").unwrap();
+    app.wait_for_gone("Panel c", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.settle();
+    assert!(!app.shows("Panel files"));
+}

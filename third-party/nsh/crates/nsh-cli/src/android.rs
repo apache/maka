@@ -302,6 +302,12 @@ fn newest(dir: &Path) -> Option<PathBuf> {
 pub(crate) struct Apk<'a> {
     pub(crate) package: &'a str,
     pub(crate) label: &'a str,
+    /// The app's name in other languages (`nsh.json` `localizedNames`, by
+    /// language as Xcode names them). With any, the manifest's label is a
+    /// string resource, `@string/nsh_app_name`: `label` in `values/`, each
+    /// language's name in its `values-<qualifier>/` ([`label_resources`]),
+    /// which the launcher shows in the user's language.
+    pub(crate) localized_labels: &'a BTreeMap<String, String>,
     pub(crate) version_name: &'a str,
     pub(crate) version_code: u32,
     /// The API level the app targets (`targetSdkVersion`), which it also
@@ -698,6 +704,25 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The app's name in other languages: the string resource the
+    // manifest's label names.
+    if !apk.localized_labels.is_empty() {
+        let res = work.join("res");
+        let mut files = Vec::new();
+        for (dir, xml) in label_resources(apk.label, apk.localized_labels) {
+            let dir = res.join(dir);
+            fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{LABEL_RESOURCE}.xml"));
+            fs::write(&path, xml)?;
+            files.push(path);
+        }
+        flat.extend(compile_resources(
+            sdk,
+            &files,
+            &work.join("compiled-label"),
+        )?);
+    }
+
     // The data extraction rules the manifest names when backups are off.
     if data_extraction_rules(apk) {
         let dir = work.join("res").join("xml");
@@ -1003,6 +1028,69 @@ fn launch_resources(
     Ok(files)
 }
 
+/// The string resource of the app's name when it has names in other
+/// languages ([`Apk::localized_labels`]): NSH's prefix keeps it apart from
+/// the app's own resources (`android/res/`).
+const LABEL_RESOURCE: &str = "nsh_app_name";
+
+/// The resources of the app's name in other languages, by directory under
+/// `res/`: `label` in `values/`, each language's name in its own
+/// ([`locale_qualifier`]), each a `<string>` named [`LABEL_RESOURCE`].
+fn label_resources(label: &str, localized: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let file = |name: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"{LABEL_RESOURCE}\">{}</string>\n</resources>\n",
+            string_resource(name)
+        )
+    };
+    let mut files = vec![("values".to_owned(), file(label))];
+    for (language, name) in localized {
+        files.push((format!("values-{}", locale_qualifier(language)), file(name)));
+    }
+    files
+}
+
+/// The qualifier of a `values-` directory for a language as Xcode names it
+/// ([`crate::apple::check_language`]): a two-letter language as it is
+/// (`ja`), with a two-letter region in Android's old form (`pt-rBR`,
+/// `zh-rHK`), any other (a script, a three-letter language, a numeric
+/// region) in the BCP 47 form of Android 7+ (`b+zh+Hans`, `b+zh+Hant+HK`,
+/// `b+es+419`). Android matches a script the user's locale implies
+/// (`zh-CN` is Hans, `zh-TW` and `zh-HK` Hant), as Apple does.
+fn locale_qualifier(language: &str) -> String {
+    let parts: Vec<&str> = language.split('-').collect();
+    let two_letters = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic());
+    match parts.as_slice() {
+        [lang] if two_letters(lang) => (*lang).to_owned(),
+        [lang, region] if two_letters(lang) && two_letters(region) => format!("{lang}-r{region}"),
+        _ => format!("b+{}", parts.join("+")),
+    }
+}
+
+/// `text` as the value of a `<string>` resource: XML's markup escaped,
+/// and what `aapt2` reads as its own (quotes, the backslash, a leading `@`
+/// or `?`, which would make a reference) taken literally.
+fn string_resource(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, c) in text.chars().enumerate() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '@' | '?' if i == 0 => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The data extraction rules of an app that turns backups off
 /// ([`Apk::backup`]): every domain left out of cloud backups and of
 /// device-to-device transfers. A section without rules would let
@@ -1184,11 +1272,14 @@ fn manifest_xml(
     } else {
         ""
     };
-    let label = apk
-        .label
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;");
+    let label = if apk.localized_labels.is_empty() {
+        apk.label
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+    } else {
+        format!("@string/{LABEL_RESOURCE}")
+    };
     // NSH's own, then the app's (`android.permissions`), then the
     // libraries'.
     let permissions: String = declared_permissions(apk)
@@ -2087,6 +2178,66 @@ pub(crate) fn adb(sdk: &Sdk, serial: &str, args: &[&str]) -> anyhow::Result<Stri
 #[cfg(test)]
 mod tests {
 
+    /// `nsh.json` `localizedNames`: the label becomes a string resource,
+    /// with the name in each language's `values-` directory.
+    #[test]
+    fn localized_labels_are_string_resources() {
+        use std::collections::BTreeMap;
+
+        use super::{Apk, label_resources, libraries, manifest_xml, string_resource};
+        let labels: BTreeMap<String, String> = [
+            ("ja", "例"),
+            ("pt-BR", "Exemplo"),
+            ("zh-HK", "示例港"),
+            ("zh-Hans", "示例"),
+            ("zh-Hant-HK", "示例"),
+            ("fil", "Halimbawa"),
+            ("es-419", "Ejemplo"),
+        ]
+        .into_iter()
+        .map(|(language, name)| (language.to_owned(), name.to_owned()))
+        .collect();
+        let dirs: Vec<String> = label_resources("A & 'B'", &labels)
+            .into_iter()
+            .map(|(dir, _)| dir)
+            .collect();
+        assert_eq!(
+            dirs,
+            [
+                "values",
+                "values-b+es+419",
+                "values-b+fil",
+                "values-ja",
+                "values-pt-rBR",
+                "values-zh-rHK",
+                "values-b+zh+Hans",
+                "values-b+zh+Hant+HK",
+            ]
+        );
+        assert_eq!(
+            label_resources("A & 'B' \"C\" \\", &BTreeMap::new())[0].1,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    \
+             <string name=\"nsh_app_name\">A &amp; \\'B\\' \\\"C\\\" \\\\</string>\n</resources>\n"
+        );
+        // A leading `@` or `?` would be a reference.
+        assert_eq!(string_resource("@home"), "\\@home");
+        assert_eq!(string_resource("?a?"), "\\?a?");
+
+        let java = libraries::Contents::default();
+        let plain = apk(false, false);
+        let manifest = manifest_xml(&plain, &java.manifest, false);
+        assert!(manifest.contains("android:label=\"App\""), "{manifest}");
+        let localized = Apk {
+            localized_labels: &labels,
+            ..apk(false, false)
+        };
+        let manifest = manifest_xml(&localized, &java.manifest, false);
+        assert!(
+            manifest.contains("android:label=\"@string/nsh_app_name\""),
+            "{manifest}"
+        );
+    }
+
     #[test]
     fn default_sdk_root_follows_android_studio() {
         let Some(root) = super::default_sdk_root() else {
@@ -2360,9 +2511,12 @@ mod tests {
     }
 
     pub(super) fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {
+        static NO_LABELS: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
         super::Apk {
             package: "com.example.app",
             label: "App",
+            localized_labels: &NO_LABELS,
             version_name: "1.0",
             version_code: 1,
             target_sdk: super::DEFAULT_TARGET_SDK,

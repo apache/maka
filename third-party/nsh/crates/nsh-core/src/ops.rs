@@ -4735,6 +4735,16 @@ pub enum Op {
         /// Whether a handler is attached.
         enabled: bool,
     },
+    /// Records whether a component node has any `on…` handler attached
+    /// from JS (the presence record `Scope::has_listeners` reads): JS
+    /// hosts queue it as they register or drop component handlers, since
+    /// their handler table is theirs alone.
+    SetListened {
+        /// Component node id.
+        host: NodeId,
+        /// Whether a handler is attached.
+        listened: bool,
+    },
     /// Inserts (or moves) `child` into `parent` before `before`, or appends.
     Insert {
         /// Parent node id.

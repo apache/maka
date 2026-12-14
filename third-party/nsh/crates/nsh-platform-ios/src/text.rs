@@ -1113,10 +1113,7 @@ fn hard_breaks(text: &str) -> Vec<(CFIndex, CFIndex)> {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let mut len = c.len_utf16() as CFIndex;
-        if matches!(
-            c,
-            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        ) {
+        if nsh_core::TextLineBreak::is_mandatory(c) {
             let mut width = len;
             if c == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();

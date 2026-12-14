@@ -53,6 +53,7 @@ nsh package App.tsx --target ios-simulator --run
 | 键 | 类型 | 默认值 | 用途 |
 |---|---|---|---|
 | `name` | string | 入口文件所在目录的名称 | 图标下方显示的名称（`CFBundleDisplayName`、Android 的 `android:label`），也用作输出文件名，因此不能为空、`.` 或 `..`，也不能含有 `/`、`\` 或控制字符：`nsh.json` 会忽略不符合的值并给出警告。 |
+| `localizedNames` | object | 无 | 其他语言的显示名称，按语言给出：`{ "zh-Hans": "示例", "zh-HK": "示例" }`（见[下文](#其他语言的应用名)）。其余语言仍显示 `name`。 |
 | `id` | string | 必填 | Bundle identifier / Android 包名，使用你拥有的域名的反向 DNS 形式。它也决定应用[存储](../modules/nsh.md#storage)的位置，因此每个应用各有一份。`nsh package` 和 `nsh publish` 遇到 `com.example.` 占位 id 时会给出警告。 |
 | `version` | string | `"1.0.0"` | 用户可见的版本号（`CFBundleShortVersionString`、`versionName`）。 |
 | `build` | number | `1` | 构建号（`CFBundleVersion`、`versionCode`）。每次上传新版本都要递增。 |
@@ -60,11 +61,47 @@ nsh package App.tsx --target ios-simulator --run
 
 `nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`minSdk`、`screenOrientation`、`usesCleartextTraffic`、`allowBackup`、`extractNativeLibs`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“最低 API 级别”“屏幕方向”“明文 HTTP”“备份”“原生库解压”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
 
-上表中的每个键都可以在命令行上覆盖，这在 CI 中很方便：
+上表中除 `localizedNames` 外的每个键都可以在命令行上覆盖，这在 CI 中很方便：
 
 ```sh
 nsh package --target android --app-version 1.4.0 --build 42
 ```
+
+### 其他语言的应用名
+
+`localizedNames` 按语言给出应用图标下的名称。系统显示用户所用语言的名称，其他语言的用户看到 `name`：
+
+```json
+{
+  "name": "Example",
+  "localizedNames": {
+    "zh-Hans": "示例",
+    "zh-Hant": "示例",
+    "zh-HK": "示例（香港）"
+  }
+}
+```
+
+语言代码按 Xcode 的写法，与 [`infoPlistStrings`](#其他语言的-infoplist-文字) 相同：语言，需要时再加文字（script）或地区，用 `-`
+连接（`ja`、`zh-Hans`、`zh-Hant`、`zh-HK`、`pt-BR`）。各平台的包按自己的方式写入：
+
+| 平台 | 名称写在哪里 | `zh-Hans` / `zh-Hant` / `zh-HK` / `pt-BR` |
+|---|---|---|
+| iOS、macOS | `<语言>.lproj/InfoPlist.strings` 中的 `CFBundleDisplayName` 和 `CFBundleName` | `zh-Hans.lproj` / `zh-Hant.lproj` / `zh-HK.lproj` / `pt-BR.lproj` |
+| Android | `android:label="@string/nsh_app_name"`，各语言的名称在 `res/values-<限定符>/` 中 | `values-b+zh+Hans` / `values-b+zh+Hant` / `values-zh-rHK` / `values-pt-rBR` |
+| Linux | `.desktop` 文件的 `Name[<locale>]` 和 AppStream 元数据的 `<name xml:lang>` | `zh_CN` / `zh_TW` / `zh_HK` / `pt_BR` |
+
+- **文字和地区**按各系统自己的规则匹配：在 Apple 系统和 Android 7 及以上，`zh-CN` 的用户看到 `zh-Hans` 的名称，`zh-TW` 和
+  `zh-HK` 的用户看到 `zh-Hant` 的名称，除非给了他们所在地区自己的名称。Linux 用 locale（`lang_COUNTRY`）表示语言：中文的文字
+  对应使用它的各地区（`zh-Hans` 为 `zh_CN` 和 `zh_SG`，`zh-Hant` 为 `zh_TW`、`zh_HK` 和 `zh_MO`），某个地区单独给了名称时以
+  它为准；拉丁和西里尔文字写成修饰符（`sr-Latn` 为 `sr@latin`），其他文字或数字地区（`es-419`）的语言在 Linux 上显示 `name`。
+- **iOS 和 macOS** 把这些名称当作 `infoPlistStrings` 的 `CFBundleDisplayName` 和 `CFBundleName`，因此有名称的语言会像写了
+  `infoPlistStrings` 的语言一样声明给系统（`CFBundleLocalizations`）。`ios.infoPlistStrings` 或 `macos.infoPlistStrings`
+  里对这两个键的翻译优先于该语言的名称。
+- **Windows 和 Web** 显示 `name`。
+- **NSH 用不了的条目**（其他写法的语言代码如 `zh_TW`、`zh-hans`，空名称或多行名称）会给出警告并被略过。
+- **`--name`** 只替换 `name`：其他语言保留 `nsh.json` 里的名称。每个品牌各打一个包的白标应用，在打包前把该品牌的 `name` 和
+  `localizedNames` 写进 `nsh.json`。
 
 ## 选项
 
@@ -155,8 +192,7 @@ security find-identity -v -p codesigning
 App Store Connect 会给出提示）。扩展的
 identifier 必须以应用的开头（应用为 `com.example.app` 时，扩展为 `com.example.app.Widget`）。模拟器包用 ad hoc 签名；
 真机包先用各扩展 identifier 对应的描述文件给它签名，并把描述文件作为 `embedded.mobileprovision` 放进扩展，再签名应用。
-`nsh run --target ios` 也会带上扩展：模拟器里的开发宿主运行所有 TSX 应用，所以每个扩展的 identifier 改用宿主的开头
-（`com.longbridge.nsh.host.Widget`）。
+`nsh run --target ios` 也会带上扩展，identifier 保持不变：模拟器里的开发宿主以应用的 `id` 运行。
 给应用传一个 `--profile`，每个扩展再各传一个；写明了 bundle identifier 的描述文件优先于覆盖它的通配描述文件：
 
 ```sh
@@ -1061,7 +1097,7 @@ entitlements：
   （应用名、NSH 添加的用途说明）或 [crate](./nshm.md#打包的应用需要什么)。包的 `Info.plist` 里没有这个键、或者它不是字符串时，
   `nsh package` 报错并指出这个键：系统永远不会显示这条翻译。
 - **可以翻译的键**是应用自己的键，NSH 的键里只有 `CFBundleDisplayName` 和 `CFBundleName`；值都是字符串。翻译了应用名的 macOS
-  包还会告诉访达（`LSHasLocalizedDisplayName`）。
+  包还会告诉访达（`LSHasLocalizedDisplayName`）。其他语言的应用名最好写在 [`localizedNames`](#其他语言的应用名) 里，一次覆盖所有平台。
 - **这些语言会和应用的 [`locales`](./i18n.md) 一起声明给系统**（`CFBundleLocalizations`，英语在前）：没有翻译的语言的用户看到
   `Info.plist` 的文字，系统在应用里显示的界面也会使用这些翻译过的语言。写成空的 `{}` 的语言没有文件，也不会声明；它采用
   [crate](./nshm.md#打包的应用需要什么) 的翻译，应用只采用自己支持的语言的 crate 翻译。

@@ -129,6 +129,9 @@ pub(crate) struct Input {
     control_press: RefCell<Option<(NshView, WindowControl)>>,
     /// The pointers that are down.
     pointers: RefCell<Vec<Pointer>>,
+    /// The views shown with the arrow while the mouse is on a scroll bar
+    /// thumb or drags one, whatever their own cursor ([`thumb_cursor`]).
+    thumb_arrow: RefCell<Vec<NshView>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A touchpad pinch.
@@ -2445,7 +2448,13 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             let (vx, vy) = p.velocity.velocity();
             crate::scroll::drag_end(surface, &view, vx, vy);
         }
-        Mode::Thumb(view, _) => crate::scroll::thumb_end(surface, &view),
+        Mode::Thumb(view, _) => {
+            crate::scroll::thumb_end(surface, &view);
+            // The next move shows the arrow again if still on the thumb.
+            for v in surface.input.thumb_arrow.borrow_mut().drain(..) {
+                update_cursor(&v);
+            }
+        }
         Mode::Idle | Mode::Free => {
             if let Some(mut press) = p.press.take() {
                 let at = (p.x, p.y);
@@ -3213,12 +3222,55 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, hit: Option<Hit>) {
         let (lx, ly) = local(surface, v, x, y);
         crate::scroll::hovered(surface, v, lx, ly);
     }
+    let on_thumb = hit.as_ref().is_some_and(|hit| hit.native.is_none())
+        && views.iter().any(|v| {
+            let (lx, ly) = local(surface, v, x, y);
+            crate::scroll::grabs_thumb(v, lx, ly)
+        });
     if !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty() {
         let views = views.into_iter().filter(hoverable).collect();
         set_hovered(surface, views, x, y);
     }
     // The same pick says which link of a text the mouse is over.
     link_cursor(surface, hit.as_ref().map(|hit| &hit.view), x, y);
+    thumb_cursor(surface, hit.as_ref().map(|hit| &hit.view), on_thumb);
+}
+
+/// A scroll bar is the window's chrome, not the content's: over a thumb
+/// the mouse would grab (`on_thumb`, a press there drags it) and while it
+/// drags one, the arrow shows, not the I-beam of text under it (#6001).
+/// GTK takes the cursor of the widget under the pointer (or the one a
+/// press grabbed), so `view`, the one under it, shows the arrow until the
+/// mouse leaves the thumb and no thumb is dragged.
+fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
+    let dragging = surface
+        .input
+        .pointers
+        .borrow()
+        .iter()
+        .any(|p| !p.touch && matches!(p.mode, Mode::Thumb(..)));
+    let mut arrow = surface.input.thumb_arrow.borrow_mut();
+    if on_thumb || dragging {
+        if let Some(view) = view {
+            if view.cursor().and_then(|c| c.name()).as_deref() != Some("default") {
+                view.set_cursor_from_name(Some("default"));
+            }
+            if !arrow.contains(view) {
+                arrow.push(view.clone());
+            }
+        }
+        if !dragging {
+            // Off the thumb's old widget the arrow goes with the mouse.
+            let keep = view.cloned();
+            for v in arrow.extract_if(.., |v| Some(&*v) != keep.as_ref()) {
+                update_cursor(&v);
+            }
+        }
+    } else {
+        for v in arrow.drain(..) {
+            update_cursor(&v);
+        }
+    }
 }
 
 /// The views under the mouse at `(x, y)` (root coordinates) are `views`
@@ -3871,6 +3923,83 @@ mod tests {
         );
         // Nothing to copy: only Select All.
         assert_eq!(actions(&edit_menu_model(false)), ["selection.select-all"]);
+    }
+
+    #[test]
+    fn a_scroll_bar_thumb_shows_the_arrow_over_text_content() {
+        // #6001: content with an I-beam must not lend it to the thumb,
+        // neither under the mouse nor while dragging it off the bar.
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(200.0), Points(1000.0)),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(0.0, 0.0, 200.0, 1000.0),
+                    },
+                ],
+            );
+            surface.root.state_mut().frame = frame(0.0, 0.0, 200.0, 200.0);
+            let scroll = view(&surface, 2);
+            scroll.state_mut().scroll.as_mut().unwrap().indicator = true;
+            let text = view(&surface, 4);
+            text.state_mut().style.cursor = Cursor::Text;
+            update_cursor(&text);
+            let name = || text.cursor().and_then(|c| c.name()).map(|n| n.to_string());
+            assert!(crate::scroll::grabs_thumb(&scroll, 197.0, 10.0));
+
+            let none = gdk::ModifierType::empty();
+            hover(&surface, 50.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("text"));
+            hover(&surface, 197.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("default"));
+            hover(&surface, 50.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("text"));
+
+            // Dragging the thumb off the bar keeps the arrow.
+            hover(&surface, 197.0, 10.0, None);
+            down(&surface, Key::Mouse, 197.0, 10.0, 0.0, none);
+            assert!(matches!(
+                surface.input.pointers.borrow()[0].mode,
+                Mode::Thumb(..)
+            ));
+            hover(&surface, 50.0, 100.0, None);
+            motion(&surface, Key::Mouse, 50.0, 100.0, 0.05);
+            assert_eq!(name().as_deref(), Some("default"));
+            up(&surface, Key::Mouse, 50.0, 100.0, 0.1, false);
+            assert_eq!(name().as_deref(), Some("text"));
+        });
     }
 
     #[test]
