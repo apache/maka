@@ -978,7 +978,7 @@ impl Query for InspectAgentStorageFull {
         let mut ledger = ChunkedContentLedger::default();
 
         // 1. Load compressed payload sizes from the compact side table (~10 B/row, id-ordered)
-        //    into sparse chunks (only occupied 4096-ID blocks).
+        //    into sparse 2048-ID chunks.
         {
             let mut stmt = conn.prepare("SELECT id, payload_bytes FROM content_payload_sizes")?;
             let mut rows = stmt.query([])?;
@@ -1875,6 +1875,7 @@ mod tests {
         let cid_shared_art = CHUNK_SIZE as i64 + 7;
         let cid_external_large = (CHUNK_SIZE as i64) * 3 + 1;
         let cid_imported = (CHUNK_SIZE as i64) * 3 + 2;
+        let cid_artifact_only = (CHUNK_SIZE as i64) * 5 + 3;
         let large_bytes: u64 = (u32::MAX as u64) + 123;
 
         ledger.set_size(cid_reclaimable, 100);
@@ -1894,19 +1895,26 @@ mod tests {
         ledger.record_session_ref(s1, cid_imported);
         ledger.mark_flag(cid_imported, FLAG_IMPORTED | FLAG_RETAINED_SNAPSHOT);
         ledger.record_artifact_ref(s1, cid_imported);
+        ledger.record_artifact_ref(s1, cid_imported);
+
+        // Artifact-only CID without session owner, plus ignored negative / unsized CIDs.
+        ledger.set_size(cid_artifact_only, 75);
+        ledger.record_artifact_ref(s0, cid_artifact_only);
+        ledger.record_artifact_ref(s0, -1);
+        ledger.record_artifact_ref(s0, 999_999);
 
         let (mut accounting, mut totals) =
-            finalize_chunked_ledger(&ledger, &sessions, &[1, 2], &[false, true]);
+            finalize_chunked_ledger(&ledger, &sessions, &[2, 2], &[false, true]);
         assert_eq!(totals.total_session_unique_bytes, 100 + 250 + 400);
         assert_eq!(totals.shared_content_bytes, 250 + large_bytes + 400);
-        assert_eq!(totals.artifact_unique_bytes, 250 + 400);
+        assert_eq!(totals.artifact_unique_bytes, 250 + 400 + 75);
         assert_eq!(totals.imported_snapshot_unique_bytes, 400);
         assert_eq!(
             accounting["sess-a"].referenced_bytes,
             100 + 250 + large_bytes
         );
         assert_eq!(accounting["sess-a"].reclaimable_bytes, 100);
-        assert_eq!(accounting["sess-a"].artifact_bytes, 250);
+        assert_eq!(accounting["sess-a"].artifact_bytes, 250 + 75);
         assert_eq!(accounting["sess-b"].referenced_bytes, 250 + 400);
         assert_eq!(accounting["sess-b"].reclaimable_bytes, 0);
         assert_eq!(accounting["sess-b"].artifact_bytes, 250 + 400);
@@ -1916,6 +1924,8 @@ mod tests {
             cid_shared_art,
             cid_external_large,
             cid_imported,
+            cid_artifact_only,
+            999_999,
         ] {
             ledger.clear_and_subtract_cid(cid, &sessions, &mut accounting, &mut totals);
         }
