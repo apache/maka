@@ -17,17 +17,7 @@
  * under the License.
  */
 
-import {
-  cleanup,
-  keymap,
-  List,
-  openUrl,
-  signal,
-  Text,
-  View,
-  type InputRef,
-  type ListRef,
-} from 'nsh';
+import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import { BotWorking } from '../../../../products/maka/workbench/app/BotWorking';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
@@ -35,10 +25,7 @@ import type { Row } from '../../../../products/maka/workbench/app/history';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { MessageRow } from '../../../../products/maka/workbench/app/MessageRow';
-import {
-  previewQuickQaQuote,
-  type QuickQaQuote,
-} from '../../../../products/maka/workbench/app/quickQaSelection';
+import { previewQuickQaQuote } from '../../../../products/maka/workbench/app/quickQaSelection';
 import {
   CompactInputBar,
   compactTranscriptSize,
@@ -55,14 +42,12 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   quietFocusStyle,
-  radius,
   selectedRowStyle,
 } from '../../../../products/maka/workbench/app/ui';
 import type { createQuickQuestion } from './store';
 
 export function QuickQuestionPanel(props: {
   question: ReturnType<typeof createQuickQuestion>;
-  initialQuote?: QuickQaQuote | null;
   closeOnBack?: boolean;
   promoting(): boolean;
   promote(): void;
@@ -71,9 +56,6 @@ export function QuickQuestionPanel(props: {
   const { question } = props;
   const draft = signal('');
   const menu = signal(false);
-  const pendingQuote = signal<QuickQaQuote | null>(props.initialQuote ?? null);
-  let inputRef: InputRef | undefined;
-  const activeQuote = () => pendingQuote();
   const busy = () => question.running() || props.promoting();
   const back = () => {
     if (menu()) menu.set(false);
@@ -84,13 +66,11 @@ export function QuickQuestionPanel(props: {
   cleanup(keymap.bind('mod+k', () => menu.set(!menu()), { when: 'always' }));
   const submit = () => {
     if (busy()) return;
-    const quote = activeQuote();
-    const text = draft().trim() || (quote ? tr('Explain the selected text') : '');
+    const text = draft().trim();
     if (!text) return;
     draft.set('');
-    if (quote) pendingQuote.set(null);
     list?.scrollToEnd({ animated: false });
-    void question.ask(text, question.thread(), quote);
+    void question.ask(text, question.thread());
   };
   let list: ListRef | undefined;
   const transcriptSize = compactTranscriptSize();
@@ -142,23 +122,12 @@ export function QuickQuestionPanel(props: {
     const current = rows();
     return transcriptSize.height(current.length, (index) => current[index]!.key);
   };
-  const placeholder = () => {
-    if (activeQuote()) return tr('Ask about the selected text…');
-    return question.thread()?.turns.length ? tr('Ask a follow-up') : tr('Quick question');
-  };
-  const quotePreview = () => {
-    const quote = activeQuote();
-    if (!quote) return '';
-    const text = previewQuickQaQuote(quote.text, 240);
-    return quote.truncated && !text.endsWith('…') ? text + '…' : text;
-  };
+  const placeholder = () =>
+    question.thread()?.turns.length ? tr('Ask a follow-up') : tr('Quick question');
   const hasTranscript = () => rows().length > 0 || question.running() || !!question.error();
   return (
     <View style={{ flexShrink: 1, minHeight: 0 }}>
       <CompactInputBar
-        attach={(node) => {
-          inputRef = node;
-        }}
         label={tr('Quick question')}
         placeholder={placeholder()}
         value={draft()}
@@ -228,51 +197,6 @@ export function QuickQuestionPanel(props: {
           </>
         }
       />
-      <If when={activeQuote() !== null}>
-        <View style={{ paddingHorizontal: 16, paddingBottom: 10 }}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              gap: 8,
-              paddingVertical: 6,
-              paddingLeft: 10,
-              paddingRight: 6,
-              borderRadius: radius(8),
-              backgroundColor: C.card,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-            }}
-          >
-            <View
-              style={{
-                width: 2,
-                alignSelf: 'stretch',
-                borderRadius: 1,
-                backgroundColor: C.accent,
-                flexShrink: 0,
-              }}
-            />
-            <Text
-              style={[
-                { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
-                { numberOfLines: 2, textOverflow: 'ellipsis' },
-              ]}
-            >
-              {quotePreview()}
-            </Text>
-            <IconButton
-              compact
-              label={tr('Remove quote')}
-              icon="close"
-              onPress={() => {
-                pendingQuote.set(null);
-                inputRef?.focus();
-              }}
-            />
-          </View>
-        </View>
-      </If>
       <If when={hasTranscript()}>
         <View
           style={{

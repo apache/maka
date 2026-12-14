@@ -30,6 +30,7 @@ import {
 import { Sheet } from 'nsh/base';
 import { tr } from '../../locale';
 import { spacing } from '../../theme/tokens';
+import { sheetInsets, SheetHeader } from '../../ui/SheetHeader';
 import { ActionButton } from '../../ui';
 
 export function ChatSheet(props: {
@@ -99,6 +100,46 @@ export function ChatSheet(props: {
       >
         {props.children}
       </Scroll>
+    </Sheet>
+  );
+}
+
+export function ConversationSheet(props: {
+  title: string;
+  onClose: () => void;
+  children: JSX.Element;
+  busy?: boolean;
+}) {
+  const layout = sheetInsets();
+  return (
+    <Sheet
+      open
+      accessibilityLabel={props.title}
+      detents={['large']}
+      closeOnSwipe={!props.busy}
+      closeOnEscape={!props.busy}
+      closeOnBackdropPress={!props.busy}
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      backdropStyle={{ backgroundColor: token('scrim') }}
+      popupStyle={{
+        ...layout.extraGutters(),
+        ...layout.keyboardBounds(),
+        backgroundColor: token('grouped-bg'),
+        borderTopLeftRadius: spacing.panelRadius,
+        borderTopRightRadius: spacing.panelRadius,
+        borderCurve: 'continuous',
+        paddingBottom: layout.bottomPadding(),
+      }}
+    >
+      <SheetHeader
+        title={props.title}
+        action={tr('Done')}
+        onPress={props.onClose}
+        disabled={props.busy}
+      />
+      {props.children}
     </Sheet>
   );
 }
