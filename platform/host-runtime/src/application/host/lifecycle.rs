@@ -125,7 +125,7 @@ impl Host {
         }
         if interrupt {
             self.residency.lock().unwrap().paused = true;
-            self.stop.cancel();
+            self.cancel_stop();
             return Ok(true);
         }
         // Never cancel accepted execution just to manufacture an idle result.
@@ -134,7 +134,7 @@ impl Host {
             .shutdown_if_idle_with_options(allow_observations)
             .await;
         if matches!(result, Ok(true)) || self.application.client().snapshot().closing {
-            self.stop.cancel();
+            self.cancel_stop();
         }
         result
     }
@@ -146,7 +146,7 @@ impl Host {
         let mut residency = self.residency.lock().unwrap();
         if !residency.admitted {
             residency.paused = true;
-            self.stop.cancel();
+            self.cancel_stop();
         }
     }
     /// Success has already atomically fenced native producers and completed
@@ -176,7 +176,7 @@ impl Host {
             }
             match self.application.shutdown_if_idle().await {
                 Ok(true) => {
-                    self.stop.cancel();
+                    self.cancel_stop();
                     return Ok(());
                 }
                 Ok(false) => {
@@ -185,7 +185,7 @@ impl Host {
                     residency.last_activity = Instant::now();
                 }
                 Err(error) => {
-                    self.stop.cancel();
+                    self.cancel_stop();
                     return Err(error);
                 }
             }
