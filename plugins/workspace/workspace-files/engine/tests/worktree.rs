@@ -714,18 +714,28 @@ fn remove_clears_readonly_files_without_traversing_junctions() {
     set_readonly(&nested);
     set_readonly(&binding.directory().join("source.txt"));
 
-    let admin_extra = source
-        .join(".git/worktrees")
-        .join(format!("maka-{id}"))
-        .join("readonly-admin.txt");
+    let admin_dir = source.join(".git/worktrees").join(format!("maka-{id}"));
+    let admin_extra = admin_dir.join("readonly-admin.txt");
     fs::write(&admin_extra, "readonly admin\n").unwrap();
     set_readonly(&admin_extra);
+    // Mark the admin directory itself read-only so `remove_empty_dir` exercises
+    // Windows read-only clearing on NTFS (where `RemoveDirectoryW` fails).
+    set_readonly(&admin_dir);
 
     let outside_dir = temp.path().join("outside-target");
     fs::create_dir_all(&outside_dir).unwrap();
     let outside_file = outside_dir.join("keep.txt");
     fs::write(&outside_file, "preserve me\n").unwrap();
     set_readonly(&outside_file);
+
+    let outside_hardlink = temp.path().join("outside-hardlink.txt");
+    fs::write(&outside_hardlink, "shared hardlink\n").unwrap();
+    set_readonly(&outside_hardlink);
+    fs::hard_link(
+        &outside_hardlink,
+        binding.directory().join("shared-hardlink.txt"),
+    )
+    .unwrap();
 
     let junction = binding.directory().join("external-junction");
     let status = Command::new("cmd.exe")
@@ -738,6 +748,7 @@ fn remove_clears_readonly_files_without_traversing_junctions() {
 
     manager.remove(&binding).unwrap();
     assert!(!binding.directory().exists());
+    assert!(!admin_dir.exists());
     assert!(outside_file.exists());
     assert_eq!(fs::read(&outside_file).unwrap(), b"preserve me\n");
     assert!(
@@ -746,9 +757,18 @@ fn remove_clears_readonly_files_without_traversing_junctions() {
             .permissions()
             .readonly()
     );
+    assert!(outside_hardlink.exists());
+    assert!(
+        fs::metadata(&outside_hardlink)
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
 
     // Restore write permission so tempdir cleanup succeeds on Windows.
-    let mut perms = fs::metadata(&outside_file).unwrap().permissions();
-    perms.set_readonly(false);
-    fs::set_permissions(&outside_file, perms).unwrap();
+    for path in [&outside_file, &outside_hardlink] {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms).unwrap();
+    }
 }
