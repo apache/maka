@@ -27,3 +27,13 @@ test("app.back() in an ordinary window cancels active composition without blurri
   await app.back();
   await app.waitFor("Main: focused=false value=[hello] composing=[]");
 });
+
+test("one Escape in a dialog's focused field closes the dialog", async () => {
+  const app = await open("./EscapeBack.tsx");
+  await app.waitFor("text:/^Real host: (true|false)$/");
+  expect(app.shows("Real host: true")).toBe(true);
+  await app.press("Open form");
+  await app.waitFor("Form: open=true focused=true");
+  await app.keyboard.press("escape");
+  await app.waitFor("text:/^Form: open=false/");
+});

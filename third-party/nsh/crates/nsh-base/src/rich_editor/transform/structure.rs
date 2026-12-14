@@ -628,6 +628,36 @@ pub fn insert_point(doc: &Node, pos: usize, ty: &NodeType) -> Option<usize> {
     None
 }
 
+/// Where a node of `ty` goes instead of `pos`: just after the isolating node
+/// around it, when placing it at `pos` would split nodes that cannot hold it.
+///
+/// A `details` is isolating and requires a summary line and its content, so
+/// splitting it to make room in either leaves a half short of the children it
+/// requires, and the split makes them up: the fold comes out as two, one of
+/// them with a body nobody wrote. Placing the node after the fold instead
+/// leaves both the fold and what was being inserted whole. `None` when no
+/// isolating node is in the way, or nothing around it holds `ty`.
+pub(crate) fn escape_point(doc: &Node, pos: usize, ty: &NodeType) -> Option<usize> {
+    let rp = doc.resolve(pos).ok()?;
+    let mut isolating = None;
+    let mut depth = rp.depth;
+    loop {
+        let node = rp.node(depth);
+        let index = rp.index(depth);
+        if node.can_replace_with(index, index, ty, None) {
+            break;
+        }
+        if depth > 0 && node.ty().spec().isolating {
+            isolating = Some(depth);
+        }
+        if depth == 0 {
+            return None;
+        }
+        depth -= 1;
+    }
+    insert_point(doc, rp.after(isolating?), ty)
+}
+
 /// A point at or around `pos` where `slice` can be dropped, trying the
 /// nearest boundaries of its ancestors.
 pub fn drop_point(doc: &Node, pos: usize, slice: &Slice) -> Option<usize> {

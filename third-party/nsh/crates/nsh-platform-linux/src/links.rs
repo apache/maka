@@ -450,12 +450,36 @@ pub(crate) fn launch_args(
     schemes: &[String],
     file_types: &[nsh_core::file_type::FileType],
 ) -> Vec<String> {
-    let mut args = std::env::args();
-    let program = args.next().unwrap_or_default();
+    // `args_os`: `args` panics on a file name that is not UTF-8.
+    launch_args_from(std::env::args_os(), schemes, file_types)
+}
+
+/// [`launch_args`] of the process arguments `args`. A file whose name is not
+/// UTF-8 cannot be an argument of GApplication, which takes strings: its
+/// `file:` URL, which is ASCII, stands for it.
+fn launch_args_from(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    schemes: &[String],
+    file_types: &[nsh_core::file_type::FileType],
+) -> Vec<String> {
+    let mut args = args.into_iter();
+    let program = args
+        .next()
+        .map(|program| program.to_string_lossy().into_owned())
+        .unwrap_or_default();
     std::iter::once(program)
-        .chain(
-            args.filter(|arg| is_link(arg, schemes) || file_url(arg, None, file_types).is_some()),
-        )
+        .chain(args.filter_map(|arg| {
+            match arg.into_string() {
+                Ok(arg) => (is_link(&arg, schemes) || file_url(&arg, None, file_types).is_some())
+                    .then_some(arg),
+                Err(arg) => {
+                    let path = Path::new(&arg);
+                    let file = gio::File::for_path(path);
+                    (path.is_file() && file_types.iter().any(|t| t.matches(path)))
+                        .then(|| file.uri().to_string())
+                }
+            }
+        }))
         .collect()
 }
 
@@ -487,6 +511,40 @@ pub(crate) fn is_link(arg: &str, schemes: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_args_keep_a_file_whose_name_is_not_utf8_as_its_url() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let dir = std::env::temp_dir().join(format!("nsh-links-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A Latin-1 name: byte 0xE9 is not UTF-8.
+        let mut name = dir.as_os_str().to_owned().into_vec();
+        name.extend_from_slice(b"/caf\xe9.txt");
+        let path = OsString::from_vec(name);
+        std::fs::write(&path, b"x").unwrap();
+        let file_types = nsh_core::file_type::file_types_from_json(
+            &r#"[{ "name": "Text", "extensions": ["txt"] }]"#
+                .parse::<nsh_core::JsonValue>()
+                .unwrap(),
+        );
+        let schemes = vec!["myapp".to_owned()];
+        let args = launch_args_from(
+            [
+                OsString::from("/opt/b/b"),
+                OsString::from("myapp://open/1"),
+                OsString::from("--trace"),
+                path,
+            ],
+            &schemes,
+            &file_types,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(args.len(), 3, "{args:?}");
+        assert_eq!(&args[..2], ["/opt/b/b", "myapp://open/1"]);
+        assert!(args[2].starts_with("file://") && args[2].ends_with("/caf%E9.txt"));
+    }
 
     #[test]
     fn links_are_urls_of_the_schemes() {

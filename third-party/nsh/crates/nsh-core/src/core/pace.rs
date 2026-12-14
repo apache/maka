@@ -299,7 +299,7 @@ impl<M: TextEngine> Core<M> {
                 if scroll.behavior.zooms() {
                     return far;
                 }
-                (ox, oy) = scroll.offset;
+                (ox, oy) = scroll.edge_offset();
                 // Where the scroll goes in its next frames shows as soon.
                 let sight =
                     scroll

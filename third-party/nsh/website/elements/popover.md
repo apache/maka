@@ -81,7 +81,8 @@ const open = signal(false);
 ```
 
 `closeOnEscape={false}` keeps it open on Escape and back (`onCancel` still hears them, to ask first);
-`closeOnPressOutside={false}` keeps it open on presses outside.
+`closeOnPressOutside={false}` keeps it open on presses outside (`onCancel` still hears them), and on the desktops a
+secondary click outside it then opens the menu it asks for rather than only closing the popover.
 
 ## Keyboard focus
 
@@ -144,6 +145,28 @@ with inline styles. When the user asks for less motion, it appears and goes at o
 
 `onPosition({ placement, bounds, available })` says where the popup went: the side of the trigger (the other one when
 `placement` had no room), its frame and the room on that side, so an arrow or an entrance can point at the trigger.
+
+### Long content
+
+When the content can be taller than the room next to the trigger, limit the popup to `available.height` and scroll the
+content inside it, as a [Menu](./menu.md) does:
+
+```tsx
+const maxHeight = signal<number | undefined>(undefined);
+
+<Popover
+  popupStyle={{ maxHeight: maxHeight() }}
+  onPosition={(e) => maxHeight.set(e.available.height)}
+  trigger={<Text>Filters</Text>}
+>
+  <Scroll>
+    <FilterList />
+  </Scroll>
+</Popover>
+```
+
+The popover still picks its side at its full size: when the whole content fits above, it goes there and `available`
+reports the new room.
 
 ## Props
 

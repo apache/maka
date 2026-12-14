@@ -2,8 +2,9 @@
 // `Ledger` and the class `Account` all come from the app's crate
 // (`native/`, nsh.json "rust"), imported by its specifier. Their types are
 // generated from the Rust code into `.nsh/types/rust-exports/native.d.ts`.
-// On the desktops the crate also registers a native component, `Meter`.
-import { type JSX, mount, nativeComponent, Scroll, signal, Text, View } from "nsh";
+// On the desktops the crate also registers a native component, `Meter`, and
+// everywhere a GPU renderer, `Pulse`.
+import { gpuView, type JSX, mount, nativeComponent, Scroll, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button as BaseButton } from "nsh/base";
 import { Account, Gauge, Ledger } from "rust-exports/native";
@@ -20,6 +21,16 @@ const copies = await Ledger.copies();
  * it is an empty view.
  */
 const Meter = nativeComponent<{ value: number }>("rust-exports.meter", { props: ["value"] });
+
+/**
+ * The crate's GPU renderer (`native/src/pulse.rs`, `gpu_renderer`): the box pulses once every `period` seconds,
+ * drawn with wgpu on a render thread of its own, under its children; `onCycle` hears each pulse end. Where no GPU
+ * renders, it draws nothing of its own.
+ */
+const Pulse = gpuView<{ period: number }, { cycle: { count: number } }>("rust-exports.pulse", {
+  props: ["period"],
+  events: ["cycle"],
+});
 
 /** A statement of a throwaway account: `using` frees it at the end of the block. */
 function preview(): string {
@@ -86,6 +97,9 @@ function App() {
   // The component: controlled by `spent`, which its event updates.
   const spent = signal(25);
   const changes = signal(0);
+
+  // The GPU renderer: its events reach JS as a component's do.
+  const pulses = signal(0);
 
   return (
     <View style={{ flex: 1, paddingTop: "env(safe-area-inset-top)", paddingRight: "env(safe-area-inset-right)", paddingBottom: "env(safe-area-inset-bottom)", paddingLeft: "env(safe-area-inset-left)" }}>
@@ -164,6 +178,16 @@ function App() {
         <Card title="Meter · a native component">
           <Meter value={spent() / 100} style={{ height: 8 }} />
           <Line muted>{`${spent()}% of the budget spent`}</Line>
+        </Card>
+
+        <Card title="Pulse · a GPU renderer">
+          <Pulse
+            period={2}
+            onCycle={({ count }) => pulses.set(count)}
+            style={{ height: 64, borderRadius: 12, justifyContent: "center", paddingHorizontal: 16 }}
+          >
+            <Text style={{ fontSize: 15, fontWeight: "600", color: "#ffffff" }}>{`Pulses: ${pulses()}`}</Text>
+          </Pulse>
         </Card>
       </Scroll>
     </View>

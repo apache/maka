@@ -17,7 +17,7 @@ use super::{
     DiffLineRange, DiffSide, DiffStats, DiffViewEvent, DiffViewProps,
     files::{self, Files, Joined, Segment},
     geometry::{self, Geometry},
-    layout::{self, Expansions, Header, Layout, Options, Row},
+    layout::{self, Expansions, Layout, Options, Row},
     model::{self, DiffModel, InlineMode},
 };
 use crate::{
@@ -55,20 +55,35 @@ pub(crate) struct Side {
 
 impl Side {
     fn new(text: String, numbers: Vec<(usize, usize)>) -> Side {
-        let starts = starts(&text);
-        let mut columns = 0;
-        for line in 0..starts.len() {
-            columns = columns.max(display_columns(line_of(&text, &starts, line)));
-        }
-        Side {
-            rope: Rope::from_str(&text),
-            text,
-            starts,
+        let mut side = Side {
+            rope: Rope::new(),
+            text: String::new(),
+            starts: Vec::new(),
             highlighter: None,
-            columns,
+            columns: 0,
             numbers,
             segments: Vec::new(),
+        };
+        side.replace_text(&text);
+        side
+    }
+
+    fn replace_text(&mut self, text: &str) {
+        if self.text == text {
+            return;
         }
+        if let Some(highlighter) = &mut self.highlighter {
+            super::highlight::edit(highlighter, &mut self.rope, &self.text, text);
+        } else {
+            self.rope = Rope::from_str(text);
+        }
+        self.text.clear();
+        self.text.push_str(text);
+        self.starts = starts(text);
+        self.columns = (0..self.starts.len())
+            .map(|line| display_columns(self.line(line)))
+            .max()
+            .unwrap_or(0);
     }
 
     /// How many lines it has (a final line break makes none).
@@ -114,13 +129,25 @@ impl Side {
     }
 }
 
+/// Adds joined line `line` to its segment's visible lines. The entries stay
+/// ordered by segment index, with at most one range for each.
+fn touch_segment_line(lines: &mut Vec<(usize, Range<usize>)>, segments: &[Segment], line: usize) {
+    let Some(index) = files::segment_at(segments, line) else {
+        return;
+    };
+    match lines.binary_search_by_key(&index, |(segment, _)| *segment) {
+        Ok(at) => {
+            let lines = &mut lines[at].1;
+            lines.start = lines.start.min(line);
+            lines.end = lines.end.max(line + 1);
+        }
+        Err(at) => lines.insert(at, (index, line..line + 1)),
+    }
+}
+
 /// What a side of a row shows.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RowCell {
-    /// The line, `None` for the filler beside a line the other side lacks.
-    pub(crate) line: Option<usize>,
-    /// Its number in the file.
-    pub(crate) number: Option<usize>,
     /// The row's kind on this side.
     pub(crate) kind: Tint,
     /// Its text in spans.
@@ -134,6 +161,16 @@ pub(crate) enum Tint {
     Added,
     Deleted,
     Filler,
+}
+
+fn tints(kind: layout::Kind) -> (Tint, Tint) {
+    use layout::Kind;
+    match kind {
+        Kind::Context => (Tint::Context, Tint::Context),
+        Kind::Added => (Tint::Filler, Tint::Added),
+        Kind::Deleted => (Tint::Deleted, Tint::Filler),
+        Kind::Modified => (Tint::Deleted, Tint::Added),
+    }
 }
 
 /// A run of a line's text with one token and whether it changed within
@@ -188,7 +225,6 @@ pub(crate) struct State {
     pub(crate) model: DiffModel,
     pub(crate) rows: Vec<Row>,
     pub(crate) expansions: Expansions,
-    headers: Vec<Header>,
     /// Whether the texts are a patch's (only its hunks' lines).
     pub(crate) patch: bool,
     pub(crate) font: Font,
@@ -216,9 +252,13 @@ pub(crate) struct State {
     row_lines: Vec<u32>,
     /// The app's annotations.
     pub(crate) annotations: Vec<DiffAnnotation>,
-    /// Where each annotation shows: its row and its top; `None` while its
-    /// line is collapsed (or not in the texts).
+    /// Where each annotation shows: its row and its offset below that row's
+    /// text; `None` while its line is collapsed (or not in the texts).
     pub(crate) placed: Vec<Option<(usize, Points)>>,
+    /// First index in `annotations` for each annotation id, for O(1) lookups.
+    annotation_index: FxHashMap<SharedString, usize>,
+    /// Indices of placed annotations grouped by row, in `annotations` order.
+    row_annotations: FxHashMap<usize, Vec<usize>>,
     /// The annotations' heights as they laid out, by id.
     pub(crate) annotation_heights: HashMap<SharedString, Points>,
     /// A patch's files (none for two texts).
@@ -231,15 +271,13 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn new(font: Font) -> State {
-        let column = crate::editor::controller::text_width(&font.css(), "0");
+    fn new(font: Font, column: Points) -> State {
         State {
             old: Side::new(String::new(), Vec::new()),
             new: Side::new(String::new(), Vec::new()),
             model: DiffModel::compute("", ""),
             rows: Vec::new(),
             expansions: Expansions::default(),
-            headers: Vec::new(),
             patch: false,
             font,
             column,
@@ -254,6 +292,8 @@ impl State {
             row_lines: Vec::new(),
             annotations: Vec::new(),
             placed: Vec::new(),
+            annotation_index: FxHashMap::default(),
+            row_annotations: FxHashMap::default(),
             annotation_heights: HashMap::new(),
             files: Files::default(),
             ignore_whitespace: false,
@@ -261,23 +301,36 @@ impl State {
         }
     }
 
-    /// Diffs `old` and `new` again (`numbers`: a patch's numbering of each
-    /// side, `headers` its hunks' headers).
-    fn set_texts(&mut self, old: String, new: String, numbers: Numbers, headers: Vec<Header>) {
-        self.model = DiffModel::compute_with(&old, &new, self.ignore_whitespace);
-        self.old = Side::new(old, numbers.0);
-        self.new = Side::new(new, numbers.1);
-        self.patch = !headers.is_empty();
-        self.headers = headers;
+    /// Updates the texts and model when either text or the comparison changes.
+    fn set_texts(&mut self, old: &str, new: &str, ignore_whitespace: bool) -> bool {
+        if !self.patch
+            && self.ignore_whitespace == ignore_whitespace
+            && self.old.text == old
+            && self.new.text == new
+        {
+            return false;
+        }
+        if self.patch {
+            for side in [&mut self.old, &mut self.new] {
+                side.highlighter = None;
+                side.numbers.clear();
+                side.segments.clear();
+            }
+        }
+        self.old.replace_text(old);
+        self.new.replace_text(new);
+        self.model = DiffModel::compute_with(old, new, ignore_whitespace);
+        self.ignore_whitespace = ignore_whitespace;
+        self.patch = false;
         self.expansions.clear();
         self.inline.clear();
         self.pairs.clear();
         self.files.set(Vec::new());
-        self.make_highlighters();
+        true
     }
 
     /// Shows a patch's files, joined.
-    fn set_patch(&mut self, joined: Joined) {
+    fn set_patch(&mut self, joined: Joined, ignore_whitespace: bool) {
         let Joined {
             old,
             new,
@@ -288,18 +341,32 @@ impl State {
             ..
         } = joined;
         self.model = model;
-        self.old = Side::new(old, numbers.0);
-        self.new = Side::new(new, numbers.1);
-        self.old.segments = segments.0;
-        self.new.segments = segments.1;
-        // Each file's hunk headers are its section's.
-        self.headers = Vec::new();
+        for (side, text, numbers, mut segments) in [
+            (&mut self.old, old, numbers.0, segments.0),
+            (&mut self.new, new, numbers.1, segments.1),
+        ] {
+            side.highlighter = None;
+            files::retain_highlighters(&mut side.segments, &mut segments);
+            side.replace_text(&text);
+            side.numbers = numbers;
+            side.segments = segments;
+        }
+        self.ignore_whitespace = ignore_whitespace;
         self.patch = true;
         self.expansions.clear();
         self.inline.clear();
         self.pairs.clear();
         self.files.set(sections);
-        self.make_highlighters();
+    }
+
+    fn set_syntax(&mut self, syntax: Syntax) -> bool {
+        if self.syntax.same(&syntax) {
+            return false;
+        }
+        self.syntax = syntax;
+        self.old.highlighter = None;
+        self.new.highlighter = None;
+        true
     }
 
     /// Whether a side has a language to highlight.
@@ -319,7 +386,9 @@ impl State {
         let ready = self.syntax.ready();
         for side in [&mut self.old, &mut self.new] {
             if side.segments.is_empty() {
-                side.highlighter = ready.then(|| Highlighter::with(&self.syntax)).flatten();
+                if ready && side.highlighter.is_none() {
+                    side.highlighter = Highlighter::with(&self.syntax);
+                }
             } else {
                 side.highlighter = None;
                 files::make_highlighters(&mut side.segments);
@@ -336,7 +405,7 @@ impl State {
             },
             context: props.context_lines.get_untracked() as usize,
             expand_all: props.expand_all.get_untracked(),
-            headers: self.headers.clone(),
+            headers: Vec::new(),
         };
         self.split = options.layout == Layout::Split;
         self.rows = if self.files.any() {
@@ -394,13 +463,17 @@ impl State {
     pub(crate) fn place(&mut self) {
         let mut extra = vec![Points::ZERO; self.rows.len()];
         self.placed = vec![None; self.annotations.len()];
+        self.annotation_index.clear();
+        self.row_annotations.clear();
         if !self.annotations.is_empty() {
+            self.annotation_index.reserve(self.annotations.len());
             // The row of every annotated line.
-            let mut at: HashMap<(DiffSide, usize), usize> = self
-                .annotations
-                .iter()
-                .map(|a| ((a.side, a.line as usize), usize::MAX))
-                .collect();
+            let mut at: FxHashMap<(DiffSide, usize), usize> = FxHashMap::default();
+            at.reserve(self.annotations.len());
+            for (index, a) in self.annotations.iter().enumerate() {
+                self.annotation_index.entry(a.id.clone()).or_insert(index);
+                at.insert((a.side, a.line as usize), usize::MAX);
+            }
             for (index, row) in self.rows.iter().enumerate() {
                 if let Row::Line { old, new, .. } = row {
                     for key in [
@@ -416,7 +489,7 @@ impl State {
                     }
                 }
             }
-            let mut stacks: HashMap<(usize, DiffSide), Points> = HashMap::new();
+            let mut stacks: FxHashMap<(usize, DiffSide), Points> = FxHashMap::default();
             for (index, annotation) in self.annotations.iter().enumerate() {
                 let row = at[&(annotation.side, annotation.line as usize)];
                 if row == usize::MAX {
@@ -429,6 +502,7 @@ impl State {
                 };
                 let below = stacks.entry((row, stack)).or_default();
                 self.placed[index] = Some((row, *below));
+                self.row_annotations.entry(row).or_default().push(index);
                 *below += self
                     .annotation_heights
                     .get(&annotation.id)
@@ -439,18 +513,74 @@ impl State {
         }
         if self.action_rows {
             for (row, height) in extra.iter_mut().enumerate().take(self.rows.len()) {
-                if let Some(Row::Line { hunk: Some(h), .. }) = self.rows.get(row) {
-                    let ends = !matches!(self.rows.get(row + 1), Some(Row::Line { hunk: Some(n), .. }) if n == h);
-                    if ends {
-                        *height += self.font.line_height;
-                    }
-                }
+                *height += self.action_row_extra(row);
             }
         }
         self.geometry = Geometry::new(&self.row_lines, &extra, self.font.line_height);
-        for (row, top) in self.placed.iter_mut().flatten() {
-            *top += self.geometry.top(*row) + self.geometry.text_height(*row);
+    }
+
+    fn action_row_extra(&self, row: usize) -> Points {
+        if !self.action_rows {
+            return Points::ZERO;
         }
+        if let Some(Row::Line { hunk: Some(h), .. }) = self.rows.get(row) {
+            let ends =
+                !matches!(self.rows.get(row + 1), Some(Row::Line { hunk: Some(n), .. }) if n == h);
+            if ends {
+                return self.font.line_height;
+            }
+        }
+        Points::ZERO
+    }
+
+    /// Updates one annotation's measured height and adjusts only its row in
+    /// `geometry` (O(log N) instead of a full O(N + A) `place()`). Returns
+    /// whether the height changed.
+    pub(crate) fn update_annotation_height(&mut self, id: &SharedString, height: Points) -> bool {
+        let known = self.annotation_heights.get(id).copied();
+        if known.is_some_and(|h| (h - height).abs() < px(0.5)) {
+            return false;
+        }
+        self.annotation_heights.insert(id.clone(), height);
+        // Duplicate ids across rows fall back to full placement.
+        if self.annotation_index.len() != self.annotations.len() {
+            self.place();
+            return true;
+        }
+        let Some(&index) = self.annotation_index.get(id) else {
+            return true;
+        };
+        let Some((row, _)) = self.placed.get(index).copied().flatten() else {
+            return true;
+        };
+        let mut old_below = Points::ZERO;
+        let mut new_below = Points::ZERO;
+        if let Some(indices) = self.row_annotations.get(&row) {
+            for &idx in indices {
+                let a = &self.annotations[idx];
+                let below = if self.split && a.side == DiffSide::Old {
+                    &mut old_below
+                } else {
+                    &mut new_below
+                };
+                self.placed[idx] = Some((row, *below));
+                *below += self
+                    .annotation_heights
+                    .get(&a.id)
+                    .copied()
+                    .unwrap_or_default();
+            }
+        }
+        let extra = old_below.max(new_below) + self.action_row_extra(row);
+        self.geometry.set_extra(row, extra);
+        true
+    }
+
+    /// The top of annotation `id`, `None` while it does not show (O(log N)).
+    pub(crate) fn annotation_top(&self, id: &SharedString) -> Option<Points> {
+        let &index = self.annotation_index.get(id)?;
+        let (row, offset) = self.placed.get(index).copied().flatten()?;
+        Some(self.geometry.top(row) + self.geometry.text_height(row) + offset)
     }
 
     /// The row showing line `line` of `side`, `None` while none does (it
@@ -461,9 +591,25 @@ impl State {
             .position(|row| line_at(row, side) == Some(line))
     }
 
-    /// The cells of row `row`: the old side's and the new side's (split),
-    /// or the one line it shows (unified, in `.1`, `.0` the filler).
-    pub(crate) fn cells(&mut self, row: usize, inline: DiffInline) -> Option<(RowCell, RowCell)> {
+    /// The gutter's tint and line number on each side of a row.
+    pub(crate) fn gutter_cells(&self, row: usize) -> Option<[(Tint, Option<usize>); 2]> {
+        let &Row::Line { old, new, kind, .. } = self.rows.get(row)? else {
+            return None;
+        };
+        let (old_tint, new_tint) = tints(kind);
+        Some([
+            (old_tint, old.map(|line| self.old.number(line))),
+            (new_tint, new.map(|line| self.new.number(line))),
+        ])
+    }
+
+    /// The code in a row on one side, or the row's unified code.
+    pub(crate) fn cell(
+        &mut self,
+        row: usize,
+        side: Option<DiffSide>,
+        inline: DiffInline,
+    ) -> Option<RowCell> {
         let Row::Line {
             old,
             new,
@@ -474,12 +620,7 @@ impl State {
             return None;
         };
         use layout::Kind;
-        let (old_tint, new_tint) = match kind {
-            Kind::Context => (Tint::Context, Tint::Context),
-            Kind::Added => (Tint::Filler, Tint::Added),
-            Kind::Deleted => (Tint::Deleted, Tint::Filler),
-            Kind::Modified => (Tint::Deleted, Tint::Added),
-        };
+        let (old_tint, new_tint) = tints(kind);
         let changed = match (old, new, kind) {
             (Some(o), Some(n), Kind::Modified) => self.inline_of(o, n, inline),
             // Unified rows show a pair's lines one over the other: the
@@ -494,9 +635,15 @@ impl State {
             },
             _ => Default::default(),
         };
-        let old_cell = cell(&self.old, old, old_tint, &changed.0);
-        let new_cell = cell(&self.new, new, new_tint, &changed.1);
-        Some((old_cell, new_cell))
+        let side = side.unwrap_or(if new_tint == Tint::Filler {
+            DiffSide::Old
+        } else {
+            DiffSide::New
+        });
+        Some(match side {
+            DiffSide::Old => cell(&self.old, old, old_tint, &changed.0),
+            DiffSide::New => cell(&self.new, new, new_tint, &changed.1),
+        })
     }
 
     /// The line paired with old line `old` (or new line `new`) of hunk
@@ -553,6 +700,22 @@ impl State {
             .collect::<Vec<_>>();
         self.files.localize(&mut hunks);
         hunks
+    }
+
+    /// One hunk by index, localized to its file (for visible hunk actions,
+    /// avoiding building and localizing every hunk on each scroll).
+    pub(crate) fn hunk(&self, index: usize) -> Option<DiffHunk> {
+        let h = self.model.hunks.get(index)?;
+        let mut hunk = DiffHunk {
+            index: index as u32,
+            old_start: h.old.start as u32,
+            old_lines: h.old.len() as u32,
+            new_start: h.new.start as u32,
+            new_lines: h.new.len() as u32,
+            ..Default::default()
+        };
+        self.files.localize(std::slice::from_mut(&mut hunk));
+        Some(hunk)
     }
 
     /// The width of a side's text box.
@@ -618,16 +781,12 @@ fn number_column(column: Points, last: usize) -> Points {
 fn cell(side: &Side, line: Option<usize>, tint: Tint, changed: &[Range<usize>]) -> RowCell {
     let Some(line) = line else {
         return RowCell {
-            line: None,
-            number: None,
             kind: Tint::Filler,
             spans: Vec::new(),
         };
     };
     let text = side.line(line);
     RowCell {
-        line: Some(line),
-        number: Some(side.number(line)),
         kind: tint,
         spans: spans(text, &side.tokens(line), changed),
     }
@@ -640,25 +799,35 @@ pub(crate) fn spans(
     tokens: &[(Range<usize>, Token)],
     changed: &[Range<usize>],
 ) -> Vec<Span> {
-    let mut cuts = vec![0, text.len()];
-    for (range, _) in tokens {
-        cuts.extend([range.start, range.end]);
-    }
-    for range in changed {
-        cuts.extend([range.start, range.end]);
-    }
-    cuts.retain(|c| *c <= text.len() && text.is_char_boundary(*c));
-    cuts.sort_unstable();
-    cuts.dedup();
+    // Both sources give sorted, non-overlapping ranges. Merge their
+    // boundaries, advancing each range only when it runs out.
+    let mut token_cuts = tokens.iter().flat_map(|(r, _)| [r.start, r.end]).peekable();
+    let mut change_cuts = changed.iter().flat_map(|r| [r.start, r.end]).peekable();
+    let cuts = std::iter::from_fn(|| match (token_cuts.peek(), change_cuts.peek()) {
+        (Some(a), Some(b)) if a <= b => token_cuts.next(),
+        (_, Some(_)) => change_cuts.next(),
+        _ => token_cuts.next(),
+    });
+    let (mut tokens, mut changed) = (tokens, changed);
     let mut out: Vec<Span> = Vec::new();
-    let mut column = 0;
-    for pair in cuts.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
+    let (mut start, mut column) = (0, 0);
+    for end in cuts.chain([text.len()]) {
+        if end <= start || !text.is_char_boundary(end) {
+            continue;
+        }
+        while tokens.first().is_some_and(|(r, _)| r.end <= start) {
+            tokens = &tokens[1..];
+        }
+        while changed.first().is_some_and(|r| r.end <= start) {
+            changed = &changed[1..];
+        }
         let token = tokens
-            .iter()
-            .find(|(r, _)| r.start <= start && end <= r.end)
+            .first()
+            .filter(|(r, _)| r.start <= start && end <= r.end)
             .map(|(_, t)| *t);
-        let is_changed = changed.iter().any(|r| r.start <= start && end <= r.end);
+        let is_changed = changed
+            .first()
+            .is_some_and(|r| r.start <= start && end <= r.end);
         let mut piece = String::with_capacity(end - start);
         for c in text[start..end].chars() {
             if c == '\t' {
@@ -680,6 +849,7 @@ pub(crate) fn spans(
                 changed: is_changed,
             }),
         }
+        start = end;
     }
     out
 }
@@ -775,6 +945,7 @@ pub(crate) struct Dv {
     pub(crate) st: Rc<RefCell<State>>,
     pub(crate) props: DiffViewProps,
     cx: Scope<DiffViewEvent>,
+    owner: Owner,
     /// The rows changed (texts, layout, expansions).
     pub(crate) rev: Signal<u64>,
     /// Highlighting progressed.
@@ -787,6 +958,8 @@ pub(crate) struct Dv {
     pub(crate) vscroll: ElementRef,
     /// The rows moved without changing (wrapping, annotations' heights).
     pub(crate) geo: Signal<u64>,
+    /// Whether an annotation layout burst has scheduled a coalesced `geo` bump.
+    pub(crate) geo_pending: Rc<Cell<bool>>,
     /// The lines selected on the line numbers.
     pub(crate) selection: Signal<Option<DiffLineRange>>,
     /// The press selecting lines, while it lasts.
@@ -828,10 +1001,12 @@ impl Dv {
                 props.line_height.get_untracked(),
             )
         });
+        let column = crate::editor::controller::text_width(&font.css(), "0");
         let dv = Dv {
-            st: Rc::new(RefCell::new(State::new(font))),
+            st: Rc::new(RefCell::new(State::new(font, column))),
             props,
             cx,
+            owner: Owner::current(),
             rev: signal(0),
             hl_rev: signal(0),
             content_scroll_y: signal(px(0.0)),
@@ -840,6 +1015,7 @@ impl Dv {
             reported: Rc::default(),
             vscroll: element_ref(),
             geo: signal(0),
+            geo_pending: Rc::default(),
             selection: signal(None),
             line_drag: Rc::default(),
             anchor: Rc::default(),
@@ -858,7 +1034,15 @@ impl Dv {
     }
 
     fn bump(&self) {
+        self.geo_pending.set(false);
         self.rev.update(|r| *r += 1);
+    }
+
+    /// Keeps the parser and its task alive through prop and view updates.
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            spawn(task);
+        });
     }
 
     /// Reports `event`.
@@ -906,10 +1090,9 @@ impl Dv {
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
             let ignore_whitespace = dv.props.ignore_whitespace.get();
-            {
+            let (model_changed, syntax_changed) = {
                 let mut st = dv.st.borrow_mut();
-                st.ignore_whitespace = ignore_whitespace;
-                match (old, new, patch_text) {
+                let (model_changed, syntax_changed) = match (old, new, patch_text) {
                     (None, None, Some(text)) => {
                         let joined = files::join(
                             &text,
@@ -917,26 +1100,39 @@ impl Dv {
                             ignore_whitespace,
                         );
                         let name = language.map(|l| l.to_string()).or(joined.path.clone());
-                        st.syntax = languages::resolve(name.as_deref().unwrap_or("")).1;
-                        st.set_patch(joined);
+                        let syntax_changed =
+                            st.set_syntax(languages::resolve(name.as_deref().unwrap_or("")).1);
+                        st.set_patch(joined, ignore_whitespace);
+                        (true, syntax_changed)
                     }
                     (old, new, _) => {
-                        let name = language.map(|l| l.to_string());
-                        st.syntax = languages::resolve(name.as_deref().unwrap_or("")).1;
-                        st.set_texts(
-                            old.map(|s| s.to_string()).unwrap_or_default(),
-                            new.map(|s| s.to_string()).unwrap_or_default(),
-                            Default::default(),
-                            Vec::new(),
+                        let name = language.as_ref().map_or("", |l| l.as_str());
+                        let syntax_changed = st.set_syntax(languages::resolve(name).1);
+                        let model_changed = st.set_texts(
+                            old.as_ref().map_or("", |text| text.as_str()),
+                            new.as_ref().map_or("", |text| text.as_str()),
+                            ignore_whitespace,
                         );
+                        (model_changed, syntax_changed)
                     }
+                };
+                if model_changed {
+                    st.relayout(&dv.props);
                 }
-                st.relayout(&dv.props);
+                (model_changed, syntax_changed)
+            };
+            if model_changed {
+                dv.bump();
+                untracked(|| dv.texts_changed());
+            } else if syntax_changed {
+                dv.hl_rev.update(|r| *r += 1);
             }
-            dv.bump();
-            untracked(|| dv.texts_changed());
-            dv.report_stats();
-            dv.load_syntaxes();
+            if model_changed || dv.reported.get().is_none() {
+                dv.report_stats();
+            }
+            if model_changed || syntax_changed {
+                dv.load_syntaxes();
+            }
         });
         let dv = self.clone();
         effect(move || {
@@ -986,13 +1182,7 @@ impl Dv {
     }
 
     pub(crate) fn stats(&self) -> DiffStats {
-        let st = self.st.borrow();
-        let (added, deleted) = st.model.stats();
-        DiffStats {
-            added: added as u32,
-            deleted: deleted as u32,
-            hunks: st.model.hunks.len() as u32,
-        }
+        DiffStats::of(&self.st.borrow().model)
     }
 
     /// Reports the stats when they changed.
@@ -1099,12 +1289,8 @@ impl Dv {
         }
         {
             let mut st = self.st.borrow_mut();
-            st.set_texts(
-                change.old_value.clone(),
-                change.new_value.clone(),
-                Default::default(),
-                Vec::new(),
-            );
+            let ignore_whitespace = st.ignore_whitespace;
+            st.set_texts(&change.old_value, &change.new_value, ignore_whitespace);
             st.relayout(&self.props);
         }
         self.bump();
@@ -1274,7 +1460,7 @@ impl Dv {
             return;
         }
         let dv = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             Highlighter::load_async().await;
             dv.st.borrow_mut().make_highlighters();
             dv.schedule_highlight();
@@ -1289,37 +1475,59 @@ impl Dv {
             return;
         }
         let dv = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             loop {
                 let work = {
                     let rows = untracked(|| dv.visible_rows());
                     let mut st = dv.st.borrow_mut();
                     let st = &mut *st;
-                    // The first and last line of each side in view.
+                    // The first and last line of each side in view and, for
+                    // a patch's files, of each of its visible segments. The
+                    // segment ranges stay separate: joining them into one
+                    // range would reach through every collapsed file between
+                    // two visible files.
                     let (mut old_lines, mut new_lines) = ((usize::MAX, 0), (usize::MAX, 0));
+                    let (mut old_segment_lines, mut new_segment_lines) = (Vec::new(), Vec::new());
                     for row in &st.rows[rows.start.min(st.rows.len())..rows.end.min(st.rows.len())]
                     {
                         if let Row::Line { old, new, .. } = row {
-                            for (line, lines) in [(old, &mut old_lines), (new, &mut new_lines)] {
+                            for (line, lines, segments, segment_lines) in [
+                                (
+                                    old,
+                                    &mut old_lines,
+                                    &st.old.segments,
+                                    &mut old_segment_lines,
+                                ),
+                                (
+                                    new,
+                                    &mut new_lines,
+                                    &st.new.segments,
+                                    &mut new_segment_lines,
+                                ),
+                            ] {
                                 if let Some(line) = *line {
                                     lines.0 = lines.0.min(line);
                                     lines.1 = lines.1.max(line);
+                                    if !segments.is_empty() {
+                                        touch_segment_line(segment_lines, segments, line);
+                                    }
                                 }
                             }
                         }
                     }
                     // By side and, for a patch's files, segment.
                     let mut work = Vec::new();
-                    for (index, (side, lines)) in
-                        [(&mut st.old, old_lines), (&mut st.new, new_lines)]
-                            .into_iter()
-                            .enumerate()
+                    for (index, (side, lines, segment_lines)) in [
+                        (&mut st.old, old_lines, old_segment_lines),
+                        (&mut st.new, new_lines, new_segment_lines),
+                    ]
+                    .into_iter()
+                    .enumerate()
                     {
                         if !side.segments.is_empty() {
-                            // No line of this side in view: nothing to do.
-                            if lines.0 <= lines.1 {
+                            if !segment_lines.is_empty() {
                                 for (segment, guess, job) in
-                                    files::work(&mut side.segments, lines.0..lines.1 + 1)
+                                    files::work(&mut side.segments, &segment_lines)
                                 {
                                     work.push((index, Some(segment), guess, job));
                                 }
@@ -1363,8 +1571,6 @@ impl Dv {
                             changed |= files::finish(&mut side.segments, segment, guessed, done);
                             continue;
                         }
-                        // A highlighter made since for other texts drops
-                        // what was made for the one before.
                         let Some(h) = &mut side.highlighter else {
                             continue;
                         };
@@ -1390,6 +1596,173 @@ impl Dv {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "highlight")]
+    fn test_state() -> State {
+        State::new(
+            Font {
+                family: "monospace".into(),
+                size: px(12.0),
+                line_height: px(18.0),
+            },
+            px(8.0),
+        )
+    }
+
+    #[cfg(feature = "highlight")]
+    fn parse(side: &mut Side) {
+        let lines = side.lines();
+        let highlighter = side.highlighter.as_mut().unwrap();
+        assert!(
+            highlighter
+                .highlight(&side.rope, lines, std::time::Duration::MAX)
+                .1
+        );
+    }
+
+    #[cfg(feature = "highlight")]
+    fn rust_diff(old: &str, new: &str) -> State {
+        let mut state = test_state();
+        state.syntax = Syntax::builtin("rs");
+        state.set_texts(old, new, false);
+        state.make_highlighters();
+        for side in [&mut state.old, &mut state.new] {
+            parse(side);
+        }
+        state
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn hunk_changes_keep_visible_tokens_before_the_next_parse() {
+        let old = "let head = 1;\nlet tail = 2;\n";
+        let new = "let head = 9;\nlet inserted = 3;\nlet tail = 2;\n";
+        for accept in [false, true] {
+            let mut state = rust_diff(old, new);
+            let hunk = &state.model.hunks[0];
+            let head = state.old.tokens(0);
+            let tail = state.old.tokens(1);
+            assert!(!head.is_empty() && !tail.is_empty());
+            let (old, new, tail_line) = if accept {
+                (model::accept_hunk(old, new, hunk), new.into(), 2)
+            } else {
+                (old.into(), model::revert_hunk(old, new, hunk), 1)
+            };
+            state.set_texts(&old, &new, false);
+            for side in [&state.old, &state.new] {
+                assert_eq!(side.tokens(tail_line), tail);
+                assert!(side.tokens(0).iter().any(|(range, _)| range.start == 0));
+            }
+        }
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn new_props_keep_tokens_between_edits_and_match_a_fresh_parse() {
+        let before = "let first = \"兄\";\r\nlet kept = 2;\r\nlet dropped = 3;\r\nlet last = 4;";
+        let after = "let first = \"光\";\r\nlet kept = 2;\r\nlet last = 5;\r\n";
+        let mut state = rust_diff(before, before);
+        let kept = state.new.tokens(1);
+        assert!(!kept.is_empty());
+        assert!(state.set_texts(before, after, false));
+        assert_eq!(state.new.tokens(1), kept);
+        assert_eq!(state.new.rope, after);
+        assert!(!state.set_texts(before, after, false));
+        parse(&mut state.new);
+        let fresh = rust_diff(before, after);
+        for line in 0..state.new.lines() {
+            assert_eq!(
+                state.new.tokens(line),
+                fresh.new.tokens(line),
+                "line {line}"
+            );
+        }
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn line_deletion_keeps_the_shifted_line_colored_while_a_job_is_out() {
+        let before = "let deleted = 0;\nlet kept = 1;\n";
+        let after = "let kept = 1;\n";
+        let mut state = rust_diff(before, before);
+        let kept = state.new.tokens(1);
+        let worker = state.new.highlighter.as_mut().unwrap();
+        let job = worker
+            .job(&state.new.rope, 10, std::time::Duration::MAX)
+            .unwrap();
+        assert!(state.set_texts(before, after, false));
+        assert_eq!(state.new.tokens(0), kept);
+        state.new.highlighter.as_mut().unwrap().finish(job.run());
+        parse(&mut state.new);
+        assert_eq!(state.new.tokens(0), kept);
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn empty_texts_whitespace_and_language_changes_keep_their_meaning() {
+        let code = "let value = 1;";
+        let indented = "  let value = 1;";
+        let mut state = rust_diff(code, code);
+        let tokens = state.old.tokens(0);
+        assert!(state.set_texts(code, indented, true));
+        assert!(state.model.hunks.is_empty());
+        assert_eq!(state.old.tokens(0), tokens);
+        assert!(state.set_texts("", "", true));
+        parse(&mut state.new);
+        assert!(state.set_texts("", code, true));
+        parse(&mut state.new);
+        assert_eq!(state.new.tokens(0), tokens);
+        assert!(state.set_syntax(Syntax::Plain));
+        state.make_highlighters();
+        assert!(state.new.tokens(0).is_empty());
+    }
+
+    #[test]
+    fn spans_follow_interleaved_changes_tokens_and_plain_gaps() {
+        let tokens = [
+            (0..5, Token::Title),
+            (6..7, Token::Number),
+            (7..8, Token::Number),
+        ];
+        let runs = spans("中ab\t42!", &tokens, &[3..4, 5..7]);
+        let pieces: Vec<_> = runs
+            .iter()
+            .map(|s| (s.text.as_str(), s.token, s.changed))
+            .collect();
+        assert_eq!(
+            pieces,
+            [
+                ("中", Some(Token::Title), false),
+                ("a", Some(Token::Title), true),
+                ("b", Some(Token::Title), false),
+                ("    ", None, true),
+                ("4", Some(Token::Number), true),
+                ("2", Some(Token::Number), false),
+                ("!", None, false),
+            ]
+        );
+        // An invalid byte boundary never splits the character there.
+        let runs = spans("中ab", &[(1..4, Token::Title)], &[0..2, 3..5]);
+        assert_eq!(runs[0].text, "中");
+        assert_eq!(runs[0].token, None);
+        assert!(!runs[0].changed);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_diff_spans() {
+        let text = "x,".repeat(4_000);
+        let tokens: Vec<_> = (0..text.len())
+            .step_by(2)
+            .map(|i| (i..i + 1, Token::Attr))
+            .collect();
+        let changed: Vec<_> = (0..text.len()).step_by(8).map(|i| i..i + 3).collect();
+        let start = std::time::Instant::now();
+        let runs = spans(&text, &tokens, &changed);
+        eprintln!("spans 4000: {:?}", start.elapsed());
+        assert_eq!(runs.len(), text.len());
+        assert_eq!(runs.iter().filter(|s| s.changed).count(), 3_000);
+    }
 
     #[test]
     fn lines_and_spans() {
@@ -1479,7 +1852,6 @@ mod tests {
             model,
             rows: Vec::new(),
             expansions: Expansions::default(),
-            headers: Vec::new(),
             patch: false,
             font: Font {
                 family: "monospace".into(),
@@ -1498,6 +1870,8 @@ mod tests {
             row_lines: Vec::new(),
             annotations: Vec::new(),
             placed: Vec::new(),
+            annotation_index: FxHashMap::default(),
+            row_annotations: FxHashMap::default(),
             annotation_heights: HashMap::new(),
             files: Files::default(),
             ignore_whitespace: false,
@@ -1568,6 +1942,260 @@ mod tests {
             cold_med.as_secs_f64() * 1000.0,
             warm_all_med.as_secs_f64() * 1000.0,
             frame_med.as_secs_f64() * 1000.0,
+        );
+    }
+
+    fn layout_state(st: &mut State) {
+        let options = Options {
+            layout: if st.split {
+                Layout::Split
+            } else {
+                Layout::Unified
+            },
+            context: 3,
+            expand_all: true,
+            headers: Vec::new(),
+        };
+        st.rows = layout::rows(
+            &st.model,
+            &st.old.text,
+            &st.new.text,
+            &options,
+            &st.expansions,
+        );
+        st.measure_rows();
+    }
+
+    #[test]
+    fn incremental_annotation_height_matches_full_place() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..80 {
+            old.push_str(&format!("old line {i}\n"));
+            if i % 10 == 3 {
+                new.push_str(&format!("changed line {i}\n"));
+            } else {
+                new.push_str(&format!("old line {i}\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        for &(split, action_rows) in &[(true, false), (false, false), (true, true), (false, true)] {
+            let mut st = State::new(font.clone(), px(8.0));
+            st.split = split;
+            st.action_rows = action_rows;
+            st.set_texts(&old, &new, false);
+            layout_state(&mut st);
+
+            // Place multiple annotations, including stacked on the same row and both sides.
+            st.annotations = vec![
+                DiffAnnotation {
+                    id: "a1".into(),
+                    side: DiffSide::Old,
+                    line: 3,
+                    ..Default::default()
+                },
+                DiffAnnotation {
+                    id: "a2".into(),
+                    side: DiffSide::New,
+                    line: 3,
+                    ..Default::default()
+                },
+                DiffAnnotation {
+                    id: "a3".into(),
+                    side: DiffSide::New,
+                    line: 3,
+                    ..Default::default()
+                },
+                DiffAnnotation {
+                    id: "a4".into(),
+                    side: DiffSide::New,
+                    line: 23,
+                    ..Default::default()
+                },
+            ];
+            st.place();
+            let updates = [
+                ("a1", px(40.0)),
+                ("a2", px(60.0)),
+                ("a3", px(30.0)),
+                ("a4", px(55.0)),
+                ("a2", px(90.0)),
+            ];
+            for (id, height) in updates {
+                let id = SharedString::from(id);
+                assert!(st.update_annotation_height(&id, height));
+                let mut ref_st = State::new(font.clone(), px(8.0));
+                ref_st.split = split;
+                ref_st.action_rows = action_rows;
+                ref_st.set_texts(&old, &new, false);
+                layout_state(&mut ref_st);
+                ref_st.annotations = st.annotations.clone();
+                ref_st.annotation_heights = st.annotation_heights.clone();
+                ref_st.place();
+                assert_eq!(st.geometry, ref_st.geometry);
+                for a in &st.annotations {
+                    assert_eq!(
+                        st.annotation_top(&a.id),
+                        ref_st.annotation_top(&a.id),
+                        "split={split} action_rows={action_rows} id={}",
+                        a.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Run with `cargo test --release -p nsh-base --lib diff::controller::tests::bench_diff_annotations -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_diff_annotations() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..10_000 {
+            old.push_str(&format!("line {i} unchanged content\n"));
+            if i % 10 == 5 {
+                new.push_str(&format!("line {i} MODIFIED content\n"));
+            } else {
+                new.push_str(&format!("line {i} unchanged content\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+
+        // annotation_laid_out cascade benchmark: N=10,000 rows, A=500 annotations.
+        let a_count = 500usize;
+        let annotations: Vec<DiffAnnotation> = (0..a_count)
+            .map(|i| DiffAnnotation {
+                id: format!("ann-{i}").into(),
+                side: DiffSide::New,
+                line: (i * 20) as u32,
+                ..Default::default()
+            })
+            .collect();
+
+        // Simulate old cascade: each layout calls full place() + wakes all A annotations doing linear position() scan.
+        let mut old_st = State::new(font.clone(), px(8.0));
+        old_st.set_texts(&old, &new, false);
+        layout_state(&mut old_st);
+        old_st.annotations = annotations.clone();
+        old_st.place();
+        let t2 = Instant::now();
+        for a in &annotations {
+            old_st.annotation_heights.insert(a.id.clone(), px(48.0));
+            old_st.place();
+            for other in &annotations {
+                let idx = old_st.annotations.iter().position(|x| x.id == other.id);
+                let top = idx.and_then(|i| {
+                    let (row, off) = old_st.placed.get(i).copied().flatten()?;
+                    Some(old_st.geometry.top(row) + old_st.geometry.text_height(row) + off)
+                });
+                black_box(top);
+            }
+        }
+        let old_ann_dt = t2.elapsed();
+
+        // New: each layout does O(log N) incremental update, then coalesced single geo bump reads all A tops in O(log N).
+        let mut new_st = State::new(font, px(8.0));
+        new_st.set_texts(&old, &new, false);
+        layout_state(&mut new_st);
+        new_st.annotations = annotations.clone();
+        new_st.place();
+        let t3 = Instant::now();
+        for a in &annotations {
+            new_st.update_annotation_height(&a.id, px(48.0));
+        }
+        for other in &annotations {
+            black_box(new_st.annotation_top(&other.id));
+        }
+        let new_ann_dt = t3.elapsed();
+        println!(
+            "diff annotation_laid_out (N={}, A={a_count}): old_cascade={old_ann_dt:?}, incremental_coalesced={new_ann_dt:?}, speedup={:.1}x",
+            new_st.rows.len(),
+            old_ann_dt.as_secs_f64() / new_ann_dt.as_secs_f64().max(1e-12)
+        );
+    }
+
+    #[test]
+    fn single_hunk_matches_hunks() {
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..80 {
+            old.push_str(&format!("old line {i}\n"));
+            if i % 10 == 3 {
+                new.push_str(&format!("changed line {i}\n"));
+            } else {
+                new.push_str(&format!("old line {i}\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        let mut st = State::new(font, px(8.0));
+        st.set_texts(&old, &new, false);
+        let all = st.hunks();
+        for (i, expected) in all.iter().enumerate() {
+            assert_eq!(st.hunk(i), Some(*expected));
+        }
+        assert_eq!(st.hunk(all.len()), None);
+    }
+
+    /// Run with `cargo test --release -p nsh-base --lib diff::controller::tests::bench_diff_hunk_actions -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_diff_hunk_actions() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut old = String::new();
+        let mut new = String::new();
+        for i in 0..10_000 {
+            old.push_str(&format!("line {i} unchanged content\n"));
+            if i % 10 == 5 {
+                new.push_str(&format!("line {i} MODIFIED content\n"));
+            } else {
+                new.push_str(&format!("line {i} unchanged content\n"));
+            }
+        }
+        let font = Font {
+            family: "monospace".into(),
+            size: px(14.0),
+            line_height: px(20.0),
+        };
+        let mut st = State::new(font, px(8.0));
+        st.set_texts(&old, &new, false);
+        let h_count = st.model.hunks.len();
+
+        let t0 = Instant::now();
+        for frame in 0..200 {
+            let hunks = st.hunks();
+            let base = (frame * 3) % h_count;
+            for k in 0..3 {
+                black_box(hunks.get((base + k) % h_count).copied());
+            }
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        for frame in 0..200 {
+            let base = (frame * 3) % h_count;
+            for k in 0..3 {
+                black_box(st.hunk((base + k) % h_count));
+            }
+        }
+        let new_dt = t1.elapsed();
+        println!(
+            "diff hunk_actions (H={h_count}, 200 scrolls): full_hunks={old_dt:?}, single_hunk={new_dt:?}, speedup={:.1}x",
+            old_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-12)
         );
     }
 }

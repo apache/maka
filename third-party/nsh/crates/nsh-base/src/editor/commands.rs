@@ -623,24 +623,23 @@ impl Editing<'_> {
                     starts[m] + before + rel
                 }
                 Place::Old(offset, bias) => {
-                    let mut shift = 0isize;
-                    for (k, (range, text)) in merged.iter().enumerate() {
-                        let before = range.end < offset
-                            || (range.end == offset
-                                && (range.start < offset || bias == Bias::Right));
-                        if before {
-                            shift = (starts[k] + text.len()) as isize - range.end as isize;
-                            continue;
+                    // Merged edits are disjoint and in order. Only the last
+                    // edit starting before this endpoint can still cover it.
+                    // At the endpoint itself only a right-biased insertion counts.
+                    let past = merged.partition_point(|(range, _)| {
+                        range.start < offset
+                            || (range.start == offset && range.is_empty() && bias == Bias::Right)
+                    });
+                    if let Some(i) = past.checked_sub(1) {
+                        let (range, text) = &merged[i];
+                        if offset < range.end && bias == Bias::Left {
+                            starts[i]
+                        } else {
+                            starts[i] + text.len() + offset.saturating_sub(range.end)
                         }
-                        if range.start < offset {
-                            return match bias {
-                                Bias::Left => starts[k],
-                                Bias::Right => starts[k] + text.len(),
-                            };
-                        }
-                        break;
+                    } else {
+                        offset
                     }
-                    offset.wrapping_add_signed(shift)
                 }
             };
             offset.min(new_len)
@@ -2224,6 +2223,39 @@ mod tests {
         let mut t = Test::with(&WIDE_BRACKETS, "（中）ˇ");
         assert_eq!(t.run(Command::MatchingBracket), Outcome::Moved);
         t.assert("ˇ（中）");
+    }
+
+    #[test]
+    fn selections_follow_adjacent_edits_and_insertions_at_their_edges() {
+        let mut t = Test::plain("a«bc»dˇef«gh»i");
+        t.edit(|cx| {
+            cx.replace(vec![
+                (0..1, "α".into()),
+                (1..1, "(".into()),
+                (3..3, ")".into()),
+                (4..4, "!".into()),
+                (5..7, "x".into()),
+                (7..8, "yz".into()),
+            ])
+        });
+        t.assert("α«(bc)»d!ˇe«xyz»i");
+        t.run(Command::Undo);
+        t.assert("a«bc»dˇef«gh»i");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_replace_at_many_selections() {
+        let count = 10_000;
+        let mut t = Test::plain(&"«a» ".repeat(count));
+        let edits = (0..count)
+            .map(|i| (2 * i..2 * i + 1, "abc".to_owned()))
+            .collect();
+        let start = std::time::Instant::now();
+        t.edit(|cx| cx.replace(edits));
+        eprintln!("replace {count}: {:?}", start.elapsed());
+        assert_eq!(t.selections.len(), count);
+        assert_eq!(t.selections.primary().range(), 4 * count - 4..4 * count - 1);
     }
 
     #[test]

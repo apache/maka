@@ -164,3 +164,76 @@ fn key_cost_with_a_decoration_on_each_block() {
         eprintln!("blocks {n:>6}: arrow p50 {p50:?} p95 {p95:?}");
     }
 }
+
+/// The caret's view: there is one, and only one.
+fn caret_view(app: &Headless) -> nsh_core::NodeId {
+    let carets: Vec<_> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|node| node.test_id.as_deref() == Some("rich-editor-caret"))
+        .collect();
+    assert_eq!(carets.len(), 1, "one caret");
+    carets[0].id
+}
+
+/// A key typed or an arrow pressed sends no keymap to the platform and
+/// keeps the caret's view, which only moves (#5520): binding Copy again on
+/// each move sent the whole key table.
+#[test]
+fn keys_keep_the_keymap_and_the_caret_view() {
+    use std::sync::Mutex;
+
+    use nsh_core::{MountBatch, MountItem};
+
+    let mut app = start(paragraphs(&["Hello world"]));
+    app.type_text("id:editor", "").unwrap();
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let log = seen.clone();
+    app.observe(move |_: &str, batch: &MountBatch| {
+        log.lock().unwrap().extend(batch.items.iter().cloned());
+    });
+    app.type_text("id:editor", "a").unwrap();
+    let caret = caret_view(&app);
+    let x = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|node| node.id == caret)
+            .unwrap()
+            .bounds
+            .origin
+            .x
+    };
+    seen.lock().unwrap().clear();
+    let before = x(&app);
+    for ch in ["b", "c", "d"] {
+        app.type_text("id:editor", ch).unwrap();
+    }
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    assert_eq!(caret_view(&app), caret, "the same caret view");
+    assert!(x(&app) > before, "the caret moved with the text");
+    let items = seen.lock().unwrap();
+    let keymaps = items
+        .iter()
+        .filter(|item| matches!(item, MountItem::Keymap(_)))
+        .count();
+    let made = items
+        .iter()
+        .filter(|item| matches!(item, MountItem::Create { id, .. } | MountItem::Delete { id, .. } if *id == caret))
+        .count();
+    assert_eq!(keymaps, 0, "no keymap sent");
+    assert_eq!(made, 0, "the caret view is not made again");
+
+    // Selecting text still binds Copy again: the key stops passing through.
+    drop(items);
+    app.press_key("shift+left").unwrap();
+    let keymaps = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|item| matches!(item, MountItem::Keymap(_)))
+        .count();
+    assert_eq!(keymaps, 1, "a keymap as the selection fills");
+}

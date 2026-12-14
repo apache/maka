@@ -1,4 +1,4 @@
-//! Web views: WebKitGTK 6.0 (`webkit6`, feature `webview`).
+//! Web views: WebKitGTK 6.0, opened on first use (`webkit`, feature `webview`).
 //!
 //! A `WebKitWebView` is a GTK widget like any other: hosted in its node's
 //! view and filling it ([`fill`]), it is drawn inside the view's snapshot
@@ -80,7 +80,7 @@ use std::{
     sync::Arc,
 };
 
-use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{
     Command, EventKind, EventPayload, JsonValue, PayloadValue, WebProps, WebSource,
     webview::{
@@ -89,14 +89,15 @@ use nsh_core::{
     },
 };
 use nsh_engine::{Access, EngineControl};
-use webkit6::{
-    CookiePersistentStorage, Download, DownloadError, LoadEvent, NavigationPolicyDecision,
-    NetworkError, NetworkSession, PolicyDecisionType, PolicyError, ResponsePolicyDecision,
-    URIRequest, UserContentInjectedFrames, UserContentManager, UserMediaPermissionRequest,
-    UserScript, UserScriptInjectionTime, UserStyleLevel, UserStyleSheet, WebView, prelude::*,
-};
 
-use super::{Emitter, UNSCROLLABLE, error, fill_sized};
+use super::{
+    Emitter, UNSCROLLABLE, error, fill_sized,
+    webkit::{
+        Download, LoadEvent, NavigationPolicyDecision, NetworkSession, PolicyDecisionType,
+        ResponsePolicyDecision, URIRequest, URIResponse, UserContentManager,
+        UserMediaPermissionRequest, UserScriptInjectionTime, WebView,
+    },
+};
 use crate::{decor::rgba, surface::Surface, view::NshView};
 
 /// The script message handler the bridge posts to.
@@ -264,7 +265,7 @@ impl WebHost {
     /// Makes the page with its first props: `incognito` gives it an
     /// ephemeral network session of its own, and it serves the app's URL
     /// schemes.
-    pub(super) fn new(surface: &Rc<Surface>, view: &NshView, p: &WebProps) -> Self {
+    pub(super) fn new(surface: &Rc<Surface>, view: &NshView, p: &WebProps) -> Result<Self, String> {
         let incognito = p.incognito;
         // Internal download events must outlive this view, so capture the
         // engine's handle now, while the app that mounts the view runs.
@@ -287,17 +288,14 @@ impl WebHost {
             next_download: Cell::new(0),
             evaluations: std::cell::OnceCell::new(),
         });
-        let content = UserContentManager::new();
-        content.register_script_message_handler(HANDLER, None);
+        let content = UserContentManager::new()?;
+        content.register_script_message_handler(HANDLER);
         let session = if incognito {
-            NetworkSession::new_ephemeral()
+            NetworkSession::new_ephemeral()?
         } else {
-            session(&surface.native.app_id.borrow())
+            session(&surface.native.app_id.borrow())?
         };
-        let web = WebView::builder()
-            .network_session(&session)
-            .user_content_manager(&content)
-            .build();
+        let web = WebView::new(&session, &content)?;
         let schemes = super::web_scheme::serve(&web, &p.url_schemes);
         let _ = shared
             .evaluations
@@ -315,7 +313,7 @@ impl WebHost {
         let download_started = {
             let shared = shared.clone();
             let page = web.clone();
-            session.connect_download_started(move |_, download| {
+            session.connect_download_started(move |download| {
                 // Every page of the app hears the app's session: only the
                 // page that started it answers for it.
                 if download.web_view().is_some_and(|view| view == page) {
@@ -325,8 +323,7 @@ impl WebHost {
         };
         let message = {
             let shared = shared.clone();
-            content.connect_script_message_received(Some(HANDLER), move |_, value| {
-                let data = value.to_str().to_string();
+            content.connect_script_message_received(HANDLER, move |data| {
                 shared.emit(EventKind::Message, || {
                     EventPayload::Map(vec![("data", PayloadValue::Str(data))])
                 });
@@ -339,7 +336,7 @@ impl WebHost {
             load_failed(&web, &shared),
             web.connect_web_process_terminated({
                 let shared = shared.clone();
-                move |_, reason| {
+                move |reason| {
                     log::warn!(target: "js", "web view: the page's process ended ({reason:?})");
                     if let Some(evaluations) = shared.evaluations.get() {
                         evaluations.process_terminated();
@@ -377,7 +374,7 @@ impl WebHost {
         history_keys(&web, surface);
         presses(&web, surface, view.id());
         fill_sized(view, web.upcast_ref());
-        WebHost {
+        Ok(WebHost {
             web,
             content,
             session,
@@ -389,7 +386,7 @@ impl WebHost {
             props: None,
             default_background,
             _schemes: schemes,
-        }
+        })
     }
 
     /// The page (to call outside the hosts' borrow).
@@ -424,15 +421,7 @@ impl WebHost {
             || p.injected_js_before != old.injected_js_before;
         if scripts_changed {
             self.content.remove_all_scripts();
-            let add = |source: &str, time: UserScriptInjectionTime| {
-                self.content.add_script(&UserScript::new(
-                    source,
-                    UserContentInjectedFrames::TopFrame,
-                    time,
-                    &[],
-                    &[],
-                ));
-            };
+            let add = |source: &str, time| self.content.add_script(source, time);
             add(BRIDGE, UserScriptInjectionTime::Start);
             if let Some(js) = &p.injected_js_before {
                 add(js, UserScriptInjectionTime::Start);
@@ -446,17 +435,11 @@ impl WebHost {
             if p.scrollable {
                 web.remove_css_class(UNSCROLLABLE);
             } else {
-                self.content.add_style_sheet(&UserStyleSheet::new(
-                    NO_SCROLL,
-                    UserContentInjectedFrames::TopFrame,
-                    UserStyleLevel::User,
-                    &[],
-                    &[],
-                ));
+                self.content.add_style_sheet(NO_SCROLL);
                 web.add_css_class(UNSCROLLABLE);
             }
         }
-        if let Some(settings) = WebViewExt::settings(web) {
+        if let Some(settings) = web.settings() {
             settings.set_user_agent(p.user_agent.as_deref());
             settings.set_enable_javascript_markup(p.javascript_enabled);
             settings.set_enable_back_forward_navigation_gestures(p.back_forward_gestures);
@@ -529,8 +512,7 @@ impl Drop for WebHost {
         if let Some(id) = self.message.take() {
             self.content.disconnect(id);
         }
-        self.content
-            .unregister_script_message_handler(HANDLER, None);
+        self.content.unregister_script_message_handler(HANDLER);
     }
 }
 
@@ -544,7 +526,7 @@ pub(super) fn command(web: &WebView, command: &Command) {
     };
     match (command, script) {
         (_, Some(js)) => {
-            web.evaluate_javascript(&js, None, None, None::<&gio::Cancellable>, |result| {
+            web.evaluate_javascript(&js, |result| {
                 // Scripts whose value cannot be returned still ran.
                 if let Err(err) = result {
                     log::debug!("web view: script: {err}");
@@ -558,7 +540,9 @@ pub(super) fn command(web: &WebView, command: &Command) {
         (Command::Load(load), _) => {
             // Only this request carries the headers; WebKit makes its
             // subresources' and later navigations' requests itself.
-            let request = URIRequest::new(&load.src);
+            let Ok(request) = URIRequest::new(&load.src) else {
+                return;
+            };
             if let Some(headers) = request.http_headers() {
                 for (name, value) in &load.headers {
                     headers.append(name, value);
@@ -574,14 +558,12 @@ pub(super) fn command(web: &WebView, command: &Command) {
 /// WebKit cannot show are not downloaded.
 fn decide_policy(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
     let shared = shared.clone();
-    web.connect_decide_policy(move |_, decision, kind| match kind {
+    web.connect_decide_policy(move |decision, kind| match kind {
         PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
             let url = decision
                 .downcast_ref::<NavigationPolicyDecision>()
-                .and_then(|d| d.navigation_action())
-                .and_then(|a| a.request())
+                .and_then(|d| d.request())
                 .and_then(|r| r.uri())
-                .map(|u| u.to_string())
                 .unwrap_or_default();
             if allows(
                 shared.access.as_deref(),
@@ -659,22 +641,22 @@ fn permission_request(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandler
     };
     let (microphone, camera) = (allows(WebMedia::Microphone), allows(WebMedia::Camera));
     if (microphone || camera)
-        && let Some(settings) = WebViewExt::settings(web)
+        && let Some(settings) = web.settings()
     {
         settings.set_enable_media_stream(true);
     }
-    web.connect_permission_request(move |_, request| {
+    web.connect_permission_request(move |request| {
         let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
             return false;
         };
-        let granted = !webkit6::functions::user_media_permission_is_for_display_device(media)
+        let granted = !media.is_for_display_device()
             && (!media.is_for_audio_device() || microphone)
             && (!media.is_for_video_device() || camera);
         if granted {
-            request.allow();
+            super::webkit::answer_permission(request, true);
         } else {
             log::warn!(target: "js", "web view media capture is not granted: add it to capabilities.webview.media");
-            request.deny();
+            super::webkit::answer_permission(request, false);
         }
         true
     })
@@ -727,12 +709,11 @@ fn load_changed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
 
 fn load_failed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
     let shared = shared.clone();
-    web.connect_load_failed(move |_, _, _, err| {
+    web.connect_load_failed(move |err| {
         shared.failed.set(true);
         // Stopped, replaced by another navigation, or a response refused
         // above: not errors.
-        let cancelled = err.matches(NetworkError::Cancelled)
-            || err.matches(PolicyError::FrameLoadInterruptedByPolicyChange);
+        let cancelled = super::webkit::is_cancelled_load(err);
         if !cancelled {
             let message = err.message().to_owned();
             shared.emit(EventKind::Error, || error(message));
@@ -792,32 +773,30 @@ fn started_download(shared: &Rc<Shared>, download: &Download) {
     {
         let shared = shared.clone();
         let state = state.clone();
-        handlers.push(
-            download.connect_decide_destination(move |download, _suggested| {
-                // `true` in every case: WebKit never chooses a destination of
-                // its own (`~/Downloads`); the core picks one or cancels.
-                if !state.offered.replace(true) {
-                    // A view being torn down offers nothing: the core has no
-                    // session for it, and nothing may be written.
-                    if shared.live.get() && shared.offers_downloads() {
-                        let offer = offer_of(&state, download);
-                        shared.report(EventKind::DownloadOffer, webview::download_offer(&offer));
-                    } else {
-                        // Nothing holds it: nothing may be written.
-                        state.ended.set(true);
-                        state.disconnect();
-                        shared.downloads.borrow_mut().remove(&state.id);
-                        download.cancel();
-                    }
+        handlers.push(download.connect_decide_destination(move |download| {
+            // `true` in every case: WebKit never chooses a destination of
+            // its own (`~/Downloads`); the core picks one or cancels.
+            if !state.offered.replace(true) {
+                // A view being torn down offers nothing: the core has no
+                // session for it, and nothing may be written.
+                if shared.live.get() && shared.offers_downloads() {
+                    let offer = offer_of(&state, download);
+                    shared.report(EventKind::DownloadOffer, webview::download_offer(&offer));
+                } else {
+                    // Nothing holds it: nothing may be written.
+                    state.ended.set(true);
+                    state.disconnect();
+                    shared.downloads.borrow_mut().remove(&state.id);
+                    download.cancel();
                 }
-                true
-            }),
-        );
+            }
+            true
+        }));
     }
     {
         let shared = shared.clone();
         let state = state.clone();
-        handlers.push(download.connect_created_destination(move |_, _| {
+        handlers.push(download.connect_created_destination(move || {
             // The core's staging file exists now and WebKit writes it: its
             // `StartDownload` is answered, never a later completion.
             state.started.set(true);
@@ -829,8 +808,8 @@ fn started_download(shared: &Rc<Shared>, download: &Download) {
     {
         let shared = shared.clone();
         let state = state.clone();
-        handlers.push(download.connect_failed(move |_, err| {
-            let cancelled = err.matches(DownloadError::CancelledByUser);
+        handlers.push(download.connect_failed(move |err| {
+            let cancelled = super::webkit::is_cancelled_download(err);
             state.ended.set(true);
             state.disconnect();
             shared.downloads.borrow_mut().remove(&state.id);
@@ -1023,7 +1002,6 @@ fn offer_of(state: &DownloadState, download: &Download) -> DownloadOffer {
         .as_ref()
         .and_then(|response| response.uri())
         .or_else(|| request.as_ref().and_then(|request| request.uri()))
-        .map(|uri| uri.to_string())
         .unwrap_or_default();
     let suggested = response
         .as_ref()
@@ -1031,15 +1009,9 @@ fn offer_of(state: &DownloadState, download: &Download) -> DownloadOffer {
     DownloadOffer {
         id: state.id.clone(),
         filename: download_name(suggested.as_deref().unwrap_or_default(), &url),
-        mime_type: response
-            .as_ref()
-            .and_then(|response| response.mime_type())
-            .map(|mime| mime.to_string()),
+        mime_type: response.as_ref().and_then(|response| response.mime_type()),
         bytes: response.as_ref().and_then(declared_bytes),
-        method: request
-            .as_ref()
-            .and_then(|request| request.http_method())
-            .map(|method| method.to_string()),
+        method: request.as_ref().and_then(|request| request.http_method()),
         url,
         source: WebDownloadSource::Transfer,
     }
@@ -1048,7 +1020,7 @@ fn offer_of(state: &DownloadState, download: &Download) -> DownloadOffer {
 /// The size the response declares, when it describes the bytes the file
 /// receives: a `Content-Encoding` other than `identity` makes
 /// `Content-Length` the encoded body's size, not the file's.
-fn declared_bytes(response: &webkit6::URIResponse) -> Option<u64> {
+fn declared_bytes(response: &URIResponse) -> Option<u64> {
     if response
         .http_headers()
         .and_then(|headers| headers.one("content-encoding"))
@@ -1127,14 +1099,8 @@ fn file_name(suggested: &str) -> String {
 /// `{ url, title, loading, canGoBack, canGoForward }` of a page.
 fn navigation_state(web: &WebView, loading: bool) -> EventPayload {
     EventPayload::Map(vec![
-        (
-            "url",
-            PayloadValue::Str(web.uri().map(|u| u.to_string()).unwrap_or_default()),
-        ),
-        (
-            "title",
-            PayloadValue::Str(web.title().map(|t| t.to_string()).unwrap_or_default()),
-        ),
+        ("url", PayloadValue::Str(web.uri().unwrap_or_default())),
+        ("title", PayloadValue::Str(web.title().unwrap_or_default())),
         ("loading", PayloadValue::Bool(loading)),
         ("canGoBack", PayloadValue::Bool(web.can_go_back())),
         ("canGoForward", PayloadValue::Bool(web.can_go_forward())),
@@ -1303,34 +1269,32 @@ thread_local! {
 }
 
 /// The network session of app `app_id`.
-fn session(app_id: &str) -> NetworkSession {
+fn session(app_id: &str) -> Result<NetworkSession, String> {
     shared_session(app_id, || {
         let (data, cache) = folders(app_id);
         if let Err(err) = std::fs::create_dir_all(&data) {
             log::warn!("web view: cannot create {}: {err}", data.display());
         }
-        let session = NetworkSession::new(data.to_str(), cache.to_str());
+        let session = NetworkSession::new(data.to_str(), cache.to_str())?;
         // Cookies outlive the app, as other website data does.
-        if let Some(cookies) = session.cookie_manager() {
-            cookies.set_persistent_storage(
-                &data.join("cookies.sqlite").to_string_lossy(),
-                CookiePersistentStorage::Sqlite,
-            );
-        }
-        session
+        session.persist_cookies(&data.join("cookies.sqlite").to_string_lossy());
+        Ok(session)
     })
 }
 
 /// The session app `app_id`'s web views use, else the one `new` makes.
-fn shared_session(app_id: &str, new: impl FnOnce() -> NetworkSession) -> NetworkSession {
+fn shared_session(
+    app_id: &str,
+    new: impl FnOnce() -> Result<NetworkSession, String>,
+) -> Result<NetworkSession, String> {
     SESSIONS.with(|sessions| {
         let mut sessions = sessions.borrow_mut();
         if let Some(session) = sessions.get(app_id).and_then(|weak| weak.upgrade()) {
-            return session;
+            return Ok(session);
         }
-        let session = new();
+        let session = new()?;
         sessions.insert(app_id.to_owned(), session.downgrade());
-        session
+        Ok(session)
     })
 }
 
@@ -1363,12 +1327,19 @@ mod tests {
     fn web_views_share_a_session_that_ends_with_the_last() {
         crate::gtk_test::run(|| {
             let ephemeral = || NetworkSession::new_ephemeral();
-            let first = shared_session("sessions.test", ephemeral);
-            let web = WebView::builder().network_session(&first).build();
+            let first = match shared_session("sessions.test", ephemeral) {
+                Ok(first) => first,
+                Err(err) => {
+                    eprintln!("{err}: skipped");
+                    return;
+                }
+            };
+            let content = UserContentManager::new().unwrap();
+            let web = WebView::new(&first, &content).unwrap();
             let ended = first.downgrade();
             drop(first);
             // A second web view of the app gets the first one's session.
-            let second = shared_session("sessions.test", ephemeral);
+            let second = shared_session("sessions.test", ephemeral).unwrap();
             assert_eq!(web.network_session().as_ref(), Some(&second));
             drop(second);
             drop(web);

@@ -1827,6 +1827,7 @@ mount(() => (
               {
                 key: "more",
                 symbol: "ellipsis.circle",
+                badge: "",
                 menu: [
                   {
                     label: suspended() ? "Reinstate" : "Suspend",
@@ -1845,7 +1846,12 @@ mount(() => (
                   },
                 ],
               },
-              { key: "add", systemItem: "add", onPress: () => log.update((l) => [...l, "press add"]) },
+              {
+                key: "add",
+                systemItem: "add",
+                badge: "99+",
+                onPress: () => log.update((l) => [...l, "press add"]),
+              },
             ],
           }}
         >
@@ -1888,6 +1894,10 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
     );
+    // No badge; `""`, a dot; a text, shown as given.
+    assert_eq!(config.right_items[0].badge, None);
+    assert_eq!(config.right_items[1].badge.as_deref(), Some(""));
+    assert_eq!(config.right_items[2].badge.as_deref(), Some("99+"));
     let menu = config.right_items[1].menu.as_ref().expect("more menu");
     assert_eq!(menu.len(), 2);
     let suspend_id = match &menu[0] {
@@ -2331,6 +2341,49 @@ fn set_routes_keeps_the_pages_of_routes_of_every_kind() {
         last.map(String::as_str),
         Some("made a a 1 page NaN b 1 NaN"),
         "{all:?}"
+    );
+}
+
+const HEADER_ITEM_BADGES: &str = r#"
+import { mount, Text } from "nsh";
+import { NavPage } from "nsh/base";
+
+function attempt(badge: unknown) {
+  try {
+    <NavPage title="page" ios={{ headerRightItems: [{ symbol: "bell", badge: badge as never }] }} />;
+    return "rendered";
+  } catch (e) {
+    const error = e as Error;
+    return `${error.name}(${error.message})`;
+  }
+}
+const results = [
+  `text:${attempt("3")}`,
+  `dot:${attempt("")}`,
+  `none:${attempt(undefined)}`,
+  `number:${attempt(3)}`,
+  `object:${attempt({ count: 3 })}`,
+];
+mount(() => <Text>{results.join(" ")}</Text>);
+"#;
+
+/// A header item's `badge` is a string; any other value (a number, an
+/// object) throws a `TypeError` naming the prop.
+#[test]
+fn header_item_badges_other_than_strings_throw() {
+    let (_engine, rx) = start_app(HEADER_ITEM_BADGES);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let wrong = "TypeError(nsh: ios.headerRightItems: a header item's badge is a string \
+                 (`\"\"`: a dot))";
+    assert_eq!(
+        texts(&first),
+        [format!(
+            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong}"
+        )],
+        "{:?}",
+        texts(&first)
     );
 }
 

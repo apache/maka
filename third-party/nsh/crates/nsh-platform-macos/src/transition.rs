@@ -265,8 +265,8 @@ fn ancestor_dying(view: &NshView) -> bool {
     false
 }
 
-/// One display frame (`now` in ms) of `view`'s animations: what it has
-/// left, its next end in seconds.
+/// One frame (`now` in ms, a display frame's or a deadline's) of
+/// `view`'s animations: what it has left, its next end in seconds.
 fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
@@ -285,7 +285,11 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         }
         let was_none = s.style.is_none();
         let style = s.style.get_or_insert_with(Box::default);
-        let step = live.step(now, &mut s.frame, style);
+        let step = if surface.display_frame() {
+            live.step_frame(now, &mut s.frame, style)
+        } else {
+            live.step(now, &mut s.frame, style)
+        };
         if was_none && !step.restyled {
             s.style = None;
         }

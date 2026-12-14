@@ -721,6 +721,11 @@ impl Ed {
         self.props.completion.get_untracked()
     }
 
+    /// Whether the editor is read-only.
+    fn read_only(&self) -> bool {
+        self.props.read_only.get_untracked()
+    }
+
     /// The keys of the list and of inline completion, bound while they
     /// show (after the editor's own, so they win), and the list closing
     /// when the caret scrolls out of view.
@@ -816,6 +821,11 @@ impl Ed {
         if !self.completion_on() || self.completion.inner.borrow().inserting {
             return;
         }
+        if self.read_only() {
+            self.hide_completions();
+            self.hide_inline_completion();
+            return;
+        }
         self.hide_inline_completion();
         enum Next {
             Request(usize, EditorCompletionTrigger, Option<String>, bool),
@@ -902,6 +912,10 @@ impl Ed {
             return;
         }
         self.hide_inline_completion();
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let keep = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
@@ -941,6 +955,10 @@ impl Ed {
             return;
         }
         self.hide_inline_completion();
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let keep = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
@@ -959,6 +977,10 @@ impl Ed {
     /// edits, and an edit outside them ends the walk.
     pub(crate) fn snippet_edited(&self, changes: &[Change]) {
         if changes.is_empty() {
+            return;
+        }
+        if self.read_only() {
+            self.end_snippet();
             return;
         }
         let ended = {
@@ -1000,6 +1022,10 @@ impl Ed {
         character: Option<String>,
         again: bool,
     ) {
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let event = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1038,7 +1064,7 @@ impl Ed {
 
     /// `showCompletions`: asks at the caret, the query the word before it.
     pub(crate) fn show_completions(&self) {
-        if !self.completion_on() || self.props.read_only.get_untracked() {
+        if !self.completion_on() || self.read_only() {
             return;
         }
         let start = {
@@ -1062,6 +1088,11 @@ impl Ed {
         items: Vec<EditorCompletionItem>,
         incomplete: bool,
     ) {
+        // Ignore in-flight completion answers once the editor is read-only.
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let fresh = {
             let st = self.st.borrow();
             let inner = self.completion.inner.borrow();
@@ -1092,6 +1123,10 @@ impl Ed {
 
     /// Filters the list by the query as it is now, the best match selected.
     fn refine_completions(&self) {
+        if self.read_only() {
+            self.hide_completions();
+            return;
+        }
         let shown = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1196,6 +1231,13 @@ impl Ed {
     /// Accepts hit `index` (the selected one with `None`): its text
     /// replaces its range, as one undo step.
     fn accept_completion(&self, index: Option<usize>) {
+        // Never start a snippet, move selections, or emit CompletionAccept on a
+        // read-only editor even if an accept arrives before the prop effect runs.
+        if self.read_only() {
+            self.hide_completions();
+            self.end_snippet();
+            return;
+        }
         let found = {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1247,6 +1289,10 @@ impl Ed {
     /// Starts walking the placeholders of `parsed`, inserted at `at`: the
     /// first stop is selected.
     fn start_snippet(&self, at: usize, parsed: &snippet::Parsed) {
+        if self.read_only() {
+            self.end_snippet();
+            return;
+        }
         let stops: Vec<Vec<Range<usize>>> = parsed
             .stops()
             .into_iter()
@@ -1272,6 +1318,10 @@ impl Ed {
     /// Tab in a snippet: the next placeholder, or with `back` the one
     /// before. Tab after the last stop ends the walk.
     fn snippet_tab(&self, back: bool) {
+        if self.read_only() {
+            self.end_snippet();
+            return;
+        }
         let ranges = {
             let mut inner = self.completion.inner.borrow_mut();
             let Some(snippet) = inner.snippet.as_mut() else {
@@ -1383,7 +1433,16 @@ impl Ed {
     /// Asks for an inline completion once typing pauses: one task waits,
     /// whatever the number of keystrokes.
     fn schedule_inline_completion(&self) {
-        let delay = self.props.inline_completion_delay.get_untracked().max(0.0);
+        if self.read_only() {
+            self.hide_inline_completion();
+            return;
+        }
+        let Some(due) = inline_due(self.props.inline_completion_delay.get_untracked()) else {
+            let mut inner = self.completion.inner.borrow_mut();
+            inner.inline = None;
+            inner.inline_due = None;
+            return;
+        };
         {
             let st = self.st.borrow();
             let mut inner = self.completion.inner.borrow_mut();
@@ -1396,7 +1455,7 @@ impl Ed {
                 version: st.buffer.version(),
                 text: None,
             });
-            inner.inline_due = Some(now() + Duration::from_secs_f64(delay / 1000.0));
+            inner.inline_due = Some(due);
             if inner.inline_waiting {
                 return;
             }
@@ -1422,6 +1481,10 @@ impl Ed {
     /// The pause ended: asks, unless the caret or the text moved on or the
     /// list shows.
     fn request_inline_completion(&self) {
+        if self.read_only() {
+            self.hide_inline_completion();
+            return;
+        }
         if self.completion.open.get_untracked() || !self.focused.get_untracked() {
             return;
         }
@@ -1452,7 +1515,8 @@ impl Ed {
     /// The app's answer to inline request `id`: its text shows at the
     /// caret, unless stale.
     pub(crate) fn present_inline_completion(&self, id: u32, text: String) {
-        if text.is_empty() {
+        // Ignore in-flight inline answers once the editor is read-only.
+        if self.read_only() || text.is_empty() {
             self.hide_inline_completion();
             return;
         }
@@ -1489,6 +1553,11 @@ impl Ed {
 
     /// Tab: inserts the inline completion at the caret.
     fn accept_inline_completion(&self) {
+        if self.read_only() {
+            self.hide_inline_completion();
+            self.end_snippet();
+            return;
+        }
         let found = {
             let inner = self.completion.inner.borrow();
             inner
@@ -1501,6 +1570,20 @@ impl Ed {
         self.end_snippet();
         self.insert_completion(vec![(at..at, text)]);
     }
+}
+
+/// Converts `inline_completion_delay` (milliseconds) into the instant the
+/// typing pause ends; returns `None` when the delay is `+Infinity` or
+/// overflows `Duration` or `Instant`, so no inline completion is scheduled.
+fn inline_due(ms: f64) -> Option<Instant> {
+    // Preserve clamping of `NaN` and non-positive delays to an immediate
+    // request, and reject values that overflow `Duration` or `Instant`.
+    if ms.is_nan() || ms <= 0.0 {
+        return Some(now());
+    }
+    Duration::try_from_secs_f64(ms / 1000.0)
+        .ok()
+        .and_then(|delay| now().checked_add(delay))
 }
 
 /// The edits accepting an item makes: `range` (around the primary caret)
@@ -2501,5 +2584,41 @@ mod tests {
         assert_eq!(w.selected_ranges(), vec![5..8]);
         w.tab(false);
         assert_eq!(w.selected_ranges(), vec![8..8]);
+    }
+
+    #[test]
+    fn inline_due_handles_immediate_finite_and_unrepresentable_delays() {
+        for ms in [f64::NAN, 0.0, -0.0, -50.0, f64::NEG_INFINITY] {
+            let before = now();
+            let due = inline_due(ms).expect("non-positive or NaN delay resolves immediately");
+            let after = now();
+            assert!((before..=after).contains(&due), "ms={ms}");
+        }
+
+        // `250.0 / 1000.0 == 0.25` is exact in binary floating point.
+        let before = now();
+        let due = inline_due(250.0).expect("finite delay resolves");
+        let after = now();
+        let delay = Duration::from_millis(250);
+        assert!((before + delay..=after + delay).contains(&due));
+
+        for ms in [f64::INFINITY, 1e30, f64::MAX] {
+            assert_eq!(inline_due(ms), None, "ms={ms}");
+        }
+
+        // `1e22` ms = `1e19` s fits in `Duration` (< `u64::MAX` s). It
+        // overflows `Instant::checked_add` on macOS and Linux (`i64` s), so no
+        // completion is scheduled; Windows' `Instant` holds a `Duration` and
+        // takes it, a time that never comes.
+        assert!(Duration::try_from_secs_f64(1e22 / 1000.0).is_ok());
+        let due = inline_due(1e22);
+        if cfg!(windows) {
+            assert!(due.is_some_and(|due| due > now()));
+        } else {
+            assert_eq!(due, None);
+        }
+        // `1e18` ms = `1e15` s fits in `Duration` and never panics regardless
+        // of the platform's `Instant` range.
+        let _ = inline_due(1e18);
     }
 }

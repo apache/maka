@@ -68,7 +68,12 @@ impl Want {
     /// at (`declared`: the size its source gives, in points).
     pub fn longest(&self, natural: Natural, density: f32, declared: Option<Size<Points>>) -> u32 {
         let points = declared
-            .filter(|s| s.width.0 > 0.0 && s.height.0 > 0.0)
+            .filter(|s| {
+                s.width.0.is_finite()
+                    && s.height.0.is_finite()
+                    && s.width.0 > 0.0
+                    && s.height.0 > 0.0
+            })
             .unwrap_or_else(|| natural.points(density));
         let mut px = (wanted(points, self.size, self.mode) as f32 * self.scale).ceil() as u32;
         match natural {
@@ -449,6 +454,30 @@ mod tests {
             source: source.into(),
             longest,
             frames: Frames::All,
+        }
+    }
+
+    #[test]
+    fn invalid_declared_sizes_do_not_drive_decode_buckets() {
+        let natural = Natural::Pixels(100, 50);
+        let want = Want::natural(1.0);
+        let without_declared = want.longest(natural, 1.0, None);
+        for (width, height) in [
+            (0.0, 10.0),
+            (10.0, 0.0),
+            (-1.0, 10.0),
+            (10.0, -1.0),
+            (f32::NAN, 10.0),
+            (10.0, f32::NAN),
+            (f32::INFINITY, 10.0),
+            (10.0, f32::NEG_INFINITY),
+        ] {
+            let declared = crate::geometry::size(Points(width), Points(height));
+            assert_eq!(
+                want.longest(natural, 1.0, Some(declared)),
+                without_declared,
+                "{width}x{height}"
+            );
         }
     }
 

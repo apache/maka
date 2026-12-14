@@ -169,7 +169,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Install nsh, the Android SDK and a JDK, and write the keystore from a secret, then:
+      - uses: native-shell/setup-nsh@v1
+        with:
+          components: android
+      # Install the Android SDK and a JDK, and write the keystore from a secret, then:
       - run: nsh package --target android --format aab --keystore release.jks --key-alias upload --build ${{ github.run_number }}
         env:
           NSH_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -181,7 +184,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # Install nsh, import the certificate into a keychain and write the profile and .p8 key from secrets, then:
+      - uses: native-shell/setup-nsh@v1
+        with:
+          components: ios
+      # Import the certificate into a keychain and write the profile and .p8 key from secrets, then:
       - run: nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" --profile AppStore.mobileprovision --build ${{ github.run_number }}
       - run: nsh publish ios .nsh/out/Notes.ipa
         env:
@@ -480,6 +486,7 @@ Once per app:
 | `build` | `versionCode` | Must be higher than every version code uploaded for the app, on any track. |
 | `icon` | The launcher icon | One PNG, or an adaptive icon with a monochrome layer for themed icons ([Icons](./packaging.md#icons)). |
 | `android.targetSdk` | `targetSdkVersion` | Default 35. Google Play requires a recent level for new apps and updates ([Target API level](./packaging.md#target-api-level)). |
+| `android.minSdk` | `minSdkVersion` | Default 26. Google Play does not offer the app to devices below it ([Minimum API level](./packaging.md#minimum-api-level)). |
 | `android.permissions` | `<uses-permission>` | Declared permissions; Play Console asks for a declaration for some of them ([Permissions](./packaging.md#permissions)). |
 
 ### Build the bundle
