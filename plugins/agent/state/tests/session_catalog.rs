@@ -1018,6 +1018,20 @@ async fn profile_ids(catalog: &SessionCatalog, filter: Filter) -> Vec<String> {
     scoped_ids(catalog, CatalogScope::Profile, filter).await
 }
 
+async fn assert_only_needs_you(catalog: &SessionCatalog, filter: Filter, expected_id: &str) {
+    let page = catalog
+        .page(CatalogScope::Profile, None, Position::Start, filter, 1)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page
+        .sessions
+        .iter()
+        .map(|r| r.metadata.id.as_str())
+        .collect();
+    assert_eq!(ids, vec![expected_id]);
+    assert!(page.next_cursor.is_none());
+}
+
 async fn terminate_run(store: &Store, run: RunId, at: i64) {
     let claim = store.claim(run).await.unwrap();
     let head = maka_agent_state::Head::from(&store.frontier(run).await.unwrap());
@@ -1469,16 +1483,22 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
         .unwrap();
 
     create_session(&root, "s_mid", "Midpoint", 3_000, None).await;
+    // Give s_mid a valid live pending interaction for owner so limit=1 + next_cursor.is_none()
+    // assertions below detect any false positive from KEYS_BASE_SQL before records() re-filters.
+    establish_pending_interactions(&store, &owner, "s_mid", &["req-mid"], 3_000).await;
     create_session(&root, "s_cut", "Cutoff Session", 1_050, None).await;
 
     // Establish an unanswered pending interaction on pre_run (t=5_000), verify it surfaces
     // while live, then terminate pre_run without answering so the pending row remains with live=0.
     establish_pending_interactions(&store, &owner, "s_cut", &["req-pre"], 5_000).await;
     let pre_run = store.latest_run("s_cut".into()).await.unwrap().unwrap();
-    assert_eq!(profile_ids(&catalog, f_needs.clone()).await, vec!["s_cut"]);
+    assert_eq!(
+        profile_ids(&catalog, f_needs.clone()).await,
+        vec!["s_cut", "s_mid"]
+    );
     terminate_run(&store, pre_run, 5_100).await;
 
-    assert!(profile_ids(&catalog, f_needs.clone()).await.is_empty());
+    assert_only_needs_you(&catalog, f_needs.clone(), "s_mid").await;
     assert_eq!(
         profile_ids(&catalog, root_filter()).await,
         vec!["s_cut", "s_mid", "s_src"]
@@ -1538,7 +1558,7 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
         profile_ids(&catalog, root_filter()).await,
         vec!["s_mid", "s_src"]
     );
-    assert!(profile_ids(&catalog, f_needs.clone()).await.is_empty());
+    assert_only_needs_you(&catalog, f_needs.clone(), "s_mid").await;
 
     // Live post-marker pending interaction from a different RunOwner must stay owner-isolated.
     let other_owner: RunOwner = serde_json::from_value(
@@ -1553,7 +1573,7 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
         profile_ids(&catalog, root_filter()).await,
         vec!["s_mid", "s_src"]
     );
-    assert!(profile_ids(&catalog, f_needs.clone()).await.is_empty());
+    assert_only_needs_you(&catalog, f_needs.clone(), "s_mid").await;
     assert_eq!(
         profile_ids(&other_catalog, f_needs.clone()).await,
         vec!["s_cut"]
@@ -1575,6 +1595,6 @@ async fn catalog_historical_cutoff_and_owner_isolation_for_admissions_and_pendin
             .iter()
             .map(|r| (r.metadata.id.as_str(), r.status.pending_interaction_since))
             .collect::<Vec<_>>(),
-        vec![("s_cut", Some(6_010))]
+        vec![("s_cut", Some(6_010)), ("s_mid", Some(3_010))]
     );
 }
