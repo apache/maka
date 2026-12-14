@@ -386,13 +386,42 @@ export function packLauncherSections<Row>(
   return sections;
 }
 
-export function buildSearchSections<Row>(options: {
+function groupResultSections<Row extends { section?: string | undefined }>(
+  results: readonly Row[],
+): LauncherSectionGroup<Row>[] {
+  if (!results.some((row) => typeof row.section === 'string' && row.section.length > 0)) {
+    return [{ key: 'results', title: null, rows: results }];
+  }
+  const groups: { key: string; title: string | null; rows: Row[] }[] = [];
+  const byTitle = new Map<string | null, { key: string; title: string | null; rows: Row[] }>();
+  for (const row of results) {
+    const title = typeof row.section === 'string' && row.section.length > 0 ? row.section : null;
+    let group = byTitle.get(title);
+    if (!group) {
+      group = {
+        key: title === null ? 'results' : `section:${title}`,
+        title,
+        rows: [],
+      };
+      byTitle.set(title, group);
+      groups.push(group);
+    }
+    group.rows.push(row);
+  }
+  return groups;
+}
+
+export function buildSearchSections<Row extends { section?: string | undefined }>(options: {
   results: readonly Row[];
   fallbacks: readonly Row[];
   fallbackTitle: string;
+  grouped?: boolean | undefined;
 }): LauncherSection<Row>[] {
+  const resultGroups = options.grouped
+    ? groupResultSections(options.results)
+    : [{ key: 'results', title: null, rows: options.results }];
   return packLauncherSections([
-    { key: 'results', title: null, rows: options.results },
+    ...resultGroups,
     { key: 'fallbacks', title: options.fallbackTitle, rows: options.fallbacks },
   ]);
 }

@@ -29,15 +29,15 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 const BASE: &str = "WITH RECURSIVE base AS (
- SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY m.at DESC,m.sequence DESC LIMIT 1),0),COALESCE((SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.at DESC,m.sequence DESC LIMIT 1),0)) AS updated_at,s.archived,s.configuration,
+ SELECT s.id,s.revision,s.created_at,max(s.updated_at,COALESCE((SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY m.at DESC,m.sequence DESC LIMIT 1),0),COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.at DESC,m.sequence DESC LIMIT 1) END,0)) AS updated_at,s.archived,s.configuration,
  b.id AS binding_id,b.workspace_json,b.permission_epoch,b.metadata_epoch,
  COALESCE(k.revision,0) AS control_revision,k.read_message,k.lineage,
  CASE WHEN room.session IS NOT NULL THEN COALESCE(a.last_sequence,0)>COALESCE(k.read_through,0)
  WHEN source.run IS NULL THEN COALESCE(a.terminal_sequence,0)>COALESCE(k.read_through,0)
  ELSE EXISTS(SELECT 1 FROM agent_catalog_runs unread_run WHERE unread_run.owner=?1 AND unread_run.session=s.id AND unread_run.admission_sequence>source.sequence AND unread_run.terminal_sequence>max(COALESCE(k.read_through,0),source.sequence)) END AS has_unread,
- COALESCE((SELECT message FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1),(SELECT message FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS tail,
- COALESCE((SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1),(SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS message_at,
- COALESCE((SELECT substr(COALESCE(json_extract(body_json,'$.content.display_text'),json_extract(body_json,'$.content.text')),1,160) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1),(SELECT preview FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS preview,
+ COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT message FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT message FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS tail,
+ COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT at FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS message_at,
+ COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT substr(COALESCE(json_extract(body_json,'$.content.display_text'),json_extract(body_json,'$.content.text')),1,160) FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY sequence DESC LIMIT 1) END,(SELECT preview FROM agent_catalog_messages m WHERE m.owner=?1 AND m.session=s.id AND m.sequence>COALESCE(source.sequence,0) ORDER BY sequence DESC LIMIT 1)) AS preview,
  (SELECT MIN(p.created_at) FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request
   JOIN agent_run_specs spec ON spec.run=q.run JOIN agent_catalog_runs pending_run ON pending_run.run=q.run WHERE p.session=s.id AND spec.owner=?1 AND pending_run.live=1 AND pending_run.admission_sequence>COALESCE(source.sequence,0)) AS pending_since,
  r.run,r.terminal,r.stopped,r.blocked AS run_blocked,r.unknown_effects AS run_unknown,r.cleanup_pending AS run_cleanup,r.late_sequence,
@@ -60,7 +60,7 @@ const BASE: &str = "WITH RECURSIVE base AS (
  -max(s.created_at,COALESCE((SELECT m.at FROM agent_catalog_runs admitted
   JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence
   WHERE admitted.owner=?1 AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)
-  ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE((SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1),0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
+  ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
  FROM session_control s
  JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
  LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
@@ -83,7 +83,7 @@ const CANDIDATE_FILTERS: &str = "AND (?4 IS NULL OR s.id=?4)
  AND (?5 IS NULL OR json_extract(b.workspace_json,'$.path')=?5)
  AND (?6 IS NULL OR substr(s.id,1,length(?6))=?6)
  AND (?7 IS NULL OR json_extract(b.workspace_json,'$.projectId')=?7)
- AND instr(COALESCE(json_extract(s.configuration,'$.title'),''),?8)>0
+ AND (?8='' OR instr(COALESCE(json_extract(s.configuration,'$.title'),''),?8)>0)
  AND (?9 IS NULL OR json_extract(s.configuration,'$.parentSessionId')=?9)
  AND (?10=0 OR (?10=1 AND s.archived=0) OR (?10=2 AND s.archived=1))
  AND (?13 IS NULL OR (room.session IS NOT NULL)=?13)
@@ -137,20 +137,17 @@ const RECORD_BUCKETS: [usize; 4] = [8, 32, 128, 256];
 static KEYS_BASE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH base AS (
- SELECT s.id, s.catalog_unpinned AS unpinned,
-  (SELECT MIN(p.created_at) FROM agent_interaction_pending p JOIN agent_interaction_requests q ON q.request=p.request
-   JOIN agent_run_specs spec ON spec.run=q.run JOIN agent_catalog_runs pending_run ON pending_run.run=q.run
-   WHERE p.session=s.id AND spec.owner=?1 AND pending_run.live=1 AND pending_run.admission_sequence>COALESCE(source.sequence,0)) AS pending_since,
+ SELECT s.id, s.catalog_unpinned AS unpinned, source.sequence AS source_seq,
   (?14=1 AND COALESCE(json_extract(k.lineage,'$.origin.side'),json_extract(k.lineage,'$.branch.side'),0)=1
    AND EXISTS(SELECT 1 FROM session_control p WHERE p.id=COALESCE(json_extract(k.lineage,'$.origin.parent_session_id'),json_extract(k.lineage,'$.branch.parent_session_id'))
     AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=p.id AND d.remove_session=1))) AS tucked,
   -max(s.created_at,COALESCE((SELECT m.at FROM agent_catalog_runs admitted
    JOIN agent_catalog_messages m ON m.owner=admitted.owner AND m.session=admitted.session AND m.sequence=admitted.admission_sequence
    WHERE admitted.owner=?1 AND admitted.session=s.id AND admitted.admission_sequence>COALESCE(source.sequence,0)
-   ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE((SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1),0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
+   ORDER BY admitted.admission_sequence DESC LIMIT 1),0),COALESCE(CASE WHEN room.session IS NOT NULL THEN (SELECT m.at FROM agent_room_messages m WHERE m.owner=?1 AND m.session=s.id ORDER BY m.sequence DESC LIMIT 1) END,0),COALESCE(CAST(json_extract(source_summary.summary_json,'$.summary.updatedAt') AS INTEGER),0)) AS recency
  FROM session_control s
  JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
- LEFT JOIN workspace_bindings b ON b.id=json_extract(s.configuration,'$.workspace.id')
+ LEFT JOIN workspace_bindings b ON b.id=CASE WHEN ?5 IS NOT NULL OR ?7 IS NOT NULL THEN json_extract(s.configuration,'$.workspace.id') END
  LEFT JOIN agent_catalog_controls k ON k.owner=?1 AND k.session=s.id
  LEFT JOIN agent_rooms room ON room.owner=?1 AND room.session=s.id
  LEFT JOIN agent_namespaces ns ON ns.owner=?1 AND ns.session=s.id
@@ -162,7 +159,14 @@ static KEYS_BASE_SQL: LazyLock<String> = LazyLock::new(|| {
  {CANDIDATE_FILTERS}
  AND {}
 ), selected AS (SELECT unpinned,recency,id FROM base
- WHERE (tucked=0 OR pending_since IS NOT NULL) AND (?12=0 OR pending_since IS NOT NULL))",
+ WHERE (?12=0 AND tucked=0) OR EXISTS(
+  SELECT 1 FROM agent_interaction_pending p
+  JOIN agent_interaction_requests q ON q.request=p.request
+  JOIN agent_run_specs spec ON spec.run=q.run
+  JOIN agent_catalog_runs pending_run ON pending_run.run=q.run
+  WHERE p.session=base.id AND spec.owner=?1 AND pending_run.live=1
+    AND pending_run.admission_sequence>COALESCE(base.source_seq,0)
+ ))",
         roots_only_sql("s.configuration", "s.catalog_unpinned")
     )
 });
@@ -911,6 +915,106 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
         pending_session_count,
         next_cursor,
         previous_cursor,
+    }))
+}
+
+pub(super) fn page_by_id(
+    c: &Connection,
+    read: ReadPageById,
+) -> Result<IndexedRead<IdPage>, StoreError> {
+    if !(1..=256).contains(&read.limit) {
+        return Err(invalid("catalog page size must be 1..=256"));
+    }
+    if read.after_id.is_some() && read.expected_revision.is_none() {
+        return Err(invalid("catalog continuation requires original revision"));
+    }
+    if let Some(after) = &read.after_id {
+        read.catalog.check_session(after)?;
+    }
+    let scope = match read.id_prefix {
+        Some(prefix) => CatalogScope::IdPrefix(prefix),
+        None => CatalogScope::Profile,
+    };
+    let filter = Filter {
+        base: CatalogFilter {
+            roots_only: false,
+            archived_only: false,
+            include_archived: true,
+        },
+        needs_you_only: false,
+        room: None,
+        side: SideQuestions::Any,
+        exclude_incognito: false,
+        grouped_only: false,
+    };
+    let selection = Selection::new(&read.catalog, &scope, &filter)?;
+    let revision = selection.revision(c, &scope, &filter)?;
+    if let Some(expected) = read.expected_revision
+        && expected != revision
+    {
+        return Err(StoreError::RevisionConflict {
+            expected,
+            actual: revision,
+        });
+    }
+    let effective_prefix = match &scope {
+        CatalogScope::IdPrefix(prefix) => prefix.as_str(),
+        CatalogScope::Profile => read.catalog.id_prefix.as_str(),
+        _ => unreachable!(),
+    };
+    let upper = format!("{effective_prefix}~");
+    let fetch_limit = i64::from(read.limit + 1);
+    let mut ids: Vec<String> = match read.after_id.as_deref() {
+        Some(after) if after >= effective_prefix => c
+            .prepare_cached(
+                "SELECT s.id
+                 FROM session_control s
+                 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+                 WHERE s.id>?1 AND s.id<?2 AND substr(s.id,1,length(?3))=?3
+                   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+                 ORDER BY s.id
+                 LIMIT ?4",
+            )?
+            .query_map(rusqlite::params![after, upper, effective_prefix, fetch_limit], |r| r.get(0))?
+            .collect::<Result<_, _>>()?,
+        _ => c
+            .prepare_cached(
+                "SELECT s.id
+                 FROM session_control s
+                 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+                 WHERE s.id>=?1 AND s.id<?2 AND substr(s.id,1,length(?1))=?1
+                   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+                 ORDER BY s.id
+                 LIMIT ?3",
+            )?
+            .query_map(rusqlite::params![effective_prefix, upper, fetch_limit], |r| r.get(0))?
+            .collect::<Result<_, _>>()?,
+    };
+    let has_more = ids.len() > read.limit as usize;
+    if has_more {
+        ids.truncate(read.limit as usize);
+    }
+    let next_after_id = has_more.then(|| ids.last().cloned()).flatten();
+    let keys: Vec<Key> = ids
+        .into_iter()
+        .map(|id| Key {
+            unpinned: false,
+            recency: 0,
+            id,
+        })
+        .collect();
+    let mut sessions = match selection.records(c, &keys) {
+        Ok(sessions) => sessions,
+        Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+            return Ok(IndexedRead::NeedsRebuild(snapshots));
+        }
+        Err(IndexedReadError::Store(error)) => return Err(error),
+    };
+    sessions.sort_by(|a, b| a.metadata.id.cmp(&b.metadata.id));
+    Ok(IndexedRead::Ready(IdPage {
+        revision,
+        sessions,
+        next_after_id,
     }))
 }
 

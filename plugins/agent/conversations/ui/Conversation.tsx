@@ -87,6 +87,7 @@ import {
   createAnimatedValue,
   effect,
   inputAction,
+  lifecycle,
   List,
   signal,
   Text,
@@ -100,7 +101,7 @@ import {
   recentLinks,
   type SessionLink,
 } from '../../../../products/maka/workbench/app/sessionLinks';
-import { keymap, platform, reduceMotion } from 'nsh';
+import { keymap, platform, reduceMotion, Storage } from 'nsh';
 import { AnimatedValue } from 'nsh';
 import {
   useHost,
@@ -162,6 +163,7 @@ import {
   isReplyWithActions,
   stableRowId,
   replaceHistoryMetadata,
+  pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
@@ -219,12 +221,16 @@ import type {
 } from '../../../../products/maka/workbench/app/modelSelection';
 import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
+  currentTimeZone,
+  useLocalDayClock,
+} from '../../../../products/maka/workbench/app/localDayClock';
+import {
   DayDivider,
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
+import { dayKey } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
-  dayKey,
   dayMarks,
   turnHeads,
   unreadAfter,
@@ -308,17 +314,27 @@ import {
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
 import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
-import type {
-  SessionAction,
-  SessionActionTarget,
+import {
+  forkRejectionError,
+  type SessionAction,
+  type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createProjectMcp } from '../../../../products/maka/workbench/app/projectMcp';
 import { createSessionPermissions } from '../../../../products/maka/workbench/app/sessionPermissions';
 import { createSessionGoal } from '../../../../products/maka/workbench/app/sessionGoal';
 import {
+  capabilityHintsAllowed,
+  isCapabilityHintSource,
+  sharedCapabilityHintStore,
+  type ComposerHintContext,
+} from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
   createMessagePrediction,
+  ensurePredictionPreferences,
+  predictionPreferences,
   predictionTrigger,
+  subscribePredictionPreferences,
 } from '../../../../products/maka/workbench/app/messagePrediction';
 import {
   groupWork,
@@ -1307,10 +1323,7 @@ export function Conversation(props: ConversationProps) {
           labels: [],
           side: true,
         });
-        if (forked.kind !== 'forked')
-          throw new UiError('Conversation creation rejected: {reason}', {
-            reason: forked.reason ?? forked.kind,
-          });
+        if (forked.kind !== 'forked') throw forkRejectionError(forked);
         sideQuotes.set(
           new Map(sideQuotes()).set(
             forked.session.id,
@@ -2029,8 +2042,10 @@ export function Conversation(props: ConversationProps) {
   }
   const expandedByTurn = new Map<string, boolean>();
   effect(() => {
+    const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
+        activeTurns.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
           for (const entry of section.entries)
@@ -2039,6 +2054,9 @@ export function Conversation(props: ConversationProps) {
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
+    }
+    for (const key of expandedByTurn.keys()) {
+      if (!activeTurns.has(key)) expandedByTurn.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -2219,7 +2237,7 @@ export function Conversation(props: ConversationProps) {
   // Chat shows day dividers and a New line above what was unread when this visit began. The
   // line is a snapshot: the read acknowledgements wait until it is taken and placed.
   const timelineMarks = platform.idiom !== 'terminal';
-  const todayKey = signal(dayKey(Date.now()));
+  useLocalDayClock(() => props.visible() && lifecycle() !== 'background');
   const chatVisit = signal<ChatVisit>({ phase: 'away' });
   let chatVisits = 0;
   const entryRowIds = (entry: DisplayEntry) =>
@@ -2243,24 +2261,35 @@ export function Conversation(props: ConversationProps) {
     rows: entryRowIds,
     skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
   };
-  // Streaming replaces only the section it writes to; finished sections keep their heads.
-  const sectionHeads = new WeakMap<DisplayEntry[], TurnHead[]>();
-  const headsOf = (entries: DisplayEntry[]) => {
+  // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
+  const sectionHeads = new WeakMap<
+    DisplayEntry[],
+    { zone: string | undefined; heads: TurnHead[] }
+  >();
+  const headsOf = (entries: DisplayEntry[], timeZone: string | undefined) => {
     const cached = sectionHeads.get(entries);
-    if (cached) return cached;
+    if (cached && cached.zone === timeZone) return cached.heads;
     const { heads, complete } = turnHeads(entries, entryAccess);
+    for (const head of heads) {
+      if (head.at !== undefined) head.day = dayKey(head.at, timeZone);
+    }
     // Bot reply times load after the section is built.
     if (complete && !entries.some((entry) => entry.kind === 'bot'))
-      sectionHeads.set(entries, heads);
+      sectionHeads.set(entries, { zone: timeZone, heads });
     return heads;
   };
   const sameDays = (previous: Map<string, number>, next: Map<string, number>) =>
     previous.size === next.size && [...next].every(([key, at]) => previous.get(key) === at);
   const dayDividers = computed(
-    () =>
-      timelineMarks && reading() === 'chat'
-        ? dayMarks(displaySections().map(headsOf), historyWindow()?.before == null)
-        : new Map<string, number>(),
+    () => {
+      if (!timelineMarks || reading() !== 'chat') return new Map<string, number>();
+      const timeZone = currentTimeZone();
+      return dayMarks(
+        displaySections().map((section) => headsOf(section, timeZone)),
+        historyWindow()?.before == null,
+        timeZone,
+      );
+    },
     { equals: sameDays },
   );
   const unreadKey = computed(() => {
@@ -2281,7 +2310,6 @@ export function Conversation(props: ConversationProps) {
   });
   const beginReadVisit = async () => {
     const ticket = ++chatVisits;
-    todayKey.set(dayKey(Date.now()));
     if (!timelineMarks) {
       chatVisit.set({ phase: 'reading', boundary: null });
       return;
@@ -2767,6 +2795,24 @@ export function Conversation(props: ConversationProps) {
           position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
         );
         innerReader.set(null);
+      });
+      untracked(() => {
+        indexedSections();
+        const projectedTurns = new Set<string>();
+        for (const section of projectionSections()) {
+          for (const key of section.turns.keys()) projectedTurns.add(key);
+        }
+        pruneConversationWindowStates({
+          rowStates,
+          turnStates,
+          groupStates,
+          history: historyRows(),
+          liveById: liveRows().byId,
+          liveRows: live(),
+          pendingIds: new Set(shownPending().map((row) => stableRowId(row))),
+          entriesByKey,
+          projectedTurns,
+        });
       });
       for (const [key, state] of turnStates) {
         if (
@@ -5520,30 +5566,90 @@ export function Conversation(props: ConversationProps) {
     if (check) void refreshWorkspace().catch(report);
     else workspaceCheck++;
   });
+  const isSessionEmpty = () =>
+    ready() &&
+    runId() === null &&
+    rows().length === 0 &&
+    live().length === 0 &&
+    unresolved().length === 0 &&
+    opening() === null &&
+    activeSends().size === 0 &&
+    freezeState().kind === 'idle' &&
+    pendingMessages().length === 0 &&
+    (queued()?.entries.length ?? 0) === 0 &&
+    toolActivity().length === 0;
   const predictedMessage = signal<ReturnType<ComposerPrediction['current']>>(null);
+  const predictionPending = signal(false);
+  const predictionPrefsVersion = signal(0);
+  const hintStore = sharedCapabilityHintStore(Storage);
+  const hintStoreVersion = signal(0);
+  const emptyHintDismissed = signal(false);
+  const unsubscribePredictionPrefs = subscribePredictionPreferences(
+    () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+    host.rootId,
+  );
+  const unsubscribeHintStore = hintStore.subscribe(() =>
+    hintStoreVersion.set(hintStoreVersion() + 1),
+  );
   const messagePrediction = createMessagePrediction({
     rootId: host.rootId,
     sessionId,
     preferences: () => host.query('settings', 'assistantPreferences', {}),
     begin: (input) => host.beginControl('predictNextMessage', input),
     changed: (value) => predictedMessage.set(value),
+    statusChanged: (pending) => predictionPending.set(pending),
     report: (reason) => console.warn('Message prediction failed:', reason),
   });
+  const predictionEligible = () =>
+    ready() &&
+    props.visible() &&
+    connected() &&
+    !archived() &&
+    runId() === null &&
+    !runnableQueued() &&
+    !sending() &&
+    !recovering() &&
+    !confirmingContinuation();
+  const capabilityHintContext = (): ComposerHintContext | null => {
+    if (parentSessionId() !== null || !isSessionEmpty()) return null;
+    const identity = botView();
+    if (identity === 'bot') return 'makabot';
+    if (identity === 'ordinary') return 'workspace';
+    return null;
+  };
   const prediction: ComposerPrediction = {
-    current: predictedMessage,
-    dismiss: messagePrediction.presentation.dismiss,
+    current: () => {
+      const real = predictedMessage();
+      if (real !== null) return real;
+      predictionPrefsVersion();
+      hintStoreVersion();
+      if (emptyHintDismissed() || predictionPending()) return null;
+      const context = capabilityHintContext();
+      if (!capabilityHintsAllowed(predictionPreferences(host.rootId), context)) return null;
+      if (
+        !predictionEligible() ||
+        interactions().entries.length > 0 ||
+        sendBlock() !== null ||
+        !draftReady() ||
+        attachments.restoring() ||
+        hasComposerContent(draft(), attachments.files(), quotes()) ||
+        attachments.blocked() !== null
+      )
+        return null;
+      return hintStore.pick(context!, sessionId, tr);
+    },
+    dismiss: (sourceTurnId) => {
+      if (isCapabilityHintSource(sourceTurnId)) {
+        emptyHintDismissed.set(true);
+        hintStore.retire(sourceTurnId);
+        return;
+      }
+      messagePrediction.presentation.dismiss(sourceTurnId);
+    },
   };
   effect(() => {
-    const eligible =
-      ready() &&
-      props.visible() &&
-      connected() &&
-      !archived() &&
-      runId() === null &&
-      !runnableQueued() &&
-      !sending() &&
-      !recovering() &&
-      !confirmingContinuation();
+    predictionPrefsVersion();
+    const eligible = predictionEligible();
     const composer =
       !draftReady() || attachments.restoring()
         ? 'restoring'
@@ -5551,7 +5657,20 @@ export function Conversation(props: ConversationProps) {
             attachments.blocked() !== null
           ? 'occupied'
           : 'empty';
-    untracked(() => messagePrediction.eligible(eligible, composer));
+    untracked(() => {
+      messagePrediction.eligible(eligible, composer);
+      if (
+        eligible &&
+        composer === 'empty' &&
+        isSessionEmpty() &&
+        predictionPreferences(host.rootId) === null
+      ) {
+        void ensurePredictionPreferences(
+          () => host.query('settings', 'assistantPreferences', {}),
+          host.rootId,
+        ).catch((reason) => console.warn('Prediction preferences failed:', reason));
+      }
+    });
   });
   effect(() => {
     const current = pendingMessages();
@@ -5936,18 +6055,7 @@ export function Conversation(props: ConversationProps) {
     sessionRevision,
     workspaceUnavailable,
     refreshWorkspace,
-    empty: () =>
-      ready() &&
-      runId() === null &&
-      rows().length === 0 &&
-      live().length === 0 &&
-      unresolved().length === 0 &&
-      opening() === null &&
-      activeSends().size === 0 &&
-      freezeState().kind === 'idle' &&
-      pendingMessages().length === 0 &&
-      (queued()?.entries.length ?? 0) === 0 &&
-      toolActivity().length === 0,
+    empty: isSessionEmpty,
     connected,
     error: () => (connected() ? error() : ''),
     dismissError: () => {
@@ -6315,6 +6423,8 @@ export function Conversation(props: ConversationProps) {
   });
   cleanup(() => {
     cancelScrollSave();
+    unsubscribePredictionPrefs();
+    unsubscribeHintStore();
     messagePrediction.dispose();
     alive = false;
     bot.close();
@@ -6429,7 +6539,7 @@ export function Conversation(props: ConversationProps) {
   const promptPreviews = new Map<string, Promise<string>>();
   const rail = () => (
     <TurnNavigation
-      sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
+      sections={leftTurnRail() ? sections : undefined}
       items={navigationItems}
       active={visibleTurn}
       visible={visibleTurns}
@@ -6982,6 +7092,8 @@ export function Conversation(props: ConversationProps) {
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
+                previewImage={props.previewImage}
+                openAttachment={props.openAttachment}
                 openLink={openLink}
                 userScroll={() => cancelNavigation()}
               />
@@ -7211,7 +7323,7 @@ export function Conversation(props: ConversationProps) {
           >
             <If when={dayDividers().has(rowId)}>
               <DayDivider
-                label={() => dayLabel(dayDividers().get(rowId) ?? 0, todayKey())}
+                label={() => dayLabel(dayDividers().get(rowId) ?? 0)}
                 tight={unreadKey() === rowId}
               />
             </If>

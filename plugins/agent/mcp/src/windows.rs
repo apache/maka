@@ -20,12 +20,8 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs,
-    io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
-
-const MAX_SHIM_BYTES: u64 = 16 * 1024;
 
 pub(crate) fn build_stdio_command(
     command: &str,
@@ -42,12 +38,11 @@ pub(crate) fn build_stdio_command(
         return Ok(plan);
     }
 
-    if let Some(shim) = resolve_node_cmd_shim(&executable, cwd, env) {
-        let mut plan = maka_process::Command::new(shim.node, cwd);
-        for flag in shim.flags {
-            plan.arg(flag);
+    if let Some(shim) = resolve_cmd_shim(&executable, cwd, env) {
+        let mut plan = maka_process::Command::new(shim.executable, cwd);
+        for arg in shim.prefix_args {
+            plan.arg(arg);
         }
-        plan.arg(shim.script);
         for arg in args {
             plan.arg(arg);
         }
@@ -113,360 +108,24 @@ fn quote_cmd_token(value: &str, always_quote: bool, subject: &str) -> Result<Str
     Ok(quoted)
 }
 
-struct NodeShim {
-    node: PathBuf,
-    flags: Vec<String>,
-    script: PathBuf,
-}
-
-fn resolve_node_cmd_shim(
+fn resolve_cmd_shim(
     shim_path: &Path,
     cwd: &str,
     env: &BTreeMap<String, String>,
-) -> Option<NodeShim> {
-    let shim_dir = shim_path.parent()?;
-    let file = fs::File::open(shim_path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_SHIM_BYTES {
-        return None;
-    }
-    let mut contents = String::new();
-    if file
-        .take(MAX_SHIM_BYTES + 1)
-        .read_to_string(&mut contents)
-        .is_err()
-        || contents.len() as u64 > MAX_SHIM_BYTES
-    {
-        return None;
-    }
-    let (flags, relative_script) = parse_node_shim(&contents)?;
-    let script = shim_dir.join(relative_script);
-    let is_js = script.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("js")
-            || extension.eq_ignore_ascii_case("mjs")
-            || extension.eq_ignore_ascii_case("cjs")
-    });
-    if !is_js || !script.is_file() {
-        return None;
-    }
-    let local_node = shim_dir.join("node.exe");
-    let node = if local_node.is_file() {
-        local_node
-    } else {
-        crate::resolve_executable("node", cwd, env).ok()?
-    };
-    Some(NodeShim {
-        node,
-        flags,
-        script,
+) -> Option<maka_process::cmd_shim::ResolvedCmdShim> {
+    maka_process::cmd_shim::resolve_cmd_shim(shim_path, || {
+        crate::resolve_executable("node", cwd, env).ok()
     })
-}
-
-enum ShimCandidate {
-    Prog(Vec<String>, String),
-    DirectNode(Vec<String>, String),
-    NodeExeVar(String),
-}
-
-enum SetStatement<'a> {
-    None,
-    Dynamic,
-    Assignment(&'a str, &'a str),
-}
-
-fn parse_node_shim(contents: &str) -> Option<(Vec<String>, String)> {
-    let mut installer_vars: Vec<(String, String)> = Vec::new();
-    let mut prog_is_node = false;
-    let mut prog_non_node = false;
-    let mut node_exe_is_node = false;
-    let mut node_exe_non_node = false;
-    let mut candidate: Option<ShimCandidate> = None;
-
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if is_batch_comment_or_empty(line) {
-            continue;
-        }
-        match parse_set_statement(line) {
-            SetStatement::Dynamic => return None,
-            SetStatement::Assignment(name, value) => {
-                if !record_shim_set(
-                    name,
-                    value,
-                    &mut installer_vars,
-                    &mut prog_is_node,
-                    &mut prog_non_node,
-                    &mut node_exe_is_node,
-                    &mut node_exe_non_node,
-                ) {
-                    return None;
-                }
-                continue;
-            }
-            SetStatement::None => {
-                if contains_inline_set(line) {
-                    return None;
-                }
-            }
-        }
-        if candidate.is_none() {
-            if let Some(index) = find_ascii_ignore_case(line, "\"%_prog%\"") {
-                let tail = line[index + "\"%_prog%\"".len()..].trim();
-                if let Some((flags, relative)) = parse_shim_tail(tail) {
-                    candidate = Some(ShimCandidate::Prog(flags, relative));
-                }
-            } else if let Some(index) = find_ascii_ignore_case(line, "\"%~dp0\\node.exe\"") {
-                let tail = line[index + "\"%~dp0\\node.exe\"".len()..].trim();
-                if let Some((flags, relative)) = parse_shim_tail(tail) {
-                    candidate = Some(ShimCandidate::DirectNode(flags, relative));
-                }
-            } else if let Some(index) = find_ascii_ignore_case(line, "\"%NODE_EXE%\"") {
-                let tail = line[index + "\"%NODE_EXE%\"".len()..].trim();
-                if let Some(body) = tail.strip_suffix("%*").map(str::trim)
-                    && body.starts_with("\"%")
-                    && body.ends_with("%\"")
-                    && body.len() > 4
-                {
-                    let var_name = &body[2..body.len() - 2];
-                    candidate = Some(ShimCandidate::NodeExeVar(var_name.to_owned()));
-                }
-            }
-        }
-    }
-
-    match candidate? {
-        ShimCandidate::Prog(flags, relative) if prog_is_node && !prog_non_node => {
-            Some((flags, relative))
-        }
-        ShimCandidate::DirectNode(flags, relative) => Some((flags, relative)),
-        ShimCandidate::NodeExeVar(var_name) if node_exe_is_node && !node_exe_non_node => {
-            installer_vars
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(&var_name))
-                .map(|(_, target)| (Vec::new(), target.clone()))
-        }
-        _ => None,
-    }
-}
-
-fn is_batch_comment_or_empty(line: &str) -> bool {
-    let trimmed = line.trim_start_matches('@').trim_start();
-    if trimmed.is_empty() || trimmed.starts_with("::") {
-        return true;
-    }
-    trimmed
-        .get(..3)
-        .is_some_and(|head| head.eq_ignore_ascii_case("REM"))
-        && trimmed[3..]
-            .chars()
-            .next()
-            .is_none_or(|ch| ch.is_ascii_whitespace())
-}
-
-fn parse_set_statement(line: &str) -> SetStatement<'_> {
-    let trimmed = line.trim_start_matches('@').trim_start();
-    let Some(head) = trimmed.get(..3) else {
-        return SetStatement::None;
-    };
-    if !head.eq_ignore_ascii_case("SET") {
-        return SetStatement::None;
-    }
-    let rest = &trimmed[3..];
-    if !rest.starts_with(|ch: char| ch.is_ascii_whitespace()) {
-        return SetStatement::None;
-    }
-    let rest = rest.trim();
-    if rest.is_empty() || rest.starts_with('/') {
-        return SetStatement::Dynamic;
-    }
-    let unwrapped = rest
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .unwrap_or(rest);
-    let Some((name, value)) = unwrapped.split_once('=') else {
-        return SetStatement::Dynamic;
-    };
-    let name = name.trim();
-    if name.is_empty() || name.contains([' ', '\t', '"', '&', '|']) {
-        return SetStatement::Dynamic;
-    }
-    SetStatement::Assignment(name, value.trim())
-}
-
-fn contains_inline_set(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    for index in 0..bytes.len() {
-        let Some(slice) = bytes.get(index..index + 3) else {
-            break;
-        };
-        if !slice.eq_ignore_ascii_case(b"SET") {
-            continue;
-        }
-        let boundary_before = index == 0
-            || matches!(
-                bytes[index - 1],
-                b' ' | b'\t' | b'@' | b'&' | b'|' | b'(' | b')'
-            );
-        let space_after = bytes
-            .get(index + 3)
-            .is_some_and(|byte| matches!(byte, b' ' | b'\t'));
-        if boundary_before && space_after {
-            return true;
-        }
-    }
-    false
-}
-
-fn record_shim_set(
-    name: &str,
-    value: &str,
-    installer_vars: &mut Vec<(String, String)>,
-    prog_is_node: &mut bool,
-    prog_non_node: &mut bool,
-    node_exe_is_node: &mut bool,
-    node_exe_non_node: &mut bool,
-) -> bool {
-    if name.eq_ignore_ascii_case("_prog") {
-        if is_node_interpreter_target(value) {
-            *prog_is_node = true;
-        } else {
-            *prog_non_node = true;
-        }
-        return true;
-    }
-    if name.eq_ignore_ascii_case("NODE_EXE") {
-        if is_node_interpreter_target(value) {
-            *node_exe_is_node = true;
-        } else {
-            *node_exe_non_node = true;
-        }
-        return true;
-    }
-    if name.eq_ignore_ascii_case("NPX_CLI_JS") || name.eq_ignore_ascii_case("NPM_CLI_JS") {
-        if let Some(relative) = strip_dp0_prefix(value)
-            && is_safe_relative_script(relative)
-        {
-            installer_vars.push((name.to_owned(), relative.to_owned()));
-            return true;
-        }
-        return value.eq_ignore_ascii_case("%NPM_PREFIX_NPX_CLI_JS%")
-            || value.eq_ignore_ascii_case("%NPM_PREFIX_NPM_CLI_JS%");
-    }
-    [
-        "dp0",
-        "PATHEXT",
-        "NPM_PREFIX_JS",
-        "NPM_PREFIX_NPM_CLI_JS",
-        "NPM_PREFIX_NPX_CLI_JS",
-    ]
-    .iter()
-    .any(|allowed| name.eq_ignore_ascii_case(allowed))
-}
-
-fn is_node_interpreter_target(value: &str) -> bool {
-    let trimmed = value
-        .trim()
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(value.trim());
-    if trimmed.eq_ignore_ascii_case("node") || trimmed.eq_ignore_ascii_case("node.exe") {
-        return true;
-    }
-    strip_dp0_prefix(trimmed).is_some_and(|rest| {
-        rest.eq_ignore_ascii_case("node") || rest.eq_ignore_ascii_case("node.exe")
-    })
-}
-
-fn parse_shim_tail(tail: &str) -> Option<(Vec<String>, String)> {
-    let body = tail.strip_suffix("%*")?.trim();
-    let tokens = split_cmd_tokens(body)?;
-    let (last, rest) = tokens.split_last()?;
-    let mut flags = Vec::with_capacity(rest.len());
-    for token in rest {
-        if !token.starts_with('-')
-            || token.contains(['\0', '\r', '\n', '"', '%', '!', '&', '|', '<', '>', '^'])
-        {
-            return None;
-        }
-        flags.push(token.clone());
-    }
-    let relative = strip_dp0_prefix(last)?;
-    is_safe_relative_script(relative).then(|| (flags, relative.to_owned()))
-}
-
-fn split_cmd_tokens(input: &str) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut chars = input.char_indices().peekable();
-    while let Some((_, ch)) = chars.peek().copied() {
-        if ch.is_ascii_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '"' {
-            chars.next();
-            let start = chars.peek()?.0;
-            let mut end = None;
-            for (index, inner) in chars.by_ref() {
-                if inner == '"' {
-                    end = Some(index);
-                    break;
-                }
-            }
-            let end = end?;
-            tokens.push(input[start..end].to_owned());
-        } else {
-            let start = chars.peek()?.0;
-            let mut end = input.len();
-            while let Some((index, inner)) = chars.peek().copied() {
-                if inner.is_ascii_whitespace() {
-                    end = index;
-                    break;
-                }
-                if inner == '"' {
-                    return None;
-                }
-                chars.next();
-            }
-            tokens.push(input[start..end].to_owned());
-        }
-    }
-    Some(tokens)
-}
-
-fn strip_dp0_prefix(value: &str) -> Option<&str> {
-    for prefix in ["%dp0%", "%~dp0"] {
-        if value
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        {
-            let rest = value[prefix.len()..].trim_start_matches(['\\', '/']);
-            return (!rest.is_empty()).then_some(rest);
-        }
-    }
-    None
-}
-
-fn is_safe_relative_script(value: &str) -> bool {
-    if value.is_empty() || value.contains(['\0', '\r', '\n', '"', '%', '!']) {
-        return false;
-    }
-    !Path::new(value)
-        .components()
-        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
-}
-
-fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Connection, ServerConfiguration, TransportConfiguration};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     struct TempDir(PathBuf);
 
@@ -533,6 +192,25 @@ mod tests {
                 &script,
             ),
             (
+                "v9.0.2.cmd",
+                "@ECHO off\r\n\
+                 GOTO start\r\n\
+                 :find_dp0\r\n\
+                 SET dp0=%~dp0\r\n\
+                 EXIT /b\r\n\
+                 :start\r\n\
+                 SETLOCAL\r\n\
+                 CALL :find_dp0\r\n\
+                 IF EXIST \"%dp0%\\node.exe\" (\r\n\
+                   SET \"_prog=%dp0%\\node.exe\"\r\n\
+                 ) ELSE (\r\n\
+                   SET \"_prog=node\"\r\n\
+                 )\r\n\
+                 endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\" --no-deprecation \"%dp0%/node_modules/pkg/cli.js\" %*\r\n",
+                vec!["--no-deprecation"],
+                &script,
+            ),
+            (
                 "v2.cmd",
                 "@IF EXIST \"%~dp0\\node.exe\" (\r\n\
                    \"%~dp0\\node.exe\"  \"%~dp0\\\\node_modules\\pkg\\cli.js\" %*\r\n\
@@ -571,18 +249,38 @@ mod tests {
             let path = bin.join(name);
             fs::write(&path, content).unwrap();
             let resolved =
-                resolve_node_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).expect(name);
-            assert_eq!(resolved.node, node, "{name}");
-            assert_eq!(resolved.script, *expected_script, "{name}");
-            assert_eq!(
-                resolved.flags,
-                expected_flags
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>(),
-                "{name}"
-            );
+                resolve_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).expect(name);
+            assert_eq!(resolved.executable, node, "{name}");
+            assert_eq!(resolved.target, *expected_script, "{name}");
+            let mut expected_prefix: Vec<OsString> =
+                expected_flags.into_iter().map(OsString::from).collect();
+            expected_prefix.push(expected_script.as_os_str().to_owned());
+            assert_eq!(resolved.prefix_args, expected_prefix, "{name}");
         }
+
+        let native_target = bin.join(r"node_modules\pkg\bin\tool.exe");
+        fs::create_dir_all(native_target.parent().unwrap()).unwrap();
+        fs::write(&native_target, b"").unwrap();
+        let native_shim = bin.join("native.cmd");
+        fs::write(
+            &native_shim,
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             \"%dp0%\\node_modules\\pkg\\bin\\tool.exe\"   %*\r\n",
+        )
+        .unwrap();
+        let resolved_native =
+            resolve_cmd_shim(&native_shim, bin.to_str().unwrap(), &BTreeMap::new())
+                .expect("native.cmd");
+        assert_eq!(resolved_native.executable, native_target);
+        assert!(resolved_native.prefix_args.is_empty());
+        assert_eq!(resolved_native.target, native_target);
 
         let fallback_shims = [
             (
@@ -624,13 +322,20 @@ mod tests {
                  IF EXIST \"%~dp0\\中文目录\" SET \"NODE_PATH=%~dp0\\deps\"\r\n\
                  \"%~dp0\\node.exe\" \"%~dp0\\node_modules\\pkg\\cli.js\" %*\r\n",
             ),
+            (
+                "custom-cd-wrapper.cmd",
+                "@ECHO off\r\n\
+                 SET \"_prog=node\"\r\n\
+                 cd /d \"%~dp0\"\r\n\
+                 \"%_prog%\" \"%~dp0\\node_modules\\pkg\\cli.js\" %*\r\n",
+            ),
         ];
 
         for (name, content) in fallback_shims {
             let path = bin.join(name);
             fs::write(&path, content).unwrap();
             assert!(
-                resolve_node_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).is_none(),
+                resolve_cmd_shim(&path, bin.to_str().unwrap(), &BTreeMap::new()).is_none(),
                 "expected {name} to fall back to cmd.exe"
             );
         }
@@ -646,7 +351,7 @@ mod tests {
         .unwrap();
         let empty_path_env = BTreeMap::from([("PATH".to_owned(), String::new())]);
         assert!(
-            resolve_node_cmd_shim(
+            resolve_cmd_shim(
                 &missing_shim,
                 missing_node_dir.path().to_str().unwrap(),
                 &empty_path_env

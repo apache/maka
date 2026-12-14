@@ -1110,3 +1110,237 @@ test('cold-start botInfo failure recovers on first group @Bot message without de
     await coordinator.cleanup();
   }
 });
+
+test('worker downloads inbound Feishu image/file via putMedia and delivers outbound image/file attachments', async () => {
+  const { timers, flushMicrotasks } = createFakeTimers();
+  const wsHub = createMockWsHub();
+  const submitted = [];
+  const uploadedEndpoints = [];
+  const sentMessages = [];
+  const acks = [];
+  let pulledOnce = false;
+
+  const imgB64 = Buffer.from('PNG-BYTES').toString('base64');
+  const pdfB64 = Buffer.from('%PDF-BYTES').toString('base64');
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount()];
+    },
+    async readCredential() {
+      return {
+        kind: 'found',
+        secret: protocol.serializeFeishuCredential('sec_media'),
+        generation: 1,
+      };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async putMedia(input) {
+      return {
+        kind: 'stored',
+        attachment: {
+          mediaId: 'fs-in-1',
+          name: input.name,
+          mimeType: input.mimeType,
+          bytes: Buffer.from(input.dataBase64, 'base64').byteLength,
+          kind: input.mimeType.startsWith('image/') ? 'image' : 'file',
+        },
+      };
+    },
+    async getMedia(_id, _gen, mediaId) {
+      if (mediaId === 'fs-out-img') {
+        return {
+          kind: 'ready',
+          attachment: {
+            mediaId,
+            name: 'plot.png',
+            mimeType: 'image/png',
+            bytes: 9,
+            kind: 'image',
+          },
+          dataBase64: imgB64,
+        };
+      }
+      return {
+        kind: 'ready',
+        attachment: {
+          mediaId,
+          name: 'spec.pdf',
+          mimeType: 'application/pdf',
+          bytes: 10,
+          kind: 'file',
+        },
+        dataBase64: pdfB64,
+      };
+    },
+    async submitInbound(input) {
+      submitted.push(input);
+      return { outcome: 'accepted', sequence: 1, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      if (!pulledOnce) {
+        pulledOnce = true;
+        return {
+          kind: 'ready',
+          items: [
+            {
+              id: 701,
+              accountId: 'acc-1',
+              generation: 1,
+              inboxSequence: 1,
+              botOutboxSequence: 1,
+              chunkIndex: 0,
+              conversationId: 'oc_chat_1',
+              senderId: 'ou_sender_1',
+              replyTarget: {
+                chatId: 'oc_chat_1',
+                receiveIdType: 'chat_id',
+                messageId: 'om_img_1',
+                chatType: 'p2p',
+              },
+              text: 'Attached deliverables',
+              attachments: [
+                {
+                  mediaId: 'fs-out-img',
+                  name: 'plot.png',
+                  mimeType: 'image/png',
+                  bytes: 9,
+                  kind: 'image',
+                },
+                {
+                  mediaId: 'fs-out-pdf',
+                  name: 'spec.pdf',
+                  mimeType: 'application/pdf',
+                  bytes: 10,
+                  kind: 'file',
+                },
+              ],
+              attempts: 0,
+              updatedAt: 1000,
+            },
+          ],
+          feedback: [],
+        };
+      }
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox(input) {
+      acks.push(input);
+      return { kind: 'updated', status: 'delivered', attempts: 0 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const okJson = (payload) => ({
+    status: 200,
+    ok: true,
+    headers: {},
+    body: JSON.stringify(payload),
+  });
+  const http = {
+    async fetch(req) {
+      if (req.url.endsWith('/callback/ws/endpoint')) {
+        return okJson({
+          code: 0,
+          data: {
+            URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1',
+            ClientConfig: { PingInterval: 120 },
+          },
+        });
+      }
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return okJson({ code: 0, tenant_access_token: 't-media-tok', expire: 7200 });
+      }
+      if (req.url.endsWith('/open-apis/bot/v3/info')) {
+        return okJson({ code: 0, bot: { app_name: 'MediaBot', open_id: 'ou_bot' } });
+      }
+      if (req.url.includes('/open-apis/im/v1/messages/om_img_1/resources/img_key_1')) {
+        assert.equal(req.responseBinary, true);
+        return {
+          status: 200,
+          ok: true,
+          headers: { 'content-type': 'image/webp' },
+          body: imgB64,
+        };
+      }
+      if (req.url.endsWith('/open-apis/im/v1/images')) {
+        assert.equal(req.bodyBinary, true);
+        uploadedEndpoints.push('images');
+        return okJson({ code: 0, data: { image_key: 'img_uploaded_1' } });
+      }
+      if (req.url.endsWith('/open-apis/im/v1/files')) {
+        assert.equal(req.bodyBinary, true);
+        uploadedEndpoints.push('files');
+        return okJson({ code: 0, data: { file_key: 'file_uploaded_1' } });
+      }
+      if (req.url.includes('/open-apis/im/v1/messages')) {
+        sentMessages.push(JSON.parse(req.body ?? '{}'));
+        return okJson({ code: 0, data: { message_id: 'om_sent' } });
+      }
+      throw new Error(`unexpected url: ${req.url}`);
+    },
+  };
+
+  const coordinator = new workerMod.FeishuRuntimeCoordinator(
+    runtime,
+    http,
+    wsHub.client,
+    { outboxIdlePollMs: 60_000 },
+    timers,
+  );
+
+  try {
+    await coordinator.reconcileNow();
+    await flushMicrotasks();
+
+    const imageEventPayload = new TextEncoder().encode(
+      JSON.stringify({
+        schema: '2.0',
+        header: { event_id: 'evt_img_1', event_type: 'im.message.receive_v1' },
+        event: {
+          sender: { sender_type: 'user', sender_id: { open_id: 'ou_sender_1' } },
+          message: {
+            message_id: 'om_img_1',
+            chat_id: 'oc_chat_1',
+            chat_type: 'p2p',
+            message_type: 'image',
+            content: JSON.stringify({ image_key: 'img_key_1' }),
+          },
+        },
+      }),
+    );
+    wsHub.pushFrame(1, {
+      seqId: 501n,
+      logId: 501n,
+      service: 1,
+      method: pbbp2.FRAME_METHOD_DATA,
+      headers: [
+        { key: 'type', value: 'event' },
+        { key: 'message_id', value: 'om_img_1' },
+        { key: 'sum', value: '1' },
+        { key: 'seq', value: '0' },
+      ],
+      payload: imageEventPayload,
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].text, '');
+    assert.equal(submitted[0].attachments.length, 1);
+    assert.equal(submitted[0].attachments[0].mimeType, 'image/webp');
+
+    assert.deepEqual(uploadedEndpoints, ['images', 'files']);
+    assert.equal(sentMessages.length, 3);
+    assert.equal(sentMessages[0].msg_type, 'text');
+    assert.equal(sentMessages[1].msg_type, 'image');
+    assert.equal(sentMessages[2].msg_type, 'file');
+    assert.equal(acks[0].outcome, 'delivered');
+  } finally {
+    await coordinator.cleanup();
+  }
+});

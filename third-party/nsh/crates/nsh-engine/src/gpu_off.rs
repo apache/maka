@@ -73,6 +73,23 @@ impl GpuViews {
         let _ = (id, on);
     }
 
+    /// Lets go of the window at once.
+    ///
+    /// # Safety
+    ///
+    /// None needed: the window is not used.
+    #[cfg(target_os = "android")]
+    pub unsafe fn show_on_window(
+        &mut self,
+        id: NodeId,
+        window: Option<(
+            std::ptr::NonNull<std::ffi::c_void>,
+            Box<dyn std::any::Any + Send>,
+        )>,
+    ) {
+        let _ = (id, window);
+    }
+
     /// Ignored.
     pub fn remove(&mut self, id: NodeId) {
         let _ = id;
@@ -80,6 +97,11 @@ impl GpuViews {
 
     /// Never: nothing renders.
     pub fn wants_frame(&self) -> bool {
+        false
+    }
+
+    /// Never: nothing renders.
+    pub fn due_out_of_sight(&self) -> bool {
         false
     }
 

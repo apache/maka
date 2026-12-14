@@ -383,3 +383,57 @@ test('redactDiagnostic strips control characters, scrubs secrets/tokens, and cap
   assert.equal(msg.includes('t-sample-token-placeholder'), false);
   assert.equal(msg.includes('myDemoKey'), false);
 });
+
+test('downloadFeishuMessageResource refreshes token when Feishu returns HTTP 400 with TOKEN_INVALID_CODES', async () => {
+  let tokenCount = 0;
+  let resourceCalls = 0;
+  const http = {
+    async fetch(req) {
+      if (req.url.includes('tenant_access_token')) {
+        tokenCount += 1;
+        return {
+          status: 200,
+          ok: true,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: 0, tenant_access_token: `tok-${tokenCount}`, expire: 7200 }),
+        };
+      }
+      resourceCalls += 1;
+      if (resourceCalls === 1) {
+        return {
+          status: 400,
+          ok: false,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: Buffer.from(
+            JSON.stringify({ code: 99991663, msg: 'invalid tenant_access_token' }),
+          ).toString('base64'),
+        };
+      }
+      assert.equal(req.headers?.Authorization, 'Bearer tok-2');
+      return {
+        status: 200,
+        ok: true,
+        headers: { 'content-type': 'image/png' },
+        body: Buffer.from('PNG-OK').toString('base64'),
+      };
+    },
+  };
+  const tm = new protocol.TenantTokenManager(http, 'https://open.feishu.cn', 'cli_a', 'sec_a');
+  const out = await protocol.downloadFeishuMessageResource(
+    http,
+    'https://open.feishu.cn',
+    tm,
+    'om_1',
+    {
+      fileKey: 'img_1',
+      resourceType: 'image',
+      name: 'a.png',
+      mimeType: 'image/png',
+      kind: 'image',
+    },
+  );
+  assert.equal(tokenCount, 2);
+  assert.equal(resourceCalls, 2);
+  assert.equal(out.mimeType, 'image/png');
+  assert.equal(Buffer.from(out.dataBase64, 'base64').toString('utf8'), 'PNG-OK');
+});

@@ -312,16 +312,21 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     /**
      * Whether drawing `v` in software (into a picture) would leave out what it
-     * shows: a WebView or a video (drawn by the RenderThread or a surface), a
-     * render effect or a layer of its own (filters, blend modes, transitions),
-     * the blur of another backdrop over this one's recorded area, or a press
-     * ripple animating there ({@link Ripple}).
+     * shows: a WebView or a video (drawn by the RenderThread or a surface), and
+     * over this one's recorded area, a render effect or a layer of its own
+     * (filters, blend modes, transitions), the blur of another backdrop, or a
+     * press ripple animating there ({@link Ripple}). A filtered view elsewhere
+     * on the screen (a blurred picture in a card the blur is not over) is
+     * drawn into the picture without its effect, where the picture's bounds
+     * cut it out: it would otherwise keep every backdrop drawn after it in
+     * recording into the node, its whole backdrop again on every frame.
      */
     private boolean softwareCannotDraw(View v) {
         if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
-                || v instanceof android.view.SurfaceView || Effects.layered(v)) {
+                || v instanceof android.view.SurfaceView) {
             return true;
         }
+        if (Effects.layered(v) && overlapsRecorded(v)) return true;
         if (v != view && v.getBackground() instanceof Decor && ((Decor) v.getBackground()).backdrop != null
                 && overlapsRecorded(v)) {
             return true;

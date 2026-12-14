@@ -1057,7 +1057,7 @@ async fn channel_discord_real_host_js_boundary_roundtrip_and_zero_secret_leak() 
                     inbox.sequence,
                     1,
                     "discord outbox reply".into(),
-                )
+                 Vec::new(),)
                 .await
                 .unwrap()
         );

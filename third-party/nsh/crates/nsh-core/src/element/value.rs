@@ -1156,6 +1156,29 @@ mod tests {
         assert!(error.starts_with("`c`: "), "{error}");
     }
 
+    /// `to_json` writes an object as JS sees it (an unset optional field is
+    /// `null`) and `from_json` reads it back.
+    #[test]
+    fn objects_write_to_json_and_read_back() {
+        use crate::element::{from_json, to_json};
+        let object = ObjectFields {
+            required: "yes".into(),
+            optional: None,
+            count: 2,
+            custom: 3,
+            nullable: Some(4),
+        };
+        let json = to_json(&object).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "required": "yes", "optional": null, "count": 2, "custom": 3, "nullable": 4,
+            })
+        );
+        assert_eq!(from_json::<ObjectFields>(&json).unwrap(), object);
+        assert_eq!(to_json(&vec![object]).unwrap(), serde_json::json!([json]));
+    }
+
     /// An image prop takes what `<Image>`'s `src` takes, read by the same
     /// decoder and declared with the same type: a URL, an imported asset
     /// with its size and scales, an empty string (no image); anything else

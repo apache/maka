@@ -503,7 +503,7 @@ pub(crate) enum PreparedHookEvent {
     PassThrough,
     SuppressOnly,
     Emit {
-        prev_state: MapperState,
+        prev_state: Box<MapperState>,
         action: HookAction,
     },
 }
@@ -551,11 +551,11 @@ impl WindowsKeyMapper {
     pub(crate) fn take_pending_releases(&mut self) -> Vec<WinKeyOutput> {
         let mut non_mod_ups = Vec::new();
         let mut mod_ups = Vec::new();
-        for key_idx in 0..KEY_COUNT {
-            if !self.pending_release_keys[key_idx] {
+        for (key_idx, pending) in self.pending_release_keys.iter_mut().enumerate() {
+            if !*pending {
                 continue;
             }
-            self.pending_release_keys[key_idx] = false;
+            *pending = false;
             let key = key_idx as u16;
             if let Some(ev) = WinKeyOutput::tracked_up(key) {
                 if is_modifier_key(key) {
@@ -718,10 +718,9 @@ impl WindowsKeyMapper {
         }
 
         let mut restored_physical_alt_or_win = false;
-        for side_idx in 0..MOD_SIDE_COUNT {
+        for (side_idx, &canonical) in SIDE_TO_KEY.iter().enumerate() {
             let bit = 1u8 << side_idx;
             if (to_press & bit) != 0 {
-                let canonical = SIDE_TO_KEY[side_idx];
                 let owned_by_engine = (phys_unsuppressed & bit) == 0 || has_active_chord;
                 let ev = if owned_by_engine {
                     WinKeyOutput::tracked_down(canonical)
@@ -777,7 +776,10 @@ impl WindowsKeyMapper {
                 PreparedHookEvent::PassThrough
             }
         } else {
-            PreparedHookEvent::Emit { prev_state, action }
+            PreparedHookEvent::Emit {
+                prev_state: Box::new(prev_state),
+                action,
+            }
         }
     }
 
@@ -1010,11 +1012,11 @@ impl WindowsKeyMapper {
         let mut non_mod_ups = Vec::new();
         let mut mod_ups = Vec::new();
 
-        for key_idx in 0..KEY_COUNT {
-            if !self.state.synthetic_held[key_idx] {
+        for (key_idx, held) in self.state.synthetic_held.iter_mut().enumerate() {
+            if !*held {
                 continue;
             }
-            self.state.synthetic_held[key_idx] = false;
+            *held = false;
             let key = key_idx as u16;
             if let Some(ev) = WinKeyOutput::tracked_up(key) {
                 if is_modifier_key(key) {
@@ -1189,7 +1191,7 @@ fn is_foreground_window_elevated(hwnd: HWND, self_integrity_rid: u32) -> bool {
 
 enum WorkerCommand {
     UpdateRules {
-        compiled: CompiledRuleSet,
+        compiled: Box<CompiledRuleSet>,
         ack: SyncSender<()>,
     },
     Shutdown {
@@ -1282,7 +1284,7 @@ fn low_level_keyboard_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 let Some(state) = guard.as_mut() else {
                     return (false, Vec::new());
                 };
-                state.mapper.finish_hook_event(prev_state, &action, sent)
+                state.mapper.finish_hook_event(*prev_state, &action, sent)
             });
             if !recovery.is_empty() {
                 let _ = send_outputs(&recovery);
@@ -1411,7 +1413,7 @@ fn drain_worker_commands() {
     loop {
         enum NextCmd {
             None,
-            Update(CompiledRuleSet, Vec<WinKeyOutput>, SyncSender<()>),
+            Update(Box<CompiledRuleSet>, Vec<WinKeyOutput>, SyncSender<()>),
             Shutdown(
                 HHOOK,
                 HWINEVENTHOOK,
@@ -1461,7 +1463,7 @@ fn drain_worker_commands() {
                     {
                         state
                             .mapper
-                            .install_rules_and_sync_physical(compiled, is_vk_down_os);
+                            .install_rules_and_sync_physical(*compiled, is_vk_down_os);
                     }
                 });
                 let _ = ack.send(());
@@ -1683,7 +1685,7 @@ impl HookWorker {
         }
     }
 
-    fn update_rules(&self, compiled: CompiledRuleSet) -> Result<(), String> {
+    fn update_rules(&self, compiled: Box<CompiledRuleSet>) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.tx
             .send(WorkerCommand::UpdateRules {
@@ -1853,7 +1855,7 @@ enum ControlCommand {
     Apply {
         owner: String,
         lease_id: String,
-        compiled: CompiledRuleSet,
+        compiled: Box<CompiledRuleSet>,
         call: HostCall,
     },
     Status {
@@ -1923,7 +1925,7 @@ fn run_control_actor(rx: Receiver<ControlCommand>) {
                             Err(())
                         }
                     },
-                    ControllerState::Stopped(_) => match HookWorker::start(compiled) {
+                    ControllerState::Stopped(_) => match HookWorker::start(*compiled) {
                         Ok(worker) => {
                             state = ControllerState::Active(ActiveController {
                                 worker,
@@ -2008,7 +2010,7 @@ pub(crate) fn apply_async(
     if let Err(err) = ensure_control_actor().send(ControlCommand::Apply {
         owner,
         lease_id,
-        compiled,
+        compiled: Box::new(compiled),
         call,
     }) {
         err.0
@@ -2144,7 +2146,7 @@ mod tests {
             PreparedHookEvent::SuppressOnly => true,
             PreparedHookEvent::Emit { prev_state, action } => {
                 let sent = send(&action.outputs);
-                let (suppress, recovery) = mapper.finish_hook_event(prev_state, &action, sent);
+                let (suppress, recovery) = mapper.finish_hook_event(*prev_state, &action, sent);
                 if !recovery.is_empty() {
                     let _ = send(&recovery);
                 }

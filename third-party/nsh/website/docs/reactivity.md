@@ -453,7 +453,7 @@ fn swatch() -> impl IntoElement {
 }
 ```
 
-Content you pass to a component, its children or what fills one of its slots, reads the context where that component places it, in TSX and in Rust alike: a menu's items and a submenu's trigger see what the menu provides, as well as what is provided around the menu.
+Content you pass to a component, its children or what fills one of its slots, reads the context where that component places it, in TSX and in Rust alike: a menu's items and a submenu's trigger see what the menu provides, as well as what is provided around the menu. A component a Rust view builds also reads, after that, what the code that built it sees: a page a Rust view builds and hands to a navigation stack or a dialog shown higher up reads the stack's or dialog's context first, then the context of the view that built it for what those do not provide.
 
 Read a context in a component body (or in code that runs while components are being created), not in an event handler or a timer, where there is no component to look it up from. Rust components also take the app's theme this way: `theme()` from `nsh_base` ([Theme](./rust.md#theme)).
 

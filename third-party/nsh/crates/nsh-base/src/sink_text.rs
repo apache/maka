@@ -8,6 +8,9 @@
 use nsh_core::{EventPayload, PayloadValue};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Reads a sink's `CompositionChange` payload: `(composing, text, start)`,
+/// where `start` is the marked range's UTF-16 offset in the native field
+/// when the platform supplies it (macOS).
 pub(crate) fn sink_composition(payload: &EventPayload) -> Option<(bool, &str, Option<usize>)> {
     let EventPayload::Map(fields) = payload else {
         return None;

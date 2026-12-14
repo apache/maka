@@ -26,7 +26,7 @@ use nsh_base::{
     PickedDate, TimeFieldSegmentEntry, TimePrecision, date_picker,
 };
 use nsh_core::{
-    AccessibilityRole, MountItem, NodeId, Size, ViewKind,
+    AccessibilityRole, Command, MountItem, NodeId, Size, ViewKind, ViewProps,
     platform::{Environment, Idiom, Os},
     prelude::*,
     time::Clock,
@@ -56,6 +56,17 @@ struct HarnessProps {
     plain_description: bool,
     /// The clear button and Delete / Backspace on the trigger clear.
     cleanable: bool,
+    /// Controlled `open`, toggled by F12 (open) and `onOpenChange`.
+    controlled_open: bool,
+    /// Initial `disabled`, toggled by F10.
+    disabled: bool,
+    /// Initial `defaultOpen`.
+    default_open: bool,
+    /// Log `onOpen` / `onClose` lifecycle events.
+    log_lifecycle: bool,
+    /// Give the desktop popup an exit transition so tests can exercise the
+    /// closing window.
+    exit_transition: bool,
 }
 
 fn props() -> HarnessProps {
@@ -69,6 +80,11 @@ fn props() -> HarnessProps {
         refuse_press_outside: false,
         plain_description: false,
         cleanable: true,
+        controlled_open: false,
+        disabled: false,
+        default_open: false,
+        log_lifecycle: false,
+        exit_transition: false,
     }
 }
 
@@ -91,17 +107,22 @@ fn show(p: &PickedDate) -> String {
 
 /// A picker under a 160 × 30 trigger `Pick`, days drawn as `M-D` and at
 /// half opacity with the keyboard on them (`focus:`), segments as their
-/// label; what it heard as `Log: …` (a range's start as `start:…`).
+/// label; what it heard as `Log: …` (a range's start as `start:…`); F10
+/// toggles `disabled`; F12 opens it when `open` is controlled.
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
     let value = signal(DateTime::Single(None));
     let committed = signal(DateTime::Single(None));
     let open = signal(false);
+    let disabled = signal(props.disabled);
+    on_key("f10", move |_| disabled.update(|d| *d = !*d));
+    on_key("f12", move |_| open.set(true));
     let log = signal(Vec::<String>::new());
     let push = move |s: String| log.update(|l| l.push(s));
     let apply = props.apply;
     let refuse_press_outside = props.refuse_press_outside;
     let controlled = props.controlled || apply;
+    let controlled_open = props.controlled_open || apply;
     // A button of the header or footer, logging its focus.
     let button = move |name: &'static str, pressed: Box<dyn Fn()>| {
         view()
@@ -115,6 +136,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let holds_start = props.holds_start;
     let mut el = date_picker()
         .range(props.range)
+        .disabled(disabled)
+        .default_open(props.default_open)
         .accessibility_label("Due")
         .cleanable(props.cleanable)
         .clear_button(text("Clear"))
@@ -179,30 +202,40 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     if controlled {
         el = el.value(move || value.get());
     }
-    if apply {
+    if controlled_open {
+        el = el.open(move || Some(open.get()));
+    }
+    if props.log_lifecycle {
         el = el
-            .open(move || Some(open.get()))
-            .header(button("Header", Box::new(|| {})))
-            .footer(
-                view()
-                    .flex_row()
-                    .child(button(
-                        "Cancel",
-                        Box::new(move || {
-                            value.set(committed.get_untracked());
-                            push("discard".into());
-                            open.set(false);
-                        }),
-                    ))
-                    .child(button(
-                        "Apply",
-                        Box::new(move || {
-                            committed.set(value.get_untracked());
-                            push("apply".into());
-                            open.set(false);
-                        }),
-                    )),
-            );
+            .on_open(move || push("open".into()))
+            .on_close(move || push("close".into()));
+    }
+    if props.exit_transition {
+        el = el
+            .popup_class("transition-opacity duration-200")
+            .popup_ending_class("opacity-0");
+    }
+    if apply {
+        el = el.header(button("Header", Box::new(|| {}))).footer(
+            view()
+                .flex_row()
+                .child(button(
+                    "Cancel",
+                    Box::new(move || {
+                        value.set(committed.get_untracked());
+                        push("discard".into());
+                        open.set(false);
+                    }),
+                ))
+                .child(button(
+                    "Apply",
+                    Box::new(move || {
+                        committed.set(value.get_untracked());
+                        push("apply".into());
+                        open.set(false);
+                    }),
+                )),
+        );
     }
     view()
         .pt(px(40.0))
@@ -221,11 +254,11 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Log: {}", log.get().join(" "))))
 }
 
-/// The app, what screen readers last heard as the picker's value, and each
-/// view's opacity as its styles set it (the day with the keyboard at 0.5).
+/// The app, the trigger's latest mounted id and props, and each view's
+/// opacity as its styles set it (the day with the keyboard at 0.5).
 struct App(
     Headless,
-    Arc<Mutex<Option<String>>>,
+    Arc<Mutex<Option<(NodeId, ViewProps)>>>,
     Arc<Mutex<HashMap<NodeId, f32>>>,
 );
 
@@ -295,7 +328,56 @@ impl App {
     }
 
     fn heard(&self) -> Option<String> {
-        self.1.lock().unwrap().clone()
+        self.1.lock().unwrap().as_ref().and_then(|(_, props)| {
+            props
+                .accessibility
+                .value
+                .as_ref()
+                .and_then(|v| v.text.as_deref().map(str::to_owned))
+        })
+    }
+
+    fn trigger(&self) -> ViewProps {
+        self.1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the combobox trigger")
+            .1
+            .clone()
+    }
+
+    fn trigger_id(&self) -> NodeId {
+        self.1
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the combobox trigger")
+            .0
+    }
+
+    fn sent(&self, to: NodeId, command: &Command) -> bool {
+        self.0
+            .screen()
+            .commands()
+            .iter()
+            .any(|(id, c)| *id == to && c == command)
+    }
+
+    fn log_ends(&mut self, end: &str) {
+        let end = end.to_owned();
+        let found = self.0.wait_until(
+            &format!("the log ending with `{end}`"),
+            Duration::from_secs(5),
+            |s| {
+                s.texts()
+                    .iter()
+                    .any(|t| t.starts_with("Log: ") && t.ends_with(end.as_str()))
+            },
+        );
+        if let Err(e) = found {
+            panic!("{e}; the log: {}", self.log());
+        }
     }
 }
 
@@ -309,8 +391,8 @@ fn start_on(os: Os, props: HarnessProps) -> App {
     config.environment.os = os;
     config.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_188_800));
     let mut app = Headless::start(config).expect("the engine starts");
-    let heard = Arc::new(Mutex::new(None));
-    let into = heard.clone();
+    let trigger = Arc::new(Mutex::new(None));
+    let into = trigger.clone();
     let opacities = Arc::new(Mutex::new(HashMap::new()));
     let styles = opacities.clone();
     app.observe(move |_, batch| {
@@ -318,20 +400,16 @@ fn start_on(os: Os, props: HarnessProps) -> App {
             if let MountItem::ViewStyle { id, style } = item {
                 styles.lock().unwrap().insert(*id, style.opacity);
             }
-            if let MountItem::ViewProps { props, .. } = item
+            if let MountItem::ViewProps { id, props } = item
                 && props.accessibility.role == AccessibilityRole::Combobox
             {
-                *into.lock().unwrap() = props
-                    .accessibility
-                    .value
-                    .as_ref()
-                    .and_then(|v| v.text.as_deref().map(str::to_owned));
+                *into.lock().unwrap() = Some((*id, (**props).clone()));
             }
         }
     });
     app.first_render().unwrap();
     app.wait_for("text:Pick").unwrap();
-    App(app, heard, opacities)
+    App(app, trigger, opacities)
 }
 
 fn start(props: HarnessProps) -> App {
@@ -1272,4 +1350,292 @@ fn its_help_line_is_read_on_the_trigger() {
     );
     // The trigger takes the focus: the picker around it is not described.
     assert_eq!(screen.accessibility_described_by("id:deadline"), Ok(None));
+}
+
+#[test]
+fn disabling_an_open_date_picker_closes_it_blocks_selection_and_does_not_reopen() {
+    for range in [false, true] {
+        let mut app = start(HarnessProps {
+            range,
+            presets: true,
+            log_lifecycle: true,
+            ..props()
+        });
+        let trigger = app.trigger_id();
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        app.see("10-28^");
+        app.see("Today");
+        app.log_ends("open");
+
+        // Flipping `disabled` to true while open closes the popup without
+        // returning focus to the disabled trigger.
+        app.press_key("f10").unwrap();
+        app.closed();
+        app.log_ends("close");
+        assert!(!app.shows("Today"), "range={range}");
+        assert!(!app.shows("Last week"), "range={range}");
+        assert!(
+            !app.sent(trigger, &Command::Focus),
+            "range={range}: disabled trigger must not regain focus"
+        );
+        let trigger_props = app.trigger();
+        assert_eq!(trigger_props.accessibility.state.expanded, Some(false));
+        assert!(trigger_props.accessibility.state.disabled);
+
+        let log_after_disable = app.log();
+        assert!(app.press("role:combobox").is_err(), "range={range}");
+        assert!(app.press("label:Today").is_err(), "range={range}");
+        app.press_key("right").unwrap();
+        app.press_key("enter").unwrap();
+        app.press_key("space").unwrap();
+        app.press_key("delete").unwrap();
+        app.press_key("backspace").unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert_eq!(app.log(), log_after_disable, "range={range}");
+        assert!(
+            !app.log().contains("2026-10-"),
+            "range={range}: {}",
+            app.log()
+        );
+        assert!(
+            !app.log().contains("start:"),
+            "range={range}: {}",
+            app.log()
+        );
+        assert_eq!(app.heard(), None, "range={range}");
+
+        // Re-enabling must not ghost-reopen an uncontrolled popup.
+        app.press_key("f10").unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert!(
+            !app.shows("prev"),
+            "range={range}: re-enabling does not ghost-reopen"
+        );
+        assert!(!app.shows("Today"), "range={range}");
+        assert_eq!(app.trigger().accessibility.state.expanded, Some(false));
+        assert!(!app.trigger().accessibility.state.disabled);
+        assert_eq!(app.log(), log_after_disable, "range={range}");
+
+        // Afterwards the picker opens and picks a preset normally.
+        app.open();
+        app.see("Last week");
+        if range {
+            app.press("label:Last week").unwrap();
+            app.closed();
+            assert_eq!(app.heard().as_deref(), Some("2026/10/19 - 2026/10/25"));
+        } else {
+            app.press("label:Today").unwrap();
+            app.closed();
+            assert_eq!(app.heard().as_deref(), Some("2026/10/28"));
+        }
+    }
+
+    // While an exiting popup is still mounted, calendar keys and preset
+    // presses cannot mutate the disabled picker or emit Change / ChangeStart.
+    for range in [false, true] {
+        let mut app = start(HarnessProps {
+            range,
+            presets: true,
+            log_lifecycle: true,
+            exit_transition: true,
+            ..props()
+        });
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        app.see("10-28^");
+        app.see("Today");
+        app.log_ends("open");
+
+        app.press_key("f10").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        assert!(
+            app.shows("prev"),
+            "range={range}: popup stays mounted while exiting"
+        );
+        let log_mid_exit = app.log();
+        assert!(
+            app.press("label:Today").is_err(),
+            "range={range}: disabled preset takes no press while exiting"
+        );
+        app.press_key("enter").unwrap();
+        app.press_key("space").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        assert_eq!(
+            app.log(),
+            log_mid_exit,
+            "range={range}: disabled calendar must not emit Change/ChangeStart while exiting"
+        );
+
+        app.run_for(Duration::from_millis(200)).unwrap();
+        app.closed();
+        app.log_ends("close");
+        assert_eq!(app.heard(), None, "range={range}");
+        assert!(
+            !app.log().contains("2026-10-"),
+            "range={range}: {}",
+            app.log()
+        );
+        assert!(
+            !app.log().contains("start:"),
+            "range={range}: {}",
+            app.log()
+        );
+
+        app.press_key("f10").unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        assert!(!app.shows("prev"), "range={range}");
+    }
+
+    // Disabling a focused trigger blurs it and blocks clear and reopen keys.
+    let mut app = start(HarnessProps {
+        presets: true,
+        ..props()
+    });
+    let trigger = app.trigger_id();
+    app.open();
+    app.press("label:2026-10-14").unwrap();
+    app.closed();
+    app.see("Clear");
+    app.press_key("tab").unwrap();
+    app.press_key("f10").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.sent(trigger, &Command::Blur));
+    let log_after_disable = app.log();
+    assert!(app.press("label:Clear the date").is_err());
+    app.press_key("enter").unwrap();
+    app.press_key("delete").unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), log_after_disable);
+    assert!(!app.shows("prev"));
+    assert!(app.shows("Clear"));
+    assert_eq!(app.heard().as_deref(), Some("2026/10/14"));
+}
+
+#[test]
+fn a_disabled_date_picker_with_default_open_stays_closed_and_blocks_selection() {
+    let mut app = start(HarnessProps {
+        disabled: true,
+        default_open: true,
+        presets: true,
+        log_lifecycle: true,
+        ..props()
+    });
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(!app.shows("prev"));
+    assert!(!app.shows("Today"));
+    assert!(!app.shows("10-28"));
+    let trigger = app.trigger();
+    assert_eq!(trigger.accessibility.state.expanded, Some(false));
+    assert!(trigger.accessibility.state.disabled);
+    assert!(app.press("role:combobox").is_err());
+    assert!(app.press("label:Today").is_err());
+
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.press_key("space").unwrap();
+    app.press_key("delete").unwrap();
+    app.press_key("backspace").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), "");
+    assert_eq!(app.heard(), None);
+
+    // Enabling later must not ghost-open a `default_open` popup that was
+    // suppressed while disabled.
+    app.press_key("f10").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(!app.shows("prev"));
+    assert!(!app.shows("Today"));
+    assert_eq!(app.trigger().accessibility.state.expanded, Some(false));
+    assert!(!app.trigger().accessibility.state.disabled);
+    assert_eq!(app.log(), "");
+
+    app.open();
+    app.see("Today");
+    app.press("label:Today").unwrap();
+    app.closed();
+    assert_eq!(app.heard().as_deref(), Some("2026/10/28"));
+}
+
+#[test]
+fn a_controlled_open_date_picker_hides_and_blocks_selection_while_disabled() {
+    // Disabling while controlled `open` is true hides the popup and blocks
+    // selection; re-enabling while `open` is still true shows it cleanly.
+    let mut app = start(HarnessProps {
+        controlled_open: true,
+        presets: true,
+        log_lifecycle: true,
+        ..props()
+    });
+    let trigger = app.trigger_id();
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+    app.see("10-28^");
+    app.see("Today");
+    app.log_ends("open");
+
+    app.press_key("f10").unwrap();
+    app.closed();
+    app.log_ends("close");
+    assert!(!app.shows("Today"));
+    assert!(!app.sent(trigger, &Command::Focus));
+    let trigger_props = app.trigger();
+    assert_eq!(trigger_props.accessibility.state.expanded, Some(false));
+    assert!(trigger_props.accessibility.state.disabled);
+
+    let log_after_disable = app.log();
+    assert!(app.press("role:combobox").is_err());
+    assert!(app.press("label:Today").is_err());
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.press_key("space").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), log_after_disable);
+    assert!(!app.shows("prev"));
+    assert_eq!(app.heard(), None);
+
+    app.press_key("f10").unwrap();
+    app.see("prev");
+    app.see("Today");
+    app.log_ends("open");
+    assert_eq!(app.trigger().accessibility.state.expanded, Some(true));
+    assert!(!app.trigger().accessibility.state.disabled);
+    app.press("label:Today").unwrap();
+    app.closed();
+    app.log_ends("2026-10-28 open:false:Select close");
+    assert_eq!(app.heard().as_deref(), Some("2026/10/28"));
+
+    // Setting controlled `open = true` while already disabled stays hidden
+    // and blocks selection until re-enabled.
+    let mut app = start(HarnessProps {
+        controlled_open: true,
+        disabled: true,
+        presets: true,
+        log_lifecycle: true,
+        ..props()
+    });
+    app.press_key("f12").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert!(!app.shows("prev"));
+    assert!(!app.shows("Today"));
+    assert_eq!(app.trigger().accessibility.state.expanded, Some(false));
+    assert!(app.trigger().accessibility.state.disabled);
+
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.press_key("space").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(app.log(), "");
+    assert_eq!(app.heard(), None);
+
+    app.press_key("f10").unwrap();
+    app.see("prev");
+    app.see("10-28^");
+    app.log_ends("open");
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    app.closed();
+    assert_eq!(app.heard().as_deref(), Some("2026/10/29"));
 }

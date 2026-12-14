@@ -264,6 +264,42 @@ fn pointer_at(
     (at("position"), at("pagePosition"), modifiers)
 }
 
+/// The keymap's modifiers of a key's bits: 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, 16
+/// AltGraph (`getModifierState`), as `nsh_key`, `nsh_key_typed` and
+/// `nsh_key_event` take them.
+pub(crate) fn key_modifiers(bits: u32) -> nsh_core::keymap::Modifiers {
+    nsh_core::keymap::Modifiers {
+        ctrl: bits & 1 != 0,
+        alt: bits & 2 != 0,
+        shift: bits & 4 != 0,
+        cmd: bits & 8 != 0,
+        alt_graph: bits & 16 != 0,
+    }
+}
+
+/// The core's event of a key transition the page reported: its `key` and
+/// `code` as given, with `modifiers` (AltGraph among them, as the native
+/// backends report it), `repeat` and `time`.
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "nsh_core::keyboard::KeyEvent is #[non_exhaustive]: its default, then its fields"
+)]
+pub(crate) fn key_event(
+    key: String,
+    code: String,
+    modifiers: nsh_core::keymap::Modifiers,
+    repeat: bool,
+    time: f64,
+) -> nsh_core::keyboard::KeyEvent {
+    let mut event = nsh_core::keyboard::KeyEvent::default();
+    event.key = nsh_core::element::SharedString::from(key);
+    event.code = nsh_core::element::SharedString::from(code);
+    event.modifiers = modifiers;
+    event.repeat = repeat;
+    event.timestamp = time;
+    event
+}
+
 /// The button a mouse payload's `pressedButton` names (`nsh.js` names the
 /// first of the DOM's `buttons` bits held).
 fn mouse_button(name: &str) -> Option<nsh_core::MouseButton> {

@@ -18,9 +18,10 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { Clipboard, computed, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { ContextMenu, TextView, type TextViewImage } from 'nsh/base';
+import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
+import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
+import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -28,6 +29,7 @@ import {
   type DraftLink,
   type DraftQuote,
   type HistoryRow,
+  type SideAnchor,
 } from '../../state/chat';
 import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
@@ -38,9 +40,101 @@ function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
 }
 
-function replyImage(image: TextViewImage, linked: boolean, preview: (id: string) => void) {
-  const id = /^attachment:([A-Za-z0-9_-]+)$/.exec(image.src)?.[1];
-  if (!id || linked) {
+type ReplyImages = {
+  inlineImage: AttachmentPreview['inlineImage'];
+  onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
+};
+
+function ReplyImage(
+  props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
+) {
+  const loaded = props.inlineImage(() => props.id);
+  const size = () => loaded()?.size;
+  const linked = () => props.context.link != null;
+  // Inline attachments are measured without a paragraph width constraint.
+  const thumbnail = () =>
+    props.context.flow === 'inline'
+      ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
+      : undefined;
+  const frame = () => ({
+    width: thumbnail() ?? size()?.width,
+    height: thumbnail(),
+    maxWidth: '100%' as const,
+  });
+  const failed = signal<string | undefined>(undefined);
+  const content = () => (
+    <If
+      when={loaded()?.url !== failed() ? loaded()?.url : undefined}
+      else={
+        <Text
+          style={{
+            ...type.body,
+            color: token('primary'),
+            numberOfLines: thumbnail() ? 1 : undefined,
+          }}
+        >
+          {props.name}
+        </Text>
+      }
+    >
+      {(url) => (
+        <Image
+          src={url()}
+          accessibilityLabel={props.name}
+          onError={({ message }) => {
+            console.warn('Could not display reply image', message);
+            failed.set(url());
+          }}
+          style={{
+            width: '100%',
+            maxWidth: '100%',
+            height: thumbnail(),
+            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            objectFit: 'contain',
+            pointerEvents: 'none',
+          }}
+        />
+      )}
+    </If>
+  );
+  return (
+    <View
+      style={{
+        maxWidth: '100%',
+        alignItems: 'flex-start',
+        pointerEvents: linked() ? 'none' : undefined,
+      }}
+    >
+      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
+        <Button
+          accessibilityLabel={tr('Preview {name}', { name: props.name })}
+          style={{
+            ...frame(),
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'flex-start',
+          }}
+          onPress={() =>
+            props.onPreviewImage({
+              location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+            })
+          }
+        >
+          {content()}
+        </Button>
+      </If>
+    </View>
+  );
+}
+
+function replyImage(
+  image: TextViewImage,
+  context: TextViewImageContext,
+  props: Partial<ReplyImages>,
+) {
+  const id = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(
+    image.src,
+  )?.[1];
+  if (!id || !props.inlineImage || !props.onPreviewImage) {
     return (
       <TextView
         style={{ pointerEvents: 'none' }}
@@ -48,15 +142,13 @@ function replyImage(image: TextViewImage, linked: boolean, preview: (id: string)
       />
     );
   }
-  const name = image.alt?.trim();
   return (
-    <ActionButton
-      title={name ? tr('Preview {name}', { name }) : tr('Original image')}
-      icon="photo"
-      compact
-      minHeight={spacing.rowMinHeight}
-      variant="glassSecondary"
-      onPress={() => preview(id)}
+    <ReplyImage
+      id={id}
+      name={image.alt?.trim() || tr('Original image')}
+      context={context}
+      inlineImage={props.inlineImage}
+      onPreviewImage={props.onPreviewImage}
     />
   );
 }
@@ -64,7 +156,8 @@ function replyImage(image: TextViewImage, linked: boolean, preview: (id: string)
 export function MessageBody(props: {
   rootId: string;
   row: HistoryRow;
-  onPreviewImage?: (id: string) => void;
+  inlineImage?: ReplyImages['inlineImage'];
+  onPreviewImage?: ReplyImages['onPreviewImage'];
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
@@ -130,9 +223,10 @@ export function MessageBody(props: {
             <TextView
               markdown={props.row.text}
               renderImage={
-                props.onPreviewImage && props.row.text.includes('attachment:')
-                  ? (image, context) =>
-                      replyImage(image, context.link != null, props.onPreviewImage!)
+                props.inlineImage &&
+                (props.row.text.includes('attachment:') ||
+                  props.row.text.includes('maka://runtime/attachments/'))
+                  ? (image, context) => replyImage(image, context, props)
                   : undefined
               }
               sourceId={sourceId()}
@@ -353,7 +447,31 @@ export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['qu
   );
 }
 
+export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void }) {
+  return (
+    <Button
+      accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
+      onPress={props.onPress}
+      activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+      style={{
+        ...glassSurfaceStyle(22, { interactive: true }),
+        width: 44,
+        height: 44,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Icon
+        name={props.seeking ? 'close' : 'returnToReading'}
+        color={token('glass-foreground')}
+        size={18}
+      />
+    </Button>
+  );
+}
+
 export function DraftQuoteStrip(props: {
+  onLocate?: (anchor: SideAnchor) => void;
   quotes: readonly DraftQuote[];
   links: readonly DraftLink[];
   disabled?: boolean;
@@ -402,17 +520,25 @@ export function DraftQuoteStrip(props: {
       </If>
       <Scroll
         testID="chat-draft-quote-scroll"
+        contentStyle={{ flexGrow: 1 }}
+        scrollsToTop={false}
         horizontal
         scrollbar={false}
         keyboardShouldPersistTaps="handled"
         style={{ minHeight: 44, flexGrow: 0 }}
       >
-        <View style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <View
+          style={{ flexGrow: 1, minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        >
           <Each of={chips()} key={(entry) => entry.id}>
             {(entry) => {
               const quote = () => {
                 const item = entry();
                 return 'reference' in item ? item.reference : undefined;
+              };
+              const target = () => {
+                const item = entry();
+                return props.onLocate && 'reference' in item ? item.anchor : undefined;
               };
               const link = () => {
                 const item = entry();
@@ -422,6 +548,7 @@ export function DraftQuoteStrip(props: {
                 <View
                   style={{
                     width: 168,
+                    flexGrow: target() && chips().length === 1 ? 1 : 0,
                     minHeight: 40,
                     paddingLeft: 8,
                     paddingRight: 5,
@@ -455,47 +582,75 @@ export function DraftQuoteStrip(props: {
                       </View>
                     }
                   >
-                    {(reference) => (
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text
-                          style={{
-                            ...type.caption,
-                            fontWeight: '600',
-                            color: token('glass-muted'),
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {reference().label || tr('Quote')}
-                        </Text>
-                        <Text
-                          style={{
-                            ...type.footnote,
-                            color: reference().note
-                              ? token('glass-muted')
-                              : token('glass-foreground'),
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {reference().text}
-                        </Text>
-                        <If when={reference().note}>
-                          {(note) => (
-                            <Text
+                    {(reference) => {
+                      const preview = () => (
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={{
+                              ...type.caption,
+                              fontWeight: '600',
+                              color: token('glass-muted'),
+                              numberOfLines: 1,
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {reference().label || tr('Quote')}
+                          </Text>
+                          <Text
+                            style={{
+                              ...type.footnote,
+                              color: reference().note
+                                ? token('glass-muted')
+                                : token('glass-foreground'),
+                              numberOfLines: 1,
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {reference().text}
+                          </Text>
+                          <If when={reference().note}>
+                            {(note) => (
+                              <Text
+                                style={{
+                                  ...type.footnote,
+                                  color: token('glass-foreground'),
+                                  numberOfLines: 1,
+                                  textOverflow: 'ellipsis',
+                                }}
+                              >
+                                {note()}
+                              </Text>
+                            )}
+                          </If>
+                        </View>
+                      );
+                      return (
+                        <If when={target()} else={preview()}>
+                          {(anchor) => (
+                            <Button
+                              accessibilityLabel={tr('Show original: {text}', {
+                                text: reference().text.slice(0, 80),
+                              })}
+                              disabled={props.disabled}
+                              onPress={() => props.onLocate?.(anchor())}
+                              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                               style={{
-                                ...type.footnote,
-                                color: token('glass-foreground'),
-                                numberOfLines: 1,
-                                textOverflow: 'ellipsis',
+                                flex: 1,
+                                minWidth: 0,
+                                minHeight: 44,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                borderRadius: spacing.controlRadius,
                               }}
                             >
-                              {note()}
-                            </Text>
+                              {preview()}
+                              <Icon name="chevronRight" size={14} color={token('glass-muted')} />
+                            </Button>
                           )}
                         </If>
-                      </View>
-                    )}
+                      );
+                    }}
                   </If>
                   <Button
                     accessibilityLabel={

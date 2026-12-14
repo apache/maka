@@ -64,6 +64,9 @@ export function createNavigation(reactive, dom, environment, animation) {
       const entry = untracked(read);
       const rendered = untracked(() => props.children(entry.route, index));
       const screenFor = rendered => {
+        // A context provider or a fragment around the `<NavPage>` renders a
+        // list of it: the page is the screen (as nsh-js's `sole_screen`).
+        if (Array.isArray(rendered) && rendered.length === 1 && pages.has(rendered[0])) rendered = rendered[0];
         const page = pages.has(rendered) ? rendered : NavPage({ children: rendered });
         popped.set(page, () => entries.set(untracked(entries).filter(value => value !== entry)));
         return page;

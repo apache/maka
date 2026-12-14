@@ -658,7 +658,7 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
             .unwrap();
         assert_eq!(received.recv().await.unwrap().1, json!({"cancelled":false}));
 
-        channel.send("test.subscribe", input).unwrap();
+        channel.send("test.subscribe", input.clone()).unwrap();
         let mut new_stream = accept().await;
         assert_eq!(
             received.recv().await.unwrap().1["handle"]["subscriptionId"],
@@ -678,6 +678,62 @@ async fn reloading_closes_live_subscriptions_and_rejects_late_registrations() {
         assert!(matches!(late_stream.next().await, None | Some(Err(_))));
         send_frame(&mut new_stream, json!({"kind":"item","value":"new app"})).await;
         assert_eq!(received.recv().await.unwrap().1, json!({"item":"new app"}));
+
+        // A lost stream and a terminal Host reply can both leave the anchor alive.
+        assert_eq!(read_frame(&mut new_stream).await["kind"], "pull");
+        new_stream.close(None).await.unwrap();
+        assert_eq!(
+            received.recv().await.unwrap().1["ended"]["interrupted"],
+            true
+        );
+
+        channel.send("test.subscribe", input.clone()).unwrap();
+        let mut abrupt = accept().await;
+        let (_, opened) = received.recv().await.unwrap();
+        assert_eq!(read_frame(&mut abrupt).await["kind"], "pull");
+        drop(abrupt); // TCP EOF without a WebSocket Close frame.
+        let (_, lost) = received.recv().await.unwrap();
+        assert_eq!(lost["ended"]["generation"], opened["handle"]["generation"]);
+        assert_eq!(lost["ended"]["interrupted"], true);
+
+        channel.send("test.subscribe", input.clone()).unwrap();
+        let (_, opening) = open_rpc(&listener, session).await;
+        drop(opening);
+        let (_, setup) = received.recv().await.unwrap();
+        assert!(setup["handle"]["interrupted"].is_string());
+
+        channel.send("test.subscribe", input.clone()).unwrap();
+        let mut invalid = accept().await;
+        assert_eq!(
+            received.recv().await.unwrap().1["handle"]["subscriptionId"],
+            id
+        );
+        assert_eq!(read_frame(&mut invalid).await["kind"], "pull");
+        // Reserved opcode, not a transport loss.
+        tokio::io::AsyncWriteExt::write_all(invalid.get_mut(), &[0x83, 0])
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap().1["ended"]["interrupted"],
+            false
+        );
+
+        channel.send("test.subscribe", input).unwrap();
+        let mut stream = accept().await;
+        assert_eq!(
+            received.recv().await.unwrap().1["handle"]["subscriptionId"],
+            id
+        );
+        assert_eq!(read_frame(&mut stream).await["kind"], "pull");
+        send_frame(
+            &mut stream,
+            json!({"kind":"aborted","reason":"access denied"}),
+        )
+        .await;
+        assert_eq!(
+            received.recv().await.unwrap().1["ended"]["interrupted"],
+            false
+        );
     })
     .await
     .expect("reloading must close the old stream without disturbing the replacement");
@@ -1012,11 +1068,11 @@ async fn upload_receipt_connection(
     Uuid,
     tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
 ) {
-    let generation = bridge
-        .state
-        .lock()
-        .await
-        .start_admission("root", CancellationToken::new());
+    let generation = bridge.state.lock().await.start_admission(
+        "root",
+        CancellationToken::new(),
+        Authority::Independent,
+    );
     let session = Uuid::new_v4();
     let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
     let (snapshot, anchor) = tokio::join!(

@@ -1062,6 +1062,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     }
 
@@ -1183,6 +1184,7 @@ mod tests {
                 icon: None,
                 symbol: None,
                 destructive: false,
+                subtitle: None,
             })
         };
         let items = vec![

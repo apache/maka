@@ -20,7 +20,7 @@
 //! Explicitly composed management of a fixed deployment in the original Root.
 use super::*;
 use maka_event_log::root_store::RootStore;
-use maka_event_log::{StoreError, applications::validate_application};
+use maka_event_log::{StoreError, applications::PreparedApplication};
 use maka_plugin_core::contract::binary_resource_type;
 use maka_plugin_core::deployment::management::{
     DeploymentDocument, DeploymentDocumentChunk, DeploymentDocumentRead, DeploymentInstances,
@@ -594,24 +594,29 @@ impl Manager {
         packages: Vec<Package>,
         result: impl FnOnce(DeploymentRef) -> T,
     ) -> Result<Value> {
-        if let Err(error) = validate_application(&input, &observations, &packages) {
-            return rejected_diagnostic(ManagementRejection::InvalidSource, error.to_string());
-        }
+        let prepared = tokio::task::spawn_blocking(move || {
+            PreparedApplication::new(input, observations, packages)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return rejected_diagnostic(ManagementRejection::InvalidSource, error.to_string());
+            }
+        };
         match self
             .store
-            .commit_application(
-                self.source.deployment,
-                expected,
-                input,
-                observations,
-                packages,
-            )
+            .commit_prepared_application(self.source.deployment, expected, prepared)
             .await
         {
-            Ok(source) => serde_json::to_value(ManagementResult::Committed {
-                value: result(source),
-            })
-            .map_err(|error| error.to_string()),
+            Ok(loaded) => {
+                let (source, _, _, _) = loaded.into_parts();
+                serde_json::to_value(ManagementResult::Committed {
+                    value: result(source.reference),
+                })
+                .map_err(|error| error.to_string())
+            }
             Err(StoreError::RevisionConflict { actual, .. }) => conflict(
                 actual
                     .parse()

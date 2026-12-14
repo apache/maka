@@ -57,6 +57,10 @@ pub(crate) struct RustData {
     runaway: bool,
     /// Events components that run once emitted, for the core.
     emits: Vec<super::once::Emitted>,
+    /// Hosts with at least one event handler registered (the core keeps
+    /// this in step with its handler lists; see
+    /// [`super::Scope::has_listeners`]).
+    listened: rustc_hash::FxHashSet<crate::NodeId>,
     /// What components read of the core (the free functions of [`super`]).
     pub(crate) ambient: super::Ambient,
     /// The APIs views registered, by host ([`super::Scope::methods`]).
@@ -151,6 +155,12 @@ pub(crate) fn try_with_data<R>(f: impl FnOnce(&mut RustData) -> R) -> Option<R> 
 /// Queues `event` of the component on `host` for the core.
 pub(crate) fn emit(host: crate::NodeId, event: Box<dyn super::builder::AnyEvent>) {
     graph().data.emits.push((host, event));
+}
+
+/// Whether any handler is registered for the component on `host` (the core
+/// records it as handlers register and go).
+pub(crate) fn has_listeners(host: crate::NodeId) -> bool {
+    graph().data.listened.contains(&host)
 }
 
 thread_local! {
@@ -344,6 +354,17 @@ impl Runtime {
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
         std::mem::take(&mut graph().data.emits)
+    }
+
+    /// Records whether the component on `host` has any handler, as the
+    /// core registers and drops them.
+    pub(crate) fn set_listened(&self, host: crate::NodeId, listened: bool) {
+        let _entered = self.enter();
+        if listened {
+            graph().data.listened.insert(host);
+        } else {
+            graph().data.listened.remove(&host);
+        }
     }
 
     /// The graph's slots in use.
@@ -1226,6 +1247,50 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
         frame = f.parent.clone();
     }
     None
+}
+
+/// Provides on the current owner what `caller` sees and the current owner
+/// does not: the frames of the types it has no value of, the nearest of
+/// each. A component placed away from the code that built its element
+/// reads what is provided where it is placed first, and the rest from that
+/// code.
+pub(crate) fn provide_context_from(caller: Owner) {
+    if !caller.is_live() {
+        return;
+    }
+    let frames = {
+        let graph = graph();
+        let here = graph.context();
+        let mut frame = graph.context_of(caller.graph_id());
+        let mut frames: Vec<(TypeId, Rc<dyn Any>)> = Vec::new();
+        while let Some(f) = frame {
+            // The rest is what the current owner sees too.
+            let mut seen = here.clone();
+            let mut shadowed = false;
+            let mut shared = false;
+            while let Some(h) = seen {
+                if Rc::ptr_eq(&h, &f) {
+                    shared = true;
+                    break;
+                }
+                shadowed |= h.data.0 == f.data.0;
+                seen = h.parent.clone();
+            }
+            if shared {
+                break;
+            }
+            if !shadowed && !frames.iter().any(|(ty, _)| *ty == f.data.0) {
+                frames.push(f.data.clone());
+            }
+            frame = f.parent.clone();
+        }
+        frames
+    };
+    // Outermost first, as the caller's runs provided them.
+    for data in frames.into_iter().rev() {
+        let replaced = graph().provide(data);
+        drop(replaced);
+    }
 }
 
 /// Provides on the current owner, again, what `memo`'s run provided itself:

@@ -36,6 +36,8 @@ use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
 pub(crate) struct Entry {
     id: String,
     label: String,
+    /// An action's second line (`UIMenuElement.subtitle`); empty: none.
+    subtitle: String,
     icon: String,
     checked: Option<bool>,
     disabled: bool,
@@ -71,6 +73,7 @@ fn parse_level(items: &[JsonValue], depth: usize) -> Vec<Entry> {
             Entry {
                 id: text("id"),
                 label: text("label"),
+                subtitle: text("subtitle"),
                 icon: text("icon"),
                 checked: item.get("checked").and_then(JsonValue::as_bool),
                 disabled: flag("disabled"),
@@ -194,6 +197,10 @@ fn level(
                     )
                 };
                 action.setAttributes(attributes(entry, disabled));
+                // iOS 15, the deployment target.
+                if !entry.subtitle.is_empty() {
+                    action.setSubtitle(Some(&NSString::from_str(&entry.subtitle)));
+                }
                 if let Some(checked) = entry.checked {
                     action.setState(if checked {
                         UIMenuElementState::On
@@ -522,7 +529,7 @@ mod tests {
         let entries = parse_items(&[
             json!({ "id": "settings", "label": "Settings", "icon": "gearshape" }),
             json!({ "id": "", "label": "Language", "items": [
-                { "id": "en", "label": "English", "checked": true },
+                { "id": "en", "label": "English", "subtitle": "Default", "checked": true },
             ] }),
             json!({ "id": "", "label": "", "inline": true, "items": [
                 { "id": "delete", "label": "Delete", "destructive": true, "disabled": true },
@@ -530,6 +537,8 @@ mod tests {
         ]);
         assert_eq!(entries[0].icon, "gearshape");
         assert_eq!(entries[1].items[0].checked, Some(true));
+        assert_eq!(entries[1].items[0].subtitle, "Default");
+        assert_eq!(entries[0].subtitle, "");
         assert!(!entries[1].inline);
         assert!(entries[2].inline);
         assert_eq!(

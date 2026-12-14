@@ -47,6 +47,11 @@ pub struct ForkSnapshot {
     baseline: Option<RunId>,
 }
 impl ForkSnapshot {
+    async fn prepare(&self, stop: tokio_util::sync::CancellationToken) -> Result<(), StoreError> {
+        let live = self.baseline.is_none().then_some(&self.guard_cut);
+        self.snapshot.ensure_indexes(live, stop).await
+    }
+
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -118,20 +123,21 @@ impl SessionHistory {
             .await?
         {
             let captured = open(self, receipt, manifest);
-            captured.snapshot.ensure_navigation(stop).await?;
+            captured.prepare(stop).await?;
             return Ok(captured);
         }
         if stop.is_cancelled() {
             return Err(invalid("fork snapshot capture cancelled"));
         }
-        let live = self.capture().await?;
         let selected = match &position {
             ForkPosition::Start => Selected::Live(self.capture_at(0).await?),
-            ForkPosition::End => Selected::Live(self.fork_cut(position.clone()).await?),
+            ForkPosition::End => Selected::Live(self.capture().await?),
             ForkPosition::BeforeTurn { .. }
             | ForkPosition::ThroughTurn { .. }
             | ForkPosition::BeforeSourceTurn { .. }
-            | ForkPosition::ThroughSourceTurn { .. } => select(self, &live, &position).await?,
+            | ForkPosition::ThroughSourceTurn { .. } => {
+                select(self, &self.capture().await?, &position).await?
+            }
         };
         let (guard_cut, baseline) = match &selected {
             Selected::Live(cut) => (cut.clone(), None),
@@ -155,7 +161,7 @@ impl SessionHistory {
             })
             .await?;
         let captured = open(self, receipt, manifest);
-        captured.snapshot.ensure_navigation(stop).await?;
+        captured.prepare(stop).await?;
         Ok(captured)
     }
 }
@@ -660,6 +666,8 @@ impl Statement for CaptureFork {
             });
         }
         self.guard.validate(c)?;
+        let owner_json = serde_json::to_string(&self.history.owner)?;
+        crate::cold_archive::ensure_thawed_in_tx(c, &owner_json, &self.history.session)?;
         if let Some(marker) = self.baseline {
             fork::validate_baseline(c, &self.history, &self.guard_cut, marker)?;
         } else {
@@ -712,7 +720,7 @@ impl Statement for CaptureFork {
                     "INSERT INTO agent_history_snapshots VALUES(?,?,?,?,?)",
                     params![
                         self.id.to_string(),
-                        serde_json::to_string(&self.history.owner)?,
+                        &owner_json,
                         &self.history.session,
                         "{}",
                         content_id(c, &footer)?

@@ -28,7 +28,7 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { UiError } from '../../../products/maka/workbench/app/text';
 import { createScopes, ScopeSettings, statusLabel } from './settings';
-import { pathLabel, supportsFileSearch } from './paths';
+import { fileTrashDescriptor, isSameOrChildPath, pathLabel, supportsFileSearch } from './paths';
 import { afterKeyword } from '../../shared/quick-search';
 
 const keywords = () => localizedKeywords(['f', 'file'], 'launcher.keywords.file_search');
@@ -42,33 +42,49 @@ function FileSearch(props: {
   const { input, host } = props;
   const found = signal<readonly string[]>([]);
   const hint = signal('');
+  const trashing = signal<ReadonlySet<string>>(new Set());
+  const setTrashing = (path: string, busy: boolean) => {
+    const next = new Set(trashing());
+    if (busy) next.add(path);
+    else next.delete(path);
+    trashing.set(next);
+  };
+  let refreshCurrent: (() => void) | null = null;
   effect(() => {
     const text = afterKeyword(input.query(), keywords());
     const roots = props.settings.roots();
     found.set([]);
     hint.set('');
+    refreshCurrent = null;
     if (!text || roots === null) return;
     if (!roots.length) {
       hint.set(tr('Choose a search folder in Settings.'));
       return;
     }
     let current = true;
+    let searchTicket = 0;
     let timer = setTimeout(refresh, SETTLE_MS);
     async function refresh() {
+      const ticket = ++searchTicket;
       try {
         const result = await host.scopedFileSearch(text!, roots!);
-        if (!current) return;
+        if (!current || ticket !== searchTicket) return;
         found.set(result.paths);
         const pending = result.scopes.some((scope) => scope.state === 'indexing');
         const problem = result.scopes.find((scope) => scope.state !== 'ready');
         hint.set(problem ? statusLabel(problem.state) + ' · ' + problem.root : '');
         if (pending) timer = setTimeout(refresh, 700);
       } catch (reason) {
-        if (current) input.report(reason);
+        if (current && ticket === searchTicket) input.report(reason);
       }
     }
+    refreshCurrent = () => {
+      clearTimeout(timer);
+      void refresh();
+    };
     cleanup(() => {
       current = false;
+      refreshCurrent = null;
       clearTimeout(timer);
     });
   });
@@ -76,16 +92,20 @@ function FileSearch(props: {
     emptyMessage: () => hint(),
     items: () =>
       found().map((path): QuickItem => {
+        const label = pathLabel(path, platform.os);
+        const busy = trashing().has(path);
         return {
           id: path,
-          ...pathLabel(path, platform.os),
+          title: label.title,
+          detail: busy ? tr('Moving to Trash…') : label.detail,
           icon: 'file',
           source: tr('File'),
           action: tr('Open'),
           match: 0,
           run: () => void host.openLocalPath(path).then(input.close, input.report),
-          actions: () =>
-            Promise.resolve([
+          actions: () => {
+            const trash = trashing().has(path) ? null : fileTrashDescriptor(path, platform.os, tr);
+            return Promise.resolve([
               {
                 icon: 'folder',
                 title:
@@ -104,7 +124,36 @@ function FileSearch(props: {
                     input.report,
                   ),
               },
-            ]),
+              ...(trash === null
+                ? []
+                : [
+                    {
+                      icon: 'trash' as const,
+                      startsGroup: true,
+                      title: trash.title,
+                      confirm: trash.confirm,
+                      run: () => {
+                        if (trashing().has(path)) return;
+                        setTrashing(path, true);
+                        void host
+                          .trashLocalPath(path)
+                          .then(
+                            () => {
+                              found.set(
+                                found().filter(
+                                  (entry) => !isSameOrChildPath(entry, path, platform.os),
+                                ),
+                              );
+                              refreshCurrent?.();
+                            },
+                            (error) => input.report(error),
+                          )
+                          .finally(() => setTrashing(path, false));
+                      },
+                    },
+                  ]),
+            ]);
+          },
         };
       }),
     entries: () => [

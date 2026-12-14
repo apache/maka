@@ -1538,6 +1538,113 @@ fn a_secondary_click_or_a_press_outside_an_open_context_menu_closes_it() {
     }
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct FilterMenuProps {
+    /// The menu's `closeOnPressOutside`.
+    closes: bool,
+}
+
+/// A filter menu the app owns (its trigger at (40, 100), 80 by 30) and,
+/// below it, a row at (40, 390), 200 by 40, whose secondary click closes
+/// the menu and counts the row's menus, as an app's list does. The texts
+/// say how often the app heard the menu open and close (`changes`), try to
+/// close (`cancels`) and the row's menus.
+#[component]
+fn FilterMenu(props: FilterMenuProps) -> impl IntoElement {
+    let open = signal(false);
+    let changes = signal(String::new());
+    let cancels = signal(0);
+    let menus = signal(0);
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .open(move || Some(open.get()))
+                .close_on_press_outside(props.closes)
+                .on_open_change(move |e: &MenuEvent| {
+                    if let MenuEvent::OpenChange(next, _) = e {
+                        open.set(*next);
+                        changes.update(|c| c.push(if *next { 'o' } else { 'c' }));
+                    }
+                })
+                .on_cancel(move || cancels.update(|c| *c += 1))
+                .trigger(
+                    view()
+                        .test_id("filter")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Filter")),
+                )
+                .child(menu_item().child(text("Newest"))),
+        )
+        .child(view().h(px(260.0)))
+        .child(
+            view()
+                .test_id("row")
+                .w(px(200.0))
+                .h(px(40.0))
+                .on_press(|| {})
+                .on_context_menu(move |_: &ContextMenuEvent| {
+                    open.set(false);
+                    menus.update(|m| *m += 1);
+                })
+                .child(text("Row")),
+        )
+        .child(text(move || format!("changes:{}", changes.get())))
+        .child(text(move || format!("cancels:{}", cancels.get())))
+        .child(text(move || format!("menus:{}", menus.get())))
+}
+
+/// Where the filter menu's row is.
+fn filter_row() -> Point<Points> {
+    point(px(40.0), px(390.0))
+}
+
+#[test]
+fn a_secondary_click_outside_an_open_menu_only_closes_it() {
+    let mut app = start_on(
+        nsh_testing::windowed_root_with::<FilterMenu>(|| FilterMenuProps { closes: true }),
+        Os::MacOs,
+    );
+    app.app.press("id:filter").unwrap();
+    app.app.wait_for("Newest").unwrap();
+    right_click_at(&mut app, "row", filter_row(), point(px(60.0), px(400.0)));
+    app.app
+        .wait_for_gone("Newest", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.app.wait_for("text:changes:oc").unwrap();
+    app.app.wait_for("text:cancels:1").unwrap();
+    app.app.wait_for("text:menus:0").unwrap();
+}
+
+#[test]
+fn a_menu_a_press_outside_leaves_open_lets_a_secondary_click_there_open_its_menu() {
+    let mut app = start_on(
+        nsh_testing::windowed_root_with::<FilterMenu>(|| FilterMenuProps { closes: false }),
+        Os::MacOs,
+    );
+    app.app.press("id:filter").unwrap();
+    app.app.wait_for("Newest").unwrap();
+    // One click: the menu hears the attempt, the row opens its menu and
+    // closes this one.
+    right_click_at(&mut app, "row", filter_row(), point(px(60.0), px(400.0)));
+    app.app.wait_for("text:menus:1").unwrap();
+    app.app.wait_for("text:cancels:1").unwrap();
+    app.app
+        .wait_for_gone("Newest", std::time::Duration::from_secs(5))
+        .unwrap();
+    // The app closed it: no change of the menu's own.
+    app.app.wait_for("text:changes:o").unwrap();
+    // A primary press outside is only reported: the menu stays open.
+    app.app.press("id:filter").unwrap();
+    app.app.wait_for("Newest").unwrap();
+    app.app.press("id:row").unwrap();
+    app.app.wait_for("text:cancels:2").unwrap();
+    app.app.wait_for("Newest").unwrap();
+    app.app.wait_for("text:changes:oo").unwrap();
+}
+
 /// A document row (focusable, at (40, 100), 200 by 40) whose context menu
 /// the app opens itself: a button below it sets `open`, as an app does for
 /// a key of its own or for a list that has the focus while a row of it is
@@ -2403,21 +2510,83 @@ fn MenuWithoutTrigger() -> impl IntoElement {
     view().child(context_menu().child(view().test_id("row").child(text("Row"))))
 }
 
+/// A trigger made by a closure (`dynamic`).
+#[component]
+fn MenuWithDynamicTrigger() -> impl IntoElement {
+    view().child(
+        context_menu()
+            .trigger(dynamic(|| {
+                Some(
+                    view()
+                        .test_id("row")
+                        .w(px(200.0))
+                        .h(px(40.0))
+                        .child(text("Row")),
+                )
+            }))
+            .child(menu_item().child(text("Rename"))),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Props)]
+struct RowWithMenuProps {
+    trigger: Prop<Option<Slot>>,
+}
+
+/// A component of the app's that passes its own `trigger` on to the menu.
+#[component]
+fn RowWithMenu(props: RowWithMenuProps) -> impl IntoElement {
+    view().child(
+        context_menu()
+            .trigger(props.trigger.place(|t| t))
+            .child(menu_item().child(text("Rename"))),
+    )
+}
+
+#[component]
+fn MenuWithForwardedTrigger() -> impl IntoElement {
+    view().child(
+        row_with_menu().trigger(
+            view()
+                .test_id("row")
+                .w(px(200.0))
+                .h(px(40.0))
+                .child(text("Row")),
+        ),
+    )
+}
+
+/// One test, the cases one after another: the log is shared.
 #[test]
 fn a_context_menu_without_a_trigger_warns_and_one_with_does_not() {
     static LOGGER: Capture = Capture;
     let _ = log::set_logger(&LOGGER);
     log::set_max_level(log::LevelFilter::Warn);
+    let cases = [
+        ("a trigger", nsh_testing::windowed_root::<PressableRow>()),
+        (
+            "a dynamic trigger",
+            nsh_testing::windowed_root::<MenuWithDynamicTrigger>(),
+        ),
+        (
+            "a trigger passed on",
+            nsh_testing::windowed_root::<MenuWithForwardedTrigger>(),
+        ),
+    ];
+    for (case, root) in cases {
+        let before = warned_of_no_trigger();
+        let app = start_on(root, Os::Web);
+        assert!(
+            app.seen.lock().unwrap().test_ids.contains_key("row"),
+            "{case}: the trigger is shown"
+        );
+        assert_eq!(warned_of_no_trigger(), before, "{case}: warned");
+    }
     let before = warned_of_no_trigger();
-    let _app = start_on(nsh_testing::windowed_root::<PressableRow>(), Os::Web);
+    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
     assert_eq!(
         warned_of_no_trigger(),
-        before,
-        "a menu with a trigger warns"
-    );
-    let _app = start_on(nsh_testing::windowed_root::<MenuWithoutTrigger>(), Os::Web);
-    assert!(
-        warned_of_no_trigger() > before,
-        "a menu without a trigger is silent"
+        before + 1,
+        "a menu without a trigger warns once"
     );
 }

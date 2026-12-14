@@ -9,6 +9,18 @@
 //! ([`cargo_check`]): a Rust app (`"root"`) only that, unless it has a
 //! `tsconfig.json` (for its TypeScript tests), a mixed app both.
 //!
+//! The check is incremental: `tsc` keeps what it learned in
+//! `.nsh/tsc.tsbuildinfo` ([`INCREMENTAL`]) and the next check re-checks
+//! only the files that changed and those whose imports' types changed.
+//! The file records the compiler's version and options, so another `tsc`
+//! or a changed `tsconfig.json` starts over. This overrides the
+//! `tsconfig.json`'s own `incremental` and `tsBuildInfoFile`; arguments
+//! after `--` that set either (`-- --incremental false`) take precedence.
+//!
+//! `nsh build` and `nsh package` run the same incremental check first
+//! ([`advise`]), but only warn on type errors; `nsh run` and `nsh dev`
+//! do not check.
+//!
 //! `--format json` collects what the check finds instead of printing it
 //! ([`collect`]): the type errors `tsc` reports, the warnings of the
 //! source checks (unknown classes, locales, `capabilities.fs` roots, the
@@ -74,6 +86,27 @@ const BUILDS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Where an incremental check keeps `tsc`'s build info, in the app
+/// directory (`.nsh/` is git-ignored and nsh's own).
+const INCREMENTAL: &str = ".nsh/tsc.tsbuildinfo";
+
+/// The `tsc` arguments that make a check incremental, unless the
+/// arguments after `--` already decide it.
+fn incremental(dir: &Path, args: &[String]) -> Vec<std::ffi::OsString> {
+    let decided = args.iter().any(|arg| {
+        let name = arg.split('=').next().unwrap_or(arg).to_ascii_lowercase();
+        matches!(name.as_str(), "-i" | "--incremental" | "--tsbuildinfofile")
+    });
+    if decided {
+        return Vec::new();
+    }
+    vec![
+        "--incremental".into(),
+        "--tsBuildInfoFile".into(),
+        dir.join(INCREMENTAL).into_os_string(),
+    ]
+}
+
 /// The compiler's file in the package (`tsc.exe` on Windows).
 const TSC: &str = if cfg!(windows) {
     "package/lib/tsc.exe"
@@ -120,6 +153,7 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
         let output = Command::new(&tsc)
             .current_dir(&dir)
             .args(["-p", ".", "--noEmit", "--pretty", "false"])
+            .args(incremental(&dir, args))
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -143,6 +177,7 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
         .arg("-p")
         .arg(&dir)
         .arg("--noEmit")
+        .args(incremental(&dir, args))
         .args(args)
         .status()
         .with_context(|| format!("run {}", tsc.display()))?;
@@ -151,6 +186,52 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
     }
     log::info!("no type errors in {}", dir.display());
     Ok(())
+}
+
+/// The type check `nsh build` and `nsh package` run before they build:
+/// the same incremental `tsc` as [`check`] (sharing its build info, so an
+/// unchanged app costs only a few tens of milliseconds), but advisory.
+/// Type errors are printed and end in a warning, never failing the build,
+/// and an app without TypeScript, or a `tsc` that cannot be had (offline
+/// on first use, a host without a build), skips it with a note.
+/// `NSH_TSC` picks another `tsc`, as for `nsh check`.
+pub(crate) fn advise(entry: &Path) {
+    if !has_typescript(entry) {
+        return;
+    }
+    let Some(dir) = dunce::canonicalize(entry)
+        .ok()
+        .and_then(|entry| entry.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    if !dir.join("tsconfig.json").exists() {
+        return;
+    }
+    let tsc = match env::var_os("NSH_TSC") {
+        Some(tsc) if !tsc.is_empty() => PathBuf::from(tsc),
+        _ => match typescript() {
+            Ok(tsc) => tsc,
+            Err(e) => {
+                log::warn!("skipped the type check: {e:#}");
+                return;
+            }
+        },
+    };
+    match Command::new(&tsc)
+        .arg("-p")
+        .arg(&dir)
+        .arg("--noEmit")
+        .args(incremental(&dir, &[]))
+        .stdin(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            log::warn!("type errors above ({status}); building anyway: `nsh check` fails on them")
+        }
+        Err(e) => log::warn!("skipped the type check: run {}: {e}", tsc.display()),
+    }
 }
 
 /// Warns when the app's `locales/` directory has missing keys or mismatched
@@ -205,7 +286,9 @@ pub(crate) fn warn_classes(entry: &Path) {
 /// one has (#4851).
 pub(crate) fn warn_fs_roots(entry: &Path) {
     let app = nsh_bundler::app_dir::app_dir_of(entry);
-    let Ok(text) = std::fs::read_to_string(app.join("nsh.json")) else {
+    // `nsh check` reads the manifest before this warning, so an unreadable
+    // one has already stopped the command; this warning is best-effort.
+    let Ok(Some(text)) = nsh_bundler::app_dir::read_optional(&app.join("nsh.json")) else {
         return;
     };
     for text in fs_root_warnings(&text) {
@@ -601,6 +684,27 @@ pub(crate) fn cache() -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checks_are_incremental_unless_the_arguments_decide() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let dir = std::path::Path::new("app");
+        let flags = super::incremental(dir, &[]);
+        assert_eq!(flags[0], "--incremental");
+        assert_eq!(flags[2], dir.join(super::INCREMENTAL).into_os_string());
+        assert_eq!(super::incremental(dir, &args(&["--strict"])).len(), 3);
+        for decided in [
+            &["--incremental", "false"][..],
+            &["-i"],
+            &["--tsBuildInfoFile=x.tsbuildinfo"],
+            &["--Incremental", "false"],
+        ] {
+            assert!(
+                super::incremental(dir, &args(decided)).is_empty(),
+                "{decided:?}"
+            );
+        }
+    }
+
     #[test]
     fn integrity_is_checked() {
         // `printf hello | openssl dgst -sha512 -binary | base64`
