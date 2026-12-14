@@ -471,6 +471,111 @@ fn has_pack_tables(conn: &Connection) -> Result<bool, StoreError> {
         .query_row([], |row| row.get(0))?)
 }
 
+const PACK_BACKLOG_PROBE_MAX_ROWS: usize = 16_384;
+
+/// Incremental estimate of pack-eligible logical bytes ahead of `content_pack_state.cursor_id`.
+/// Advances `scanned_through_id` monotonically so repeated busy-yield checks never re-scan
+/// already counted rows or issue full-table `SUM` queries.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PackBacklogEstimate {
+    cursor_id: i64,
+    scanned_through_id: i64,
+    estimated_logical_bytes: usize,
+}
+
+impl PackBacklogEstimate {
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn on_pack_applied(&mut self, next_cursor: i64, packed_logical_bytes: usize) {
+        if next_cursor >= self.scanned_through_id {
+            self.cursor_id = next_cursor;
+            self.scanned_through_id = next_cursor;
+            self.estimated_logical_bytes = 0;
+        } else {
+            self.cursor_id = next_cursor;
+            self.estimated_logical_bytes = self
+                .estimated_logical_bytes
+                .saturating_sub(packed_logical_bytes);
+        }
+    }
+}
+
+pub(crate) fn probe_pack_backlog_high_water(
+    conn: &Connection,
+    estimate: &mut PackBacklogEstimate,
+    high_water_bytes: usize,
+) -> Result<bool, StoreError> {
+    if conn.path().is_none_or(|p| p.is_empty()) || !has_pack_tables(conn)? {
+        return Ok(false);
+    }
+    let cursor_id: i64 = conn
+        .prepare_cached("SELECT cursor_id FROM content_pack_state WHERE singleton = 1")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0);
+    if cursor_id != estimate.cursor_id {
+        estimate.cursor_id = cursor_id;
+        estimate.scanned_through_id = cursor_id;
+        estimate.estimated_logical_bytes = 0;
+    }
+    if estimate.estimated_logical_bytes >= high_water_bytes {
+        return Ok(true);
+    }
+    let max_id: i64 = conn
+        .prepare_cached("SELECT COALESCE(MAX(id), 0) FROM contents")?
+        .query_row([], |row| row.get(0))?;
+    if max_id <= estimate.scanned_through_id {
+        return Ok(false);
+    }
+    let remaining_bytes = high_water_bytes.saturating_sub(estimate.estimated_logical_bytes);
+    let max_possible_new_rows =
+        usize::try_from(max_id.saturating_sub(estimate.scanned_through_id)).unwrap_or(usize::MAX);
+    if max_possible_new_rows.saturating_mul(PACK_MAX_ROW_LOGICAL_BYTES) < remaining_bytes {
+        return Ok(false);
+    }
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, COALESCE(logical_bytes, length(payload))
+         FROM contents
+         WHERE id > ?1
+           AND pack_id IS NULL
+           AND encoding IN (0, 1, 3, 5)
+           AND NOT (encoding = 0 AND length(payload) >= ?2)
+           AND COALESCE(logical_bytes, length(payload)) <= ?3
+           AND NOT EXISTS(SELECT 1 FROM pending_content_releases p WHERE p.content_id = contents.id)
+         ORDER BY id ASC
+         LIMIT ?4",
+    )?;
+    let mut rows = stmt.query(params![
+        estimate.scanned_through_id,
+        super::COMPRESS_THRESHOLD_BYTES as i64,
+        PACK_MAX_ROW_LOGICAL_BYTES as i64,
+        PACK_BACKLOG_PROBE_MAX_ROWS as i64,
+    ])?;
+    let mut count = 0usize;
+    let mut last_id = estimate.scanned_through_id;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let logical: i64 = row.get(1)?;
+        let logical = usize::try_from(logical.max(0)).unwrap_or(0);
+        count += 1;
+        last_id = id;
+        estimate.estimated_logical_bytes = estimate.estimated_logical_bytes.saturating_add(logical);
+        if estimate.estimated_logical_bytes >= high_water_bytes {
+            estimate.scanned_through_id = last_id;
+            return Ok(true);
+        }
+    }
+    estimate.scanned_through_id = if count < PACK_BACKLOG_PROBE_MAX_ROWS {
+        max_id.max(last_id)
+    } else {
+        last_id
+    };
+    Ok(false)
+}
+
 /// Phase 1 (short read): select up to PACK_TARGET_LOGICAL_BYTES of unpacked contents rows
 /// in chronological id order so consecutive facts/cells from the same session share one pack.
 pub(crate) fn fetch_pack_candidates(
@@ -490,129 +595,76 @@ pub(crate) fn fetch_pack_candidates(
     // Exclude raw blobs >= COMPRESS_THRESHOLD_BYTES (already incompressible media like PNG/JPEG)
     // and large seekable blobs > PACK_MAX_ROW_LOGICAL_BYTES (preserve O(64 KiB) range streaming).
     let mut stmt = conn.prepare_cached(
-        "SELECT id, encoding, logical_bytes, COALESCE(logical_bytes, length(payload)), length(payload)
-         FROM contents
-         WHERE id > ?1
-           AND pack_id IS NULL
-           AND encoding IN (0, 1, 3, 5)
-           AND NOT (encoding = 0 AND length(payload) >= ?2)
-           AND COALESCE(logical_bytes, length(payload)) <= ?3
-           AND NOT EXISTS(SELECT 1 FROM pending_content_releases p WHERE p.content_id = contents.id)
-         ORDER BY id ASC
-         LIMIT ?4",
-    )?;
-    let meta: Vec<(i64, i64, Option<i64>, usize, usize)> = stmt
-        .query_map(
-            params![
-                cursor_id,
-                super::COMPRESS_THRESHOLD_BYTES as i64,
-                PACK_MAX_ROW_LOGICAL_BYTES as i64,
-                PACK_MAX_ROWS as i64,
-            ],
-            |row| {
-                let id: i64 = row.get(0)?;
-                let enc: i64 = row.get(1)?;
-                let lb: Option<i64> = row.get(2)?;
-                let logical: i64 = row.get(3)?;
-                let stored: i64 = row.get(4)?;
-                Ok((
-                    id,
-                    enc,
-                    lb,
-                    usize::try_from(logical.max(0)).unwrap_or(0),
-                    usize::try_from(stored.max(0)).unwrap_or(0),
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-
-    if meta.is_empty() {
-        return Ok(None);
-    }
-
-    let mut selected_ids = Vec::new();
-    let mut total_logical = 0usize;
-    let mut next_cursor = cursor_id;
-    for (id, _enc, _lb, logical, _stored) in meta {
-        if !selected_ids.is_empty()
-            && total_logical.saturating_add(logical) > PACK_TARGET_LOGICAL_BYTES
-        {
-            break;
-        }
-        selected_ids.push(id);
-        total_logical = total_logical.saturating_add(logical);
-        next_cursor = id;
-    }
-
-    if selected_ids.len() < min_rows && total_logical < min_logical_bytes {
-        return Ok(None);
-    }
-
-    let mut fetch_row = conn.prepare_cached(
-        "SELECT c.id, c.content_sha256, c.encoding, c.logical_bytes, c.payload,
-                c.loose_id, l.payload, l.inner_encoding
+        "SELECT c.id, c.content_sha256, c.encoding, c.logical_bytes,
+                COALESCE(c.logical_bytes, length(c.payload)),
+                c.payload, c.loose_id, l.payload, l.inner_encoding
          FROM contents c
          LEFT JOIN loose_contents l ON l.id = c.loose_id
-         WHERE c.id = ?1 AND c.pack_id IS NULL",
+         WHERE c.id > ?1
+           AND c.pack_id IS NULL
+           AND c.encoding IN (0, 1, 3, 5)
+           AND NOT (c.encoding = 0 AND length(c.payload) >= ?2)
+           AND COALESCE(c.logical_bytes, length(c.payload)) <= ?3
+           AND NOT EXISTS(SELECT 1 FROM pending_content_releases p WHERE p.content_id = c.id)
+         ORDER BY c.id ASC
+         LIMIT ?4",
     )?;
-    type SelectedContentRow = (
-        i64,
-        String,
-        i64,
-        Option<i64>,
-        Vec<u8>,
-        Option<i64>,
-        Option<Vec<u8>>,
-        Option<i64>,
-    );
-    let mut rows = Vec::with_capacity(selected_ids.len());
-    for id in selected_ids {
-        let fetched: Option<SelectedContentRow> = fetch_row
-            .query_row([id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })
-            .optional()?;
-        if let Some((cid, sha, enc, lb, payload, loose_id, loose_payload, loose_enc)) = fetched {
-            if enc == super::ENCODING_LOOSE {
-                let (Some(_lid), Some(l_payload), Some(l_enc)) =
-                    (loose_id, loose_payload, loose_enc)
-                else {
-                    return Err(StoreError::InvalidTransition(format!(
-                        "loose content row missing payload for content {cid}"
-                    )));
-                };
-                rows.push(PackCandidateRow {
-                    id: cid,
-                    content_sha256: sha,
-                    encoding: l_enc,
-                    logical_bytes: if l_enc == super::ENCODING_RAW {
-                        None
-                    } else {
-                        lb
-                    },
-                    payload: l_payload,
-                });
-            } else {
-                rows.push(PackCandidateRow {
-                    id: cid,
-                    content_sha256: sha,
-                    encoding: enc,
-                    logical_bytes: lb,
-                    payload,
-                });
-            }
+    let mut query = stmt.query(params![
+        cursor_id,
+        super::COMPRESS_THRESHOLD_BYTES as i64,
+        PACK_MAX_ROW_LOGICAL_BYTES as i64,
+        PACK_MAX_ROWS as i64,
+    ])?;
+
+    let mut rows = Vec::new();
+    let mut total_logical = 0usize;
+    let mut next_cursor = cursor_id;
+    while let Some(row) = query.next()? {
+        let logical_i64: i64 = row.get(4)?;
+        let logical = usize::try_from(logical_i64.max(0)).unwrap_or(0);
+        if !rows.is_empty() && total_logical.saturating_add(logical) > PACK_TARGET_LOGICAL_BYTES {
+            break;
         }
+        let cid: i64 = row.get(0)?;
+        let sha: String = row.get(1)?;
+        let enc: i64 = row.get(2)?;
+        let lb: Option<i64> = row.get(3)?;
+        if enc == super::ENCODING_LOOSE {
+            let loose_id: Option<i64> = row.get(6)?;
+            let loose_payload: Option<Vec<u8>> = row.get(7)?;
+            let loose_enc: Option<i64> = row.get(8)?;
+            let (Some(_lid), Some(l_payload), Some(l_enc)) = (loose_id, loose_payload, loose_enc)
+            else {
+                return Err(StoreError::InvalidTransition(format!(
+                    "loose content row missing payload for content {cid}"
+                )));
+            };
+            rows.push(PackCandidateRow {
+                id: cid,
+                content_sha256: sha,
+                encoding: l_enc,
+                logical_bytes: if l_enc == super::ENCODING_RAW {
+                    None
+                } else {
+                    lb
+                },
+                payload: l_payload,
+            });
+        } else {
+            let payload: Vec<u8> = row.get(5)?;
+            rows.push(PackCandidateRow {
+                id: cid,
+                content_sha256: sha,
+                encoding: enc,
+                logical_bytes: lb,
+                payload,
+            });
+        }
+        total_logical = total_logical.saturating_add(logical);
+        next_cursor = cid;
     }
-    if rows.len() < min_rows && total_logical < min_logical_bytes {
+
+    if rows.is_empty() || (rows.len() < min_rows && total_logical < min_logical_bytes) {
         return Ok(None);
     }
     Ok(Some(PackCandidates {
