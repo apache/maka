@@ -161,10 +161,20 @@ function choiceFor(group: LogicalProjectGroup): ProjectChoice {
   return anchor ? { key: group.key, name, anchor } : { key: group.key, name, repo: group.key };
 }
 
+export type ProjectDisclosure = {
+  collapsed(): boolean;
+  expanded(): boolean;
+  toggleGroup(): void;
+  togglePreview(): void;
+  limited: boolean;
+};
+
 export function createChatProjects() {
   const open = signal(false);
   const selection = signal<'grouped' | ProjectChoice | null>(null);
+  const collapsed = signal(new Map<string, ScopedCatalogRow | null>());
   const expanded = signal(new Map<string, ScopedCatalogRow | null>());
+  const disclosures = [collapsed, expanded];
   const grouped = () => selection() === 'grouped';
   const selectionKey = () => {
     const choice = selection();
@@ -218,20 +228,24 @@ export function createChatProjects() {
         }
         return;
       }
-      const next = new Map(expanded());
-      const pending: ScopedCatalogRow[] = [];
-      for (const [key, anchor] of next) {
-        if (!anchor) continue;
-        pending.push(anchor);
-        next.delete(key);
+      for (const keys of disclosures) {
+        const next = new Map(keys());
+        const pending: ScopedCatalogRow[] = [];
+        for (const [key, anchor] of next) {
+          if (!anchor) continue;
+          pending.push(anchor);
+          next.delete(key);
+        }
+        if (!pending.length) continue;
+        for (const group of groupRows(pending)) next.set(group.key, pendingAnchor(group));
+        keys.set(next);
       }
-      if (!pending.length) return;
-      for (const group of groupRows(pending)) next.set(group.key, pendingAnchor(group));
-      expanded.set(next);
     });
 
   const choose = (group: LogicalProjectGroup | 'grouped' | null) => {
-    if (group !== 'grouped') expanded.set(new Map());
+    if (group !== 'grouped') {
+      for (const keys of disclosures) keys.set(new Map());
+    }
     selection.set(group && group !== 'grouped' ? choiceFor(group) : group);
     open.set(false);
   };
@@ -248,9 +262,11 @@ export function createChatProjects() {
         hosts.delete(rootId);
         const choice = untracked(selection);
         if (choice === 'grouped') {
-          expanded.update(
-            (entries) => new Map([...entries].filter(([, row]) => row?.ref.rootId !== rootId)),
-          );
+          for (const keys of disclosures) {
+            keys.update(
+              (entries) => new Map([...entries].filter(([, row]) => row?.ref.rootId !== rootId)),
+            );
+          }
         } else if (choice && 'anchor' in choice && choice.anchor.ref.rootId === rootId) {
           choose(null);
         }
@@ -371,10 +387,10 @@ export function createChatProjects() {
     const name = projectName(group);
     return membership().duplicates.has(name) ? sectionTitle(group, name) : name;
   };
-  const toggle = (group: LogicalProjectGroup) => {
-    const next = new Map(expanded());
+  const toggle = (keys: typeof expanded, group: LogicalProjectGroup) => {
+    const next = new Map(keys());
     if (!next.delete(group.key)) next.set(group.key, pendingAnchor(group));
-    expanded.set(next);
+    keys.set(next);
   };
   return {
     open,
@@ -387,7 +403,12 @@ export function createChatProjects() {
     grouped,
     projectFor: (session: CatalogSession) => membership().bySession.get(session),
     title,
-    toggle,
-    expanded: (key: string) => expanded().has(key),
+    disclosure: (group: LogicalProjectGroup): ProjectDisclosure => ({
+      limited: group.sessions.some(({ session }) => session.workspace.projectId != null),
+      collapsed: () => collapsed().has(group.key),
+      expanded: () => expanded().has(group.key),
+      toggleGroup: () => toggle(collapsed, group),
+      togglePreview: () => toggle(expanded, group),
+    }),
   };
 }
