@@ -29,6 +29,7 @@ import {
   type DraftLink,
   type DraftQuote,
   type HistoryRow,
+  type SideAnchor,
 } from '../../state/chat';
 import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
@@ -476,7 +477,31 @@ export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['qu
   );
 }
 
+export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void }) {
+  return (
+    <Button
+      accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
+      onPress={props.onPress}
+      activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+      style={{
+        ...glassSurfaceStyle(22, { interactive: true }),
+        width: 44,
+        height: 44,
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Icon
+        name={props.seeking ? 'close' : 'returnToReading'}
+        color={token('glass-foreground')}
+        size={18}
+      />
+    </Button>
+  );
+}
+
 export function DraftQuoteStrip(props: {
+  onLocate?: (anchor: SideAnchor) => void;
   quotes: readonly DraftQuote[];
   links: readonly DraftLink[];
   disabled?: boolean;
@@ -524,17 +549,25 @@ export function DraftQuoteStrip(props: {
       </If>
       <Scroll
         testID="chat-draft-quote-scroll"
+        contentStyle={{ flexGrow: 1 }}
+        scrollsToTop={false}
         horizontal
         scrollbar={false}
         keyboardShouldPersistTaps="handled"
         style={{ minHeight: 44, flexGrow: 0 }}
       >
-        <View style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <View
+          style={{ flexGrow: 1, minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+        >
           <Each of={chips()} key={(entry) => entry.id}>
             {(entry) => {
               const quote = () => {
                 const item = entry();
                 return 'reference' in item ? item.reference : undefined;
+              };
+              const target = () => {
+                const item = entry();
+                return props.onLocate && 'reference' in item ? item.anchor : undefined;
               };
               const link = () => {
                 const item = entry();
@@ -544,6 +577,7 @@ export function DraftQuoteStrip(props: {
                 <View
                   style={{
                     width: 168,
+                    flexGrow: target() && chips().length === 1 ? 1 : 0,
                     minHeight: 40,
                     paddingLeft: 8,
                     paddingRight: 5,
@@ -577,47 +611,75 @@ export function DraftQuoteStrip(props: {
                       </View>
                     }
                   >
-                    {(reference) => (
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Text
-                          style={{
-                            ...type.caption,
-                            fontWeight: '600',
-                            color: token('glass-muted'),
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {reference().label || tr('Quote')}
-                        </Text>
-                        <Text
-                          style={{
-                            ...type.footnote,
-                            color: reference().note
-                              ? token('glass-muted')
-                              : token('glass-foreground'),
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {reference().text}
-                        </Text>
-                        <If when={reference().note}>
-                          {(note) => (
-                            <Text
+                    {(reference) => {
+                      const preview = () => (
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <Text
+                            style={{
+                              ...type.caption,
+                              fontWeight: '600',
+                              color: token('glass-muted'),
+                              numberOfLines: 1,
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {reference().label || tr('Quote')}
+                          </Text>
+                          <Text
+                            style={{
+                              ...type.footnote,
+                              color: reference().note
+                                ? token('glass-muted')
+                                : token('glass-foreground'),
+                              numberOfLines: 1,
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            {reference().text}
+                          </Text>
+                          <If when={reference().note}>
+                            {(note) => (
+                              <Text
+                                style={{
+                                  ...type.footnote,
+                                  color: token('glass-foreground'),
+                                  numberOfLines: 1,
+                                  textOverflow: 'ellipsis',
+                                }}
+                              >
+                                {note()}
+                              </Text>
+                            )}
+                          </If>
+                        </View>
+                      );
+                      return (
+                        <If when={target()} else={preview()}>
+                          {(anchor) => (
+                            <Button
+                              accessibilityLabel={tr('Show original: {text}', {
+                                text: reference().text.slice(0, 80),
+                              })}
+                              disabled={props.disabled}
+                              onPress={() => props.onLocate?.(anchor())}
+                              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                               style={{
-                                ...type.footnote,
-                                color: token('glass-foreground'),
-                                numberOfLines: 1,
-                                textOverflow: 'ellipsis',
+                                flex: 1,
+                                minWidth: 0,
+                                minHeight: 44,
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 4,
+                                borderRadius: spacing.controlRadius,
                               }}
                             >
-                              {note()}
-                            </Text>
+                              {preview()}
+                              <Icon name="chevronRight" size={14} color={token('glass-muted')} />
+                            </Button>
                           )}
                         </If>
-                      </View>
-                    )}
+                      );
+                    }}
                   </If>
                   <Button
                     accessibilityLabel={

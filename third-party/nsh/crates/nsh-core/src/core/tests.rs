@@ -6085,6 +6085,65 @@ fn last_row_resized(
 }
 
 #[test]
+fn follow_end_keeps_the_tail_when_a_row_shrinks_and_regrows_in_one_frame() {
+    let (mut c, last) = list_following_its_end(false);
+    // The engine can coalesce intermediate content sizes before mounting.
+    // No platform scroll report arrives between these two commits.
+    let (_, shrink) = last_row_resized(&mut c, last, 10.0);
+    let (_, grow) = last_row_resized(&mut c, last, 80.0);
+    let movement: f32 = shrink.iter().chain(&grow).sum();
+    assert_eq!(4600.0 + movement, 4630.0);
+}
+
+#[test]
+fn bottom_aligned_follow_end_tracks_a_replacement_tail_across_one_frame() {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(32.0)), false),
+            },
+        ],
+    );
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let height = |index| if index == 99 { 200.0 } else { 50.0 };
+    render_sized_binds(&mut c, &mut next_id, &mut cells, &height, usize::MAX);
+    at = scrolled(&c.commit().unwrap(), at);
+    assert_eq!(at, 99.0 * 50.0 + 200.0 - 400.0);
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+
+    // Replace the 200 pt tail with two rows totaling 220 pt. The first
+    // reuses its cell; only the new last row waits for a bind at 50 pt.
+    let reused = cell_showing(&c, 2, 99);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(99, 1, 2),
+            },
+            style_op(reused, &[("height", StyleValue::Number(50.0))]),
+        ],
+    );
+    at = scrolled(&c.commit().unwrap(), at);
+
+    // No platform scroll report between the shrink and the measurement.
+    let height = |index| if index == 100 { 170.0 } else { 50.0 };
+    render_sized_binds(&mut c, &mut next_id, &mut cells, &height, usize::MAX);
+    at = scrolled(&c.commit().unwrap(), at);
+    assert_eq!(at, 99.0 * 50.0 + 220.0 - 400.0);
+}
+
+#[test]
 fn follow_end_animated_animates_a_large_step_of_the_end() {
     // A chart appears in the last row: 300 pt at once.
     let (mut c, last) = list_following_its_end(true);

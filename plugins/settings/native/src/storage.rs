@@ -486,6 +486,7 @@ fn is_contents_storage_object(name: &str) -> bool {
         || name.starts_with("sqlite_autoindex_contents")
         || name == "content_payload_sizes"
         || name == "content_packs"
+        || name == "content_packs_gc"
         || name == "contents_pack_id"
         || name == "content_pack_state"
         || name == "loose_contents"
@@ -2908,7 +2909,7 @@ mod host_log_storage_tests {
             Arc::new(RootOwner::create(&dir.path().join("root-current"), &ns).unwrap());
         let current_source = maka_host_runtime::logs::Source::from_owner(&current_owner).unwrap();
         let mut active_log = current_source.open_capture_with_limit(64).unwrap();
-        active_log.write_all(&vec![b'x'; 80]).unwrap();
+        active_log.write_all(&[b'x'; 80]).unwrap();
         drop(active_log);
         let mut active_log = current_source.open_capture_with_limit(64).unwrap();
         active_log.write_all(b"current-active-line\n").unwrap();
@@ -2940,7 +2941,7 @@ mod host_log_storage_tests {
         maka_event_log::root::private_directory(&orphan_dir).unwrap();
         let orphan_source = maka_host_runtime::logs::Source::for_root(&orphan_id, &ns).unwrap();
         let mut orphan_log = orphan_source.open_capture().unwrap();
-        orphan_log.write_all(&vec![b'O'; 200]).unwrap();
+        orphan_log.write_all(&[b'O'; 200]).unwrap();
         drop(orphan_log);
 
         let expected_host_log_bytes = current_log_bytes + 300 + 200;
@@ -3142,5 +3143,13 @@ mod host_log_storage_tests {
         }
         config.shutdown().await.unwrap();
         store.drain().await;
+    }
+
+    #[test]
+    fn content_packs_gc_is_classified_as_contents_storage_object() {
+        assert!(is_contents_storage_object("content_packs"));
+        assert!(is_contents_storage_object("content_packs_gc"));
+        assert!(is_contents_storage_object("contents_pack_id"));
+        assert!(!should_measure_dbstat_table("content_packs_gc"));
     }
 }
