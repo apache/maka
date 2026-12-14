@@ -22,13 +22,14 @@ import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
-import { scopedHosts } from '../../state/hostPool';
+import { selectedScopeRootId } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
   hasMoreSessions,
   loadMoreSessions,
   loadingMoreSessions,
   scopedCatalogPartial,
+  showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup } from '../../ui';
@@ -37,37 +38,44 @@ import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 type Projects = ReturnType<typeof createChatProjects>;
 
 export function projectMenu(projects: Projects): MenuItem[] {
-  const selected = projects.selected();
-  const shortcuts = projects.shortcuts();
-  const multipleHosts = scopedHosts().length > 1;
+  const { selected, shortcuts, scope, archived } = projects.menu();
+  const inScope = () => selectedScopeRootId() === scope && showingArchivedSessions() === archived;
   const showCurrent = selected && !shortcuts.some((group) => group.key === selected.key);
   return [
     {
       label: tr('All projects'),
       symbol: 'tray.full',
       checked: !projects.selectionKey(),
-      onSelect: () => projects.choose(null),
+      onSelect: () => {
+        if (inScope()) projects.choose(null);
+      },
     },
     {
       label: tr('Group by project'),
       symbol: 'rectangle.3.group',
       checked: projects.grouped(),
-      onSelect: () => projects.choose('grouped'),
+      onSelect: () => {
+        if (inScope()) projects.choose('grouped');
+      },
     },
     ...(showCurrent
       ? [{ label: selected.name, checked: true, disabled: true, symbol: 'folder' }]
       : []),
-    ...shortcuts.map((group) => ({
-      label: multipleHosts ? checkoutLabel(group.checkouts[0]!) : projectName(group),
+    ...shortcuts.map(({ key, checkout, label }) => ({
+      label,
       symbol: 'folder',
-      checked: selected?.key === group.key,
-      onSelect: () => projects.choose(group),
+      checked: selected?.key === key,
+      onSelect: () => {
+        if (inScope()) projects.chooseShortcut(key, checkout);
+      },
     })),
     { type: 'separator' },
     {
       label: tr('Browse projects…'),
       symbol: 'magnifyingglass',
-      onSelect: () => projects.open.set(true),
+      onSelect: () => {
+        if (inScope()) projects.open.set(true);
+      },
     },
   ];
 }

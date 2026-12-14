@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_int},
     ptr,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use nsh_core::{
@@ -52,6 +52,19 @@ pub(crate) enum Handlers {
     SelectionMenu,
 }
 
+struct HeaderBinding {
+    lifetime: Option<Weak<()>>,
+    functions: Functions,
+}
+
+impl HeaderBinding {
+    fn live(&self) -> bool {
+        self.lifetime
+            .as_ref()
+            .is_none_or(|token| token.strong_count() != 0)
+    }
+}
+
 /// The menus' part of a context's state.
 pub(crate) struct Menus {
     /// The application menu's functions (id, owned function).
@@ -62,7 +75,7 @@ pub(crate) struct Menus {
     popup: RefCell<Vec<(u32, JsValue)>>,
     /// iOS header bar button functions, by screen node id and side, and a
     /// selection menu's, by its view's id.
-    header: RefCell<std::collections::HashMap<(u32, Handlers), Functions>>,
+    header: RefCell<std::collections::HashMap<(u32, Handlers), Vec<HeaderBinding>>>,
     /// Resolves the promise of the context menu shown (owned), once the
     /// platform reports it closed.
     closed: Cell<JsValue>,
@@ -174,7 +187,7 @@ impl Menus {
                 self.header
                     .get_mut()
                     .drain()
-                    .flat_map(|(_, handlers)| handlers),
+                    .flat_map(|(_, bindings)| bindings.into_iter().flat_map(|b| b.functions)),
             )
         {
             // SAFETY: owned values; no JS runs from here on.
@@ -679,12 +692,21 @@ unsafe extern "C" fn on_menu(
                 .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
         })
         .or_else(|| {
-            m.header.borrow().values().find_map(|handlers| {
-                handlers.iter().find(|(i, _)| *i == id).map(|&(_, f)| {
-                    // SAFETY: a dup for the call.
-                    unsafe { qjs::JS_DupValue(cx, f) }
+            m.header
+                .borrow()
+                .values()
+                .flatten()
+                .filter(|b| b.live())
+                .find_map(|binding| {
+                    binding
+                        .functions
+                        .iter()
+                        .find(|(i, _)| *i == id)
+                        .map(|&(_, f)| {
+                            // SAFETY: a dup for the call.
+                            unsafe { qjs::JS_DupValue(cx, f) }
+                        })
                 })
-            })
         })
         .or_else(|| {
             m.globals
@@ -769,31 +791,44 @@ pub(crate) fn decode_header_items(
     // SAFETY: the length of a live array.
     unsafe { qjs::JS_GetLength(cx, list, &mut len) };
     let mut items = Vec::with_capacity(len.max(0) as usize);
-    let mut functions = Vec::new();
+    let mut bindings: Vec<HeaderBinding> = Vec::new();
     for i in 0..len.max(0) {
         // SAFETY: an element of a live array (owned).
         let v = unsafe { qjs::JS_GetPropertyInt64(cx, list, i) };
+        let mut functions = Vec::new();
         let item = decode_header_item(cx, v, &mut functions);
         free(cx, v);
         match item {
-            Ok(Some(item)) => items.push(item),
+            Ok(Some(mut item)) => {
+                if !functions.is_empty() {
+                    item.menu_lifetime = item.menu.as_ref().map(|_| Arc::new(()));
+                    bindings.push(HeaderBinding {
+                        lifetime: item.menu_lifetime.as_ref().map(Arc::downgrade),
+                        functions,
+                    });
+                }
+                items.push(item);
+            }
             Ok(None) => {}
             Err(message) => {
-                for (_, f) in functions {
+                for (_, f) in functions
+                    .into_iter()
+                    .chain(bindings.into_iter().flat_map(|b| b.functions))
+                {
                     free(cx, f);
                 }
                 return Err(throw(cx, &format!("nsh: ios.{prop}: {message}")));
             }
         }
     }
-    keep_header(cx, screen, side, functions);
+    keep_header(cx, screen, side, bindings);
     Ok(items)
 }
 
 /// Drops the `side` handlers of node `id` (the prop was cleared).
 pub(crate) fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
     if let Some(old) = menus(cx).header.borrow_mut().remove(&(id, side)) {
-        for (_, f) in old {
+        for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             free(cx, f);
         }
     }
@@ -815,22 +850,28 @@ pub(crate) fn clear_header_rt(rt: *mut qjs::JSRuntime, id: u32) {
         let Some(old) = menus.header.borrow_mut().remove(&(id, side)) else {
             continue;
         };
-        for (_, f) in old {
+        for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             // SAFETY: owned values; no JS runs from a finalizer.
             unsafe { qjs::JS_FreeValueRT(rt, f) };
         }
     }
 }
 
-fn keep_header(cx: *mut JsContext, id: u32, side: Handlers, functions: Vec<(u32, JsValue)>) {
-    let old = menus(cx)
-        .header
-        .borrow_mut()
-        .insert((id, side), functions)
-        .unwrap_or_default();
-    for (_, f) in old {
-        free(cx, f);
+fn keep_header(cx: *mut JsContext, id: u32, side: Handlers, mut bindings: Vec<HeaderBinding>) {
+    // UIKit can still present any earlier menu. Press targets, in contrast,
+    // are rebound in place. Release JS values only on the VM thread.
+    let header = &menus(cx).header;
+    let old = header.borrow_mut().remove(&(id, side)).unwrap_or_default();
+    for binding in old {
+        if binding.lifetime.is_some() && binding.live() {
+            bindings.push(binding);
+        } else {
+            for (_, f) in binding.functions {
+                free(cx, f);
+            }
+        }
     }
+    header.borrow_mut().insert((id, side), bindings);
 }
 
 fn decode_header_item(
@@ -1003,7 +1044,10 @@ pub(crate) fn set_selection_menu(
                     cx,
                     id,
                     Handlers::SelectionMenu,
-                    std::mem::take(&mut decoder.functions),
+                    vec![HeaderBinding {
+                        lifetime: None,
+                        functions: std::mem::take(&mut decoder.functions),
+                    }],
                 );
                 items
             }

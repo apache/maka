@@ -208,6 +208,7 @@ fn decode_item(
         disabled: item.disabled,
         press_id,
         menu,
+        menu_lifetime: None,
         shares_background: item.shares_background,
         badge: item.badge,
     }
@@ -323,6 +324,7 @@ mod tests {
             disabled: false,
             press_id: 0,
             menu: None,
+            menu_lifetime: None,
             shares_background: true,
             badge: None,
         }

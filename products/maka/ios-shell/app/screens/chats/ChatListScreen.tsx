@@ -718,6 +718,45 @@ export function ChatListScreen(props: {
     }
   };
 
+  const headerLeftItems = computed(() => [
+    {
+      key: 'chat-projects',
+      symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
+      label: tr('Projects'),
+      title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
+      menu: projectMenu(projects),
+    },
+  ]);
+  const headerRightItems = computed(() => {
+    const archived = showingArchivedSessions();
+    return [
+      {
+        key: 'compose',
+        symbol: 'square.and.pencil',
+        label: tr('New Chat'),
+        onPress: () => {
+          if (canCompose()) newChatOpen.set(true);
+          else openAddComputerFlow();
+        },
+      },
+      {
+        key: 'filter-menu',
+        symbol: 'ellipsis.circle',
+        label: tr('More'),
+        menu: [
+          {
+            label: archived ? tr('Show active chats') : tr('Show archived chats'),
+            onSelect: () => setShowingArchivedSessions(!archived),
+          },
+          {
+            label: tr('Add Computer…'),
+            onSelect: openAddComputerFlow,
+          },
+        ],
+      },
+    ];
+  });
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -727,43 +766,8 @@ export function ChatListScreen(props: {
       headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={{
-        headerLeftItems: [
-          {
-            key: 'chat-projects',
-            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
-            label: tr('Projects'),
-            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
-            menu: projectMenu(projects),
-          },
-        ],
-        headerRightItems: [
-          {
-            key: 'compose',
-            symbol: 'square.and.pencil',
-            label: tr('New Chat'),
-            onPress: () => {
-              if (canCompose()) newChatOpen.set(true);
-              else openAddComputerFlow();
-            },
-          },
-          {
-            key: 'filter-menu',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: [
-              {
-                label: showingArchivedSessions()
-                  ? tr('Show active chats')
-                  : tr('Show archived chats'),
-                onSelect: () => setShowingArchivedSessions(!showingArchivedSessions()),
-              },
-              {
-                label: tr('Add Computer…'),
-                onSelect: openAddComputerFlow,
-              },
-            ],
-          },
-        ],
+        headerLeftItems: headerLeftItems(),
+        headerRightItems: headerRightItems(),
       }}
       header={
         <ScreenHeader

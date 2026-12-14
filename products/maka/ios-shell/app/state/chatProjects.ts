@@ -171,14 +171,19 @@ export function createChatProjects() {
     return choice === 'grouped' ? choice : choice?.key;
   };
   const enabled = computed(() => open() || selection() !== null);
-  const catalogRows = (items: ReturnType<typeof catalogSessions>) =>
-    items
-      .filter(({ session }) => session.kind === 'agent')
-      .map(({ rootId, session }) => ({
+  const catalogRows = (limit = Infinity) => {
+    const result: ScopedCatalogRow[] = [];
+    for (const { rootId, session } of catalogSessions()) {
+      if (session.kind !== 'agent') continue;
+      result.push({
         ref: { rootId, sessionId: session.id, kind: session.kind },
         session,
-      }));
-  const rows = computed(() => (enabled() ? catalogRows(catalogSessions()) : []));
+      });
+      if (result.length === limit) break;
+    }
+    return result;
+  };
+  const rows = computed(() => (enabled() ? catalogRows() : []));
   const hosts = new Map<string, ReturnType<typeof hostResolver>>();
   const version = signal(0);
   const metadata = computed(() => {
@@ -282,11 +287,23 @@ export function createChatProjects() {
     };
   });
 
+  const preview = computed(() => catalogRows(24), {
+    equals: (a, b) =>
+      a?.length === b.length &&
+      a.every(({ ref, session }, i) => {
+        const row = b[i]!;
+        return (
+          ref.rootId === row.ref.rootId &&
+          session.workspace.projectId === row.session.workspace.projectId &&
+          session.workspace.path === row.session.workspace.path &&
+          checkoutPath(session) === checkoutPath(row.session)
+        );
+      }),
+  });
+
   const membership = computed(() => {
     // The menu can preview loaded chats without enabling the host resolvers.
-    const candidates = enabled()
-      ? groups()
-      : groupRows(catalogRows(catalogSessions().slice(0, 24)));
+    const candidates = enabled() ? groups() : groupRows(preview());
     const bySession = new Map<CatalogSession, LogicalProjectGroup>();
     const names = new Set<string>();
     const duplicates = new Set<string>();
@@ -302,16 +319,53 @@ export function createChatProjects() {
     return { bySession, duplicates, candidates };
   });
 
-  const shortcuts = computed(() => {
-    const { candidates, duplicates } = membership();
-    const result: LogicalProjectGroup[] = [];
-    for (const group of candidates) {
-      if (group.checkouts.length !== 1 || duplicates.has(projectName(group))) continue;
-      result.push(group);
-      if (result.length === 3) break;
-    }
-    return result;
-  });
+  const menu = computed(
+    () => {
+      const { candidates, duplicates } = membership();
+      const multipleHosts = scopedHosts().length > 1;
+      const shortcuts: {
+        key: string;
+        checkout: ProjectCheckout;
+        label: string;
+      }[] = [];
+      for (const group of candidates) {
+        if (group.checkouts.length !== 1 || duplicates.has(projectName(group))) continue;
+        const checkout = group.checkouts[0]!;
+        shortcuts.push({
+          key: group.key,
+          checkout,
+          label: multipleHosts ? checkoutLabel(checkout) : projectName(group),
+        });
+        if (shortcuts.length === 3) break;
+      }
+      return {
+        shortcuts,
+        selected: selected(),
+        scope: selectedScopeRootId(),
+        archived: showingArchivedSessions(),
+      };
+    },
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+
+  const chooseShortcut = (key: string, checkout: ProjectCheckout) => {
+    // A displayed shortcut can have moved out of the preview or resolved to a repo.
+    const current = enabled() ? groups() : groupRows(catalogRows());
+    const group =
+      current.find((item) => item.key === key) ??
+      (!key.startsWith('repo:') &&
+        current.find(
+          (item) =>
+            item.key.startsWith('repo:') &&
+            item.checkouts.some(
+              (c) =>
+                c.rootId === checkout.rootId &&
+                c.path === checkout.path &&
+                c.projectId === checkout.projectId,
+            ),
+        ));
+    if (group) choose(group);
+  };
 
   const title = (group: LogicalProjectGroup) => {
     const name = projectName(group);
@@ -324,7 +378,8 @@ export function createChatProjects() {
   };
   return {
     open,
-    shortcuts,
+    menu,
+    chooseShortcut,
     groups,
     selected,
     choose,
