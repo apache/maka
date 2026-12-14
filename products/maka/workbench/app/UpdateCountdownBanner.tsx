@@ -68,12 +68,18 @@ export function UpdateCountdownBanner() {
   const remaining = () => remainingCountdownSeconds(activeCountdown(), nowMs());
 
   const version = () => activeCountdown()?.version ?? '';
+  const matchedAvailable = () => {
+    const available = appUpdater.snapshot()?.available;
+    const targetVersion = version();
+    if (!available || !targetVersion || available.version !== targetVersion) return null;
+    return available;
+  };
   const highlights = () =>
-    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2, 90).map((text, index) => ({
+    extractPreUpdateHighlights(matchedAvailable(), 2, 90).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));
-  const releaseUrl = () => extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available);
+  const releaseUrl = () => extractPreUpdateReleaseUrl(matchedAvailable());
   const openReleaseNotes = () => {
     const safe = sanitizeWhatsNewExternalUrl(releaseUrl());
     if (!safe) return;

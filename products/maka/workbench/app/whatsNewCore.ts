@@ -40,6 +40,14 @@ export function sanitizeWhatsNewExternalUrl(raw: string | null | undefined): str
 
 const DEFAULT_HIGHLIGHT_MAX_LENGTH = 110;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
+const MANIFEST_BOILERPLATE_PATTERNS = [
+  /^Unofficial developer nightly build\s+\S+(?:\s+\([0-9a-f]{7,40}\))?\.?\s*Not an official Apache Software Foundation release\.?$/i,
+  /^Apache Maka\s+\S+(?:\s+\(incubating\))?\s+\([0-9a-f]{7,40}\)\.?$/i,
+];
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
 
 function stripInlineMarkdown(line: string): string {
   return line
@@ -51,11 +59,44 @@ function stripInlineMarkdown(line: string): string {
     .trim();
 }
 
+function splitGraphemes(text: string): string[] {
+  if (graphemeSegmenter) {
+    const out: string[] = [];
+    for (const { segment } of graphemeSegmenter.segment(text)) {
+      out.push(segment);
+    }
+    return out;
+  }
+  return Array.from(text);
+}
+
 function clipHighlightLine(text: string, maxLength: number): string {
   if (maxLength <= 0) return '';
-  if (text.length <= maxLength) return text;
-  if (maxLength <= 3) return text.slice(0, maxLength);
-  return text.slice(0, maxLength - 3).trimEnd() + '…';
+  const segments = splitGraphemes(text);
+  if (segments.length <= maxLength && text.length <= maxLength) return text;
+  if (maxLength <= 3) {
+    let out = '';
+    for (const seg of segments) {
+      if (out.length + seg.length > maxLength) break;
+      out += seg;
+    }
+    return out;
+  }
+  const target = maxLength - 3;
+  let out = '';
+  for (const seg of segments) {
+    if (out.length + seg.length > target) break;
+    out += seg;
+  }
+  const trimmed = out.trimEnd();
+  return trimmed ? trimmed + '…' : '…';
+}
+
+function isManifestBoilerplateNotes(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') return true;
+  const normalized = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) return true;
+  return MANIFEST_BOILERPLATE_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
 export function summarizeReleaseNotes(
@@ -117,7 +158,7 @@ export function extractPreUpdateHighlights(
       if (typeof entry !== 'string') continue;
       const flattened = entry.replace(/\r\n?|\n/g, ' ').trim();
       if (!flattened) continue;
-      const withoutBullet = flattened.replace(/^(?:[-*+]|\d+\.)\s+/, '');
+      const withoutBullet = flattened.replace(/^(?:[-*+]|\d+\.)(?:\s+|$)/, '');
       const cleaned = stripInlineMarkdown(withoutBullet);
       if (!cleaned) continue;
       const clipped = clipHighlightLine(cleaned, maxLineLength);
@@ -131,6 +172,7 @@ export function extractPreUpdateHighlights(
     const fromHighlights = summarizeReleaseNotes(rawHighlights, maxItems, maxLineLength);
     if (fromHighlights.length > 0) return fromHighlights;
   }
+  if (isManifestBoilerplateNotes(source.notes)) return [];
   return summarizeReleaseNotes(source.notes, maxItems, maxLineLength);
 }
 

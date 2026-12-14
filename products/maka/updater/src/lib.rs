@@ -624,7 +624,31 @@ struct ManifestHighlightsPayload {
     #[serde(default)]
     highlights: Option<serde_json::Value>,
     #[serde(default)]
-    release_url: Option<String>,
+    release_url: Option<serde_json::Value>,
+}
+
+fn strip_list_item_prefix(text: &str) -> &str {
+    if matches!(text, "-" | "*" | "+") {
+        return "";
+    }
+    if let Some(rest) = text
+        .strip_prefix("- ")
+        .or_else(|| text.strip_prefix("* "))
+        .or_else(|| text.strip_prefix("+ "))
+    {
+        return rest.trim_start();
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = &text[digits..];
+        if rest == "." {
+            return "";
+        }
+        if let Some(body) = rest.strip_prefix(". ") {
+            return body.trim_start();
+        }
+    }
+    text
 }
 
 fn normalize_manifest_highlights(value: &serde_json::Value) -> Option<String> {
@@ -636,18 +660,12 @@ fn normalize_manifest_highlights(value: &serde_json::Value) -> Option<String> {
                 let Some(raw) = item.as_str() else {
                     continue;
                 };
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
+                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                let cleaned = strip_list_item_prefix(&collapsed).trim();
+                if cleaned.is_empty() {
                     continue;
                 }
-                if trimmed.starts_with("- ")
-                    || trimmed.starts_with("* ")
-                    || trimmed.starts_with("+ ")
-                {
-                    lines.push(trimmed.to_owned());
-                } else {
-                    lines.push(format!("- {trimmed}"));
-                }
+                lines.push(format!("- {cleaned}"));
             }
             if lines.is_empty() {
                 None
@@ -764,10 +782,15 @@ fn parse_manifest_highlights(
         .highlights
         .as_ref()
         .and_then(normalize_manifest_highlights);
-    let release_url = payload.release_url.filter(|candidate| match repo {
-        Some(expected_repo) => is_safe_github_release_url(candidate, expected_repo),
-        None => is_safe_https_url(candidate),
-    });
+    let release_url = payload
+        .release_url
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .filter(|candidate| match repo {
+            Some(expected_repo) => is_safe_github_release_url(candidate, expected_repo),
+            None => is_safe_https_url(candidate),
+        })
+        .map(str::to_owned);
     ManifestHighlightsLookup::Matched {
         highlights,
         release_url,
@@ -1970,16 +1993,27 @@ mod tests {
             }
         );
 
-        // Structured string-array highlights normalize cleanly into Markdown bullets.
+        // Structured string-array highlights normalize cleanly into single-line Markdown bullets,
+        // collapsing embedded newlines and stripping existing unordered/ordered list prefixes.
         let array_highlights = br###"{
             "version": "0.4.0",
-            "highlights": ["Faster startup", "   ", "- Improved PDF preview", 42],
+            "highlights": [
+                "Faster startup\nwith cache",
+                "   ",
+                "- Improved PDF preview",
+                "1. Ordered release fix",
+                "2.   ",
+                42
+            ],
             "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
         }"###;
         assert_eq!(
             parse_manifest_highlights(array_highlights, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
-                highlights: Some("- Faster startup\n- Improved PDF preview".into()),
+                highlights: Some(
+                    "- Faster startup with cache\n- Improved PDF preview\n- Ordered release fix"
+                        .into()
+                ),
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
@@ -1999,6 +2033,20 @@ mod tests {
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
+            }
+        );
+
+        // Malformed releaseUrl yields None without dropping valid highlights.
+        let malformed_release_url = br###"{
+            "version": "0.4.0",
+            "highlights": "- Fix crash",
+            "releaseUrl": 12345
+        }"###;
+        assert_eq!(
+            parse_manifest_highlights(malformed_release_url, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Fix crash".into()),
+                release_url: None,
             }
         );
     }

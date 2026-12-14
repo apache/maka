@@ -130,6 +130,63 @@ test('extractPreUpdateHighlights returns empty array when all fields are empty a
   assert.ok(clipped.length <= 60);
 });
 
+test('extractPreUpdateHighlights filters nightly and release boilerplate notes while keeping releaseUrl', () => {
+  const nightly = {
+    highlights: null,
+    notes:
+      'Unofficial developer nightly build 0.3.0-nightly.20261211.82 (abcdef123456). Not an official Apache Software Foundation release.',
+    releaseUrl: 'https://github.com/apache/maka/releases/tag/nightly',
+  };
+  assert.deepEqual(extractPreUpdateHighlights(nightly), []);
+  assert.equal(
+    extractPreUpdateReleaseUrl(nightly),
+    'https://github.com/apache/maka/releases/tag/nightly',
+  );
+
+  const releaseIncubating = {
+    highlights: '',
+    notes: 'Apache Maka 0.4.0 (incubating) (abcdef123456)',
+    releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+  };
+  assert.deepEqual(extractPreUpdateHighlights(releaseIncubating), []);
+  assert.equal(
+    extractPreUpdateReleaseUrl(releaseIncubating),
+    'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+  );
+
+  const releaseGraduated = {
+    highlights: undefined,
+    notes: 'Apache Maka 1.0.0 (abcdef123456)',
+  };
+  assert.deepEqual(extractPreUpdateHighlights(releaseGraduated), []);
+
+  // Real single-line user notes without boilerplate still fall back cleanly.
+  assert.deepEqual(
+    extractPreUpdateHighlights({
+      highlights: null,
+      notes: 'Fixed workspace reconnection when waking from sleep.',
+    }),
+    ['Fixed workspace reconnection when waking from sleep.'],
+  );
+});
+
+test('extractPreUpdateHighlights truncates CJK, emoji, flag, and ZWJ clusters without breaking UTF-16', () => {
+  const cases = [
+    { input: 'a'.repeat(56) + '🚀' + 'b'.repeat(10), expected: 'a'.repeat(56) + '…' },
+    { input: 'a'.repeat(55) + '🚀' + 'b'.repeat(10), expected: 'a'.repeat(55) + '🚀…' },
+    { input: 'a'.repeat(50) + '👨‍👩‍👧‍👦' + 'b'.repeat(10), expected: 'a'.repeat(50) + '…' },
+    { input: 'a'.repeat(55) + '🇨🇳' + 'b'.repeat(10), expected: 'a'.repeat(55) + '…' },
+    { input: '中'.repeat(70), expected: '中'.repeat(57) + '…' },
+    { input: '🚀'.repeat(40), expected: '🚀'.repeat(28) + '…' },
+  ];
+  for (const { input, expected } of cases) {
+    const [clipped] = extractPreUpdateHighlights({ highlights: [input] }, 3, 60);
+    assert.equal(clipped, expected);
+    assert.equal(clipped.isWellFormed(), true);
+    assert.ok(clipped.length <= 60);
+  }
+});
+
 test('extractPreUpdateReleaseUrl allows safe https URLs and filters unsafe schemes', () => {
   assert.equal(
     extractPreUpdateReleaseUrl({
