@@ -688,3 +688,67 @@ fn published_worktree_survives_source_inode_replacement_and_rejects_broken_git_l
     fs::write(&commondir, original_commondir).unwrap();
     manager.inspect(&binding).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn remove_clears_readonly_files_without_traversing_junctions() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("repository");
+    repository(&source, "sha1");
+    let root = temp.path().join("host");
+    let manager = Worktrees::open(&root).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let id = "a".repeat(64);
+    let binding = manager.plan(&source, &id, cancel.clone()).unwrap();
+    manager.ensure(&binding, &cancel).unwrap();
+
+    let set_readonly = |path: &Path| {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(path, perms).unwrap();
+    };
+
+    let nested = binding.directory().join("nested").join("readonly.txt");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fs::write(&nested, "readonly child\n").unwrap();
+    set_readonly(&nested);
+    set_readonly(&binding.directory().join("source.txt"));
+
+    let admin_extra = source
+        .join(".git/worktrees")
+        .join(format!("maka-{id}"))
+        .join("readonly-admin.txt");
+    fs::write(&admin_extra, "readonly admin\n").unwrap();
+    set_readonly(&admin_extra);
+
+    let outside_dir = temp.path().join("outside-target");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("keep.txt");
+    fs::write(&outside_file, "preserve me\n").unwrap();
+    set_readonly(&outside_file);
+
+    let junction = binding.directory().join("external-junction");
+    let status = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside_dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "creating directory junction failed");
+
+    manager.remove(&binding).unwrap();
+    assert!(!binding.directory().exists());
+    assert!(outside_file.exists());
+    assert_eq!(fs::read(&outside_file).unwrap(), b"preserve me\n");
+    assert!(
+        fs::metadata(&outside_file)
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+
+    // Restore write permission so tempdir cleanup succeeds on Windows.
+    let mut perms = fs::metadata(&outside_file).unwrap().permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&outside_file, perms).unwrap();
+}

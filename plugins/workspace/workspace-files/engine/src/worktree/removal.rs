@@ -71,14 +71,14 @@ impl Worktrees {
                     continue;
                 }
                 if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(entry.path())?;
+                    remove_dir_all(&entry.path())?;
                 } else {
-                    fs::remove_file(entry.path())?;
+                    remove_file(&entry.path())?;
                 }
             }
             ownership::sync(&admin)?;
             remove_file(&admin.join(ownership::OWNER))?;
-            fs::remove_dir(&admin)?;
+            remove_empty_dir(&admin)?;
             ownership::sync(admin.parent().expect("worktree admin parent"))?;
         }
         ownership::sync(allocation)
@@ -118,14 +118,104 @@ fn directory_exists(path: &Path) -> io::Result<bool> {
 
 fn remove_directory(path: &Path) -> io::Result<()> {
     if directory_exists(path)? {
-        fs::remove_dir_all(path)?;
+        remove_dir_all(path)?;
     }
     Ok(())
 }
 
-fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+pub(super) fn remove_dir_all(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            clear_readonly_tree(path)?;
+            fs::remove_dir_all(path)
+        }
+        Err(error) => Err(error),
     }
+}
+
+pub(super) fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if clear_readonly_entry(path)? {
+                match fs::remove_file(path) {
+                    Err(retry) if retry.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_empty_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if clear_readonly_entry(path)? {
+                fs::remove_dir(path)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(windows)]
+fn clear_readonly_entry(path: &Path) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if is_reparse_point(&meta) || !meta.permissions().readonly() {
+        return Ok(false);
+    }
+    let mut permissions = meta.permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn clear_readonly_tree(root: &Path) -> io::Result<()> {
+    // Never follow symlinks or junctions when clearing read-only attributes,
+    // or worktree cleanup could mutate files outside the worktree.
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        if meta.permissions().readonly() {
+            let mut permissions = meta.permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&current, permissions)?;
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(&current)? {
+                stack.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
 }
