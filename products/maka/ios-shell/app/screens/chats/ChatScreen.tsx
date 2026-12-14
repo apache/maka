@@ -2258,7 +2258,8 @@ export function ChatScreen(
             const list = transcriptRef();
             if (destination.kind === 'message' && list) {
               openedTranscript = true;
-              followLatest.set(false);
+              // A clamped jump may emit no scroll event. Let the list apply its end threshold.
+              followLatest.set(plan.window === null);
               list.scrollToIndex({
                 index: destination.index,
                 viewOffset: transcriptTop() + 80,
