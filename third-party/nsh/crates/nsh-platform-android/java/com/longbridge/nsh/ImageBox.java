@@ -60,9 +60,22 @@ final class ImageBox extends View implements Node {
      */
     float positionX = 0.5f, positionY = 0.5f;
     int positionFlags = 2 | (2 << 2);
+    /** {@code imageRendering: "pixelated"}: enlarged pixels stay sharp squares (no bitmap filtering). */
+    private boolean pixelated;
+
+    /** Sets how the image's pixels are scaled. */
+    void setRendering(boolean pixelated) {
+        if (this.pixelated == pixelated) return;
+        this.pixelated = pixelated;
+        paint.setFilterBitmap(!pixelated);
+        if (previousPaint != null) previousPaint.setFilterBitmap(!pixelated);
+        invalidate();
+    }
     String uri;
     /** Size the pending load decodes at (0: none pending; {@link Images#UNSIZED} for a box with no size). */
     int requestedPx;
+    /** The cover box the pending load decodes for (both 0: none), as {@link Images#request} takes it. */
+    int coverWidth, coverHeight;
     final Images.Callback callback;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Matrix matrix = new Matrix();
@@ -124,14 +137,16 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
+    /** The cover box the pending placeholder load decodes for, as {@link #coverWidth}. */
+    int placeholderCoverWidth, placeholderCoverHeight;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
-    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
-    boolean transientSource, transientPlaceholder;
+    /** The source or the placeholder is a pixel buffer (`ImageSrc::rgba`): copied into a bitmap, not decoded. */
+    boolean pixelSource, pixelPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;

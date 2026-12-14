@@ -905,6 +905,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     }
 

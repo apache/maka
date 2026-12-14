@@ -61,6 +61,10 @@ struct Inner {
     /// (itself or through them): evaluated and waited for, in order,
     /// before it runs.
     waits: HashMap<String, Rc<[String]>>,
+    /// Module id -> the import it is evaluating or waiting for now, while a
+    /// module that awaits goes through its `waits` (`after`): following
+    /// these from an import back to the module asking means a cycle.
+    evaluating: HashMap<String, String>,
     modules: HashMap<String, Module>,
     /// Module id -> the ids of the modules that required it.
     importers: BTreeMap<String, BTreeSet<String>>,
@@ -485,21 +489,65 @@ fn run(cx: Ctx, id: &str) -> R<Option<V>> {
 
 /// Evaluates `waits[from..]` in order, waiting for each one that goes on
 /// asynchronously, then evaluates `id`: a promise of all that.
+///
+/// An import still evaluating its own imports on the way to `id` (an import
+/// cycle) counts as evaluated, as in an ES module graph: waiting for it
+/// would wait for `id` itself, and neither would ever run.
 fn after(cx: Ctx, id: String, waits: Rc<[String]>, from: usize) -> R<V> {
     for at in from..waits.len() {
-        load(cx, &waits[at])?;
-        if let Some(running) = ready(cx, &waits[at]) {
-            let (id, waits) = (id.clone(), waits.clone());
-            let next = closure(cx, Vec::new(), move |cx, _, _| {
-                after(cx, id.clone(), waits.clone(), at + 1)
-            })?;
-            return js::then(cx, running.raw(), next.raw(), UNDEFINED);
+        let dep = &waits[at];
+        // Set before the import loads: an import of `id` it reaches while it
+        // loads, synchronously, finds the cycle too.
+        with(cx, |h| h.evaluating.insert(id.clone(), dep.clone()));
+        if let Err(e) = load(cx, dep) {
+            with(cx, |h| h.evaluating.remove(&id));
+            return Err(e);
+        }
+        if in_cycle(cx, dep, &id) {
+            continue;
+        }
+        if let Some(running) = ready(cx, dep) {
+            let next = {
+                let (id, waits) = (id.clone(), waits.clone());
+                closure(cx, Vec::new(), move |cx, _, _| {
+                    after(cx, id.clone(), waits.clone(), at + 1)
+                })?
+            };
+            // An import that fails ends `id`'s run: it waits for nothing
+            // more, and its failure goes on to whoever waits for it.
+            let failed = {
+                let id = id.clone();
+                closure(cx, Vec::new(), move |cx, _, args| {
+                    with(cx, |h| h.evaluating.remove(&id));
+                    Err(js::throw(cx, V::dup(cx, args.get(0))))
+                })?
+            };
+            return js::then(cx, running.raw(), next.raw(), failed.raw());
         }
     }
+    with(cx, |h| h.evaluating.remove(&id));
     match evaluate(cx, &id)? {
         Some(running) => Ok(running),
         None => js::resolved(cx, UNDEFINED),
     }
+}
+
+/// Whether import `dep` is evaluating, through what it is evaluating in
+/// turn, on the way to module `id`: they are in an import cycle.
+fn in_cycle(cx: Ctx, dep: &str, id: &str) -> bool {
+    with(cx, |h| {
+        let mut at = dep;
+        // Each module waits for one import at a time: the chain ends, or it
+        // comes back to `id`, within as many steps as there are modules.
+        for _ in 0..=h.evaluating.len() {
+            match h.evaluating.get(at) {
+                Some(next) if next == id => return true,
+                Some(next) => at = next,
+                None => return false,
+            }
+        }
+        false
+    })
 }
 
 /// Runs module `id`'s factory: a promise when the factory is async.

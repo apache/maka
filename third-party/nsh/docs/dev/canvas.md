@@ -39,6 +39,38 @@
   into the `drawRect:` context, keeping its own transform and path in view space; Android `CanvasPainter.java` interprets an `int[]` (`encode.rs`) for `CanvasBox.java` and offscreen renders. Not
   supported: `getImageData` / `putImageData`, filters.
 
+**Cached shadow blurs (Android).** `Paint.setShadowLayer` makes Skia blur a mask of each shadowed shape every
+time it is drawn, on the CPU (RenderThread on a hardware canvas), then upload it as a texture; Skia's own mask cache
+is keyed on the shape's subpixel position, so shapes moving every frame (a glow on every falling note) blur and
+upload every frame. A `CanvasBox`'s painter instead draws a fill's shadow from a blurred `ALPHA_8` mask in
+`CanvasShadows.UI` (one cache for the UI thread, shared by every canvas): a miss fills the shape with a
+`BlurMaskFilter` in software once, a hit draws the mask's bitmap in the shadow's color times `globalAlpha`, with the
+paint's blend mode, then the shape without a shadow layer, the order Skia's shadow layer draws in. The blur matches
+`setShadowLayer`'s: Canvas's deviation is `shadowBlur / 2` taken as a Skia radius (deviation `0.57735 r + 0.5`), in
+the canvas's points scaled to device pixels, as is the offset; the drawing's transform is already in the path.
+The key is the path in device pixels relative to its bounds' start (1/64 pixel), the fill rule, the deviation (1/16
+pixel) and the quarter pixel the shadow's start (bounds plus offset) falls on (whole pixels from a deviation of 12):
+masks land on whole pixels, at most an eighth of a pixel from Skia's. The offset is not rounded: Skia's shadow
+layer translates by it and rasterizes the blurred mask at the subpixel position (Core Graphics rounds it, and the
+Apple cache follows that). Stretchable bands (the same algorithm and constants as `canvas_shadow.rs`): a band of
+the shape that only straight lines across it cross (a rounded rectangle's sides between its corners) casts the same
+shadow farther than `pad = ceil(3 deviation) + 1` from its ends. Gaps between neighboring point coordinates join
+into one band when the same lines (place and direction) cross both and nothing else touches the coordinate
+between them, so a path starting or bending partway along a side does not split it; points inside the band move to
+its start. A band longer than `2 pad + 1` by a whole pixel or more is shortened in the key to `2 pad + 1` plus a
+whole number of quarter pixels (whole pixels for wide blurs, rounded half to even) chosen so its far end, counting
+the start's own phase error, lands within an eighth of a pixel; points past it are keyed from the band's exact end,
+so their 1/64-pixel rounding does not depend on the length. The mask is drawn in three slices with its middle row
+repeated (unfiltered) over the whole pixels removed; across likewise, nine slices for both. Notes of one width but
+any height then share one mask. Limits as Apple's (`canvas_shadow.rs`): 128 masks,
+8 M pixels, the least recently drawn go first, but a miss does not push out a mask drawn in the last 250 ms (that
+shape keeps the shadow layer); paths over 256 elements, masks over 1024 px a side (after shrinking) and other
+shadows (strokes, text, images, gradient fills, composites other than `source-over` and `lighter`) keep the shadow
+layer. `Caches` clears it under memory pressure. Offscreen renders keep shadow layers. Before API 28 a hardware
+canvas ignores shadow layers on shapes, so a drawing whose shadows are all such fills (`shadowsFromMasks`) stays
+on the hardware canvas, a shadow the cache refuses blurred for that draw alone; others replay in software as before.
+`CanvasShadowsTest` covers the keys, bands and eviction.
+
 QuickJS's `new Path2D(svg)` keeps the SVG source and parses it on the path's first use (a fill, stroke, clip or hit
 test) into an immutable `Path`, cached and shared by the path's recording snapshots, copies and `addPath` segments; a
 path that is never drawn is never parsed. A drawing using that SVG path alone keeps the same geometry; a composite
@@ -107,7 +139,10 @@ macOS also size their content layer to the 32-point-tile-aligned bounds from `Da
 layer when `Damage::None`), skipping unshadowed `source-over` paints with constant transparent colors or zero
 `globalAlpha` so stacked per-mark canvases do not allocate full-view backing stores.
 On Linux, a canvas out of sight (outside a clipping ancestor or the window) is not
-drawn until it comes into sight: its animations ask for no frames. Android, the web runtime and the GPUI backend (which rasterizes the drawing, text outlines
+drawn until it comes into sight: its animations ask for no frames. On Android (`Mounter.heldCanvases`) the animated
+values of a canvas out of sight (its parent not shown or wholly off screen) reach its painter without invalidating it,
+as a bound look out of sight is held: HWUI draws a window frame for any view invalidated, seen or not. The canvas
+draws once before the frame it comes into sight in (the held values' pre-draw listener). Android, the web runtime and the GPUI backend (which rasterizes the drawing, text outlines
 included, with tiny-skia into a pixmap in device pixels: `nsh-platform-gpui` `canvas.rs`) still redraw the
 whole canvas. Numbers:
 `docs/dev/performance.md`. The web runtime redraws a canvas once per display frame (`web/nsh.js` `drawSoon`): the
@@ -131,6 +166,36 @@ after the write. Everything the core cannot bound keeps the original full scans:
 widths, dimensions, text positions or image destinations, a slot-dependent clip, `clearRect`, and any composite
 operation other than `source-over`. The index is made only once a drawing outlives a frame, so a scene recorded
 every frame (a dragged card) keeps the full scans rather than paying for an index it cannot reuse.
+
+**Blurred shadows on macOS and iOS** (`nsh-platform-apple` `canvas_shadow.rs`). A solid `source-over` or `lighter`
+fill with a blurred shadow draws its shadow from its coverage, which Core Graphics blurred once into an 8-bit mask,
+cached per thread (128 masks, 8 M pixels; one drawn in the last 250 ms is not evicted for another), instead of
+blurring it on the CPU per draw. The mask is painted with the shadow's color times the shape's alpha, its pixels
+never color converted, where a colored image is converted at each draw into a context of another space and depth
+(Core Animation's backing stores are 16-bit in the display's space: four times the cost of an 8-bit sRGB
+destination). Into a bitmap (offscreen canvases, tiles) it is a clip to the mask and a fill, the cheapest there; into
+a layer's context it is drawn as an image mask: a layer that draws asynchronously records a display list that Core
+Animation's accelerated renderer plays, where each clip and fill is a render pass of its own (160 of them took six
+times a frame, measured through a window's `CALayer`), and an image mask costs what a colored image does.
+Colors are thus not in the key: the path in device pixels to 1/64 px from its bounds, the blur, the fill rule and the
+quarter pixel the shadow starts in (the whole pixel from 24 px of blur); the mask lands on whole pixels, moved by the
+shadow offset rounded to whole device pixels as Core Graphics moves its own shadows. Shapes that differ only in the
+length of straight sides share one mask: a band of the path crossed only by straight lines across it (a rectangle's
+or rounded rectangle's sides between the corners; points partway along them do not split it) casts the same shadow
+rows all through it but near its ends, so a band longer than `2 pad + 1` (`pad = ceil(1.5 blur) + 1` px, three of
+Core Graphics' deviations, which are half its `blur`) by a whole pixel or more is shortened in the key to that length
+and whole quarters of a pixel chosen so the far end, the start's rounding counted, lands within an eighth of a pixel
+of its place (from 24 px of blur whole pixels, the start's rounding not counted: a wide blur hides the half pixel, and
+a falling note keeps one length rather than alternating between two). Each length drawn gets a mask of its own (512
+masks, 8 M pixels, evicted as the blurred ones), its bytes copied from the shortened mask with the band's middle row,
+or column, repeated over what was removed, and is painted as one mask while it stays; past those limits the shortened
+mask is painted in slices, the middle ones stretched unfiltered (nine for a rectangle), which costs about twice as
+much. Masks not drawn for a second go: canvas replays sweep every thread's cache at most every 250 ms, with shadows or
+without, so a glow turned off gives its memory back; memory pressure and the app going out of sight
+(`trim_on_memory_pressure`, `trim_background_caches`) empty them. Notes of many lengths and colors thus blur once
+per phase, and paint one mask each a frame. Android's canvas (`CanvasShadows.java`) keys and slices shadows the same
+way, without counting the start's rounding. Strokes, text, images, gradients, other composites, paths of more than
+256 elements and shadows larger than 1024 px a side once shortened keep Core Graphics' own blur.
 
 Rust components record drawings with `element::Painter` (the same operations; `docs/dev/components.md`), paint with the
 canvas view's paint properties (`Painter::fill_style_from_view` and the like: `Drawing::view_paints` names the

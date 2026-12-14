@@ -27,6 +27,7 @@
 
 mod cell_selection;
 pub mod commands;
+mod copypaste;
 mod editing;
 mod fix;
 mod map;

@@ -246,7 +246,10 @@ fn copied_range(text: &AttributedText, range: Range<u32>, selected: NSRange) -> 
         if at >= range.end {
             break;
         }
+        // What the label leaves out (`text_without_attachments`):
+        // attachments, the glue of span padding and hidden runs.
         if character == nsh_core::ATTACHMENT_CHAR
+            || text.is_padding_glue(at, character)
             || text.span_at(at).is_some_and(|s| s.style.hidden)
         {
             continue;
@@ -382,5 +385,26 @@ mod tests {
         let mut text = AttributedText::default();
         text.push("before\u{fffc} 😀hello after", ResolvedTextStyle::default());
         assert_eq!(copied_range(&text, 6..15, NSRange::new(1, 2)), 8..10);
+    }
+
+    #[test]
+    fn selecting_a_label_skips_span_padding_and_its_glue() {
+        // `a <Text px-1 href>link</Text> b` as the core builds it: the
+        // label reads "link"; the padding and its word joiners are not in it.
+        let style = ResolvedTextStyle::default();
+        let pad = nsh_core::Size {
+            width: nsh_core::Points(4.0),
+            height: nsh_core::Points::ZERO,
+        };
+        let mut text = AttributedText::default();
+        text.push("a ", style);
+        text.push_attachment(pad, style);
+        text.push("\u{2060}link\u{2060}", style);
+        text.push_attachment(pad, style);
+        text.push(" b", style);
+        assert_eq!(text.text_without_attachments(2..10), "link");
+        // "in" of the label: "l" is at 4, after the padding and its glue.
+        assert_eq!(copied_range(&text, 2..10, NSRange::new(1, 2)), 5..7);
+        assert_eq!(copied_range(&text, 2..10, NSRange::new(0, 4)), 4..8);
     }
 }

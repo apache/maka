@@ -24,3 +24,15 @@ test("a field that does not ask for the focus is left without it", async () => {
   await app.keyboard.press("enter");
   expect(app.shows("Focus: none")).toBe(true);
 });
+
+test("a combobox that asks for the focus types without a step that names it", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("Focus: search");
+  // Mounted now, its input takes the focus the search held; the keys go
+  // to it without a step that names it: the characters are its query.
+  await app.press("Combo");
+  await app.keyboard.press("l");
+  await app.keyboard.press("i");
+  await app.waitFor("Combo query: li");
+  expect(app.shows("Focus: none")).toBe(true);
+});

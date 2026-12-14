@@ -42,7 +42,29 @@ const SLIDES: u32 = 5;
 const WIDTH: f32 = 300.0;
 
 #[derive(Clone, PartialEq, Props)]
+struct SlideRowProps {
+    reversed: Prop<bool>,
+    children: Prop<Children>,
+}
+
+#[component]
+fn SlideRow(props: SlideRowProps) -> impl IntoElement {
+    view()
+        .flex_none()
+        .w(px(WIDTH * SLIDES as f32))
+        .style_with(move |style| {
+            if props.reversed.get() {
+                style.flex_row_reverse()
+            } else {
+                style.flex_row()
+            }
+        })
+        .child(props.children)
+}
+
+#[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
+    reversed_row: bool,
     /// The app passes `index` (else the carousel keeps its own).
     controlled: bool,
     /// The app keeps its `index` whatever the user asks.
@@ -72,6 +94,9 @@ struct HarnessProps {
 /// counts the changes and keeps its index.
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
+    let mirrored = signal(false);
+    let reversed = signal(false);
+    let target = element_ref();
     let index = signal(props.start);
     let changes = signal(0u32);
     let events = signal(Vec::<&'static str>::new());
@@ -82,6 +107,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let vertical = props.vertical;
     let (refusing, field) = (props.refusing, props.field);
     let carousel = carousel()
+        .element_ref(&target)
+        .style_with(move |style| {
+            if mirrored.get() {
+                style.direction(LayoutDirection::Rtl)
+            } else {
+                style
+            }
+        })
         .default_index(props.start)
         .looping(props.looping)
         .when(vertical, |c| c.axis(Axis::Vertical))
@@ -119,26 +152,32 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 .collect::<Vec<_>>(),
         );
     let content = carousel_content()
+        .test_id("track")
         .when(vertical, |c| c.w(px(100.0)).h(px(WIDTH)))
         .when(!vertical, |c| c.w(px(WIDTH)).h(px(100.0)))
-        .style_with(move |s| if padded.get() { s.pl(px(20.0)) } else { s })
-        .child(each(
-            move || slides.get(),
-            |n| *n,
-            move |n, _| {
-                let n = n.get_untracked();
-                let item = carousel_item().accessibility_label(format!("{n} of {SLIDES}"));
-                let item = if vertical {
-                    item.w(px(100.0)).h(px(length))
-                } else {
-                    item.w(px(length)).h(px(100.0))
-                };
-                item.child(text(format!("Slide {n}")))
-                    .when(field && n == 1, |i| {
-                        i.child(view().on_press(|| {}).child(text("Open")))
-                    })
-            },
-        ));
+        .style_with(move |s| if padded.get() { s.pl(px(20.0)) } else { s });
+    let items = each(
+        move || slides.get(),
+        |n| *n,
+        move |n, _| {
+            let n = n.get_untracked();
+            let item = carousel_item().accessibility_label(format!("{n} of {SLIDES}"));
+            let item = if vertical {
+                item.w(px(100.0)).h(px(length))
+            } else {
+                item.w(px(length)).h(px(100.0))
+            };
+            item.child(text(format!("Slide {n}")))
+                .when(field && n == 1, |i| {
+                    i.child(view().on_press(|| {}).child(text("Open")))
+                })
+        },
+    );
+    let content = if props.reversed_row {
+        content.child(slide_row().reversed(move || reversed.get()).child(items))
+    } else {
+        content.child(items)
+    };
     view()
         .child(view().on_press(|| {}).child(text("Before")))
         .child(
@@ -182,6 +221,21 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("index:{}", index.get())))
         .child(text(move || format!("changes:{}", changes.get())))
         .child(text(move || format!("events:{}", events.get().join(","))))
+        .child(
+            view()
+                .on_press(move || mirrored.set(true))
+                .child(text("Mirror")),
+        )
+        .child(
+            view()
+                .on_press(move || reversed.set(true))
+                .child(text("Reverse")),
+        )
+        .child(
+            view()
+                .on_press(move || target.focus())
+                .child(text("Focus carousel")),
+        )
 }
 
 /// The items of each step's batches.
@@ -348,6 +402,85 @@ fn looping() -> HarnessProps {
         looping: true,
         ..HarnessProps::default()
     }
+}
+
+#[test]
+fn a_reversed_track_keeps_slide_identity_and_directs_the_arrow_keys() {
+    for controlled in [false, true] {
+        for reverse in ["Mirror", "Reverse"] {
+            let mut app = start(
+                HarnessProps {
+                    controlled,
+                    reversed_row: reverse == "Reverse",
+                    ..HarnessProps::default()
+                },
+                true,
+            );
+            let centered = |app: &App, index: u32| {
+                let bounds =
+                    |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+                assert_eq!(
+                    bounds(&format!("label:{} of {SLIDES}", index + 1))
+                        .center()
+                        .x,
+                    bounds("id:track").center().x,
+                    "{reverse}, controlled={controlled}, index={index}"
+                );
+                assert!(
+                    app.screen()
+                        .selected(&format!("role:button[Go to {}]", index + 1))
+                        .unwrap()
+                );
+            };
+            app.run_for(Duration::from_millis(50)).unwrap();
+            app.press_button("Go to 4");
+            app.wait_for("text:index:3").unwrap();
+            centered(&app, 3);
+            app.press(&format!("text:{reverse}")).unwrap();
+            app.run_for(Duration::from_millis(50)).unwrap();
+            centered(&app, 3);
+            let slide_x = |index| {
+                app.screen()
+                    .layout(&format!("label:{index} of {SLIDES}"))
+                    .unwrap()
+                    .unwrap()
+                    .bounds
+                    .left()
+            };
+            assert!(
+                slide_x(1) > slide_x(5),
+                "{reverse} must reverse the physical slide order"
+            );
+            app.wait_for("text:changes:1").unwrap();
+            app.press("text:Focus carousel").unwrap();
+            for (key, index) in [("right", 2), ("left", 3)] {
+                app.press_key(key).unwrap();
+                app.wait_for(&format!("text:index:{index}")).unwrap();
+                centered(&app, index);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_looping_rtl_track_crosses_each_seam_then_recenters() {
+    let mut app = start_in(
+        HarnessProps {
+            start: 4,
+            ..looping()
+        },
+        false,
+        true,
+    );
+    let forward = app.press_button("Next");
+    app.wait_for("text:index:0").unwrap();
+    assert_eq!(scrolls(&forward), [(1200.0, true)]);
+    assert_eq!(scrolls(&app.after_wrap()), [(2700.0, false)]);
+    let backward = app.press_button("Previous");
+    app.wait_for("text:index:4").unwrap();
+    assert_eq!(scrolls(&backward), [(3000.0, true)]);
+    assert_eq!(scrolls(&app.after_wrap()), [(1500.0, false)]);
+    app.wait_for("text:changes:2").unwrap();
 }
 
 #[test]
@@ -1042,4 +1175,269 @@ fn a_keyed_reorder_settles_with_no_scroll_between() {
     let items = app.press_button("Next");
     app.wait_for("text:index:3").unwrap();
     assert_eq!(scrolls(&items), [(900.0, true)]);
+}
+
+fn start_component<C: Component<Props = ()>>() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+    };
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.wait_for("Slide 1").unwrap();
+    app
+}
+
+#[component]
+fn ConditionalNextHarness() -> impl IntoElement {
+    let index = signal(0u32);
+    let changes = signal(0u32);
+    let events = signal(Vec::<&'static str>::new());
+    let log = move |e: &'static str| events.update(|v| v.push(e));
+    view()
+        .child(view().on_press(|| {}).child(text("Before")))
+        .child(
+            carousel()
+                .index(move || Some(index.get()))
+                .accessibility_label("Photos")
+                .on_change(move |i: &u32| {
+                    changes.update(|n| *n += 1);
+                    index.set(*i);
+                })
+                .on_focus(move || log("focus"))
+                .on_blur(move || log("blur"))
+                .child(
+                    carousel_content().w(px(WIDTH)).h(px(100.0)).child(
+                        (1..=3)
+                            .map(|n| {
+                                carousel_item()
+                                    .w(px(WIDTH))
+                                    .h(px(100.0))
+                                    .child(text(format!("Slide {n}")))
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                )
+                .child(
+                    carousel_previous()
+                        .accessibility_label("Previous")
+                        .child(text("<")),
+                )
+                .child(when(
+                    move || index.get() < 2,
+                    || carousel_next().accessibility_label("Next").child(text(">")),
+                )),
+        )
+        .child(text(move || format!("index:{}", index.get())))
+        .child(text(move || format!("changes:{}", changes.get())))
+        .child(text(move || format!("events:{}", events.get().join(","))))
+}
+
+#[test]
+fn unmounting_a_focused_control_releases_the_keyboard_focus_count() {
+    let mut app = start_component::<ConditionalNextHarness>();
+    // "Before", the carousel, then Next (Previous is disabled at slide 0).
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:events:focus").unwrap();
+    // Normal keyboard navigation still works while Next has focus.
+    app.press_key("right").unwrap();
+    app.wait_for("text:index:1").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    // Reaching the last slide unmounts Next without emitting `on_blur`.
+    app.press_key("enter").unwrap();
+    app.wait_for("text:index:2").unwrap();
+    app.wait_for_gone("role:button[Next]", Duration::from_secs(1))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:events:focus,blur").unwrap();
+    assert!(!app.screen().sent(&Command::Focus));
+    // Focus left the carousel: arrow keys and Home must not move it.
+    app.press_key("left").unwrap();
+    app.press_key("home").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:index:2").unwrap();
+    app.wait_for("text:changes:2").unwrap();
+}
+
+#[component]
+fn DynamicPaginationHarness() -> impl IntoElement {
+    let slides = signal(vec![1u32, 2, 3]);
+    let changes = signal(0u32);
+    let events = signal(Vec::<&'static str>::new());
+    let log = move |e: &'static str| events.update(|v| v.push(e));
+    on_key("f5", move |_| {
+        slides.update(|v| {
+            v.pop();
+        });
+    });
+    view()
+        .child(view().on_press(|| {}).child(text("Before")))
+        .child(
+            carousel()
+                .accessibility_label("Photos")
+                .on_change(move |_: &u32| changes.update(|n| *n += 1))
+                .on_focus(move || log("focus"))
+                .on_blur(move || log("blur"))
+                .child(carousel_content().w(px(WIDTH)).h(px(100.0)).child(each(
+                    move || slides.get(),
+                    |n| *n,
+                    |n, _| {
+                        let n = n.get_untracked();
+                        carousel_item()
+                            .w(px(WIDTH))
+                            .h(px(100.0))
+                            .child(text(format!("Slide {n}")))
+                    },
+                )))
+                .child(
+                    carousel_pagination()
+                        .accessibility_label("Slides")
+                        .flex_row()
+                        .child(each(
+                            move || slides.get(),
+                            |n| *n,
+                            |n, _| {
+                                let n = n.get_untracked();
+                                carousel_pagination_item()
+                                    .index(n - 1)
+                                    .accessibility_label(format!("Go to {n}"))
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                            },
+                        )),
+                ),
+        )
+        .child(text(move || format!("changes:{}", changes.get())))
+        .child(text(move || format!("events:{}", events.get().join(","))))
+}
+
+#[test]
+fn unmounting_a_focused_pagination_item_releases_the_keyboard_focus_count() {
+    let mut app = start_component::<DynamicPaginationHarness>();
+    // "Before", the carousel, Go to 1, Go to 2, Go to 3.
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:events:focus").unwrap();
+    // Pressing Enter activates the focused pagination dot, confirming focus.
+    app.press_key("enter").unwrap();
+    app.wait_for("text:changes:1").unwrap();
+    assert!(app.screen().selected("role:button[Go to 3]").unwrap());
+    // Normal keyboard navigation works while a pagination item has focus.
+    app.press_key("left").unwrap();
+    app.wait_for("text:changes:2").unwrap();
+    assert!(app.screen().selected("role:button[Go to 2]").unwrap());
+    app.press_key("right").unwrap();
+    app.wait_for("text:changes:3").unwrap();
+    assert!(app.screen().selected("role:button[Go to 3]").unwrap());
+    // Shrinking the slides unmounts the focused last pagination dot without
+    // emitting `on_blur`.
+    app.press_key("f5").unwrap();
+    app.wait_for_gone("role:button[Go to 3]", Duration::from_secs(1))
+        .unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    app.wait_for("text:events:focus,blur").unwrap();
+    assert!(!app.screen().sent(&Command::Focus));
+    assert!(app.screen().selected("role:button[Go to 2]").unwrap());
+    // Focus left the carousel: arrow keys and Home must not hijack keys.
+    app.press_key("left").unwrap();
+    app.press_key("home").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert!(app.screen().selected("role:button[Go to 2]").unwrap());
+    app.wait_for("text:changes:3").unwrap();
+}
+
+#[component]
+fn UnmountableCarouselHarness() -> impl IntoElement {
+    let mounted = signal(true);
+    let index = signal(0u32);
+    let outside_left = signal(0u32);
+    let events = signal(Vec::<&'static str>::new());
+    let log = move |e: &'static str| events.update(|v| v.push(e));
+    on_key("f6", move |_| mounted.set(false));
+    on_key("left", move |_| outside_left.update(|n| *n += 1));
+    view()
+        .child(view().on_press(|| {}).child(text("Before")))
+        .child(when(
+            move || mounted.get(),
+            move || {
+                carousel()
+                    .accessibility_label("Photos")
+                    .on_change(move |i: &u32| index.set(*i))
+                    .on_focus(move || log("focus"))
+                    .on_blur(move || log("blur"))
+                    .child(
+                        carousel_content().w(px(WIDTH)).h(px(100.0)).child(
+                            (1..=3)
+                                .map(|n| {
+                                    carousel_item()
+                                        .w(px(WIDTH))
+                                        .h(px(100.0))
+                                        .child(text(format!("Slide {n}")))
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                    )
+                    .child(
+                        carousel_previous()
+                            .accessibility_label("Previous")
+                            .child(text("<")),
+                    )
+                    .child(carousel_next().accessibility_label("Next").child(text(">")))
+                    .child(
+                        carousel_pagination()
+                            .accessibility_label("Slides")
+                            .flex_row()
+                            .child(
+                                (0..3)
+                                    .map(|i| {
+                                        carousel_pagination_item()
+                                            .index(i)
+                                            .accessibility_label(format!("Go to {}", i + 1))
+                                            .w(px(10.0))
+                                            .h(px(10.0))
+                                    })
+                                    .collect::<Vec<_>>(),
+                            ),
+                    )
+            },
+        ))
+        .child(text(move || format!("index:{}", index.get())))
+        .child(text(move || format!("outside_left:{}", outside_left.get())))
+        .child(text(move || format!("events:{}", events.get().join(","))))
+}
+
+#[test]
+fn unmounting_a_focused_carousel_does_not_panic_and_unbinds_its_keys() {
+    // 2 tabs: root; 3 tabs: Next control (Previous is disabled at slide 0);
+    // 4 tabs: first pagination item.
+    for tabs in [2, 3, 4] {
+        let mut app = start_component::<UnmountableCarouselHarness>();
+        for _ in 0..tabs {
+            app.press_key("tab").unwrap();
+        }
+        app.run_for(Duration::from_millis(50)).unwrap();
+        app.wait_for("text:events:focus").unwrap();
+        // Normal keyboard navigation works from root, control and dot alike.
+        app.press_key("right").unwrap();
+        app.wait_for("text:index:1").unwrap();
+        // Unmount the whole carousel while still focused.
+        app.press_key("f6").unwrap();
+        app.wait_for_gone("text:Slide 1", Duration::from_secs(1))
+            .unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        // Carousel keys are unbound: Left reaches the app's own handler and
+        // does not move or panic.
+        app.press_key("left").unwrap();
+        app.press_key("home").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        app.wait_for("text:outside_left:1").unwrap();
+        app.wait_for("text:index:1").unwrap();
+    }
 }

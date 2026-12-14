@@ -146,10 +146,14 @@ fn is_keypad_operator(usage: u16) -> bool {
 
 /// Tells the core a hardware key went down (`focus-visible:`), unless
 /// `presses` are modifiers alone (HID usages Caps Lock and 0xE0 to 0xE7,
-/// the Control, Shift, Option and Command keys).
+/// the Control, Shift, Option and Command keys) or shortcuts (held with
+/// Command, Control or Option, [`Modifiers::holds_shortcut`]).
 fn keyboard_input(target: &EventTarget, presses: &NSSet<UIPress>, mtm: MainThreadMarker) {
     let modifier = |code: isize| code == 0x39 || (0xE0..=0xE7).contains(&code);
-    if keys(presses, mtm).iter().any(|key| !modifier(code(key))) {
+    if keys(presses, mtm)
+        .iter()
+        .any(|key| !modifier(code(key)) && !modifiers(key).holds_shortcut())
+    {
         target.input_with(nsh_core::platform::InputModality::Keyboard);
     }
 }

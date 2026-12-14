@@ -52,9 +52,9 @@ fn inputs(cx: Ctx, args: js::Args<'_>) -> R<(String, Option<String>)> {
     Ok((input, base))
 }
 
-/// The pairs of a query (`application/x-www-form-urlencoded`).
+/// The pairs of a query (`application/x-www-form-urlencoded`), without
+/// stripping a leading `?`.
 pub(crate) fn parse_query(query: &str) -> Vec<(String, String)> {
-    let query = query.strip_prefix('?').unwrap_or(query);
     form_urlencoded::parse(query.as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
@@ -258,6 +258,11 @@ pub(crate) fn init_list(cx: Ctx, init: Raw) -> R<Vec<(String, String)>> {
         if js::is_iterable(cx, init)? {
             let mut list = Vec::new();
             js::for_each(cx, init, |pair| {
+                // WebIDL: each element of a `sequence<sequence<USVString>>` is
+                // an object; a string would otherwise split into its characters.
+                if !js::is_object(pair.raw()) {
+                    return Err(js::type_error(cx, "Each pair must be an iterable object"));
+                }
                 let mut items = Vec::new();
                 js::for_each(cx, pair.raw(), |x| {
                     items.push(js::to_string(cx, x.raw())?);
@@ -276,7 +281,9 @@ pub(crate) fn init_list(cx: Ctx, init: Raw) -> R<Vec<(String, String)>> {
             .map(|(k, v)| Ok((k, js::to_string(cx, v.raw())?)))
             .collect();
     }
-    Ok(parse_query(&js::to_string(cx, init)?))
+    let s = js::to_string(cx, init)?;
+    // WHATWG URL strips at most one leading '?' only for the string constructor.
+    Ok(parse_query(s.strip_prefix('?').unwrap_or(&s)))
 }
 
 native!(

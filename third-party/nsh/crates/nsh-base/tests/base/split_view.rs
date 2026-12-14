@@ -6,7 +6,10 @@
 
 use std::time::Duration;
 
-use nsh_base::{ColumnVisibility, h_resizable, nav_page, nav_stack, resizable_panel, split_view};
+use nsh_base::{
+    ColumnVisibility, SplitColumnWidth, h_resizable, nav_page, nav_stack, resizable_panel,
+    split_view,
+};
 use nsh_core::{
     Size,
     element::Root,
@@ -311,4 +314,138 @@ fn a_column_keeps_its_pages_and_state_across_the_presentations() {
     assert!(app.shows("Reply"), "the reply page is still pushed");
     app.back().unwrap();
     app.wait_for("Presses 1").unwrap();
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct SizedSplitProps {
+    sidebar_width: SplitColumnWidth,
+    content_width: SplitColumnWidth,
+}
+
+#[component]
+fn SizedSplit(props: SizedSplitProps) -> impl IntoElement {
+    view().size_full().child(
+        split_view()
+            .flex_1()
+            .sidebar_width(props.sidebar_width)
+            .content_width(props.content_width)
+            .sidebar(nav_stack().child(page("Mailboxes")))
+            .content(nav_stack().child(page("Inbox")))
+            .detail(nav_stack().child(page("Message"))),
+    )
+}
+
+#[test]
+fn default_column_widths_match_constants_when_unset() {
+    let mut app = start(true, 1200.0);
+    app.wait_for("Message").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 200.0);
+    assert_eq!(width(&app, "Inbox"), 320.0);
+}
+
+#[test]
+fn custom_column_widths_set_initial_sizes_and_clamp_drags() {
+    let mut app = on_desktop(
+        nsh_testing::windowed_root_with::<SizedSplit>(|| SizedSplitProps {
+            sidebar_width: SplitColumnWidth::new()
+                .min(px(140.0))
+                .ideal(px(240.0))
+                .max(px(300.0)),
+            content_width: SplitColumnWidth::new()
+                .min(px(200.0))
+                .ideal(px(280.0))
+                .max(px(360.0)),
+        }),
+        1200.0,
+    );
+    app.wait_for("Message").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 240.0);
+    assert_eq!(width(&app, "Inbox"), 280.0);
+
+    // Drag sidebar far right -> clamped to max (300).
+    app.drag(
+        "role:adjustable >> nth=0",
+        point(px(200.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 300.0);
+
+    // Drag sidebar far left -> clamped to min (140).
+    app.drag(
+        "role:adjustable >> nth=0",
+        point(px(-300.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 140.0);
+
+    // Drag content far right -> clamped to max (360).
+    app.drag(
+        "role:adjustable >> nth=1",
+        point(px(250.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Inbox"), 360.0);
+
+    // Drag content far left -> clamped to min (200).
+    app.drag(
+        "role:adjustable >> nth=1",
+        point(px(-300.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Inbox"), 200.0);
+
+    // Compact presentation ignores configured widths and shows the single column full width.
+    app.set_viewport(Size::new(px(400.0), px(800.0))).unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 400.0);
+
+    // Returning to regular width restores the clamped dragged widths.
+    app.set_viewport(Size::new(px(1200.0), px(800.0))).unwrap();
+    app.wait_for("Message").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 140.0);
+    assert_eq!(width(&app, "Inbox"), 200.0);
+}
+
+#[test]
+fn narrow_and_out_of_range_column_widths_clamp_predictably() {
+    // Narrow sidebar below default PANEL_MIN_SIZE (100pt) + inverted content min > max.
+    let mut app = on_desktop(
+        nsh_testing::windowed_root_with::<SizedSplit>(|| SizedSplitProps {
+            sidebar_width: SplitColumnWidth::new()
+                .min(px(64.0))
+                .ideal(px(80.0))
+                .max(px(120.0)),
+            content_width: SplitColumnWidth::new()
+                .min(px(340.0))
+                .ideal(px(280.0))
+                .max(px(220.0)),
+        }),
+        1200.0,
+    );
+    app.wait_for("Message").unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 80.0);
+    // `min > max` shrinks `min` to `max` (220) and clamps `ideal` to 220.
+    assert_eq!(width(&app, "Inbox"), 220.0);
+
+    // Dragging the narrow sidebar below its min clamps at 64, not 100.
+    app.drag(
+        "role:adjustable >> nth=0",
+        point(px(-50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.idle(Duration::from_millis(100)).unwrap();
+    assert_eq!(width(&app, "Mailboxes"), 64.0);
 }

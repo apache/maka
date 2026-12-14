@@ -2,7 +2,8 @@
 //! their targets resolved and changes delivered, once per commit round; and
 //! their watches of the order of elements, put in tree order in the round
 //! they were invalidated in, or in which a node moved inside the subtree
-//! their elements share.
+//! their elements share; and their watches of where elements are,
+//! measured at the end of every round.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -10,11 +11,12 @@ use rustc_hash::FxHashSet;
 
 use super::{Core, Key, NO_KEY};
 use crate::{
-    NodeId, TextEngine,
+    Measurement, NodeId, TextEngine,
     element::{
         ElementRef, ScrollEvent, caught, untracked,
-        watch::{FocusHandler, Order, OrderElements, OrderHandler, ScrollHandler},
+        watch::{FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler},
     },
+    geometry::{Points, Size},
 };
 
 /// An order watch due to be looked at, taken out of the executor's list so
@@ -42,6 +44,17 @@ struct SeenFocus {
     last: Option<bool>,
 }
 
+/// What a watch watches, resolved whenever the core looks.
+type WatchTarget = Rc<dyn Fn() -> Option<NodeId>>;
+
+/// A measure watch as one round sees it, taken out of the executor's list.
+pub(super) struct SeenMeasure {
+    id: u32,
+    target: WatchTarget,
+    handler: MeasureHandler,
+    last: Option<(Measurement, Size<Points>)>,
+}
+
 impl<M: TextEngine> Core<M> {
     /// Resolves the watches' targets and runs those whose target moved, was
     /// laid out again or was found; whether a handler ran (another round
@@ -49,7 +62,147 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn sync_watches(&mut self) -> bool {
         let ordered = self.sync_orders();
         let focused = self.sync_focus_watches();
-        self.sync_scroll_watches() || ordered || focused
+        let measured = self.sync_measure_watches();
+        let directed = self.sync_direction_watches();
+        self.sync_scroll_watches() || ordered || focused || measured || directed
+    }
+
+    /// A changed signal requests another commit round, which applies the
+    /// dependent component bindings before this mount batch is sent.
+    fn sync_direction_watches(&mut self) -> bool {
+        let mut watches = self.components.executor.watches.borrow_mut();
+        if !std::mem::take(&mut watches.directions_dirty) || watches.directions.is_empty() {
+            return false;
+        }
+        let _entered = self.components.runtime.enter();
+        let updates: Vec<_> = watches
+            .directions
+            .iter()
+            .filter_map(|watch| {
+                let rtl = watch
+                    .target
+                    .node()
+                    .and_then(|id| self.key(id).ok())
+                    .map(|key| self.nodes[key as usize].rtl);
+                let before = untracked(|| watch.rtl.try_get())?;
+                (before != rtl).then_some((watch.rtl, rtl))
+            })
+            .collect();
+        drop(watches);
+        let changed = !updates.is_empty();
+        for (signal, rtl) in updates {
+            signal.try_set(rtl);
+        }
+        changed
+    }
+
+    /// Measures the measure watches' elements and tells the handlers of
+    /// those found or moved since they last looked; whether one ran.
+    fn sync_measure_watches(&mut self) -> bool {
+        self.measure_ran.clear();
+        if self
+            .components
+            .executor
+            .watches
+            .borrow()
+            .measures
+            .is_empty()
+        {
+            return false;
+        }
+        let watches = self.components.executor.watches.clone();
+        // The buffer of the last round, emptied: no allocation per round.
+        let mut seen = std::mem::take(&mut self.measure_seen);
+        seen.extend(watches.borrow().measures.iter().map(|w| SeenMeasure {
+            id: w.id,
+            target: w.target.clone(),
+            handler: w.handler.clone(),
+            last: w.last,
+        }));
+        let _entered = self.components.runtime.enter();
+        let mut ran = false;
+        for w in seen.drain(..) {
+            // Removed by an earlier handler of this round (its owner went):
+            // it hears nothing more, and its target, which may read what
+            // went with that owner, is not asked.
+            if !watches.borrow().measures.iter().any(|k| k.id == w.id) {
+                continue;
+            }
+            let now = untracked(|| (w.target)()).and_then(|id| self.measure_in_root(id));
+            if now == w.last {
+                continue;
+            }
+            if let Some(kept) = watches
+                .borrow_mut()
+                .measures
+                .iter_mut()
+                .find(|k| k.id == w.id)
+            {
+                kept.last = now;
+            }
+            // Gone or not laid out: nothing to place, and the next element
+            // found is heard.
+            let Some((measurement, root)) = now else {
+                continue;
+            };
+            if let Err(message) = caught(|| (w.handler)(&measurement, root)) {
+                log::error!(target: "js", "a measure watch failed: {message}");
+            }
+            self.apply_actions();
+            self.measure_ran.push(w.id);
+            match self.measure_runs.iter_mut().find(|(id, _)| *id == w.id) {
+                Some((_, runs)) => *runs += 1,
+                None => self.measure_runs.push((w.id, 1)),
+            }
+            ran = true;
+        }
+        self.measure_seen = seen;
+        ran
+    }
+
+    /// The rounds of a commit stopped while measure watches still ran:
+    /// those that ran in the last round and in an earlier one of the
+    /// commit (each placing moved what it measures again) take the current
+    /// layout as what they last saw, without hearing it, so a later commit
+    /// does not run the rounds again unless something else moves them. A
+    /// watch that ran for the first time in the last round heard a move
+    /// that something else made, and keeps it to hear in the next commit.
+    pub(super) fn settle_measure_watches(&mut self) {
+        let restless = |id: u32| {
+            self.measure_ran.contains(&id)
+                && self
+                    .measure_runs
+                    .iter()
+                    .any(|&(of, runs)| of == id && runs > 1)
+        };
+        if !self.measure_ran.iter().any(|&id| restless(id)) {
+            return;
+        }
+        let watches = self.components.executor.watches.clone();
+        let targets: Vec<(u32, WatchTarget)> = watches
+            .borrow()
+            .measures
+            .iter()
+            .filter(|w| restless(w.id))
+            .map(|w| (w.id, w.target.clone()))
+            .collect();
+        self.measure_ran.clear();
+        let _entered = self.components.runtime.enter();
+        for (id, target) in targets {
+            let now = untracked(|| target()).and_then(|node| self.measure_in_root(node));
+            if let Some(kept) = watches
+                .borrow_mut()
+                .measures
+                .iter_mut()
+                .find(|k| k.id == id)
+            {
+                kept.last = now;
+            }
+        }
+        log::warn!(
+            "views placed by where they are kept moving for {} rounds of a commit",
+            super::MAX_VIRTUAL_ROUNDS
+        );
     }
 
     /// Tells the focus watches whose element the focus came into or left
@@ -75,7 +228,9 @@ impl<M: TextEngine> Core<M> {
             .collect();
         let _entered = self.components.runtime.enter();
         let mut ran = false;
-        for w in seen {
+        let leaving = seen.iter().filter(|watch| watch.last == Some(true));
+        let entering = seen.iter().filter(|watch| watch.last != Some(true));
+        for w in leaving.chain(entering) {
             // An element gone from the tree (removed, or the ref on none)
             // holds no focus: one gone with the focus inside is left, and
             // the ref's next element starts from outside, so the focus

@@ -444,6 +444,11 @@ export const toolbarControlStyle = () =>
     ...controlStyle(),
     paddingHorizontal: platform.idiom === 'terminal' ? 12 : 8,
   }) as const;
+/** A text or icon control in a conversation header: the header's controls share one 28-point height on the desktop. */
+export const headerControlStyle = () =>
+  platform.idiom === 'terminal'
+    ? toolbarControlStyle()
+    : ({ ...toolbarControlStyle(), minHeight: 28, height: 28, paddingVertical: 0 } as const);
 export const composerToolbarControlStyle = () =>
   platform.idiom === 'terminal'
     ? toolbarControlStyle()
@@ -1386,8 +1391,7 @@ export function Header(props: {
           ref={props.filesOpener}
           onPress={props.files}
           style={{
-            ...toolbarControlStyle(),
-            ...(desktop ? { minHeight: 28, height: 28, paddingVertical: 0 } : {}),
+            ...headerControlStyle(),
             flexDirection: 'row',
             alignItems: 'center',
             gap: desktop ? 4 : 8,
@@ -1422,8 +1426,7 @@ export function Header(props: {
           tooltip={textTooltip(() => `${tr('Applied role')}: ${props.role!.name}`, 'bottom')}
           onPress={() => props.role?.open()}
           style={{
-            ...toolbarControlStyle(),
-            ...(desktop ? { minHeight: 28, height: 28, paddingVertical: 0 } : {}),
+            ...headerControlStyle(),
             flexDirection: 'row',
             alignItems: 'center',
             gap: desktop ? 4 : 6,

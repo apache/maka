@@ -2,7 +2,7 @@
 // `MenuButton`, the system's menu on a trigger of the app's own, on the
 // headless runtime, which is iOS: the app's content (its children) shows
 // in the frame its style gives, covered by the system's button that holds
-// the menu, given as data (`items`: ids, labels, SF Symbols, SVG icons
+// the menu, given as data (`items`: ids, labels, subtitles, SF Symbols, SVG icons
 // for Android, checks,
 // disabled and destructive items, submenus and inline sections, a
 // section's single choice), its
@@ -26,7 +26,7 @@ function App() {
         items={[
           { id: "settings", label: "Settings", icon: "gearshape",
             svg: "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='3'/></svg>" },
-          { id: "read", label: "Mark all as read", disabled: true },
+          { id: "read", label: "Mark all as read", subtitle: "12 unread", disabled: true },
           { id: "", label: "Language", items: [
             { id: "en", label: "English", checked: true },
             { id: "zh", label: "中文", checked: false },

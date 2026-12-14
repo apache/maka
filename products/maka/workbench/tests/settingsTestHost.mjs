@@ -46,6 +46,7 @@ globalThis.__makaTestNsh = {
   untracked(fn) {
     return fn();
   },
+  platform: { os: 'macos', desktop: true, idiom: 'desktop' },
   openUrl() {
     return Promise.resolve();
   },
@@ -74,7 +75,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl } = api;',
+          'const api = globalThis.__makaTestNsh; export const { signal, batch, cleanup, effect, untracked, openUrl, platform } = api;',
       };
     }
     if (url === 'maka-test:///maka-host') {

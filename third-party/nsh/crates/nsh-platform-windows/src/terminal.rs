@@ -265,7 +265,7 @@ impl NativeSurface for TerminalSurface {
     }
     fn set_clipboard_text(&self, text: &str) {
         self.clipboard.borrow_mut().text = Some(text.to_owned());
-        if !crate::system::set_clipboard_text(text) {
+        if !crate::system::set_clipboard_text(self.view.surface().hwnd(), text) {
             *self.error.borrow_mut() = Some("cannot set Windows clipboard".into());
         }
     }

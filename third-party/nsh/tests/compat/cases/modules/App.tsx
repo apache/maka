@@ -18,6 +18,7 @@ import ModInputModality from "./mod-input-modality";
 import ModUrlScheme from "./mod-url-scheme";
 import ModDesktop from "./mod-desktop";
 import ModDevice from "./mod-device";
+import ModExtensions from "./mod-extensions";
 import ModHaptics from "./mod-haptics";
 import ModHost from "./mod-host";
 import ModHostChannel from "./mod-host-channel";
@@ -46,6 +47,7 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-url-scheme": ModUrlScheme,
   "mod-desktop": ModDesktop,
   "mod-device": ModDevice,
+  "mod-extensions": ModExtensions,
   "mod-host": ModHost,
   "mod-host-channel": ModHostChannel,
   "mod-haptics": ModHaptics,

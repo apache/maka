@@ -276,6 +276,45 @@ fn close(open: Signal<bool>) -> impl IntoElement {
 
 See [Accessibility](../docs/accessibility.md) for labels, roles and announcements in general.
 
+## A pressable inside a button
+
+Only the innermost pressable view responds (see [Touch and gestures](../docs/touch-and-gestures.md)): a press on a
+`Button` inside a `Button` goes to the inner one and the outer does not fire. Screen readers also read a button as one
+element with its text as the label, and on the web the role makes its children presentational, so a control inside it
+is not reached on its own. Prefer one of these:
+
+- A link in a paragraph beside the button, not inside it: a `<Text onPress role="link">` span in a `Text` is a link
+  inside its paragraph. VoiceOver lists it with the Links rotor, and in a terminal and in a browser it is a stop of
+  the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and leave
+  the title text outside it.
+- Siblings: put the link and the button side by side in a `View`, so each is its own element and its own Tab stop.
+
+```tsx tabs
+<View class="flex-row items-center gap-2">
+  <Button onPress={toggle} expanded={open()} class="flex-1">
+    <Text>Transcript</Text>
+  </Button>
+  <Button onPress={openPage} role="link" accessibilityLabel="Open the transcript page">
+    <Text class="underline">Open</Text>
+  </Button>
+</View>
+```
+
+```rust tabs
+view()
+    .flex_row()
+    .items_center()
+    .gap_2()
+    .child(button().on_press(toggle).expanded(open).flex_1().child(text("Transcript")))
+    .child(
+        button()
+            .on_press(open_page)
+            .role(AccessibilityRole::Link)
+            .accessibility_label("Open the transcript page")
+            .child(text("Open").underline()),
+    )
+```
+
 ## Platform notes
 
 - iOS, Android and Mac Catalyst: a press is a tap that ends on the button; moving away cancels it, as with the

@@ -6,27 +6,34 @@
 //! element it belongs to ([`native_view`]), as the system UI NSH shows
 //! itself does.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
 
 use jni::{
     JNIEnv,
     objects::{GlobalRef, JObject, JValue},
     signature::ReturnType,
 };
-use nsh_core::NodeId;
+use nsh_core::{NodeId, flatten::Flattener};
 
 use crate::java::java;
 
 thread_local! {
     /// The `NshView` of the surface whose UI-thread function runs now.
     static CURRENT: RefCell<Option<GlobalRef>> = const { RefCell::new(None) };
+    /// Its mount rewrite: a node mounted without a `View` resolves to its host.
+    static FLATTENER: RefCell<Option<Arc<Mutex<Flattener>>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` with the surface of `view` (its `NshView`) as the current one.
-pub(crate) fn run_for(view: GlobalRef, f: impl FnOnce()) {
+pub(crate) fn run_for(view: GlobalRef, flattener: Arc<Mutex<Flattener>>, f: impl FnOnce()) {
     let previous = CURRENT.with_borrow_mut(|current| current.replace(view));
+    let previous_flattener = FLATTENER.with_borrow_mut(|current| current.replace(flattener));
     f();
     CURRENT.with_borrow_mut(|current| *current = previous);
+    FLATTENER.with_borrow_mut(|current| *current = previous_flattener);
 }
 
 /// The `android.view.View` of element `node` (its `ref`'s node, `NodeRef`
@@ -48,6 +55,13 @@ pub fn native_view(env: &mut JNIEnv<'_>, node: NodeId) -> jni::errors::Result<Op
     let Some(view) = CURRENT.with_borrow(Clone::clone) else {
         return Ok(None);
     };
+    // A layout-only node has no view: its nearest ancestor that has one
+    // anchors instead.
+    let node = FLATTENER.with_borrow(|f| {
+        f.as_ref().map_or(node, |f| {
+            f.lock().unwrap_or_else(|e| e.into_inner()).resolve(node).0
+        })
+    });
     // Node ids cross to Java as `int`, as every batch sends them.
     let id = JValue::Int(node as i32).as_jni();
     // SAFETY: matches the signature checked in `java::init`.

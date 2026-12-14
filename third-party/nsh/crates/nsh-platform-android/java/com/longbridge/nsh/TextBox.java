@@ -122,7 +122,14 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private android.view.ActionMode mode;
     private SelectionHandle startHandle, endHandle;
     private android.graphics.Paint highlightPaint;
-    private final android.graphics.Path selectionPath = new android.graphics.Path();
+    // Made at first use, like the paints and paths below: most texts are
+    // never selected or decorated, and a page mounts hundreds of them.
+    private android.graphics.Path selectionPath;
+
+    private android.graphics.Path selectionPath() {
+        if (selectionPath == null) selectionPath = new android.graphics.Path();
+        return selectionPath;
+    }
     private float downX, downY;
     /** The long press selected: the rest of the gesture moves the selection's end. */
     private boolean extending;
@@ -476,8 +483,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     return;
                 }
                 android.graphics.RectF bounds = new android.graphics.RectF();
-                geometry().getSelectionPath(selStart, selEnd, selectionPath);
-                selectionPath.computeBounds(bounds, true);
+                android.graphics.Path path = selectionPath();
+                geometry().getSelectionPath(selStart, selEnd, path);
+                path.computeBounds(bounds, true);
                 out.set(Math.round(contentX + bounds.left), Math.round(contentY + bounds.top),
                         Math.round(contentX + bounds.right), Math.round(contentY + bounds.bottom));
             }
@@ -689,8 +697,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
             highlightPaint.setColor(color);
         }
-        geometry().getSelectionPath(start, end, selectionPath);
-        canvas.drawPath(selectionPath, highlightPaint);
+        android.graphics.Path path = selectionPath();
+        geometry().getSelectionPath(start, end, path);
+        canvas.drawPath(path, highlightPaint);
     }
 
     /** An animated `color` (ARGB) the whole text is drawn in. */
@@ -783,13 +792,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         }
     }
 
-    private final android.graphics.Paint decorationPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    private android.graphics.Paint decorationPaint;
 
-    private final android.graphics.Path decorationPath = new android.graphics.Path();
+    private android.graphics.Path decorationPath;
 
-    private final android.graphics.Paint backgroundPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    private android.graphics.Paint backgroundPaint;
 
-    private final android.graphics.RectF backgroundRect = new android.graphics.RectF();
+    private android.graphics.RectF backgroundRect;
 
     /** Span backgrounds: a rounded box on each line a span reaches, its
      * fonts' ascent to descent around the baseline. */
@@ -799,6 +808,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
         android.text.Spanned spanned = (android.text.Spanned) text;
         TextLayouts.Background[] backgrounds = spanned.getSpans(0, text.length(), TextLayouts.Background.class);
         if (backgrounds.length == 0) return;
+        if (backgroundPaint == null) {
+            backgroundPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            backgroundRect = new android.graphics.RectF();
+        }
         int lines = layout.getLineCount();
         for (TextLayouts.Background bg : backgrounds) {
             int start = spanned.getSpanStart(bg), end = spanned.getSpanEnd(bg);
@@ -826,6 +839,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         android.text.Spanned spanned = (android.text.Spanned) text;
         TextLayouts.Decoration[] decorations = spanned.getSpans(0, text.length(), TextLayouts.Decoration.class);
         if (decorations.length == 0) return;
+        if (decorationPaint == null) decorationPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         int lines = layout.getLineCount();
         for (TextLayouts.Decoration d : decorations) {
             int start = spanned.getSpanStart(d), end = spanned.getSpanEnd(d);
@@ -854,7 +868,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 float x1 = layout.getPrimaryHorizontal(a);
                 float x2 = b < layout.getLineEnd(line) ? layout.getPrimaryHorizontal(b) : layout.getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
-                float baseline = layout.getLineBaseline(line);
+                // A shifted run's lines go with its glyphs.
+                float baseline = layout.getLineBaseline(line) - d.shiftPx;
                 if (d.underline) {
                     float y = baseline + (Float.isNaN(d.offsetPx) ? d.sizePx * 0.11f : d.offsetPx + thickness / 2);
                     line(canvas, d.style, x1, x2, y, thickness);
@@ -878,6 +893,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 break;
             case 4: {
                 float amplitude = thickness * 1.5f, period = Math.max(4, thickness * 4);
+                if (decorationPath == null) decorationPath = new android.graphics.Path();
                 decorationPath.reset();
                 decorationPath.moveTo(x1, y);
                 int steps = Math.max(2, (int) Math.ceil((x2 - x1) / period * 8));

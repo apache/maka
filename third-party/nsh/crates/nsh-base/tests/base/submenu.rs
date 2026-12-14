@@ -16,8 +16,25 @@ use nsh_testing::Headless;
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn start(os: Os, idiom: Idiom) -> Headless {
+    start_on(os, idiom, nsh_engine::Clock::system())
+}
+
+/// A Mac's File menu open on a manual clock, paused: the submenus' opening
+/// and closing delays run only as the test moves the clock (`run_for`), not
+/// while a busy machine takes its time between two steps.
+fn start_paused() -> Headless {
+    let clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = start_on(Os::MacOs, Idiom::Desktop, clock);
+    app.press("id:file").unwrap();
+    app.wait_for("Share").unwrap();
+    app.pause_clock().unwrap();
+    app
+}
+
+fn start_on(os: Os, idiom: Idiom, clock: nsh_engine::Clock) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
+        clock,
         ..EngineConfig::new(nsh_testing::windowed_root::<Menus>())
     };
     config.environment.os = os;
@@ -454,37 +471,40 @@ fn a_controlled_submenu_stays_open_with_the_focus_as_the_app_makes_its_row_again
 /// to it (#3987). Resting on the other item closes it after a moment.
 #[test]
 fn a_desktop_submenu_stays_while_the_pointer_heads_for_it() {
-    let mut app = start(Os::MacOs, Idiom::Desktop);
-    app.press("id:file").unwrap();
-    app.wait_for("Share").unwrap();
+    let mut app = start_paused();
     app.hover("id:share").unwrap();
-    app.wait_for("Mail").unwrap();
+    app.run_for(ms(200)).unwrap();
+    assert!(app.shows("Mail"), "open past the opening delay");
     // On the way, over `Export`, then into the submenu.
     app.hover("id:export").unwrap();
     app.hover("id:mail").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    app.wait_for("Mail").unwrap();
+    app.run_for(ms(600)).unwrap();
+    assert!(app.shows("Mail"), "still open past the closing delay");
     shows_log(&mut app, "share open Hover");
     // Resting on a plain item closes it.
     app.hover("id:new").unwrap();
-    app.wait_for_gone("Mail", WAIT).unwrap();
+    app.run_for(ms(600)).unwrap();
+    assert!(!app.shows("Mail"), "closed past the closing delay");
     shows_log(&mut app, "share open Hover, share close Hover");
 }
 
 /// Sweeping over a submenu's trigger without resting on it opens nothing.
 #[test]
 fn sweeping_over_a_submenu_trigger_does_not_open_it() {
-    let mut app = start(Os::MacOs, Idiom::Desktop);
-    app.press("id:file").unwrap();
-    app.wait_for("Share").unwrap();
+    let mut app = start_paused();
+    // No time passes between the two: the pointer only crosses `Share`.
     app.hover("id:share").unwrap();
     app.hover("id:new").unwrap();
     // Past the opening delay, within the closing one: an opened submenu
     // would still show.
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    app.wait_for("New").unwrap();
+    app.run_for(ms(200)).unwrap();
+    assert!(app.shows("New"));
     assert!(!app.shows("Mail"));
     assert!(!app.shows("Log: share open Hover"), "never opened");
+}
+
+fn ms(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(ms)
 }
 
 /// Tab and Shift+Tab in an open menu close it, every level, and move the

@@ -96,9 +96,10 @@ pub(crate) enum Class {
     ListFormat,
     RelativeTimeFormat,
     PluralRules,
+    Collator,
 }
 
-const CLASS_COUNT: usize = Class::PluralRules as usize + 1;
+const CLASS_COUNT: usize = Class::Collator as usize + 1;
 
 /// A method key: a name or a well-known symbol.
 pub(crate) enum Key {

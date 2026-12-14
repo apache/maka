@@ -912,25 +912,200 @@ pub(super) async fn blocking<T: Send + 'static>(
 /// (the last component too when `follow`), when they lead to a place still
 /// in `root`; else `relative` as it is.
 #[cfg(not(target_arch = "wasm32"))]
-fn through_links(root: &Path, relative: &Path, follow: bool) -> PathBuf {
+fn through_links(root: &Path, relative: &Path, follow: bool) -> std::io::Result<PathBuf> {
+    through_links_at(root, relative, follow, true, 0)
+}
+
+/// [`through_links`], leaving a dangling last link for the operation to
+/// meet as the link itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn through_links_without_dangling(
+    root: &Path,
+    relative: &Path,
+    follow: bool,
+) -> std::io::Result<PathBuf> {
+    through_links_at(root, relative, follow, false, 0)
+}
+
+/// The most links one path is followed through, as the kernel bounds a
+/// chain of them (`ELOOP`).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_LINK_HOPS: usize = 40;
+
+/// [`through_links`] after `hops` dangling links.
+#[cfg(not(target_arch = "wasm32"))]
+fn through_links_at(
+    root: &Path,
+    relative: &Path,
+    follow: bool,
+    follow_dangling: bool,
+    hops: usize,
+) -> std::io::Result<PathBuf> {
+    if follow
+        && follow_dangling
+        && hops < MAX_LINK_HOPS
+        && let Some(target) = dangling_target(root, relative)
+    {
+        // A write creates what the link points at: the link is followed
+        // although canonicalizing cannot (it has no target yet).
+        return through_links_at(root, &target?, true, follow_dangling, hops + 1);
+    }
     let (dirs, last) = match relative.file_name() {
         Some(name) if !follow => (relative.parent().unwrap_or(Path::new("")), Some(name)),
         _ => (relative, None),
     };
     let Ok(real) = resolved(&root.join(dirs)) else {
-        return relative.to_path_buf();
+        return Ok(relative.to_path_buf());
     };
     let Some(mut rest) = inside(&real, root) else {
-        return relative.to_path_buf();
+        return Ok(relative.to_path_buf());
     };
     if let Some(last) = last {
         rest.push(last);
     }
     if rest.as_os_str().is_empty() {
-        PathBuf::from(".")
+        Ok(PathBuf::from("."))
     } else {
-        rest
+        Ok(rest)
     }
+}
+
+/// Where `relative` in `root` leads when its last component is a symlink
+/// whose target does not exist yet, as a path in `root`; `None` when it is
+/// no such link or its target cannot be resolved inside `root`.
+#[cfg(not(target_arch = "wasm32"))]
+fn dangling_target(root: &Path, relative: &Path) -> Option<std::io::Result<PathBuf>> {
+    let name = relative.file_name()?;
+    let parent = resolved(&root.join(relative.parent().unwrap_or(Path::new("")))).ok()?;
+    let parent = root.join(inside(&parent, root)?);
+    let link = parent.join(name);
+    if !std::fs::symlink_metadata(&link).ok()?.is_symlink() || std::fs::metadata(&link).is_ok() {
+        return None;
+    }
+    resolve_link_target(root, &parent, &std::fs::read_link(&link).ok()?)
+}
+
+/// Where `target` of a dangling link in `parent` leads, resolving every
+/// link in it before the `..` that follows as the filesystem does. Every
+/// step must stay in `root`: a target that climbs or links out and back in
+/// is not rewritten for cap-std. Only the last component may be missing;
+/// a path that cannot resolve that far is left to the operation to fail.
+/// Links are bounded as the kernel bounds them.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_link_target(
+    root: &Path,
+    parent: &Path,
+    target: &Path,
+) -> Option<std::io::Result<PathBuf>> {
+    resolve_link_target_at(root, parent, target, 1)
+}
+
+/// Whether `target`'s text requires its end to be a directory: it ends in
+/// a separator, or in `/.` once trailing separators are gone. Rust's path
+/// components drop both forms, so they are checked in the raw text. A dot
+/// inside a name (`foo.`) is not one.
+#[cfg(not(target_arch = "wasm32"))]
+fn target_needs_directory(target: &Path) -> bool {
+    let bytes = target.as_os_str().as_encoded_bytes();
+    let separator = |byte: u8| byte == b'/' || (cfg!(windows) && byte == b'\\');
+    let mut end = bytes.len();
+    while end > 0 && separator(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end < bytes.len() {
+        return true;
+    }
+    let trimmed = &bytes[..end];
+    if trimmed.is_empty() {
+        return !bytes.is_empty();
+    }
+    trimmed == b"."
+        || (trimmed.len() > 1
+            && trimmed[trimmed.len() - 1] == b'.'
+            && separator(trimmed[trimmed.len() - 2]))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_link_target_at(
+    root: &Path,
+    parent: &Path,
+    target: &Path,
+    hops: usize,
+) -> Option<std::io::Result<PathBuf>> {
+    if target_needs_directory(target) {
+        return Some(Err(std::io::Error::from(std::io::ErrorKind::NotADirectory)));
+    }
+    if target.is_absolute() {
+        let rest = inside(target, root)?;
+        return resolve_link_parts(root, root.to_path_buf(), &rest, hops);
+    }
+    if target.has_root() {
+        return None;
+    }
+    resolve_link_parts(root, parent.to_path_buf(), target, hops)
+}
+
+/// Resolves `target` from canonical `current` in `root`. Meeting a link
+/// splices its target into the remaining path text, as the filesystem does,
+/// so a `..` after it climbs the target's resolved location rather than
+/// the link's name.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_link_parts(
+    root: &Path,
+    mut current: PathBuf,
+    target: &Path,
+    mut hops: usize,
+) -> Option<std::io::Result<PathBuf>> {
+    use std::path::Component;
+
+    let mut parts = target.components().peekable();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if current == root {
+                    if current.parent().is_none() {
+                        continue;
+                    }
+                    return None;
+                }
+                if !current.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(name) => {
+                let candidate = current.join(name);
+                let meta = match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if parts.peek().is_some() {
+                            return None;
+                        }
+                        current.push(name);
+                        return inside(&current, root).map(Ok);
+                    }
+                    Err(_) => return None,
+                };
+                if meta.is_symlink() {
+                    if hops == MAX_LINK_HOPS {
+                        return None;
+                    }
+                    hops += 1;
+                    let mut redirected = std::fs::read_link(&candidate).ok()?;
+                    for rest in parts {
+                        redirected.push(rest.as_os_str());
+                    }
+                    return resolve_link_target_at(root, &current, &redirected, hops);
+                }
+                if !meta.is_dir() && parts.peek().is_some() {
+                    return None;
+                }
+                current.push(name);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -950,6 +1125,20 @@ impl Grant {
     /// A target outside the root keeps the path as written, so cap-std
     /// still refuses it.
     fn open(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
+        self.open_resolving(follow, true)
+    }
+
+    /// [`open`], leaving a dangling last link for operations such as
+    /// `mkdir` that must meet the link itself rather than create its target.
+    fn open_without_dangling(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
+        self.open_resolving(follow, false)
+    }
+
+    fn open_resolving(
+        &self,
+        follow: bool,
+        follow_dangling: bool,
+    ) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
         let mut failed = None;
         for (root, relative) in &self.within {
             let opened = if self.search {
@@ -958,7 +1147,14 @@ impl Grant {
                 confined::open_root(root)
             };
             match opened {
-                Ok(dir) => return Ok((dir, through_links(root, relative, follow))),
+                Ok(dir) => {
+                    let relative = if follow_dangling {
+                        through_links(root, relative, follow)
+                    } else {
+                        through_links_without_dangling(root, relative, follow)
+                    }?;
+                    return Ok((dir, relative));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     failed.get_or_insert(e);
@@ -1103,7 +1299,7 @@ impl Grant {
 
     async fn mkdir(self, recursive: bool, mode: Option<u32>) -> Result<(), JsError> {
         blocking(move || {
-            self.open(true)
+            self.open_without_dangling(true)
                 .and_then(|(dir, relative)| {
                     let mut builder = cap_std::fs::DirBuilder::new();
                     builder.recursive(recursive);
@@ -1639,6 +1835,311 @@ pub(crate) mod confined {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    fn writable_system(root: &std::path::Path) -> crate::element::System {
+        use std::sync::Arc;
+
+        use crate::{
+            access::{Access, Capabilities, TrustedPaths},
+            element::{Quotas, System},
+        };
+        let mut declared = Capabilities::default();
+        declared.fs.write = vec![root.to_str().unwrap().into()];
+        System::new(
+            Arc::new(Access {
+                declared,
+                granted: None,
+            }),
+            None,
+            TrustedPaths::default(),
+            Quotas::default(),
+        )
+    }
+
+    #[cfg(unix)]
+    async fn write_file(
+        sys: &crate::element::System,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<(), crate::element::JsError> {
+        super::grant(sys, path.to_str().unwrap(), true)?
+            .write(bytes.to_vec())
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn make_dir(
+        sys: &crate::element::System,
+        path: &std::path::Path,
+        recursive: bool,
+    ) -> Result<(), crate::element::JsError> {
+        super::grant(sys, path.to_str().unwrap(), true)?
+            .mkdir(recursive, None)
+            .await
+    }
+
+    /// A dangling link's target is resolved as the filesystem resolves it:
+    /// links in its path before `..`, never by collapsing the text first,
+    /// and never through a link that leaves the granted root. Absolute
+    /// targets inside the root, relative `..` targets and chains still
+    /// create their target.
+    #[cfg(unix)]
+    #[test]
+    fn writes_through_dangling_links_resolve_their_targets() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("nsh-fs-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let root = crate::access::canonicalize(&root).unwrap();
+        let outside = crate::access::canonicalize(&outside).unwrap();
+        std::fs::write(root.join("out.txt"), "wrong").unwrap();
+        symlink(root.join("a/b"), root.join("dir_link")).unwrap();
+        symlink("dir_link/../out.txt", root.join("link")).unwrap();
+        symlink(
+            root.join("dir_link/../out-absolute.txt"),
+            root.join("absolute-link"),
+        )
+        .unwrap();
+        symlink(&outside, root.join("away")).unwrap();
+        symlink("away/../inside.txt", root.join("escape")).unwrap();
+        symlink(&root, outside.join("back")).unwrap();
+        symlink("away/back/reentered.txt", root.join("reenter")).unwrap();
+        symlink(root.join("real/absolute.txt"), root.join("absolute")).unwrap();
+        symlink("sub/../target.txt", root.join("relative")).unwrap();
+        symlink("missing-chain.txt", root.join("chain-end")).unwrap();
+        symlink("chain-end", root.join("chain-start")).unwrap();
+        symlink(
+            "missing_dir/../file.txt",
+            root.join("missing-parent-dotdot"),
+        )
+        .unwrap();
+        symlink("missing_dir/file.txt", root.join("missing-parent-file")).unwrap();
+        symlink("a/./missing.txt", root.join("curdir-target")).unwrap();
+        symlink("sub/link2", root.join("link1")).unwrap();
+        symlink("../nested-missing.txt", root.join("sub/link2")).unwrap();
+        symlink("cycle-b", root.join("cycle-a")).unwrap();
+        symlink("cycle-a", root.join("cycle-b")).unwrap();
+        let sys = writable_system(&root);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            write_file(&sys, &root.join("link"), b"right")
+                .await
+                .unwrap();
+            write_file(&sys, &root.join("absolute-link"), b"absolute-parent")
+                .await
+                .unwrap();
+            assert!(
+                write_file(&sys, &root.join("escape"), b"escape")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                write_file(&sys, &root.join("reenter"), b"reenter")
+                    .await
+                    .is_err()
+            );
+            write_file(&sys, &root.join("absolute"), b"absolute")
+                .await
+                .unwrap();
+            write_file(&sys, &root.join("relative"), b"relative")
+                .await
+                .unwrap();
+            write_file(&sys, &root.join("chain-start"), b"chain")
+                .await
+                .unwrap();
+            assert!(
+                write_file(&sys, &root.join("missing-parent-dotdot"), b"no")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                write_file(&sys, &root.join("missing-parent-file"), b"no")
+                    .await
+                    .is_err()
+            );
+            write_file(&sys, &root.join("curdir-target"), b"curdir")
+                .await
+                .unwrap();
+            write_file(&sys, &root.join("link1"), b"nested")
+                .await
+                .unwrap();
+            assert!(
+                write_file(&sys, &root.join("cycle-a"), b"cycle")
+                    .await
+                    .is_err()
+            );
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/out.txt")).unwrap(),
+            "right"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("out.txt")).unwrap(),
+            "wrong"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/out-absolute.txt")).unwrap(),
+            "absolute-parent"
+        );
+        assert!(!root.join("out-absolute.txt").exists());
+        assert!(!root.join("inside.txt").exists());
+        assert!(!base.join("inside.txt").exists());
+        assert!(!root.join("reentered.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("real/absolute.txt")).unwrap(),
+            "absolute"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("target.txt")).unwrap(),
+            "relative"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("missing-chain.txt")).unwrap(),
+            "chain"
+        );
+        assert!(!root.join("missing_dir").exists());
+        assert!(!root.join("file.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/missing.txt")).unwrap(),
+            "curdir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("nested-missing.txt")).unwrap(),
+            "nested"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A target whose text requires a directory at the end (a trailing
+    /// separator or `/.`) is never rewritten as though that requirement
+    /// were not there: a file is not overwritten and a missing directory
+    /// is not created as a regular file. A literal final dot in a name is
+    /// still just a name.
+    #[cfg(unix)]
+    #[test]
+    fn writes_through_dangling_links_reject_targets_requiring_directories() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("nsh-fs-dir-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = crate::access::canonicalize(&root).unwrap();
+        std::fs::write(root.join("existing_file"), "keep").unwrap();
+        symlink("existing_file", root.join("file_link")).unwrap();
+        for (target, name) in [
+            ("existing_file/", "file-slash"),
+            ("existing_file/.", "file-dot"),
+            ("file_link/.", "file-link-dot"),
+            ("missing_dir/", "missing-slash"),
+            ("missing_dir/.", "missing-dot"),
+        ] {
+            symlink(target, root.join(name)).unwrap();
+        }
+        symlink("note.", root.join("literal-dot")).unwrap();
+        let sys = writable_system(&root);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for name in [
+                "file-slash",
+                "file-dot",
+                "file-link-dot",
+                "missing-slash",
+                "missing-dot",
+            ] {
+                assert!(
+                    write_file(&sys, &root.join(name), b"bad").await.is_err(),
+                    "{name}"
+                );
+            }
+            write_file(&sys, &root.join("literal-dot"), b"dot")
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            std::fs::read_to_string(root.join("existing_file")).unwrap(),
+            "keep"
+        );
+        assert!(!root.join("missing_dir").exists());
+        assert_eq!(std::fs::read_to_string(root.join("note.")).unwrap(), "dot");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// `mkdir` acts on a dangling symlink itself: both plain and recursive
+    /// creation fail with `EEXIST` instead of creating the directory the
+    /// link points at. Links to existing directories still work as parent
+    /// directories and as recursive no-ops.
+    #[cfg(unix)]
+    #[test]
+    fn mkdir_never_creates_the_target_of_a_dangling_link() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("nsh-fs-mkdir-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let root = crate::access::canonicalize(&root).unwrap();
+        std::fs::write(root.join("file"), "file").unwrap();
+        symlink("missing-plain", root.join("dangling-plain")).unwrap();
+        symlink("missing-recursive", root.join("dangling-recursive")).unwrap();
+        symlink("real", root.join("dir-link")).unwrap();
+        symlink(root.join("real"), root.join("absolute-dir-link")).unwrap();
+        symlink("file", root.join("file-link")).unwrap();
+        let sys = writable_system(&root);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let plain = make_dir(&sys, &root.join("dangling-plain"), false)
+                .await
+                .unwrap_err();
+            assert_eq!(plain.code(), Some("EEXIST"));
+            let recursive = make_dir(&sys, &root.join("dangling-recursive"), true)
+                .await
+                .unwrap_err();
+            assert_eq!(recursive.code(), Some("EEXIST"));
+            assert!(
+                make_dir(&sys, &root.join("dangling-recursive/child"), true)
+                    .await
+                    .is_err()
+            );
+            make_dir(&sys, &root.join("dir-link/new-child"), false)
+                .await
+                .unwrap();
+            make_dir(&sys, &root.join("dir-link"), true).await.unwrap();
+            make_dir(&sys, &root.join("dir-link/a/b"), true)
+                .await
+                .unwrap();
+            make_dir(&sys, &root.join("absolute-dir-link"), true)
+                .await
+                .unwrap();
+            let existing = make_dir(&sys, &root.join("dir-link"), false)
+                .await
+                .unwrap_err();
+            assert_eq!(existing.code(), Some("EEXIST"));
+            let file = make_dir(&sys, &root.join("file-link"), true)
+                .await
+                .unwrap_err();
+            assert_eq!(file.code(), Some("EEXIST"));
+        });
+        assert!(!root.join("missing-plain").exists());
+        assert!(!root.join("missing-recursive").exists());
+        assert!(!root.join("missing-recursive/child").exists());
+        assert!(root.join("real/new-child").is_dir());
+        assert!(root.join("real/a/b").is_dir());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     /// A pasted or dropped file is readable at its exact path, by the path
     /// as the event named it or its resolved form; nothing beside it, no
     /// write, and only within the host's grant when the host narrows.
@@ -1838,7 +2339,7 @@ mod tests {
         symlink(&outside, root.join("away")).unwrap();
         let dir = super::confined::open_root(&root).unwrap();
         let read = |path: &str, follow: bool| {
-            let relative = super::through_links(&root, Path::new(path), follow);
+            let relative = super::through_links(&root, Path::new(path), follow).unwrap();
             let mut text = String::new();
             super::confined::open_file(&dir, &relative, false)?.read_to_string(&mut text)?;
             std::io::Result::Ok(text)
@@ -1850,16 +2351,16 @@ mod tests {
         assert!(read("away/a.txt", true).is_err());
         // An operation on the link itself keeps its last component.
         assert_eq!(
-            super::through_links(&root, Path::new("dir/file"), false),
+            super::through_links(&root, Path::new("dir/file"), false).unwrap(),
             Path::new("real/file")
         );
         assert_eq!(
-            super::through_links(&root, Path::new("file"), false),
+            super::through_links(&root, Path::new("file"), false).unwrap(),
             Path::new("file")
         );
         // A path that does not exist yet (a write) resolves its ancestors.
         assert_eq!(
-            super::through_links(&root, Path::new("dir/new.txt"), true),
+            super::through_links(&root, Path::new("dir/new.txt"), true).unwrap(),
             Path::new("real/new.txt")
         );
         std::fs::remove_dir_all(&base).unwrap();
