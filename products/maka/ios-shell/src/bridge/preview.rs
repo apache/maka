@@ -161,6 +161,7 @@ impl NativeComponent for Viewer {
             let watch = source.watch(&host, &view, &cx, &stop);
             if let Some(Err(_)) = stop.run_until_cancelled(watch).await {
                 // Transport diagnostics can contain Host content. Send only the terminal state.
+                let view = view.clone();
                 DispatchQueue::main().exec_async(move || {
                     if !stop.is_cancelled() {
                         view.get(MainThreadMarker::new().expect("main queue"))
@@ -169,6 +170,7 @@ impl NativeComponent for Viewer {
                     }
                 });
             }
+            DispatchQueue::main().exec_async(move || drop(view));
         });
     }
 }
@@ -248,7 +250,7 @@ impl Cursor {
         calls: &RemoteCallHandle,
         frames: &mut RemoteSubscription,
     ) -> Result<Value> {
-        let sequence = loop {
+        loop {
             let notice = frames.next().await?.ok_or("Preview ended")?;
             let id = notice["feedId"].as_str().ok_or("Missing feed")?;
             if !source.owns(&notice)
@@ -257,24 +259,27 @@ impl Cursor {
                 return Err("Preview feed changed".into());
             }
             let sequence = notice["sequence"].as_u64().ok_or("Missing sequence")?;
-            if sequence > self.after {
-                break sequence;
+            if sequence <= self.after {
+                continue;
             }
-        };
-        let mut result = calls.query("computer", "readFrame", json!({
-            "sessionId": source.session_id, "bindingId": source.binding_id, "targetId": source.target_id,
-            "feedId": self.feed, "after": self.after,
-        })).await?;
-        if result["kind"] != "frame" {
-            return Err("Preview unavailable".into());
+            let mut result = calls.query("computer", "readFrame", json!({
+                "sessionId": source.session_id, "bindingId": source.binding_id, "targetId": source.target_id,
+                "feedId": self.feed, "after": self.after,
+            })).await?;
+            if result["kind"] == "pending" {
+                continue;
+            }
+            if result["kind"] != "frame" {
+                return Err("Preview unavailable".into());
+            }
+            let frame = result["frame"].take();
+            let received = frame["sequence"].as_u64().ok_or("Missing frame sequence")?;
+            if !source.owns(&frame) || frame["revision"] != source.revision || received < sequence {
+                return Err("Stale preview frame".into());
+            }
+            self.after = received;
+            return Ok(frame);
         }
-        let frame = result["frame"].take();
-        let received = frame["sequence"].as_u64().ok_or("Missing frame sequence")?;
-        if !source.owns(&frame) || frame["revision"] != source.revision || received < sequence {
-            return Err("Stale preview frame".into());
-        }
-        self.after = received;
-        Ok(frame)
     }
 }
 

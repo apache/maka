@@ -227,14 +227,7 @@ function Stage(props: Preview & { space: Size }) {
             targetId: target.id,
             revision: target.revision,
           };
-          return (
-            <Viewer
-              source={source}
-              large={large()}
-              resize={() => large.update((v) => !v)}
-              finish={finish}
-            />
-          );
+          return <Viewer source={source} large={large()} resize={() => large.update((v) => !v)} />;
         }}
       </Each>
       <If when={!live()}>
@@ -309,8 +302,9 @@ function Loading() {
   );
 }
 
-function Viewer(props: { source: Source; large: boolean; resize(): void; finish(): void }) {
+function Viewer(props: { source: Source; large: boolean; resize(): void }) {
   const ready = signal(false);
+  const unavailable = signal(false);
   let current = true;
   cleanup(() => {
     current = false;
@@ -338,11 +332,25 @@ function Viewer(props: { source: Source; large: boolean; resize(): void; finish(
           if (current) ready.set(true);
         }}
         onUnavailable={() => {
-          if (current) props.finish();
+          if (current) {
+            ready.set(false);
+            unavailable.set(true);
+          }
         }}
       />
       <If when={!ready()}>
-        <Loading />
+        <If when={unavailable()} else={<Loading />}>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('foreground'),
+              paddingHorizontal: 44,
+              numberOfLines: 2,
+            }}
+          >
+            {tr('Unavailable')}
+          </Text>
+        </If>
       </If>
     </Button>
   );

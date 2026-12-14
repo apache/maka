@@ -1418,6 +1418,7 @@ export function ChatScreen(
     !sideList() &&
     !thinkingOpen() &&
     !composerSheet() &&
+    moving() === null &&
     activeHostInfo(rootId)?.endpoints.includes('computer')
       ? ctrl.runTarget()
       : null;
