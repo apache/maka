@@ -71,7 +71,10 @@ use crossbeam_channel::{Receiver, Sender};
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine, element::JsEvent, platform::content_type, time::Instant,
+    PayloadValue, TextEngine,
+    element::{JsEvent, header::MenuLifetime},
+    platform::content_type,
+    time::Instant,
 };
 pub use nsh_core::{
     JsonValue,
@@ -1916,7 +1919,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
-    Event(NodeId, EventKind, EventPayload),
+    Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -2142,6 +2145,27 @@ pub struct EngineControl {
 impl EngineControl {
     /// Delivers an input event (and its data) to a node.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: EventPayload) {
+        self.enqueue_event(id, event, payload, None);
+    }
+
+    /// Retain the originating menu until the script has handled its selection.
+    #[doc(hidden)]
+    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.enqueue_event(
+            nsh_core::ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            lifetime,
+        );
+    }
+
+    fn enqueue_event(
+        &self,
+        id: NodeId,
+        event: EventKind,
+        payload: EventPayload,
+        lifetime: Option<Arc<MenuLifetime>>,
+    ) {
         // A download's stop acknowledgement is recorded with the cleanup
         // sink before it is queued: the engine may stop after the send but
         // before it consumes the event, and that fact must not be lost.
@@ -2150,7 +2174,11 @@ impl EngineControl {
         self.downloads.dispatch(id, event, &payload);
         self.events_sent
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if self.tx.send(Message::Event(id, event, payload)).is_err() {
+        if self
+            .tx
+            .send(Message::Event(id, event, payload, lifetime))
+            .is_err()
+        {
             self.events_sent
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -3004,7 +3032,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
                 _ => false,
             };
             self.driver
-                .handle(Message::Event(id, kind, payload), &self.rx);
+                .handle(Message::Event(id, kind, payload, None), &self.rx);
             prevented
         })
     }
@@ -3409,7 +3437,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                     core.set_displays(list.clone());
                     displays = list;
                 }
-                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload) => {
+                Message::Event(nsh_core::ROOT_ID, EventKind::UrlScheme, payload, _) => {
                     core.component_event(nsh_core::ROOT_ID, EventKind::UrlScheme, &payload);
                     early_events_handled += 1;
                 }
@@ -5804,7 +5832,7 @@ fn note_resize_burst<M: TextEngine>(state: &mut State<M>, now: Instant) {
 /// Returns false on shutdown.
 fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message: Message) -> bool {
     match message {
-        Message::Event(id, event, mut payload) => {
+        Message::Event(id, event, mut payload, _lifetime) => {
             if event == EventKind::Press
                 && let Some(env) = state.window_state.take_pending()
             {
