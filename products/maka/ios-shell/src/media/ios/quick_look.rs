@@ -27,7 +27,10 @@ use objc2::{
     runtime::{AnyObject, ProtocolObject},
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSURL};
-use objc2_ui_kit::{UIViewController, UIViewControllerTransitionCoordinatorContext};
+use objc2_ui_kit::{
+    UIViewController, UIViewControllerTransitionCoordinator,
+    UIViewControllerTransitionCoordinatorContext,
+};
 use std::{cell::Cell, path::Path, ptr::NonNull};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
