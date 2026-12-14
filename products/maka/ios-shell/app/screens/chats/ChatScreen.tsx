@@ -152,6 +152,7 @@ import { matchComposerCommand } from '../../../../workbench/app/composerCommands
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
+import { exceedsQuoteLimit, foldedReplySegment } from './quoteSelection';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
@@ -1500,6 +1501,7 @@ export function ChatScreen(
     string,
     {
       generation: number;
+      through: number | null;
       read: Promise<AgentHistoryChunk[] | undefined>;
     }
   >();
@@ -1532,7 +1534,7 @@ export function ChatScreen(
   const selection = createMessageSelection({
     previewImage,
     generation: selectionGeneration,
-    canQuote: () => canBranch() && !ctrl.sending(),
+    canQuote: () => mainDraft() && !ctrl.sending() && !quoteLimitReached(),
     quote: addReplies,
     turns,
     hasMoreBefore,
@@ -1564,10 +1566,11 @@ export function ChatScreen(
   ) => {
     const key = anchor.runId ?? historyAddressKey(anchor.position);
     const existing = turnPages.get(key);
-    if (existing?.generation === fence.generation) return existing.read;
+    if (existing?.generation === fence.generation && existing.through === fence.through)
+      return existing.read;
     if (wanted) return ctrl.readHistoryDetail(anchor, 'turn', fence, wanted);
     const read = ctrl.readHistoryDetail(anchor, 'turn', fence, () => true);
-    const entry = { generation: fence.generation, read };
+    const entry = { generation: fence.generation, through: fence.through, read };
     turnPages.set(key, entry);
     const forget = () => {
       if (turnPages.get(key) === entry) turnPages.delete(key);
@@ -1577,25 +1580,28 @@ export function ChatScreen(
     }, forget);
     return read;
   };
-  const fullReply = async (anchor: AgentHistoryChunk, wanted?: () => boolean) => {
-    const fence = liveFence();
-    if (!fence) return;
-    const rows = await readFoldedTurn(anchor, fence, wanted);
-    if (!rows || liveFence()?.generation !== fence.generation || (wanted && !wanted())) return;
-    return assembleHistoryRows(rows).filter(
-      ({ first, text }) =>
-        text && !first.work && !first.tool && first.role !== 'user' && first.field === 'body',
-    );
+  const fullReply = async (
+    anchor: AgentHistoryChunk,
+    selected: readonly HistoryRow[],
+    wanted?: () => boolean,
+    snapshot = liveFence(),
+  ) => {
+    if (!snapshot) return;
+    const rows = await readFoldedTurn(anchor, snapshot, wanted);
+    if (!rows || liveFence()?.generation !== snapshot.generation || (wanted && !wanted())) return;
+    return foldedReplySegment(assembleHistoryRows(rows), selected, historyField);
   };
 
   async function addReplies(selected: readonly SelectionTurn[], current: () => boolean) {
     const fence = liveFence();
     if (!fence || !current()) return false;
-    const wanted = () => current() && liveFence()?.through === fence.through;
+    const wanted = () => current() && liveFence()?.generation === fence.generation;
     const additions: Omit<DraftQuote, 'id'>[] = [];
     try {
       for (const turn of selected) {
-        const bodies = turn.folded ? await fullReply(turn.folded, wanted) : turn.bodies;
+        const bodies = turn.folded
+          ? await fullReply(turn.folded, turn.bodies, wanted, fence)
+          : turn.bodies;
         if (!current()) return false;
         const rows = bodies?.filter(replySource);
         const fields = turn.folded && rows && new Set(rows.map(historyField));
@@ -1615,6 +1621,10 @@ export function ChatScreen(
             rows.length > 1 ? rows : undefined,
           ),
         );
+        if (exceedsQuoteLimit(quotes(), additions, quoteLimit)) {
+          showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+          return false;
+        }
       }
       if (!appendDraftQuotes(rootId, sessionId, additions)) return false;
       hapticSelection();
@@ -1923,7 +1933,9 @@ export function ChatScreen(
                 onSelectMessages={props.onSelectMessages}
                 share={props.share}
                 bodies={props.turn.bodies}
-                loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
+                loadBodies={
+                  props.turn.folded ? () => fullReply(props.turn.folded!, props.turn.bodies) : undefined
+                }
                 limitReached={quoteLimitReached()}
                 onQuote={quoteMessage}
                 fork={canFork() ? forkReply(props.turn.bodies) : undefined}
