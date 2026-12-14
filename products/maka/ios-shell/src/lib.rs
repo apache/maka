@@ -177,8 +177,15 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     // next sheet dismisses the previous one in NSH's fake.
     app.call_fake(fake, "hold", &[]).unwrap();
     let plain = "Hello world\n\nlabel\n\nSummary\n\n完毕";
+    let batch = "role:button[Batch]";
     let mut paths = Vec::new();
     for (button, action, name, expected) in [
+        (
+            batch,
+            "Export Markdown (.md)",
+            "message.md",
+            "a\\*b\n\\- user\n  2\\) next\n\n**Hello** world\n\nlabel\n\nSummary\n\n完毕",
+        ),
         (
             reply,
             "Export Markdown (.md)",
@@ -190,7 +197,13 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
             "role:button[Selection]",
             "Export plain text (.txt)",
             "message.txt",
-            "world",
+            "world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===",
+        ),
+        (
+            "role:button[Selection]",
+            "Export Markdown (.md)",
+            "message.md",
+            "world\n\\- one\n  \\+ two\n1\\. three\n4\\) four\n\\---\nTitle\n\\===",
         ),
     ] {
         app.on_dialog(move |dialog| {
@@ -224,37 +237,36 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
         .unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
     app.press(reply).unwrap();
-    app.wait_for("text:closed 5").unwrap();
+    app.wait_for("text:closed 7").unwrap();
     assert_eq!(app.screen().clipboard(), Some("sentinel"));
     let shares = app.call_fake(fake, "shares", &[]).unwrap();
     assert_eq!(
-        shares[3],
+        shares[5],
         json!({"text":plain,"title":null,"url":null,"files":[],"anchored":false})
     );
     for path in paths {
         assert!(!path.parent().unwrap().try_exists().unwrap());
     }
 
-    let batch = "role:button[Batch]";
     app.on_dialog(move |dialog| {
         assert!(!dialog.buttons.iter().any(|b| b.text == image));
         DialogAnswer::Dismiss
     });
     app.press(batch).unwrap();
-    app.wait_for("text:batch 6: 2").unwrap();
+    app.wait_for("text:batch 8: 2").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
     app.press(batch).unwrap();
-    app.wait_for("text:batch 7: 2").unwrap();
+    app.wait_for("text:batch 9: 2").unwrap();
     let shares = app.call_fake(fake, "shares", &[]).unwrap();
-    assert_eq!(shares[4]["text"], format!("a*b\n\n{plain}"));
+    assert_eq!(shares[6]["text"], format!("a*b\n- user\n  2) next\n\n{plain}"));
 
     app.on_dialog(|_| DialogAnswer::Press("Export Markdown (.md)".into()));
     app.press(batch).unwrap();
-    app.wait_for("text:batch 8: 2").unwrap();
+    app.wait_for("text:batch 10: 2").unwrap();
     app.call_fake(fake, "answer", &[json!({"action":"shared"})])
         .unwrap();
     app.press(batch).unwrap();
-    app.wait_for("text:batch 9: done").unwrap();
+    app.wait_for("text:batch 11: done").unwrap();
 
     let before_preview = app.call_fake(fake, "shares", &[]).unwrap();
     app.on_dialog(move |_| DialogAnswer::Press(image.into()));

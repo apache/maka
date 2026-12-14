@@ -75,7 +75,11 @@ mount(() => {
   ) {
     throw new Error('Unexpected reply scope');
   }
-  const question = { key: 'q', role: 'user', bodies: [row('a*b', { role: 'user' })] } as const;
+  const question = {
+    key: 'q',
+    role: 'user',
+    bodies: [row('a*b\n- user\n  2) next', { role: 'user' })],
+  } as const;
   const skipped = {
     key: 'skip',
     role: 'user',
@@ -145,7 +149,7 @@ mount(() => {
       <Button
         accessibilityLabel="Selection"
         onPress={async () => {
-          await share.onSelection('world');
+          await share.onSelection('world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===');
           didClose();
         }}
       >
