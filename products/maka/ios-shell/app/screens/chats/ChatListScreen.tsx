@@ -30,7 +30,6 @@ import {
   Text,
   View,
   token,
-  untracked,
   windowSize,
 } from 'nsh';
 import type { LogicalProjectGroup } from '../../../../workbench/app/scopedRoots';
@@ -519,10 +518,10 @@ export function ChatListScreen(props: {
       projects.selectionKey(),
     ]),
   );
+  const catalogScope = computed(() => JSON.stringify([listScope(), category()]));
   const pagingScope = computed(() =>
     JSON.stringify([
-      listScope(),
-      category(),
+      catalogScope(),
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
@@ -533,14 +532,20 @@ export function ChatListScreen(props: {
     positions.clear();
   });
   effect(() => {
-    pagingScope();
+    catalogScope();
     selectionEpoch++;
+  });
+  effect(() => {
+    pagingScope();
     pagingDrag = undefined;
   });
   // Restore only after the new content extent has been applied. Otherwise the
   // native shrink clamp and scrollTo can both subtract the old offset.
   const restorePosition = () => {
-    const y = positions.get(category()) ?? -insets().top;
+    const top = -insets().top;
+    const end = catalogEnd() + bottomPadding() - viewportHeight();
+    const y = Math.max(top, Math.min(positions.get(category()) ?? top, end));
+    positions.set(category(), y);
     catalog?.scrollTo({ y, animated: false });
     setCatalogBrowsing(y > 1);
   };
@@ -1144,7 +1149,7 @@ export function ChatListScreen(props: {
               />
             </View>
           </If>
-          <Each of={[pagingScope()]} key={(scope) => scope}>
+          <Each of={[catalogScope()]} key={(scope) => scope}>
             {() => {
               let first = true;
               return (
