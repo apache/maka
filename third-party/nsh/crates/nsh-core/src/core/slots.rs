@@ -396,7 +396,11 @@ impl<M: TextEngine> Core<M> {
         }
         if let Some(props) = &node.props {
             let a = &props.accessibility;
-            js.label = a.label.clone().map(SharedString::from);
+            // Its own, not the text of its tooltip.
+            js.label = self
+                .own_label(key)
+                .unwrap_or_else(|| a.label.clone())
+                .map(SharedString::from);
             js.role = a.role;
             js.state = a.state;
             js.pointer_events = props.pointer_events;

@@ -46,8 +46,12 @@ const MAX_TASK_ROUNDS: u32 = 64;
 struct ByName {
     id: std::any::TypeId,
     props: Box<dyn crate::element::builder::AnyProps>,
-    /// Where it was made: its context comes from there.
+    /// The run that made its host: it goes with that run, and reads its
+    /// context until a view places it.
     owner: crate::element::Owner,
+    /// Where its element was built: it reads what this one sees and its
+    /// placement does not.
+    caller: crate::element::Owner,
 }
 
 thread_local! {
@@ -98,15 +102,8 @@ type CellRows = Rc<RefCell<CellRowMap>>;
 
 /// The index, owner, and (for [`virtual_list::ListKeys::At`]) last hashed key
 /// of one live cell part of a view's list.
-/// A recycled cell can keep its contents after the row it showed went.
-#[derive(Clone, Copy)]
-struct CellPosition {
-    index: crate::element::Signal<usize>,
-    bound: crate::element::Signal<bool>,
-}
-
 struct CellRow {
-    index: CellPosition,
+    index: crate::element::Signal<usize>,
     owner: crate::element::Owner,
     key: std::cell::Cell<Option<u64>>,
 }
@@ -506,7 +503,7 @@ pub(super) struct Instance {
     cell_owner: Option<crate::element::Owner>,
     /// ... and the index its content reads (its [`Position`]): a cell
     /// that shows another row sets it instead of being built again.
-    cell_position: Option<CellPosition>,
+    row_index: Option<crate::element::Signal<usize>>,
     /// Lazy children a view passes: whether it places them, which what
     /// passes them reads.
     lazy_wanted: Option<crate::element::Signal<bool>>,
@@ -527,6 +524,8 @@ pub(super) struct Instance {
     pub(super) above: Option<NodeId>,
     /// What the view this one is in fills its slots with ([`Fill`]).
     pub(super) fills: Vec<Fill>,
+    /// Version of the latest slot-fill placement in this view.
+    fill_placements: u32,
     /// What the view this one is in gives its element besides styles (its
     /// inline style, animated values, insets): they apply to its root,
     /// after the root's own, as the styles do.
@@ -695,6 +694,9 @@ pub(super) struct Fill {
     from: NodeId,
     /// Where the nested view places them.
     pub(super) at: Placement,
+    /// Increased for each placeholder application; the placeholder keeps
+    /// the version it established.
+    placement_version: u32,
     /// The slot of a component in the nested view whose fill places this
     /// one (`.fill(name, props.slot.place(|s| s))`): its nodes go there.
     forwarded: Option<(NodeId, &'static str)>,
@@ -742,13 +744,14 @@ impl Instance {
             js_kids: None,
             js_kids_dirty: false,
             cell_owner: None,
-            cell_position: None,
+            row_index: None,
             lazy_wanted: None,
             children_owner: None,
             joined: false,
             rooted: None,
             above: None,
             fills: Vec::new(),
+            fill_placements: 0,
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
@@ -838,6 +841,10 @@ pub(super) struct Expanded {
     /// A list's layout, when this element is a `List`.
     list: Option<Box<ListConfig>>,
     pub(super) part: Part,
+    /// The placement version a `Filled` part established when this element
+    /// was applied. `fill.at` is the current placement: an older part
+    /// leaving after a newer one moved the fill must not take it away again.
+    filled_placement: u32,
     pub(super) children: Vec<Expanded>,
 }
 
@@ -855,6 +862,7 @@ impl Expanded {
             events: EventMask::default(),
             list: None,
             part,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -1312,6 +1320,15 @@ pub(super) struct Components {
     /// Region hosts to clean before the next binding/event round. Several
     /// regions of one view can release nodes in the same patch batch.
     pub(super) released_hosts: FxHashSet<NodeId>,
+    /// JS child -> the host JS inserted it in: JS moves a node by
+    /// inserting it elsewhere (no `Remove` first), which the host must
+    /// hear as the child leaving it ([`Core::apply`]).
+    pub(super) js_child_hosts: FxHashMap<NodeId, NodeId>,
+    /// JS children that left a host placing them one by one
+    /// (`children_each`), detached then, whose element in the host's view
+    /// goes at its next render -> that host. Releasing that element leaves
+    /// the node where JS has put it since. Cleared after each commit.
+    pub(super) left_each: FxHashMap<NodeId, NodeId>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1375,6 +1392,11 @@ pub(super) struct Components {
     /// Slot nodes whose element gives them more than styles -> where that
     /// goes ([`super::slots`]).
     pub(super) slot_targets: FxHashMap<NodeId, super::slots::SlotTarget>,
+    /// Version of the latest placement of each slot node, and its source:
+    /// a `Part::Slot` leaving after a newer one placed the node elsewhere
+    /// must not take it away (as `Fill::placement_version` for fills).
+    pub(super) slot_placements: FxHashMap<NodeId, u32>,
+    pub(super) slot_placement_generation: u32,
     /// The app's elements a slot's props go to -> their slot node.
     pub(super) adopted: FxHashMap<NodeId, NodeId>,
     /// The nodes views wrap a slot's fill in (the place gives it more than
@@ -1464,6 +1486,9 @@ pub(super) struct Components {
     /// The language the app asked to show in (`Some(None)`: the user's
     /// again), for the engine ([`Core::take_locale_request`]).
     pub(super) locale_request: Option<Option<crate::platform::Locale>>,
+    /// The text size the app asked for (`Some(None)`: the user's again),
+    /// for the engine ([`Core::apply_environment_requests`]).
+    pub(super) font_scale_request: Option<Option<f32>>,
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
@@ -1598,6 +1623,8 @@ impl Default for Components {
             owners: FxHashMap::default(),
             release_generation: 0,
             released_hosts: FxHashSet::default(),
+            js_child_hosts: FxHashMap::default(),
+            left_each: FxHashMap::default(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -1633,6 +1660,8 @@ impl Default for Components {
             slot_names: FxHashMap::default(),
             slot_hosts: FxHashMap::default(),
             slot_targets: FxHashMap::default(),
+            slot_placements: FxHashMap::default(),
+            slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
             styles: FxHashMap::default(),
@@ -1654,6 +1683,7 @@ impl Default for Components {
             clipboard_writes: Default::default(),
             url_requests: Vec::new(),
             locale_request: None,
+            font_scale_request: None,
             text_locale: None,
             shaping_locale: Environment::default().locale,
             asks_quit: false,
@@ -1880,7 +1910,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let waiting = self.components.by_name.remove(&host).expect("waiting");
-            inner.place(host, waiting.owner);
+            inner.place(host, waiting.owner, waiting.caller);
             inner.set_props(waiting.props.as_any());
             // Its view is made in place of the empty one it showed.
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -1895,23 +1925,27 @@ impl<M: TextEngine> Core<M> {
     /// Makes `host` the host of component element `c`: by its type, or
     /// by its registered name ([`crate::element::ComponentElement::by_name`]).
     fn create_instance_for(&mut self, host: NodeId, c: &crate::element::builder::ComponentEl) {
-        let Some(id) = c.by_name else {
-            self.create_instance_of(host, c.name, c.make, c.spec);
+        let Some(type_id) = c.by_name else {
+            self.create_instance_of(host, c.name, c.make, c.spec, c.caller);
             return;
         };
+        let id = type_id();
         if self.is_host(host) {
             return;
         }
         match self.components.registry.make_type(id) {
-            Some((spec, inner)) => self.insert_instance(host, Some(spec), Inner::Component(inner)),
+            Some((spec, inner)) => {
+                self.insert_instance(host, Some(spec), Inner::Component(inner), c.caller)
+            }
             None => {
-                self.insert_instance(host, None, Inner::Missing);
+                self.insert_instance(host, None, Inner::Missing, c.caller);
                 self.components.by_name.insert(
                     host,
                     ByName {
                         id,
                         props: c.props.clone_box(),
                         owner: crate::element::Owner::current(),
+                        caller: c.caller,
                     },
                 );
                 let name = crate::element::component::export_name(c.name);
@@ -2073,6 +2107,25 @@ impl<M: TextEngine> Core<M> {
     /// environment it gives the core and JS.
     pub fn take_locale_request(&mut self) -> Option<Option<crate::platform::Locale>> {
         self.components.locale_request.take()
+    }
+
+    /// Drains both app overrides together. Even a reset to the previous
+    /// value needs a report: JS may have shown another value this turn.
+    #[doc(hidden)]
+    pub fn apply_environment_requests(
+        &mut self,
+        app: &mut crate::platform::HostEnvironment,
+    ) -> bool {
+        let mut requested = false;
+        if let Some(locale) = self.take_locale_request() {
+            app.locale = locale;
+            requested = true;
+        }
+        if let Some(scale) = self.components.font_scale_request.take() {
+            app.font_scale = scale.filter(|s| s.is_finite() && *s > 0.0);
+            requested = true;
+        }
+        requested
     }
 
     /// The functions components, tasks and module functions asked to run
@@ -2262,7 +2315,11 @@ impl<M: TextEngine> Core<M> {
         }
         let ratio = self.components.environment.pixel_ratio;
         let window = self.components.environment.window;
+        let cues_changed = self.components.environment.keyboard_cues != environment.keyboard_cues;
         self.components.environment = environment;
+        if cues_changed {
+            self.keyboard_cues_changed();
+        }
         // Width and orientation variants follow the window `windowSize()`
         // reports (`Core::class_window`).
         if window != environment.window {
@@ -2674,8 +2731,7 @@ impl<M: TextEngine> Core<M> {
                         .collect();
                     for cell in cells {
                         let binds = self.components.instances.get(&cell).is_some_and(|inst| {
-                            inst.cell_position.is_some()
-                                && inst.cell_owner.is_some_and(|o| o.is_live())
+                            inst.row_index.is_some() && inst.cell_owner.is_some_and(|o| o.is_live())
                         });
                         if !binds {
                             self.components.mark(cell);
@@ -2695,11 +2751,10 @@ impl<M: TextEngine> Core<M> {
                     && *current != index as usize
                 {
                     *current = index as usize;
-                    match inst.cell_position {
+                    match inst.row_index {
                         // A view's wrapper keeps its content.
                         Some(row) if inst.cell_owner.is_some_and(|o| o.is_live()) => {
-                            row.index.set(index as usize);
-                            row.bound.set(true);
+                            row.set(index as usize);
                         }
                         _ => self.components.mark(id),
                     }
@@ -2720,6 +2775,12 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let (moved, at) = inst.js_children.insert_before(child, before);
+                // Back in the host it left: its element there stays its own.
+                if !self.components.left_each.is_empty()
+                    && self.components.left_each.get(&child) == Some(&parent)
+                {
+                    self.components.left_each.remove(&child);
+                }
                 if is_text {
                     inst.js_texts.insert(child, kind == Kind::RawText);
                 } else if moved {
@@ -2761,6 +2822,9 @@ impl<M: TextEngine> Core<M> {
                 let place = inst.children_at;
                 let empty = inst.js_children.is_empty();
                 if removed {
+                    if place == Placement::Each {
+                        self.components.left_each.insert(child, parent);
+                    }
                     self.mark_js_children_changed(parent);
                     if empty || place == Placement::Each {
                         self.components.mark(parent);
@@ -3203,6 +3267,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Slot node `id` leaves its host.
     fn unslot(&mut self, id: NodeId) {
+        self.components.slot_placements.remove(&id);
         self.drop_slot_target(id);
         if let Some(host) = self.components.slot_hosts.remove(&id) {
             if let Some(inst) = self.components.instances.get_mut(&host) {
@@ -3231,7 +3296,7 @@ impl<M: TextEngine> Core<M> {
                 (None, Inner::Missing)
             }
         };
-        self.insert_instance(host, spec, inner);
+        self.insert_instance(host, spec, inner, crate::element::Owner::detached());
     }
 
     /// View `host` becomes the host of the component `make` creates (a
@@ -3242,6 +3307,7 @@ impl<M: TextEngine> Core<M> {
         name: &'static str,
         make: fn() -> Box<dyn AnyInstance>,
         spec: fn() -> ComponentSpec,
+        caller: crate::element::Owner,
     ) {
         if self.is_host(host) {
             return;
@@ -3252,14 +3318,17 @@ impl<M: TextEngine> Core<M> {
             .entry(name)
             .or_insert_with(|| Arc::new(spec()))
             .clone();
-        self.insert_instance(host, Some(spec), Inner::Component(make()));
+        self.insert_instance(host, Some(spec), Inner::Component(make()), caller);
     }
 
+    /// `caller`: where a Rust element of the component was built (none for
+    /// JS's), whose context it reads after its own.
     fn insert_instance(
         &mut self,
         host: NodeId,
         spec: Option<Arc<ComponentSpec>>,
         mut inner: Inner,
+        caller: crate::element::Owner,
     ) {
         // A style JS set before the component prop.
         let app_style = self
@@ -3268,9 +3337,10 @@ impl<M: TextEngine> Core<M> {
             .map(|k| self.nodes[k as usize].rare().inline_style.clone())
             .filter(|p| !p.is_empty());
         // A component is made where it is: its lifetime is that run's, and
-        // so is its context until a view places it (`adopt`).
+        // so is its context until a view places it (`adopt`). What neither
+        // provides it reads from where its Rust element was built.
         if let Inner::Component(c) = &mut inner {
-            c.place(host, crate::element::Owner::current());
+            c.place(host, crate::element::Owner::current(), caller);
         }
         let instance = Instance::new(inner, spec, Vec::new(), app_style);
         self.components.instances.insert(host, Box::new(instance));
@@ -3875,9 +3945,9 @@ impl<M: TextEngine> Core<M> {
                 // The wrapper is the placing component's.
                 let parent = self.list_component_owner(list);
                 let el = self.build_cell(parent, inst, build);
-                inst.cell_position = made.take();
+                inst.row_index = made.take();
                 if let (Some(list), Some(index_sig), Some(owner)) =
-                    (list, inst.cell_position, inst.cell_owner)
+                    (list, inst.row_index, inst.cell_owner)
                     && let Some(state) = self.components.virtual_lists.get(&list)
                 {
                     let key = state
@@ -3933,7 +4003,7 @@ impl<M: TextEngine> Core<M> {
                         if let Some(owner) = inst.cell_owner.take() {
                             owner.dispose();
                         }
-                        inst.cell_position = None;
+                        inst.row_index = None;
                         ElNode::empty_view()
                     }
                     Some((count, row, separator, rows, scope, moves, key_at)) => {
@@ -3962,10 +4032,8 @@ impl<M: TextEngine> Core<M> {
                         // the cell's parent.
                         let parent = scope.unwrap_or_else(|| self.list_component_owner(Some(list)));
                         let el = self.build_cell(parent, inst, build);
-                        inst.cell_position = made.take();
-                        if let (Some(index_sig), Some(owner)) =
-                            (inst.cell_position, inst.cell_owner)
-                        {
+                        inst.row_index = made.take();
+                        if let (Some(index_sig), Some(owner)) = (inst.row_index, inst.cell_owner) {
                             let key = key_at
                                 .as_ref()
                                 .filter(|_| index < count)
@@ -4124,7 +4192,9 @@ impl<M: TextEngine> Core<M> {
             self.bind_parts(host, host, bound, &mut el);
         });
         inst.handlers.clear();
+        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.clear();
+        self.sync_listened(inst, &heard);
         inst.responders.clear();
         let old = inst.root.take();
         let first = old.is_none();
@@ -4240,6 +4310,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         });
         self.children_placed(host, inst, old_place);
@@ -4256,7 +4327,9 @@ impl<M: TextEngine> Core<M> {
         };
         let part = Part::Component(c.name);
         inst.handlers.clear();
+        let heard: Vec<NodeId> = inst.event_handlers.iter().map(|(n, _)| *n).collect();
         inst.event_handlers.clear();
+        self.sync_listened(inst, &heard);
         inst.responders.clear();
         let old_place = std::mem::replace(&mut inst.children_at, Placement::None);
         let prev = match inst.root.take() {
@@ -4556,12 +4629,14 @@ impl<M: TextEngine> Core<M> {
             let empty = crate::element::builder::RareAttrs::default();
             let nr = new.rare.as_deref().unwrap_or(&empty);
             let or = old.rare.as_deref().unwrap_or(&empty);
-            if nr.drawing != or.drawing
-                && let Some(drawing) = &nr.drawing
+            // The painter's drawing goes to the canvas as it is (no copy); a
+            // new recording of the same drawing is compared once, there.
+            if let Some(drawing) = &nr.drawing
+                && or.drawing.as_ref().is_none_or(|o| !Arc::ptr_eq(o, drawing))
             {
                 let _ = self.apply_op(Op::Draw {
                     id,
-                    drawing: Box::new((**drawing).clone()),
+                    drawing: drawing.clone(),
                 });
             }
             if nr.window != or.window
@@ -4766,7 +4841,7 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
-        let (out, placeholder) = self.match_children(parent, old, new, host, inst);
+        let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
         self.set_region_anchors(&out, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
@@ -4775,7 +4850,7 @@ impl<M: TextEngine> Core<M> {
                 let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
                 inst.children_at = Placement::Nested(parent, anchor);
             }
-            self.place_filled(&out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -4786,7 +4861,7 @@ impl<M: TextEngine> Core<M> {
             let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
             inst.children_at = Placement::At(parent, anchor);
         }
-        self.place_filled(&out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -5352,7 +5427,9 @@ impl<M: TextEngine> Core<M> {
                         .is_some_and(|o| o.part == Part::Slot && o.id == node)
                 });
                 let prev = at.and_then(|j| old[j].take());
-                out.push(self.reconcile_slot(prev, node, el, host, inst));
+                let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
+                out.push(e);
             }
             ElKind::Children => {
                 if placeholder.is_some() || inst.children_at != Placement::None {
@@ -5424,6 +5501,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.components.props = props;
                 let mut e = self.reconcile_slot(prev, node, el, host, inst);
+                self.stamp_slot_placement(node, &mut e);
                 e.list = Some(Box::new(config));
                 let rows = self.rows_of_list(node);
                 self.components.lists.insert(node, (list.row.clone(), rows));
@@ -5850,7 +5928,7 @@ impl<M: TextEngine> Core<M> {
     /// places what fills its slots: `place` of what follows each.
     pub(super) fn place_filled(
         &self,
-        out: &[Expanded],
+        out: &mut [Expanded],
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -5858,12 +5936,19 @@ impl<M: TextEngine> Core<M> {
         if inst.fills.is_empty() {
             return;
         }
-        for (i, e) in out.iter().enumerate() {
+        for i in 0..out.len() {
+            let at = match out[i].part {
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                _ => Placement::None,
+            };
+            let e = &mut out[i];
             let Part::Filled(name) = e.part else {
                 continue;
             };
-            let at = place(self.anchor_after(&out[i + 1..], inst, end));
             if let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) {
+                inst.fill_placements = inst.fill_placements.wrapping_add(1).max(1);
+                fill.placement_version = inst.fill_placements;
+                e.filled_placement = inst.fill_placements;
                 fill.at = at;
             }
         }
@@ -5877,9 +5962,19 @@ impl<M: TextEngine> Core<M> {
         }
         match e.part {
             Part::Filled(name) => {
+                if e.filled_placement == 0 {
+                    return;
+                }
                 let Some(fill) = inst.fills.iter_mut().find(|f| f.name == name) else {
                     return;
                 };
+                // Another part already placed this fill again. Its nodes
+                // are there, not here: taking them away now would undo the
+                // move (the order two sibling regions of one commit run in
+                // is not the order of the rows they render).
+                if fill.placement_version != e.filled_placement {
+                    return;
+                }
                 let at = std::mem::replace(&mut fill.at, Placement::None);
                 if at == Placement::None {
                     return;
@@ -5958,9 +6053,10 @@ impl<M: TextEngine> Core<M> {
         let old = std::mem::take(&mut target.fills);
         let mut joining = Vec::new();
         for (name, parts) in fills {
-            let (at, forwarded, same) = match old.iter().find(|f| f.name == name) {
-                Some(f) => (f.at, f.forwarded, f.parts == parts),
-                None => (Placement::None, None, false),
+            let (at, placement_version, forwarded, same) = match old.iter().find(|f| f.name == name)
+            {
+                Some(f) => (f.at, f.placement_version, f.forwarded, f.parts == parts),
+                None => (Placement::None, 0, None, false),
             };
             changed |= !same;
             if !same {
@@ -5971,6 +6067,7 @@ impl<M: TextEngine> Core<M> {
                 parts,
                 from: host,
                 at,
+                placement_version,
                 forwarded,
             });
         }
@@ -6311,8 +6408,23 @@ impl<M: TextEngine> Core<M> {
             events,
             list: None,
             part: Part::Slot,
+            filled_placement: 0,
             children: Vec::new(),
         }
+    }
+
+    /// Stamps the placement version of a `Part::Slot` node: a placeholder
+    /// leaving after a newer one placed the node must not take it away.
+    /// Wrappers `reconcile_wrapper` makes are not slots and stay out.
+    fn stamp_slot_placement(&mut self, node: NodeId, e: &mut Expanded) {
+        self.components.slot_placement_generation = self
+            .components
+            .slot_placement_generation
+            .wrapping_add(1)
+            .max(1);
+        let generation = self.components.slot_placement_generation;
+        self.components.slot_placements.insert(node, generation);
+        e.filled_placement = generation;
     }
 
     /// The node of `host`'s view element `el` wraps a slot's fill in (its
@@ -6467,6 +6579,7 @@ impl<M: TextEngine> Core<M> {
             // Made again, it hears this run's listeners only.
             if kept {
                 inst.event_handlers.retain(|(n, _)| *n != id);
+                self.sync_listened(inst, &[id]);
             }
             // The view's listeners of its node's events, after its root's.
             if self.is_host(id) {
@@ -6474,6 +6587,7 @@ impl<M: TextEngine> Core<M> {
             }
             inst.event_handlers
                 .extend(c.on_event.into_iter().map(|listener| (id, listener)));
+            self.sync_listened(inst, &[id]);
             // Its `ComponentRef`.
             let element_ref = el.attrs.take_element_ref();
             if old_attrs.element_ref() != element_ref.as_ref()
@@ -6563,6 +6677,7 @@ impl<M: TextEngine> Core<M> {
                 events: EventMask::default(),
                 list: None,
                 part,
+                filled_placement: 0,
                 children,
             };
         }
@@ -6615,6 +6730,7 @@ impl<M: TextEngine> Core<M> {
             events,
             list,
             part,
+            filled_placement: 0,
             children,
         }
     }
@@ -6693,6 +6809,7 @@ impl<M: TextEngine> Core<M> {
             events: EventMask::default(),
             list: None,
             part: Part::Raw,
+            filled_placement: 0,
             children: Vec::new(),
         }
     }
@@ -6993,8 +7110,8 @@ impl<M: TextEngine> Core<M> {
                     if remake {
                         // The content owner can die while the slot still has a row.
                         *index = slots[slot].requested.map_or(usize::MAX, |i| i as usize);
-                    } else if let Some(position) = inst.cell_position {
-                        *index = position.index.get_untracked();
+                    } else if let Some(row) = inst.row_index {
+                        *index = row.get_untracked();
                     }
                 }
                 if remake && !inst.dirty {
@@ -7066,11 +7183,10 @@ impl<M: TextEngine> Core<M> {
                         }
                         // A view's cell keeps its content: what reads its
                         // position follows.
-                        if let Some(row) = inst.cell_position
+                        if let Some(row) = inst.row_index
                             && inst.cell_owner.is_some_and(|o| o.is_live())
                         {
-                            row.index.set(index);
-                            row.bound.set(true);
+                            row.set(index);
                             if let Some(key_at) = &key_at
                                 && index < count
                                 && let Some(cell_row) = rows.borrow().get(&part)
@@ -7228,8 +7344,18 @@ impl<M: TextEngine> Core<M> {
         self.components.release_generation = self.components.release_generation.wrapping_add(1);
         match e.part {
             Part::Slot => {
-                self.drop_slot_target(e.id);
-                self.detach_id(e.id);
+                // A newer placeholder placed this node since this one did:
+                // it is where that put it, not this one's to take away
+                // (the order two sibling regions of one commit run in is
+                // not the order of the rows they render).
+                let stale = e.filled_placement != 0
+                    && self.components.slot_placements.get(&e.id).copied()
+                        != Some(e.filled_placement);
+                if !stale {
+                    self.components.slot_placements.remove(&e.id);
+                    self.drop_slot_target(e.id);
+                    self.detach_id(e.id);
+                }
                 return;
             }
             // The JS children are placed (or detached) by the view, and
@@ -7242,9 +7368,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return;
             }
-            // A JS child leaves the wrapper being released.
+            // A JS child leaves the wrapper being released, unless it left
+            // the host before (detached then): JS may have put it in a
+            // view of its own since (#5306).
             Part::JsChild => {
-                self.detach_id(e.id);
+                if self.components.left_each.is_empty()
+                    || self.components.left_each.remove(&e.id).is_none()
+                {
+                    self.detach_id(e.id);
+                }
                 return;
             }
             Part::Raw => {
@@ -7344,6 +7476,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for (_, node) in inst.slots {
+            self.components.slot_placements.remove(&node);
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
@@ -7556,7 +7689,18 @@ impl<M: TextEngine> Core<M> {
         };
         // A native text input owns the keys that edit it: an ancestor's
         // capture never intercepts its typing, caret or editing commands.
-        if self.nodes[key as usize].kind == Kind::Input {
+        // Only the keys it does not use go on (a function key, Tab on a
+        // single-line field).
+        if self.nodes[key as usize].kind == Kind::Input
+            && !crate::keyboard::input_passes_key(
+                keystroke,
+                self.nodes[key as usize]
+                    .input
+                    .as_ref()
+                    .is_some_and(|i| i.config.multiline),
+                false,
+            )
+        {
             return false;
         }
         let window = self.key_window(key);
@@ -8356,6 +8500,7 @@ impl<M: TextEngine> Core<M> {
             Action::AddTranslations(map) => self.add_translations(map),
             Action::TranslationsChanged(before) => self.translations_changed(&before),
             Action::Locale(locale) => self.components.locale_request = Some(locale),
+            Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
@@ -10085,6 +10230,17 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Records, for each of `ids`, whether `inst` still holds one of their
+    /// handlers — what [`Scope::has_listeners`](crate::element::Scope::has_listeners)
+    /// reads. Call after any mutation of `inst.event_handlers`, with the
+    /// ids it may have lost or gained, so no site can forget it.
+    pub(super) fn sync_listened(&self, inst: &Instance, ids: &[NodeId]) {
+        for id in ids {
+            let listened = inst.event_handlers.iter().any(|(n, _)| n == id);
+            self.components.runtime.set_listened(*id, listened);
+        }
+    }
+
     /// An event the component on `host` emitted: to the component whose
     /// view has it, if it handles it (a list row's handlers run with the
     /// component whose list it is), else to JS.
@@ -10170,7 +10326,7 @@ fn diff_indexed_live(
         .values()
         .filter(|row| row.owner.is_live())
         .filter_map(|row| {
-            let idx = row.index.index.get_untracked() as u32;
+            let idx = row.index.get_untracked() as u32;
             (idx < old_count).then(|| Some((idx, row.key.get()?)))?
         })
         .collect();
@@ -10312,7 +10468,7 @@ fn move_rows(
     // The new index of each cell's row, `None` for a row that went.
     let olds: Vec<u32> = parts
         .iter()
-        .map(|&(_, index, _)| index.index.get_untracked() as u32)
+        .map(|&(_, index, _)| index.get_untracked() as u32)
         .collect();
     // One pass over the diff's runs for all the cells, not one per cell.
     let news = diff.map(|d| d.new_indices_of(&olds));
@@ -10320,7 +10476,7 @@ fn move_rows(
         .iter()
         .enumerate()
         .map(|(n, &(id, index, owner))| {
-            let i = index.index.get_untracked();
+            let i = index.get_untracked();
             let to = match &news {
                 Some(news) => news[n].map(|to| to as usize),
                 None => Some(i),
@@ -10340,9 +10496,6 @@ fn move_rows(
             gone.push(id);
             continue;
         }
-        if to.is_none() {
-            index.bound.set(false);
-        }
         let to = match to {
             Some(to) => Some(to),
             // The row went: the cell reads the row now at its index, if
@@ -10351,7 +10504,7 @@ fn move_rows(
         };
         match to {
             Some(to) if to < count as usize => {
-                index.index.set(to);
+                index.set(to);
                 if key_at.is_some() {
                     kept_indices.push((id, to));
                 }
@@ -10384,14 +10537,13 @@ fn row_position(
     count: usize,
     count_signal: Option<crate::element::Signal<usize>>,
     moves: Option<crate::element::reactive::Node>,
-    made: &std::cell::Cell<Option<CellPosition>>,
+    made: &std::cell::Cell<Option<crate::element::Signal<usize>>>,
 ) -> Position {
     match count_signal {
         Some(count) => {
             let index = crate::element::signal(index);
-            let bound = crate::element::signal(true);
-            made.set(Some(CellPosition { index, bound }));
-            Position::bound(index.node(), count.node(), bound.node(), moves)
+            made.set(Some(index));
+            Position::of_rows(index.node(), count.node(), moves)
         }
         None => Position::fixed(index, count),
     }

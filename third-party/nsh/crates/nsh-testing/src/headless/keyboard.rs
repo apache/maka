@@ -21,13 +21,14 @@
 //! its context menu (the web, Linux), the focused input takes the keys that
 //! edit it (on the desktops, the web and in a terminal Escape too: it is
 //! reported and leaves the field, as their fields do, so a dialog around it
-//! closes on the next Escape), and Escape goes back.
+//! closes on the next Escape; on macOS, Linux and the web a field in the
+//! newest dialog hands it to the dialog), and Escape goes back.
 
 use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
     ROOT_ID,
     desktop::{MenuItem, Shortcut},
-    element::SharedString,
+    element::{PropEnum, SharedString},
     geometry::Points,
     keymap::{self, KeyFocus, KeyMatch, Keystroke},
     platform::Os,
@@ -163,8 +164,12 @@ impl Headless {
     /// finish before its release is reported. True ends a typed-ahead batch
     /// after that Back transition; the caller settles the remaining events.
     pub(super) fn send_key(&mut self, keys: &str) -> Result<bool, String> {
-        self.input_with(nsh_core::platform::InputModality::Keyboard);
         let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
+        // As the platforms do: a shortcut (held with Command, Control or
+        // Alt) is no keyboard input for `focus-visible:`.
+        if !stroke.modifiers.holds_shortcut() {
+            self.input_with(nsh_core::platform::InputModality::Keyboard);
+        }
         // A text input the newest modal over its window covers (the app
         // left the focus under a dialog where the platform does not move it
         // into the modal) edits nothing: the modal's window has the keys,
@@ -245,13 +250,20 @@ impl Headless {
         // Its `KeyDown` and `KeyUp` are both reported to whatever view is
         // focused when the source reports them; the simulator moves the
         // focus between them as a Tab or a dialog can.
+        // A focused input lets on only the keys it does not use (a
+        // function key, Tab on a single-line input): those reach the rules
+        // around it, as on the desktops and the web.
         let mut raw = false;
-        let captured = if self.screen.focused().is_none()
-            && self.delivers_raw_input()
-            && let Some(view) = self.screen.key_focus()
-            && self.screen.accepts_key_focus(view)
-        {
-            if self.screen.hosts_native(view) {
+        let field = input.filter(|&field| {
+            self.delivers_raw_input() && self.screen.input_passes_key(field, &stroke)
+        });
+        let captured = if let Some(view) = field.or_else(|| {
+            self.screen
+                .key_focus()
+                .filter(|_| self.screen.focused().is_none() && self.delivers_raw_input())
+                .filter(|&view| self.screen.accepts_key_focus(view))
+        }) {
+            if field.is_none() && self.screen.hosts_native(view) {
                 return Ok(false);
             }
             let mut event = view_key_event(&stroke);
@@ -377,7 +389,9 @@ impl Headless {
                         }
                         keymap::Key::Enter if plain => self.return_key(input),
                         keymap::Key::Backspace if plain => self.backspace(input),
-                        keymap::Key::Escape if plain && !m.shift => self.escape_field(input),
+                        keymap::Key::Escape if plain && !m.shift => {
+                            go_back = self.escape_field(input);
+                        }
                         keymap::Key::Char(c) if plain => {
                             let c = if m.shift { shifted(c) } else { c };
                             self.key(input, c);
@@ -402,12 +416,16 @@ impl Headless {
         // the view focused now (a default may have moved it) with the
         // capture rule mounted now. A native input or native content owns
         // the release it receives.
-        if raw
-            && self.screen.focused().is_none()
-            && let Some(view) = self.screen.key_focus()
-            && self.screen.accepts_key_focus(view)
-            && !self.screen.hosts_native(view)
-        {
+        let release = match self.screen.focused() {
+            Some(field) => self
+                .screen
+                .input_passes_key(field, &stroke)
+                .then_some(field),
+            None => self.screen.key_focus().filter(|&view| {
+                self.screen.accepts_key_focus(view) && !self.screen.hosts_native(view)
+            }),
+        };
+        if raw && let Some(view) = release {
             let mut up = view_key_event(&stroke);
             up.timestamp = self.event_time(self.clock.now());
             up.default_prevented = self.screen.captures_key(view, &stroke);
@@ -423,7 +441,7 @@ impl Headless {
     /// at its bottom-start corner (left to right: the screen keeps no
     /// direction), with no pointer.
     fn keyboard_context_menu(&mut self, from: NodeId, modifiers: nsh_core::keymap::Modifiers) {
-        let Some(id) = self.screen.context_menu_target(from) else {
+        let Some(id) = self.screen.context_menu_listener(from) else {
             return;
         };
         let Some(bounds) = self.screen.bounds_in_root(id) else {
@@ -730,13 +748,15 @@ impl Headless {
         }
     }
 
-    /// Escape in input `id`. On the desktops, the web and in a terminal it
-    /// is reported (`onKeyPress`) and leaves the field (`onBlur`), as
-    /// their fields do: it never goes back from what is being typed, so a
-    /// dialog around the field closes on the next Escape. A composition
-    /// keeps it for the input method, and the phones' fields do nothing
-    /// with it.
-    fn escape_field(&mut self, id: NodeId) {
+    /// Escape in input `id`: whether it goes back. On the desktops, the web
+    /// and in a terminal it is reported (`onKeyPress`) and leaves the field
+    /// (`onBlur`), as their fields do: it never goes back from what is being
+    /// typed, so a dialog around the field closes on the next Escape. On
+    /// macOS, Linux and the web a field in the newest dialog hands it to
+    /// the dialog instead, as native dialogs close on the first Escape: it
+    /// goes back there and the field keeps the focus. A composition keeps
+    /// it for the input method, and the phones' fields do nothing with it.
+    fn escape_field(&mut self, id: NodeId) -> bool {
         let leaves = self.environment.desktop() || self.environment.os == Os::Web;
         if !leaves
             || self
@@ -744,10 +764,78 @@ impl Headless {
                 .input(id)
                 .is_none_or(|i| i.composition.is_some())
         {
-            return;
+            return false;
         }
         self.key_press(id, "Escape");
+        if matches!(self.environment.os, Os::MacOs | Os::Linux | Os::Web)
+            && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+            && self
+                .screen
+                .newest_modal()
+                .is_some_and(|modal| self.screen.within(id, modal))
+        {
+            return true;
+        }
         self.move_focus(None);
+        false
+    }
+
+    /// Like iOS selectAll: and deleteBackward, without a hardware key event.
+    pub(super) fn software_edit(&mut self, id: NodeId, key: &str) -> Result<(), String> {
+        if !self.screen.in_focus_scope(id) {
+            return Ok(());
+        }
+        if key == "mod+a"
+            && self
+                .screen
+                .edit_menu()
+                .is_some_and(|(target, _)| target == id)
+        {
+            self.send(
+                id,
+                EventKind::EditAction,
+                EventPayload::Map(vec![(
+                    "action",
+                    PayloadValue::Str(nsh_core::EditAction::SelectAll.js_name().into()),
+                )]),
+            );
+        } else if !self.soft_edit_binding(key)? {
+            match key {
+                "mod+a" => self.select_all(id),
+                "backspace" => self.backspace(id),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    /// A component with its own document (Editor) registers its editing
+    /// actions while focused. Its soft Select All and Delete act there too,
+    /// without delivering hardware keys to application shortcuts.
+    fn soft_edit_binding(&self, keys: &str) -> Result<bool, String> {
+        let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
+        let window = self
+            .windows
+            .as_ref()
+            .and_then(|w| w.focused())
+            .unwrap_or(ROOT_ID);
+        let binding = self.screen.keymap().and_then(|map| {
+            map.bindings().iter().rev().find(|binding| {
+                binding.for_focus
+                    && binding.in_text
+                    && binding.keystroke == stroke
+                    && binding.window.is_none_or(|w| w == window)
+            })
+        });
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        self.engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(f64::from(binding.id))),
+        );
+        Ok(!binding.pass_through)
     }
 
     /// Backspace in input `id`: its last character goes.

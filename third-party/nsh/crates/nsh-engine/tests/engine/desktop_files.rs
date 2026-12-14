@@ -1,4 +1,4 @@
-//! `openPath`, `revealPath` and `pickSavePath` of `nsh/desktop`: what they
+//! `openPath`, `revealPath`, `moveToTrash` and `pickSavePath` of `nsh/desktop`: what they
 //! refuse before asking the platform (a relative path, a path the app's
 //! capabilities do not grant, a filter without extensions).
 
@@ -39,7 +39,7 @@ fn bundle(app: &str, tag: &str) -> Bundle {
 }
 
 const APP: &str = r#"import { mount, signal, Text } from "nsh";
-import { openPath, pickSavePath, revealPath } from "nsh/desktop";
+import { moveToTrash, openPath, pickSavePath, revealPath } from "nsh/desktop";
 
 const log = signal<string[]>([]);
 const say = (s: string) => log.set([...log(), s]);
@@ -47,6 +47,8 @@ const fail = (what: string) => (e: any) => say(`${what} ${e.name} ${e.code ?? ""
 
 Promise.resolve().then(() => openPath("notes.md")).catch(fail("relative"));
 Promise.resolve().then(() => revealPath("/nsh-test-not-granted/file.md")).catch(fail("ungranted"));
+Promise.resolve().then(() => moveToTrash("notes.md")).catch(fail("trash-relative"));
+Promise.resolve().then(() => moveToTrash("/nsh-test-not-granted/file.md")).catch(fail("trash-ungranted"));
 Promise.resolve()
   .then(() => pickSavePath({ filters: [{ name: "None", extensions: [] }] }))
   .catch(fail("filter"));
@@ -55,7 +57,7 @@ Promise.resolve().then(() => pickSavePath({ directory: "docs" })).catch(fail("di
 mount(() => <Text>{log().join(" | ")}</Text>);
 "#;
 
-/// The app's text once it holds four results.
+/// The app's text once it holds six results.
 fn run(os: Os) -> String {
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
@@ -70,7 +72,7 @@ fn run(os: Os) -> String {
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let mut last = String::new();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && last.matches(" | ").count() < 3 {
+    while std::time::Instant::now() < deadline && last.matches(" | ").count() < 5 {
         if let Ok(batch) = rx.recv_timeout(Duration::from_millis(100)) {
             for item in batch.items {
                 if let MountItem::Text { text, .. } = item {
@@ -88,6 +90,11 @@ fn local_file_calls_refuse_what_they_never_do() {
     let last = run(Os::Linux);
     assert!(last.contains("relative TypeError"), "{last}");
     assert!(last.contains("ungranted Error ERR_ACCESS_DENIED"), "{last}");
+    assert!(last.contains("trash-relative TypeError"), "{last}");
+    assert!(
+        last.contains("trash-ungranted Error ERR_ACCESS_DENIED"),
+        "{last}"
+    );
     assert!(last.contains("filter RangeError"), "{last}");
     assert!(last.contains("directory TypeError"), "{last}");
 }
@@ -98,7 +105,7 @@ fn local_file_calls_are_desktop_only() {
         let last = run(os);
         assert_eq!(
             last.matches("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM").count(),
-            4,
+            6,
             "{os:?}: {last}"
         );
     }

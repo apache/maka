@@ -88,8 +88,8 @@ impl Range {
     /// and `max` is always reachable). Steps count from `min`, not from 0
     /// (`gpui-base` rounds `value / step`, which leaves a range starting
     /// off the step's grid, `min` 1 with `step` 2, between its values).
-    /// The result carries no more decimals than the step and `min`, so
-    /// `0.1 + 0.2` snaps to `0.3`.
+    /// The result carries no more decimals than the step, `min`, and `max`,
+    /// so `0.1 + 0.2` snaps to `0.3` and an off-grid `max` is preserved.
     pub(crate) fn snap(&self, v: f64) -> f64 {
         let v = self.clamp(v);
         if self.step == 0.0 {
@@ -102,10 +102,28 @@ impl Range {
         self.clamp(self.round(nearest))
     }
 
-    /// `v` rounded to the decimals of the step and `min`.
+    /// One keyboard step: `step`, or a hundredth of the range when it has
+    /// none.
+    fn key_step(&self) -> f64 {
+        if self.step > 0.0 {
+            self.step
+        } else {
+            (self.max - self.min) * FREE_STEP
+        }
+    }
+
+    /// The decimals of the range's step (or a free slider's keyboard step),
+    /// `min`, and `max`.
+    fn decimals(&self) -> i32 {
+        decimals(self.key_step())
+            .max(decimals(self.min))
+            .max(decimals(self.max))
+    }
+
+    /// `v` rounded to the decimals of the step, `min`, and `max`, so float
+    /// noise on the grid drops away while an off-grid `max` stays reachable.
     fn round(&self, v: f64) -> f64 {
-        let d = decimals(self.step).max(decimals(self.min));
-        let scale = 10f64.powi(d);
+        let scale = 10f64.powi(self.decimals());
         (v * scale).round() / scale
     }
 
@@ -141,14 +159,19 @@ impl Range {
     /// arrow key and a screen reader's increment do. Without a step, a
     /// hundredth of the range is one.
     pub(crate) fn step_by(&self, v: f64, steps: f64) -> f64 {
-        let step = if self.step > 0.0 {
-            self.step
-        } else {
-            (self.max - self.min) * FREE_STEP
-        };
+        let step = self.key_step();
         let from = self.clamp(v);
         let next = from + steps * step;
         if self.step > 0.0 {
+            // From an off-grid `max` (a value of its own), a step down
+            // reaches the last grid value below it, not the one before.
+            if steps < 0.0 && from >= self.max {
+                let whole = ((self.max - self.min) / step + 1e-9).floor();
+                let last = self.round(self.min + whole * step);
+                if last < self.max {
+                    return self.snap(last + (steps + 1.0) * step);
+                }
+            }
             // From a value off the grid (the app's), the first step lands
             // on the grid in its direction rather than one step away.
             let snapped = self.snap(next);
@@ -178,10 +201,11 @@ impl Range {
         }
     }
 
-    /// `v` as text, with the decimals of the step and `min` and no
-    /// trailing zeros (`2.5`, `3`): what screen readers say.
+    /// `v` as text, with the decimals of the step (or a free slider's
+    /// keyboard step), `min`, and `max`, and no trailing zeros (`2.5`, `3`):
+    /// what screen readers say.
     pub(crate) fn format(&self, v: f64) -> String {
-        let d = decimals(self.step).max(decimals(self.min)) as usize;
+        let d = self.decimals() as usize;
         let text = format!("{v:.d$}");
         let text = if text.contains('.') {
             text.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -374,6 +398,19 @@ mod tests {
         assert_eq!(r.snap(9.4), 9.0);
         assert_eq!(r.snap(9.6), 10.0);
         assert_eq!(r.snap(12.0), 10.0);
+        // `max` carrying more decimals than `step` and `min` stays reachable
+        // without changing values on the grid.
+        let frac = linear(0.0, 10.4, 1.0);
+        assert_eq!(frac.snap(5.3), 5.0);
+        assert_eq!(frac.snap(10.1), 10.0);
+        assert_eq!(frac.snap(10.3), 10.4);
+        assert_eq!(frac.snap(10.4), 10.4);
+        assert_eq!(frac.step_by(10.0, 1.0), 10.4);
+        // A step down from it lands on the last whole step, not past it.
+        assert_eq!(frac.step_by(10.4, -1.0), 10.0);
+        assert_eq!(frac.step_by(10.0, -1.0), 9.0);
+        assert_eq!(r.step_by(10.0, -1.0), 9.0);
+        assert_eq!(linear(0.0, 0.3, 0.1).step_by(0.3, -1.0), 0.2);
     }
 
     #[test]
@@ -445,6 +482,16 @@ mod tests {
         assert_eq!(linear(0.0, 100.0, 1.0).format(40.0), "40");
         assert_eq!(linear(0.0, 1.0, 0.01).format(0.3), "0.3");
         assert_eq!(linear(-1.0, 1.0, 1.0).format(-0.0), "0");
+        // An off-grid `max` keeps its decimals; on-grid values stay unchanged.
+        let frac = linear(0.0, 10.4, 1.0);
+        assert_eq!(frac.format(10.4), "10.4");
+        assert_eq!(frac.format(10.0), "10");
+        assert_eq!(frac.format(5.0), "5");
+        // A continuous slider (`step == 0`) uses its keyboard step's decimals.
+        let free = linear(0.0, 1.0, 0.0);
+        assert_eq!(free.format(0.35), "0.35");
+        assert_eq!(free.format(0.3), "0.3");
+        assert_eq!(free.format(0.0), "0");
     }
 
     #[test]

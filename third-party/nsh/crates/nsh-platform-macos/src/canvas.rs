@@ -1077,6 +1077,8 @@ impl<'a> Replay<'a> {
     ) -> Self {
         #[cfg(test)]
         REPLAYS.with(|n| n.set(n.get() + 1));
+        // Shadow images a drawing stopped using go, shadows drawn here or not.
+        nsh_platform_apple::canvas_shadow::sweep();
         Replay {
             c,
             args,
@@ -1441,7 +1443,6 @@ impl<'a> Replay<'a> {
                     path,
                     m,
                     rule == FillRule::EvenOdd,
-                    color.0,
                     &cg,
                     (shape.0 & 0xff) as u8,
                     blur * scale,

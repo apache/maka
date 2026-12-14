@@ -22,6 +22,7 @@ import {
   Clipboard,
   computed,
   fontScale,
+  Image,
   Scroll,
   signal,
   Text,
@@ -35,8 +36,10 @@ import {
   type MenuButtonItem,
   TextView,
   type TextViewImage,
+  type TextViewImageContext,
 } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
+import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -54,9 +57,101 @@ function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
 }
 
-function replyImage(image: TextViewImage, linked: boolean, preview: (id: string) => void) {
-  const id = /^attachment:([A-Za-z0-9_-]+)$/.exec(image.src)?.[1];
-  if (!id || linked) {
+type ReplyImages = {
+  inlineImage: AttachmentPreview['inlineImage'];
+  onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
+};
+
+function ReplyImage(
+  props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
+) {
+  const loaded = props.inlineImage(() => props.id);
+  const size = () => loaded()?.size;
+  const linked = () => props.context.link != null;
+  // Inline attachments are measured without a paragraph width constraint.
+  const thumbnail = () =>
+    props.context.flow === 'inline'
+      ? Math.max(props.context.lineHeight, spacing.rowMinHeight)
+      : undefined;
+  const frame = () => ({
+    width: thumbnail() ?? size()?.width,
+    height: thumbnail(),
+    maxWidth: '100%' as const,
+  });
+  const failed = signal<string | undefined>(undefined);
+  const content = () => (
+    <If
+      when={loaded()?.url !== failed() ? loaded()?.url : undefined}
+      else={
+        <Text
+          style={{
+            ...type.body,
+            color: token('primary'),
+            numberOfLines: thumbnail() ? 1 : undefined,
+          }}
+        >
+          {props.name}
+        </Text>
+      }
+    >
+      {(url) => (
+        <Image
+          src={url()}
+          accessibilityLabel={props.name}
+          onError={({ message }) => {
+            console.warn('Could not display reply image', message);
+            failed.set(url());
+          }}
+          style={{
+            width: '100%',
+            maxWidth: '100%',
+            height: thumbnail(),
+            aspectRatio: !thumbnail() && size() ? size()!.width / size()!.height : undefined,
+            objectFit: 'contain',
+            pointerEvents: 'none',
+          }}
+        />
+      )}
+    </If>
+  );
+  return (
+    <View
+      style={{
+        maxWidth: '100%',
+        alignItems: 'flex-start',
+        pointerEvents: linked() ? 'none' : undefined,
+      }}
+    >
+      <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
+        <Button
+          accessibilityLabel={tr('Preview {name}', { name: props.name })}
+          style={{
+            ...frame(),
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'flex-start',
+          }}
+          onPress={() =>
+            props.onPreviewImage({
+              location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+            })
+          }
+        >
+          {content()}
+        </Button>
+      </If>
+    </View>
+  );
+}
+
+function replyImage(
+  image: TextViewImage,
+  context: TextViewImageContext,
+  props: Partial<ReplyImages>,
+) {
+  const id = /^(?:maka:\/\/runtime\/attachments\/|attachment:)([A-Za-z0-9_-]+)$/.exec(
+    image.src,
+  )?.[1];
+  if (!id || !props.inlineImage || !props.onPreviewImage) {
     return (
       <TextView
         style={{ pointerEvents: 'none' }}
@@ -64,15 +159,13 @@ function replyImage(image: TextViewImage, linked: boolean, preview: (id: string)
       />
     );
   }
-  const name = image.alt?.trim();
   return (
-    <ActionButton
-      title={name ? tr('Preview {name}', { name }) : tr('Original image')}
-      icon="photo"
-      compact
-      minHeight={spacing.rowMinHeight}
-      variant="glassSecondary"
-      onPress={() => preview(id)}
+    <ReplyImage
+      id={id}
+      name={image.alt?.trim() || tr('Original image')}
+      context={context}
+      inlineImage={props.inlineImage}
+      onPreviewImage={props.onPreviewImage}
     />
   );
 }
@@ -80,7 +173,8 @@ function replyImage(image: TextViewImage, linked: boolean, preview: (id: string)
 export function MessageBody(props: {
   rootId: string;
   row: HistoryRow;
-  onPreviewImage?: (id: string) => void;
+  inlineImage?: ReplyImages['inlineImage'];
+  onPreviewImage?: ReplyImages['onPreviewImage'];
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text?: string) => boolean;
@@ -145,9 +239,10 @@ export function MessageBody(props: {
             <TextView
               markdown={props.row.text}
               renderImage={
-                props.onPreviewImage && props.row.text.includes('attachment:')
-                  ? (image, context) =>
-                      replyImage(image, context.link != null, props.onPreviewImage!)
+                props.inlineImage &&
+                (props.row.text.includes('attachment:') ||
+                  props.row.text.includes('maka://runtime/attachments/'))
+                  ? (image, context) => replyImage(image, context, props)
                   : undefined
               }
               sourceId={sourceId()}
@@ -571,28 +666,31 @@ export function DraftQuoteStrip(props: {
       >
         <If when={width() > 0}>
           <Each of={[layout()]} key={(key) => key}>
-            {() => (
-              <Scroll
-                testID="chat-draft-quote-scroll"
-                horizontal
-                pagingEnabled
-                scrollable={props.items.length > 1}
-                bounces={false}
-                scrollsToTop={false}
-                scrollbar={false}
-                keyboardShouldPersistTaps="handled"
-                style={{ flex: 1 }}
-                contentOffset={{ x: index() * width() }}
-                onScrollEnd={({ offset }) => {
-                  const item = props.items[Math.round(offset.x / width())];
-                  if (item) props.onSelect(item.id);
-                }}
-              >
-                <Each of={props.items} key={(item) => item.id}>
-                  {(item) => row(item())}
-                </Each>
-              </Scroll>
-            )}
+            {() => {
+              const initialOffset = { x: index() * width() };
+              return (
+                <Scroll
+                  testID="chat-draft-quote-scroll"
+                  horizontal
+                  pagingEnabled
+                  scrollable={props.items.length > 1}
+                  bounces={false}
+                  scrollsToTop={false}
+                  scrollbar={false}
+                  keyboardShouldPersistTaps="handled"
+                  style={{ flex: 1 }}
+                  contentOffset={initialOffset}
+                  onScrollEnd={({ offset }) => {
+                    const item = props.items[Math.round(offset.x / width())];
+                    if (item) props.onSelect(item.id);
+                  }}
+                >
+                  <Each of={props.items} key={(item) => item.id}>
+                    {(item) => row(item())}
+                  </Each>
+                </Scroll>
+              );
+            }}
           </Each>
         </If>
       </View>

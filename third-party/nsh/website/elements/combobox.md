@@ -212,6 +212,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `groupClass`, `groupStyle` | `.group_class(..)`, `.group_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Each section's header. |
 | `inputClass`, `inputStyle` | `.input_class(..)`, `.input_style(..)` | `string`, `StyleProp<InputStyle>` | none | The input: `focus:` while it edits, `disabled:` with the combobox. |
 | `inputTestID` | `.input_test_id(..)` | `string` | none | The id UI tests find the input by (`id:` in `nsh/test`), as `testID` names the combobox's own view. |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | false | The input takes the keyboard focus once shown (`Input`'s), on the desktops: a form dialog's first field is often a combobox. On a phone, focusing the input opens the list as a tap does, over the software keyboard, so leave it unset there. |
 | `footerClass`, `footerStyle` | `.footer_class(..)`, `.footer_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The footer, below the rows. |
 | `clearButtonClass`, `clearButtonStyle` | `.clear_button_class(..)`, `.clear_button_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The clear button (`cleanable`). |
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | none | The content of the clear button. |
@@ -239,6 +240,13 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 They come in this order: `onChange` for a choice, or `onCancel` for a close without one, then `onOpenChange`, then
 `onConfirm` as the list closes, then `onOpen` or `onClose` once the list is shown or gone.
 
+## Ref methods
+
+| Method | Rust | Description |
+|---|---|---|
+| `focus()` | `focus()` (`ComboboxApi`) | Takes the keyboard focus into the input and shows the software keyboard, as a press on an `Input` does. The list stays as it is, on touch screens too, where a tap that focuses the input opens it. A disabled combobox stays unfocused. |
+| `node` | `node()` (`ComponentRef`) | The combobox's host view, the `ViewRef` its `ref` gave before it had methods. |
+
 ## Parts
 
 | Part | Where | Styled with |
@@ -264,7 +272,8 @@ letters and digits are typed into the input, which filters the list, rather than
 list; Return toggles the highlighted item with `multiple` and keeps the list open; Cmd+Return on a Mac (Ctrl+Return
 elsewhere) closes it and confirms. Tab and Shift+Tab close the open list and move the focus to the next or previous
 control. When the list closes otherwise on the desktops, the input keeps the focus, unless the choice's `onChange` moved
-it to another view.
+it to another view. Home and End stay with the focused input for text editing, even when the query is empty.
+Page Up and Page Down move the highlight by a page.
 
 ## Accessibility
 

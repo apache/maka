@@ -1950,6 +1950,7 @@ export function createConversationController(
           earlierHistory.set(result.before == null ? null : { ...edge, cursor: result.before });
         });
       }
+      return true;
     } catch (cause) {
       if (current()) {
         earlierState.set({ kind: 'failed', generation });

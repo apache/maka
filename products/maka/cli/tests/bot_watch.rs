@@ -342,8 +342,7 @@ async fn bot_reports_a_worker_on_its_current_route() {
     let sandbox = Sandbox::new().await.unwrap();
     let rebound = sandbox.home.join("rebound");
     tokio::fs::create_dir_all(&rebound).await.unwrap();
-    let mut hosts = Vec::new();
-    hosts.push(Host::spawn(&sandbox).unwrap());
+    let mut hosts = vec![Host::spawn(&sandbox).unwrap()];
     let (client, _) = hosts.last_mut().unwrap().ready().await.unwrap();
     let connection = save_connection(&client, &base).await;
 
@@ -1213,34 +1212,37 @@ async fn bot_controls_existing_sessions_tools_and_prompt() {
         "Bot SessionSend must preserve target session's configured model instead of overwriting with Bot's model"
     );
 
-    let outputs = tool_outputs.lock().unwrap();
-    assert!(
-        outputs.len() >= 5,
-        "expected 5 recorded tool results before sleep, got {}",
-        outputs.len()
-    );
-    assert!(
-        !outputs[0].contains("WebSearch"),
-        "WebSearch must not appear in Bot tool_search results, got: {}",
-        outputs[0]
-    );
-    let note_result: Value = serde_json::from_str(&outputs[2])
-        .unwrap_or_else(|err| panic!("NoteSearch must return valid JSON ({err}): {}", outputs[2]));
-    assert!(
-        note_result.get("notes").is_some(),
-        "NoteSearch must return a SearchOutput payload with notes, got: {note_result}"
-    );
-    assert_eq!(
-        outputs[3].trim(),
-        "true",
-        "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
-        outputs[3]
-    );
-    assert!(
-        outputs[5].contains(&created_task_id),
-        "Bot ScheduledTask list must include user-created tasks across conversations, got: {}",
-        outputs[5]
-    );
+    {
+        let outputs = tool_outputs.lock().unwrap();
+        assert!(
+            outputs.len() >= 5,
+            "expected 5 recorded tool results before sleep, got {}",
+            outputs.len()
+        );
+        assert!(
+            !outputs[0].contains("WebSearch"),
+            "WebSearch must not appear in Bot tool_search results, got: {}",
+            outputs[0]
+        );
+        let note_result: Value = serde_json::from_str(&outputs[2]).unwrap_or_else(|err| {
+            panic!("NoteSearch must return valid JSON ({err}): {}", outputs[2])
+        });
+        assert!(
+            note_result.get("notes").is_some(),
+            "NoteSearch must return a SearchOutput payload with notes, got: {note_result}"
+        );
+        assert_eq!(
+            outputs[3].trim(),
+            "true",
+            "RequestMemoryExtraction must record a real automatic memory mark for a Bot user run, got: {}",
+            outputs[3]
+        );
+        assert!(
+            outputs[5].contains(&created_task_id),
+            "Bot ScheduledTask list must include user-created tasks across conversations, got: {}",
+            outputs[5]
+        );
+    }
     let task_after = call(
         &client,
         "agent",
@@ -2817,7 +2819,8 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
     let shared_worker: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_bot_att: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let shared_worker_audio_uri: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let observed_bot_tools: Arc<Mutex<Option<Vec<(String, String)>>>> = Arc::new(Mutex::new(None));
+    type ObservedTools = Arc<Mutex<Option<Vec<(String, String)>>>>;
+    let observed_bot_tools: ObservedTools = Arc::new(Mutex::new(None));
     let observed_local_read_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let observed_local_video_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let observed_wake_artifacts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -2875,10 +2878,11 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                         .finish(FinishReason::ToolCalls)
                         .with_usage(Usage::new(10, 5));
                 }
-                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-audio") {
-                    if !body.contains("Cross-session audio") && !body.contains("failed") {
-                        *oaro.lock().unwrap() = true;
-                    }
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-audio")
+                    && !body.contains("Cross-session audio")
+                    && !body.contains("failed")
+                {
+                    *oaro.lock().unwrap() = true;
                 }
                 if !tool_outputs.iter().any(|(id, _)| *id == "b-sleep-audio") {
                     return TurnPlan::new()
@@ -2895,7 +2899,7 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                 let uri = user_text
                     .split_whitespace()
                     .find(|tok| tok.starts_with("maka://session/") && tok.contains("/attachments/"))
-                    .map(|tok| tok.trim_end_matches(|c: char| matches!(c, ')' | ',' | '.' | '<')))
+                    .map(|tok| tok.trim_end_matches([')', ',', '.', '<']))
                     .expect("worker_artifacts must contain canonical maka:// URI")
                     .to_owned();
                 if !tool_outputs.iter().any(|(id, _)| *id == "b-read-chart") {
@@ -2904,10 +2908,11 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                         .finish(FinishReason::ToolCalls)
                         .with_usage(Usage::new(10, 5));
                 }
-                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-chart") {
-                    if !body.contains("failed") && !body.contains("error") {
-                        *ocro.lock().unwrap() = true;
-                    }
+                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-read-chart")
+                    && !body.contains("failed")
+                    && !body.contains("error")
+                {
+                    *ocro.lock().unwrap() = true;
                 }
                 if !tool_outputs.iter().any(|(id, _)| *id == "b-send-wake") {
                     return TurnPlan::new()
@@ -2969,24 +2974,23 @@ async fn bot_multimodal_ax_foundation_end_to_end() {
                     .with_usage(Usage::new(10, 5));
             }
 
-            if olre.lock().unwrap().is_none() {
-                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-read") {
-                    *olre.lock().unwrap() = Some((*body).to_owned());
-                }
+            if olre.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-read")
+            {
+                *olre.lock().unwrap() = Some((*body).to_owned());
             }
-            if olve.lock().unwrap().is_none() {
-                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-video")
-                {
-                    *olve.lock().unwrap() = Some((*body).to_owned());
-                }
+            if olve.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-local-video")
+            {
+                *olve.lock().unwrap() = Some((*body).to_owned());
             }
 
-            if sw.lock().unwrap().is_none() {
-                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-create") {
-                    let parsed: Value = serde_json::from_str(body).expect("SessionCreate JSON");
-                    if let Some(id) = session_id(&parsed) {
-                        *sw.lock().unwrap() = Some(id);
-                    }
+            if sw.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "b-create")
+            {
+                let parsed: Value = serde_json::from_str(body).expect("SessionCreate JSON");
+                if let Some(id) = session_id(&parsed) {
+                    *sw.lock().unwrap() = Some(id);
                 }
             }
 
@@ -3274,10 +3278,10 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
                     .finish(FinishReason::ToolCalls)
                     .with_usage(Usage::new(10, 5));
             }
-            if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-dup") {
-                if body.contains("Already sent: 2 message(s)") {
-                    *odo.lock().unwrap() = true;
-                }
+            if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-dup")
+                && body.contains("Already sent: 2 message(s)")
+            {
+                *odo.lock().unwrap() = true;
             }
             // 3. Reuse same messageId with different content (missing attachments) -> must fail.
             if !tool_outputs.iter().any(|(id, _)| *id == "su-mismatch") {
@@ -3295,10 +3299,10 @@ async fn bot_send_user_delivers_projected_worker_attachments_and_attachment_only
                     .finish(FinishReason::ToolCalls)
                     .with_usage(Usage::new(10, 5));
             }
-            if ome.lock().unwrap().is_none() {
-                if let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-mismatch") {
-                    *ome.lock().unwrap() = Some((*body).to_owned());
-                }
+            if ome.lock().unwrap().is_none()
+                && let Some((_, body)) = tool_outputs.iter().find(|(id, _)| *id == "su-mismatch")
+            {
+                *ome.lock().unwrap() = Some((*body).to_owned());
             }
             if !tool_outputs.iter().any(|(id, _)| *id == "su-sleep") {
                 return TurnPlan::new()

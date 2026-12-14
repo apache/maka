@@ -166,6 +166,27 @@ or a TSX `text={label()}` reads a signal, the new value is sent when the signal 
 
 Props carry JSON values; keep the interface to data (functions and class instances stay in the app).
 
+### How props arrive
+
+- **One prop at a time.** `setProp` is called once per prop, never with several together. When two props change in the
+  same update, the component gets two calls.
+- **In no set order.** Do not rely on the order the app wrote the props in, or on the order of the calls at creation
+  or in one update. A component that needs two props to act (a latitude and a longitude) must be correct after each
+  call alone.
+- **Equal values are dropped.** Setting a prop to the value it already has sends nothing, so the component cannot tell
+  "set again" from "unchanged".
+
+Two patterns cover what these rules leave out. A value the component must act on every time, even when it is the same
+(re-center the map on the same point, replay a sound), is a [command](#commands): commands are not deduplicated and run
+after the prop changes made before them. Props the component must read together are one object-valued prop, which
+arrives as one call with a consistent value:
+
+```tsx
+// Not: <MapView latitude={lat()} longitude={lng()} />, which arrives as two calls in either order.
+<MapView center={{ latitude: lat(), longitude: lng() }} />;
+map?.command("recenter"); // acts again on the same center
+```
+
 ### Animated props
 
 A prop can also be an animated value: an `AnimatedValue`, or a node derived from one (`interpolate`, a scroll view's

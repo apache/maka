@@ -93,7 +93,7 @@ pub enum TableProblem {
 /// relative to the start of the table's content (the position of the
 /// first row is 0, of its first cell 1). A cell spanning several columns
 /// or rows covers several slots.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct TableMap {
     /// The columns.
@@ -104,6 +104,20 @@ pub struct TableMap {
     pub map: Vec<usize>,
     /// What is wrong with the table's shape; empty for a sound table.
     pub problems: Vec<TableProblem>,
+    /// Every cell's rectangle indexed by relative cell offset, sorted by
+    /// offset for O(log C) lookups in [`TableMap::try_find_cell`].
+    rects: Vec<(usize, Rect)>,
+    /// First non-zero `colwidth` per column in slot order.
+    col_widths: Vec<Option<Points>>,
+}
+
+impl PartialEq for TableMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.map == other.map
+            && self.problems == other.problems
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +166,8 @@ impl TableMap {
                 height: 0,
                 map: Vec::new(),
                 problems: vec![TableProblem::TooLarge],
+                rects: Vec::new(),
+                col_widths: Vec::new(),
             };
         };
         let mut map = vec![0usize; slots];
@@ -161,6 +177,9 @@ impl TableMap {
         let mut problems = Vec::new();
         // Per column: the width most cells give it and how many do.
         let mut col_widths: Vec<Option<(f64, usize)>> = vec![None; width];
+        let mut first_col_widths: Vec<Option<Points>> = vec![None; width];
+        let mut rects: Vec<(usize, Rect)> = Vec::new();
+        let mut has_collision = false;
         let mut map_pos = 0;
         let mut pos = 0;
         for row in 0..height {
@@ -177,6 +196,7 @@ impl TableMap {
                 let cell = row_node.child(i);
                 let (colspan, rowspan) = (colspan(cell), rowspan(cell));
                 let colwidth = colwidth(cell);
+                let cell_start = map_pos;
                 for h in 0..rowspan {
                     if h + row >= height {
                         problems.push(TableProblem::OverlongRowspan {
@@ -191,6 +211,7 @@ impl TableMap {
                         if slot < map.len() && map[slot] == 0 {
                             map[slot] = pos;
                         } else {
+                            has_collision = true;
                             problems.push(TableProblem::Collision {
                                 row,
                                 pos,
@@ -210,6 +231,23 @@ impl TableMap {
                                 }
                                 Some(_) => {}
                                 None => col_widths[col] = Some((col_w, 1)),
+                            }
+                        }
+                    }
+                }
+                if !has_collision && width > 0 && cell_start < map.len() {
+                    let left = cell_start % width;
+                    let top = cell_start / width;
+                    let right = (left + colspan).min(width);
+                    let bottom = (top + rowspan).min(height);
+                    if left < right && top < bottom {
+                        rects.push((pos, Rect::new(left, top, right, bottom)));
+                    }
+                    if let Some(cw) = &colwidth {
+                        for (j, &w_val) in cw.iter().enumerate() {
+                            let col = (cell_start + j) % width;
+                            if w_val > 0.0 && first_col_widths[col].is_none() {
+                                first_col_widths[col] = Some(px(w_val as f32));
                             }
                         }
                     }
@@ -234,11 +272,17 @@ impl TableMap {
         if width == 0 || height == 0 {
             problems.push(TableProblem::ZeroSized);
         }
+        if has_collision {
+            rects = scan_cells(&map, width, height);
+            first_col_widths = scan_column_widths(&map, width, table);
+        }
         let mut table_map = TableMap {
             width,
             height,
             map,
             problems,
+            rects,
+            col_widths: first_col_widths,
         };
         let bad_widths = col_widths
             .iter()
@@ -300,6 +344,16 @@ impl TableMap {
 
     /// The rectangle the cell at `pos` covers, if a cell is there.
     pub fn try_find_cell(&self, pos: usize) -> Option<Rect> {
+        if pos == 0 {
+            return self.try_find_cell_scan(0);
+        }
+        self.rects
+            .binary_search_by_key(&pos, |&(p, _)| p)
+            .ok()
+            .map(|i| self.rects[i].1)
+    }
+
+    fn try_find_cell_scan(&self, pos: usize) -> Option<Rect> {
         let i = self.map.iter().position(|&p| p == pos)?;
         let left = i % self.width;
         let top = i / self.width;
@@ -320,12 +374,7 @@ impl TableMap {
     ///
     /// When no cell of the table is at `pos`.
     pub fn col_count(&self, pos: usize) -> usize {
-        let i = self
-            .map
-            .iter()
-            .position(|&p| p == pos)
-            .unwrap_or_else(|| panic!("no cell with offset {pos} found"));
-        i % self.width
+        self.find_cell(pos).left
     }
 
     /// The cell next to the cell at `pos` along `axis` toward `dir`
@@ -420,32 +469,61 @@ impl TableMap {
     /// Every cell with the rectangle it covers, in document order: what a
     /// view lays a table's grid out with.
     pub fn cells(&self) -> Vec<(usize, Rect)> {
-        let mut cells: Vec<(usize, Rect)> = Vec::new();
-        let mut seen = FxHashSet::default();
-        // A cell's first slot in reading order is its top left corner, as
-        // `try_find_cell` finds it; spreading from there, rather than
-        // searching the map again for each cell, keeps this linear in the
-        // slots.
-        for (i, &pos) in self.map.iter().enumerate() {
-            if pos == 0 || !seen.insert(pos) {
-                continue;
-            }
-            let (left, top) = (i % self.width, i / self.width);
-            let mut right = left + 1;
-            let mut bottom = top + 1;
-            while right < self.width && self.map[i + (right - left)] == pos {
-                right += 1;
-            }
-            while bottom < self.height && self.map[i + self.width * (bottom - top)] == pos {
-                bottom += 1;
-            }
-            cells.push((pos, Rect::new(left, top, right, bottom)));
-        }
-        if !cells.windows(2).all(|w| w[0].0 < w[1].0) {
-            crate::sort::sort_by_key(&mut cells, |(pos, _)| *pos);
-        }
-        cells
+        self.rects.clone()
     }
+
+    /// Borrowed view of [`Self::cells`], sorted by cell offset.
+    pub(crate) fn cells_slice(&self) -> &[(usize, Rect)] {
+        &self.rects
+    }
+}
+
+fn scan_cells(map: &[usize], width: usize, height: usize) -> Vec<(usize, Rect)> {
+    let mut cells: Vec<(usize, Rect)> = Vec::new();
+    let mut seen = FxHashSet::default();
+    for (i, &pos) in map.iter().enumerate() {
+        if pos == 0 || !seen.insert(pos) {
+            continue;
+        }
+        let (left, top) = (i % width, i / width);
+        let mut right = left + 1;
+        let mut bottom = top + 1;
+        while right < width && map[i + (right - left)] == pos {
+            right += 1;
+        }
+        while bottom < height && map[i + width * (bottom - top)] == pos {
+            bottom += 1;
+        }
+        cells.push((pos, Rect::new(left, top, right, bottom)));
+    }
+    if !cells.windows(2).all(|w| w[0].0 < w[1].0) {
+        crate::sort::sort_by_key(&mut cells, |(pos, _)| *pos);
+    }
+    cells
+}
+
+fn scan_column_widths(map: &[usize], width: usize, table: &Node) -> Vec<Option<Points>> {
+    let mut widths: Vec<Option<Points>> = vec![None; width];
+    let mut seen = FxHashSet::default();
+    for (i, &pos) in map.iter().enumerate() {
+        if pos == 0 || !seen.insert(pos) {
+            continue;
+        }
+        let Some(cell) = table.node_at(pos) else {
+            continue;
+        };
+        let Some(colwidth) = cell.attrs().get("colwidth").and_then(Value::as_array) else {
+            continue;
+        };
+        for (j, value) in colwidth.iter().enumerate() {
+            let w = value.as_f64().unwrap_or(0.0);
+            let col = (i + j) % width.max(1);
+            if w > 0.0 && col < widths.len() && widths[col].is_none() {
+                widths[col] = Some(px(w as f32));
+            }
+        }
+    }
+    widths
 }
 
 /// A direction of movement in a table.
@@ -532,28 +610,8 @@ pub(crate) fn width_json(width: f64) -> Value {
 }
 
 /// The widths of `table`'s columns from a precomputed `map`.
-pub(crate) fn column_widths_in(map: &TableMap, table: &Node) -> Vec<Option<Points>> {
-    let mut widths: Vec<Option<Points>> = vec![None; map.width];
-    let mut seen = FxHashSet::default();
-    for (i, &pos) in map.map.iter().enumerate() {
-        if pos == 0 || !seen.insert(pos) {
-            continue;
-        }
-        let Some(cell) = table.node_at(pos) else {
-            continue;
-        };
-        let Some(colwidth) = cell.attrs().get("colwidth").and_then(Value::as_array) else {
-            continue;
-        };
-        for (j, value) in colwidth.iter().enumerate() {
-            let width = value.as_f64().unwrap_or(0.0);
-            let col = (i + j) % map.width.max(1);
-            if width > 0.0 && col < widths.len() && widths[col].is_none() {
-                widths[col] = Some(px(width as f32));
-            }
-        }
-    }
-    widths
+pub(crate) fn column_widths_in(map: &TableMap, _table: &Node) -> Vec<Option<Points>> {
+    map.col_widths.clone()
 }
 
 /// The widths of `table`'s columns as its cells' `colwidth`s give them
@@ -624,5 +682,124 @@ mod tests {
         let config = EditorStateConfig::new(schema()).doc(doc(vec![wide]));
         let state = EditorState::create(config).unwrap();
         assert!(super::super::fix_tables(&state, None).is_none());
+    }
+
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_table_map_hot_paths() {
+        use std::{hint::black_box, time::Instant};
+
+        use super::super::CellSelection;
+
+        let (rows, cols) = (128, 8);
+        let t = table(
+            (0..rows)
+                .map(|r| tr((0..cols).map(|c| td(&format!("r{r}c{c}"))).collect()))
+                .collect(),
+        );
+        let d = doc(vec![t]);
+        let tbl = d.child(0).clone();
+        let map = TableMap::compute(&tbl);
+        let positions: Vec<usize> = map.cells().into_iter().map(|(p, _)| p).collect();
+
+        let rounds = 50u32;
+        let time = |f: &mut dyn FnMut()| -> f64 {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                f();
+            }
+            start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds)
+        };
+
+        let compute_us = time(&mut || {
+            black_box(TableMap::compute(&tbl));
+        });
+        let find_all_us = time(&mut || {
+            for &p in &positions {
+                black_box(map.try_find_cell(p));
+            }
+        });
+        let col_count_all_us = time(&mut || {
+            for &p in &positions {
+                black_box(map.col_count(p));
+            }
+        });
+        let cells_us = time(&mut || {
+            black_box(map.cells());
+        });
+        let widths_us = time(&mut || {
+            black_box(column_widths_in(&map, &tbl));
+        });
+        let sel = CellSelection::create(&d, 1 + positions[0], Some(1 + *positions.last().unwrap()))
+            .unwrap();
+        let cs = sel.as_custom::<CellSelection>().unwrap();
+        let copy_us = time(&mut || {
+            black_box(cs.cells_content());
+        });
+
+        eprintln!(
+            "TableMap 128x8 (1024 cells): compute={compute_us:.1}us try_find_cell*1024={find_all_us:.1}us col_count*1024={col_count_all_us:.1}us cells={cells_us:.1}us column_widths_in={widths_us:.1}us cells_content={copy_us:.1}us"
+        );
+    }
+
+    #[test]
+    fn cached_rects_and_col_widths_match_linear_scan_including_spans_and_collisions() {
+        let cell_with = |cs: usize, rs: usize, cw: Option<Vec<f64>>| {
+            let mut attrs = Attrs::new();
+            attrs.insert("colspan".into(), Value::from(cs as u64));
+            attrs.insert("rowspan".into(), Value::from(rs as u64));
+            if let Some(cw) = cw {
+                attrs.insert(
+                    "colwidth".into(),
+                    Value::Array(cw.into_iter().map(Value::from).collect()),
+                );
+            }
+            schema()
+                .node(
+                    "tableCell",
+                    Some(attrs),
+                    Fragment::from(vec![p("x")]),
+                    vec![],
+                )
+                .unwrap()
+        };
+
+        // Valid table with colspan, rowspan, and colwidths.
+        let valid = table(vec![
+            tr(vec![
+                cell_with(2, 1, Some(vec![100.0, 150.0])),
+                cell_with(1, 2, Some(vec![200.0])),
+            ]),
+            tr(vec![
+                cell_with(1, 1, Some(vec![100.0])),
+                cell_with(1, 1, None),
+            ]),
+        ]);
+        // Malformed table with collision and overlong rowspan.
+        let colliding = table(vec![
+            tr(vec![
+                cell_with(1, 3, Some(vec![80.0])),
+                cell_with(1, 1, None),
+            ]),
+            tr(vec![
+                cell_with(2, 1, Some(vec![90.0, 120.0])),
+                cell_with(1, 1, None),
+            ]),
+        ]);
+
+        for tbl in [valid, colliding] {
+            let map = TableMap::compute(&tbl);
+            assert_eq!(map.cells(), scan_cells(&map.map, map.width, map.height));
+            assert_eq!(
+                column_widths_in(&map, &tbl),
+                scan_column_widths(&map.map, map.width, &tbl)
+            );
+            for (pos, rect) in map.cells() {
+                assert_eq!(map.try_find_cell(pos), Some(rect));
+                assert_eq!(map.try_find_cell(pos), map.try_find_cell_scan(pos));
+                assert_eq!(map.col_count(pos), rect.left);
+            }
+            assert_eq!(map.try_find_cell(999_999), None);
+        }
     }
 }

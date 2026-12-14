@@ -547,10 +547,12 @@ pub struct Application {
     client: Client,
     adoptions: mpsc::Sender<Adoption>,
     stop: CancellationToken,
+    retiring: CancellationToken,
     source: Option<DeploymentRef>,
 }
 impl Drop for Application {
     fn drop(&mut self) {
+        self.retiring.cancel();
         self.stop.cancel();
     }
 }
@@ -1039,6 +1041,7 @@ impl Application {
             ..Default::default()
         });
         let stop = CancellationToken::new();
+        let retiring = CancellationToken::new();
         let preparation_resources =
             maka_capabilities::model_preparation::ModelPreparationResources::new(
                 maka_capabilities::model_preparation::PreparationPolicy::default(),
@@ -1073,12 +1076,19 @@ impl Application {
                 shutdown_recovery_grace,
                 priority_consumers,
             )
-            .run(receiver, controls, adoption_requests, stop.clone()),
+            .run(
+                receiver,
+                controls,
+                adoption_requests,
+                stop.clone(),
+                retiring.clone(),
+            ),
         );
         Ok(Self {
             client,
             adoptions,
             stop,
+            retiring,
             source,
         })
     }
@@ -1088,7 +1098,13 @@ impl Application {
     pub async fn ready(&self) -> Result<()> {
         self.client.ready().await
     }
+    /// Signal native owners that Host retirement has begun before transport drain
+    /// completes, without advancing plugin close ahead of physical transport cleanup.
+    pub fn notify_retiring(&self) {
+        self.retiring.cancel();
+    }
     pub async fn shutdown(&self) -> Result<()> {
+        self.retiring.cancel();
         self.stop.cancel();
         self.wait_closed().await
     }

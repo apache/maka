@@ -26,7 +26,11 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     ContentBlob, DriverDomain, Store,
-    session_history::snapshot::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest, Snapshot},
+    session_history::{
+        navigation::SourceFind,
+        snapshot::{IMPORT_TAPE_MAGIC, ImportedCaptureRequest, Snapshot},
+        source_tree::SourceTree,
+    },
 };
 use maka_event_log::{
     RootStore,
@@ -71,6 +75,22 @@ async fn store(base: &std::path::Path) -> (Arc<RootStore>, Store) {
     (root, store)
 }
 async fn assert_context(snapshot: &Snapshot, _root: &RootStore, _owner: &RunOwner) {
+    let tree = SourceTree::snapshot(snapshot).await.unwrap();
+    let found = tree
+        .find_page(
+            SourceFind {
+                query: "A界Z".into(),
+                after: None,
+                case_sensitive: true,
+                whole_word: false,
+                include_internal: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.matches.len(), 1);
+    assert!(found.matches[0].preview.contains("A界Z"));
     let full = snapshot.imported(None, 20).await.unwrap();
     assert_eq!(full.items.len(), 3, "browsing retains pre-summary history");
     let model = snapshot.model_messages(None, 1).await.unwrap();
@@ -109,13 +129,14 @@ async fn imported_context_boundary_keeps_history_and_survives_export() {
     let mut tape = tempfile::tempfile().unwrap();
     tape.write_all(IMPORT_TAPE_MAGIC).unwrap();
     let mut originals = Vec::new();
+    let user_message = format!("{}A界Z{}", "a".repeat(128 * 1024 - 1), "文".repeat(12_000));
     for (i, (role, text)) in [
         (HistoricalRole::Assistant, "Earlier Recall result"),
         (
             HistoricalRole::Context,
             "Work already completed; continue the outstanding task.",
         ),
-        (HistoricalRole::User, "Continue with the remaining work"),
+        (HistoricalRole::User, user_message.as_str()),
     ]
     .into_iter()
     .enumerate()

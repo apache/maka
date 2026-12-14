@@ -225,6 +225,8 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `strikethrough` | `Strikethrough` | 删除线文本。 |
 | `underline` | `Underline` | 下划线文本（`<u>`、`<ins>`）。 |
 | `highlight` | `Highlight` | 高亮文本（`<mark>`，圆角黄色底）。 |
+| `searchMatch` | `SearchMatch` | 搜索匹配项（`searchMatches`，半透明琥珀色底）。 |
+| `currentSearchMatch` | `CurrentSearchMatch` | 当前搜索匹配项（`currentSearchMatch`，更醒目的琥珀色底），在 `searchMatch` 之后应用。 |
 | `textStyle` | `TextStyle` | 带文档自己颜色的文字（`<span style="color: …">`、`<font color>`、`textStyle` 节点），浅色和深色外观下相同。它的类名和样式优先于文档的颜色，应用可以借此保留自己的颜色：`classes={{ textStyle: "dark:text-foreground" }}` 让这些文字在深色外观下用正文颜色。 |
 | `superscript`、`subscript` | `Superscript`, `Subscript` | 上标和下标（字号更小）。 |
 | `link` | `Link` | 链接（主题的 `primary` 色，带下划线）。 |
@@ -233,7 +235,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `mathBlock` | `MathBlock` | 公式块；没有 `renderMath` 时由 TextView 排版并居中。 |
 | `table` | `Table` | 表格：`renderTableActions` 的内容，然后是单元格的滚动视图。 |
 | `tableScroll` | `TableScroll` | 表格单元格的横向滚动视图：空间足够时各列适应内容宽度，较窄时换行收缩到每列的下限，再窄则横向滚动。 |
-| `tableGrid` | `TableGrid` | 表格单元格所在的网格，位于 `tableScroll` 内。它绘制表格的上边线和左边线，每个单元格绘制自己的右边线和下边线；应用自己的外框（四边、圆角）设在这里。 |
+| `tableGrid` | `TableGrid` | 表格单元格所在的网格，位于 `tableScroll` 内。它绘制表格的上边线和左边线，每个单元格绘制自己的右边线和下边线；应用自己的外框（四边、圆角）设在这里。表格流式输出时，行分块放在这个视图里，`gap` 等网格设置不作用于这些行；线条请通过 `tableCell` 设置。 |
 | `tableRow` | `TableRow` | 表格的每一行：位于单元格后面的视图，用于背景和边框（文本样式设在 `tableCell` 上）。 |
 | `tableHead` | `TableHead` | 表头行，在 `tableRow` 之后。 |
 | `tableCell` | `TableCell` | 每个单元格。 |
@@ -249,6 +251,26 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 | `custom` | `Custom` | 显示为其内容的自定义节点（没有渲染函数显示它们时）。 |
 
 <a id="streaming-ai-replies"></a>
+
+## 查找文字
+
+`searchMatches` 把文档纯文本中的若干范围显示为搜索结果，就像查找栏显示匹配项那样：在字形后面绘制背景（`searchMatch` 部件，半透明琥珀色），`currentSearchMatch` 后面的背景更醒目（`currentSearchMatch` 部件）。文字保持原有样式（加粗、链接、行内代码），跨行的匹配会在每一行上绘制，并且不会重新排版：修改范围或当前匹配项只会重绘匹配项。在其上选择、复制和点击链接都与其他地方一样。ref 的 `revealRange(range)` 会滚动周围的滚动视图，让包含纯文本中某个范围（传入当前匹配项的范围）的段落显示在中间。
+
+范围是 `TextView.plainText(document)` 中以 UTF-16 码元计的偏移量，也就是 JS 字符串的索引方式，因此普通 `indexOf` 循环得到的匹配可以直接传入。由两个码元组成的 emoji 等字符不会被拆开：切到它的范围会包含整个字符。代码块、公式、图片和自定义节点中的范围计入偏移量但不会绘制。范围属于传入时的文本：文本变化后，这些范围不再显示，直到传入新的范围。
+
+```tsx
+const text = TextView.plainText(TextView.parse(reply));
+const matches = () => rangesOf(text, query()); // [{ start, end }, …]
+
+<TextView
+  ref={(r) => (view = r)}
+  markdown={reply}
+  searchMatches={matches()}
+  currentSearchMatch={current()}
+  styles={{ currentSearchMatch: { backgroundColor: "#facc15" } }}
+/>
+// 下一个：current.set(current() + 1); view.revealRange(matches()[current()]);
+```
 
 ## 流式 AI 回复
 
@@ -849,6 +871,8 @@ impl Abbreviations {
 | `classes` | `.classes(..)` | `TextViewClasses` | `{}` | 按部件设定的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | 按部件设定的内联样式（每个都是 `StyleProp<TextStyle>`），优先于类。 |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | 整个文档作为一体可选择：选区可以跨越它的段落、标题、单元格和代码块（[文字选择](./text-selection.md)）。 |
+| `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | `TextView.plainText(document)` 中以 UTF-16 码元计的范围 `{ start, end }`，作为搜索匹配项绘制在字形后面（[查找文字](#查找文字)）。 |
+| `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | `searchMatches` 中哪一项（从 0 开始）是当前匹配项，绘制得更醒目。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
 | `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
@@ -887,6 +911,7 @@ impl Abbreviations {
 
 | 方法 | Rust | 说明 |
 |---|---|---|
+| `revealRange(range)` | `reveal_range(TextViewRange)` | 从下一帧起滚动周围的滚动视图，让纯文本中的 `range`（与 `searchMatches` 相同的偏移）显示在中间，因此紧挨着之前设置的 `currentSearchMatch` 也会生效：优先显示它碰到的第一个搜索匹配项所在的段落（标题、列表项、表格单元格），否则显示它起始处所在的块。 |
 | `selectedText({ format? })` | `selected_text(Option<TextSelectionOptions>)` | 读取 `selectable` 视图的选区：`format` 为 `"plain"`（默认，与复制相同）、`"markdown"` 或 `"html"`，由选中的节点重新生成；选中全部时返回原样的源文（[读取为 Markdown 或 HTML](./text-selection.md#读取为-markdown-或-html)）。没有选中内容时返回 `""`。 |
 
 <a id="accessibility"></a>
@@ -895,8 +920,9 @@ impl Abbreviations {
 
 读屏软件按顺序逐个文本朗读文档。`TextView` 为结构赋予角色：标题是标题（header），链接是链接（其 title 作为提示），任务标记是带勾选状态的复选框，折叠块的摘要是会说明是否展开的按钮，图片按其替代文本（alt）朗读。
 
-<a id="related"></a>
+搜索匹配项仅用于绘制：任何平台的文本都不会把片段背景提供给辅助技术，因此查找栏应自行播报匹配数量和当前匹配项（通过朗读通知或标签）。
 
+<a id="related"></a>
 ## 相关内容
 
 - [Text](./text.md)：`TextView` 中每段文本所用的元素，包括它的片段、链接、行内附件和选择。

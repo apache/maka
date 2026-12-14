@@ -107,7 +107,7 @@ pub(super) fn register(
                         pin(c, manifest.id, content, entry_run(entry))?;
                     }
                 } else {
-                    capture::index_entry(c, manifest.id, ordinal, entry)?;
+                    capture::index_entry(c, manifest.id, ordinal, entry, None)?;
                 }
             }
             page_ref = page.previous;

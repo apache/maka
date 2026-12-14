@@ -546,9 +546,12 @@ function CollapsibleActivity(props: {
   );
 }
 
-function UserBubble(props: { children?: JSX.Element }) {
+function UserBubble(props: { children?: JSX.Element; onHeight?: (height: number) => void }) {
   return (
-    <View style={{ alignItems: 'flex-end' }}>
+    <View
+      onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
+      style={{ alignItems: 'flex-end' }}
+    >
       <View
         style={{
           maxWidth: '84%',
@@ -1426,7 +1429,7 @@ export function ChatScreen(
 
   type QuoteJump =
     | { kind: 'seeking'; anchor: SideAnchor; generation: number | undefined }
-    | { kind: 'position'; key: string; offset: number };
+    | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
@@ -1754,9 +1757,8 @@ export function ChatScreen(
       <MessageBody
         rootId={rootId}
         row={props.row}
-        onPreviewImage={(id) =>
-          openPreview({ location: { kind: 'remote', source: { kind: 'artifact', id } } })
-        }
+        inlineImage={attachmentPreview.inlineImage}
+        onPreviewImage={openPreview}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1820,8 +1822,12 @@ export function ChatScreen(
     </View>
   );
 
+  let headSize: { key: string; height: number } | undefined;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const checked = () => !!selectedReplies()?.has(props.turn.key);
+    const measureHead = (height: number) => {
+      if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
+    };
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1836,7 +1842,10 @@ export function ChatScreen(
       <If
         when={props.turn.role === 'user'}
         else={
-          <View style={{ width: '100%', gap: 4 }}>
+          <View
+            onLayout={({ bounds }) => measureHead(bounds.size.height)}
+            style={{ width: '100%', gap: 4 }}
+          >
             <If
               when={
                 props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
@@ -1923,7 +1932,7 @@ export function ChatScreen(
           </View>
         }
       >
-        <UserBubble>
+        <UserBubble onHeight={measureHead}>
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
@@ -2356,14 +2365,19 @@ export function ChatScreen(
         if (!latest && (!position || !origin || origin.key !== turns()[position.index]?.key))
           return unavailable();
 
+        // Older pages can extend the first turn above its existing text.
+        const headHeight =
+          origin && position?.index === 0 && hasMoreBefore() && headSize?.key === origin.key
+            ? headSize.height
+            : undefined;
         const reached = (row: AgentHistoryChunk) => {
           const order = compareHistoryRows(row, anchor);
           return order < 0 || (order === 0 && row.offset === 0);
         };
         const head = ctrl.chunks()[0];
         if (head && hasMoreBefore() && !reached(head)) {
-          await ctrl.loadEarlier(ctrl.earlierFailed(), { reached, current });
-          if (!current() || ctrl.earlierFailed()) return;
+          const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), { reached, current });
+          if (!loaded || !current()) return;
           const ready = await list.measureScrollPosition();
           if (!current()) return;
           if (!ready) return unavailable();
@@ -2379,12 +2393,15 @@ export function ChatScreen(
         );
         if (index < 0) return unavailable();
         list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
-        followLatest.set(false);
-        quoteJump.set(
-          origin && position
-            ? { kind: 'position', key: origin.key, offset: position.offset }
-            : null,
-        );
+        // Let onScroll detach when the jump actually moves away from the tail.
+        if (!origin || !position) return;
+        const fromEnd = headHeight !== undefined;
+        quoteJump.set({
+          kind: 'position',
+          key: origin.key,
+          fromEnd,
+          offset: fromEnd ? position.offset - headHeight : position.offset,
+        });
       } catch (cause) {
         if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
       } finally {
@@ -2399,7 +2416,12 @@ export function ChatScreen(
       const list = transcriptRef();
       if (index < 0 || !list) return showToast(tr('Source unavailable'));
       followLatest.set(false);
-      list.scrollToIndex({ index, viewOffset: -jump.offset, animated: !reduceMotion() });
+      list.scrollToIndex({
+        index,
+        viewPosition: jump.fromEnd ? 1 : 0,
+        viewOffset: -jump.offset - (jump.fromEnd ? pageHeight() : 0),
+        animated: !reduceMotion(),
+      });
     };
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;

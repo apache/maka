@@ -253,7 +253,7 @@ impl PromptBuilder {
         &mut self,
         recipe: &maka_agent_facts::model::prompt_source::source::MessageRecipe,
     ) -> Result<(), RunError> {
-        self.builder.append_recipe(recipe).await?;
+        self.builder.append_recipe(recipe, None).await?;
         Ok(())
     }
     pub fn has_non_system_messages(&self) -> bool {
@@ -556,11 +556,6 @@ pub use snapshot::{
 mod media_source;
 pub use media_source::MediaSource;
 
-/// Render admitted input data under this execution's current Session artifact authority.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Projection keeps media authority, source content, language, model capabilities and preparation resources explicit"
-)]
 /// Model input modalities paired with whether `VideoView` is actually bound in this step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MediaProjection {

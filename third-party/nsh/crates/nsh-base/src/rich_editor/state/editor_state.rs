@@ -195,6 +195,11 @@ impl EditorState {
         self.0.plugin_states[index].clone()
     }
 
+    /// Whether `self` and `other` are the same state instance.
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// How many transactions made this state since it was created.
     pub fn revision(&self) -> u64 {
         self.0.revision

@@ -33,7 +33,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use maka_host_runtime::application::host::{Client, PeerId};
+use maka_host_runtime::application::host::Client;
 use maka_remote_pairing::{DeviceIdentity, parse_peer_id};
 use maka_remote_transport::{
     PeerAccessRevoked, PeerConnection, PeerEndpoint, Relay, TlsTrust,

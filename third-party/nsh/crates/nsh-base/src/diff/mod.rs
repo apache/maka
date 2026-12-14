@@ -7,6 +7,7 @@
 mod controller;
 mod files;
 pub(crate) mod geometry;
+mod highlight;
 mod layout;
 mod model;
 mod parts;
@@ -17,7 +18,7 @@ mod view;
 use nsh_core::prelude::*;
 pub use parts::{DiffViewClasses, DiffViewPart, DiffViewStyles};
 
-use self::controller::Dv;
+use self::{controller::Dv, model::DiffModel};
 
 /// How a [`DiffView`] lays the two texts out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PropEnum)]
@@ -113,6 +114,29 @@ pub struct DiffStats {
     pub hunks: u32,
 }
 
+impl DiffStats {
+    /// The counts of `model`.
+    pub(crate) fn of(model: &DiffModel) -> DiffStats {
+        let (added, deleted) = model.stats();
+        DiffStats {
+            added: added as u32,
+            deleted: deleted as u32,
+            hunks: model.hunks.len() as u32,
+        }
+    }
+}
+
+/// What [`DiffView::stats`] counts with: the props of a [`DiffView`] that
+/// change what differs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, JsObject)]
+#[non_exhaustive]
+pub struct DiffStatsOptions {
+    /// Whitespace changes do not count (default false), as
+    /// [`DiffViewProps::ignore_whitespace`].
+    #[prop(default)]
+    pub ignore_whitespace: bool,
+}
+
 /// A separator of a [`DiffView`] (`renderSeparator`): unchanged lines
 /// collapsed between changes, or a patch's hunk header.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
@@ -169,6 +193,10 @@ pub struct DiffLine {
     /// The one-based line number shown in the gutter, including any patch
     /// offset. Use this for display or matching source/patch line numbers.
     pub number: u64,
+    /// The index of its file among the patch's (`files()`); none for two
+    /// texts. `number` counts in that file.
+    #[prop(skip_none)]
+    pub file: Option<u32>,
 }
 
 /// Lines `start` to `end` (both included, from 0) of a side: the lines
@@ -445,6 +473,14 @@ impl DiffViewApi {
         self.dv.collapse_all();
     }
 
+    /// Line `line` (from 0) of `side` as `onLineNumberPress` reports it:
+    /// its gutter `number` and, for a patch, its `file`. Use it on the ends
+    /// of a [`DiffLineRange`] to tell the file and file lines it covers;
+    /// `null` past the side's last line.
+    pub fn line_info(&self, side: DiffSide, line: u32) -> Option<DiffLine> {
+        self.dv.line_info(side, line as usize)
+    }
+
     /// The lines selected on the line numbers, `null` for none.
     pub fn selected_lines(&self) -> Option<DiffLineRange> {
         self.dv.selection.get_untracked()
@@ -531,6 +567,24 @@ impl DiffViewApi {
     /// their horizontal scroll (`offset.x` is ignored).
     pub fn set_scroll_offset(&self, offset: Point<Points>) {
         self.dv.set_scroll_offset(offset.y);
+    }
+}
+
+#[module]
+impl DiffView {
+    /// What `old_text` and `new_text` differ by, as a [`DiffView`] showing
+    /// them reports it (`stats()`, `onStatsChange`), without mounting one.
+    pub fn stats(
+        old_text: String,
+        new_text: String,
+        options: Option<DiffStatsOptions>,
+    ) -> DiffStats {
+        let options = options.unwrap_or_default();
+        DiffStats::of(&DiffModel::compute_with(
+            &old_text,
+            &new_text,
+            options.ignore_whitespace,
+        ))
     }
 }
 
