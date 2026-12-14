@@ -154,7 +154,7 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
         </View>
         <If when={phase() === 'shareFailed'}>
           <Text style={{ ...type.footnote, textAlign: 'center', color: token('destructive') }}>
-            {tr('Could not share the reply.')}
+            {tr('Could not share attachment')}
           </Text>
         </If>
         <View style={{ paddingHorizontal: spacing.pageX, gap: 8 }}>

@@ -184,7 +184,7 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
             batch,
             "Export Markdown (.md)",
             "message.md",
-            "a\\*b\n\\- user\n  2\\) next\n\n**Hello** world\n\nlabel\n\nSummary\n\n完毕",
+            "```\na*b\n- user\n  2) next\n```\n\n**Hello** world\n\nlabel\n\nSummary\n\n完毕",
         ),
         (
             reply,
@@ -203,7 +203,7 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
             "role:button[Selection]",
             "Export Markdown (.md)",
             "message.md",
-            "world\n\\- one\n  \\+ two\n1\\. three\n4\\) four\n\\---\nTitle\n\\===",
+            "```\nworld\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===\n```",
         ),
     ] {
         app.on_dialog(move |dialog| {

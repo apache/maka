@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, token, View } from 'nsh';
+import { fontScale, Text, token, View, windowSize } from 'nsh';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
@@ -25,9 +25,16 @@ import type { createMessageSelection } from './messageSelection';
 
 type Selection = ReturnType<typeof createMessageSelection>;
 
-const target = { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' } as const;
+const target = {
+  width: 44,
+  height: 44,
+  alignItems: 'center',
+  justifyContent: 'center',
+} as const;
 
 export function MessageCheckbox(props: {
+  sender: string;
+  position: number;
   selected: boolean;
   disabled: boolean;
   onPress: () => void;
@@ -35,7 +42,13 @@ export function MessageCheckbox(props: {
   return (
     <Button
       style={target}
-      accessibilityLabel={props.selected ? tr('Deselect message') : tr('Select message')}
+      accessibilityLabel={
+        (props.selected ? tr('Deselect message') : tr('Select message')) +
+        ': ' +
+        props.sender +
+        ' ' +
+        props.position
+      }
       accessibilityState={{ selected: props.selected }}
       disabled={props.disabled}
       onPress={props.onPress}
@@ -62,48 +75,76 @@ export function MessageCheckbox(props: {
 
 export function MessageSelectionBar(props: { selection: Selection }) {
   const { count, busy, clear, cancel, share } = props.selection;
+  const stacked = () => windowSize().width / fontScale() < 390;
   return (
     <View
       style={{
-        ...glassSurfaceStyle(spacing.pillRadius),
-        flexDirection: 'row',
-        alignItems: 'center',
-        paddingHorizontal: 6,
-        paddingVertical: 4,
+        ...glassSurfaceStyle(stacked() ? spacing.panelRadius : spacing.pillRadius),
       }}
     >
-      <Button accessibilityLabel={tr('Cancel')} style={target} onPress={cancel} disabled={busy()}>
-        <Icon name="close" color={token('glass-foreground')} size={20} />
-      </Button>
-      <Text
-        style={{ ...type.body, color: token('glass-foreground'), flex: 1, textAlign: 'center' }}
-      >
-        {tr('{count} selected', { count: count() })}
-      </Text>
-      <Button
-        accessibilityLabel={tr('Clear')}
-        onPress={clear}
-        disabled={busy() || !count()}
+      <If when={stacked()}>
+        <Text
+          style={{
+            ...type.body,
+            color: token('glass-foreground'),
+            textAlign: 'center',
+            paddingHorizontal: 12,
+          }}
+        >
+          {tr('{count} selected', { count: count() })}
+        </Text>
+      </If>
+      <View
         style={{
-          minHeight: 44,
-          minWidth: 44,
-          justifyContent: 'center',
+          flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 6,
+          paddingVertical: 4,
         }}
       >
-        <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
-          {tr('Clear')}
-        </Text>
-      </Button>
-      <Button
-        accessibilityLabel={tr('Share or export selection…')}
-        style={target}
-        onPress={() => void share()}
-        disabled={busy() || !count()}
-      >
-        <Icon name="share" color={token('glass-accent')} size={21} />
-      </Button>
+        <Button accessibilityLabel={tr('Cancel')} style={target} onPress={cancel} disabled={busy()}>
+          <Icon name="close" color={token('glass-foreground')} size={20} />
+        </Button>
+        <If when={!stacked()} else={<View style={{ flex: 1 }} />}>
+          <Text
+            style={{
+              ...type.body,
+              color: token('glass-foreground'),
+              flex: 1,
+              minWidth: 0,
+              textAlign: 'center',
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {tr('{count} selected', { count: count() })}
+          </Text>
+        </If>
+        <Button
+          accessibilityLabel={tr('Clear')}
+          onPress={clear}
+          disabled={busy() || !count()}
+          style={{
+            minHeight: 44,
+            minWidth: 44,
+            justifyContent: 'center',
+            alignItems: 'center',
+            paddingHorizontal: 6,
+          }}
+        >
+          <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+            {tr('Clear')}
+          </Text>
+        </Button>
+        <Button
+          accessibilityLabel={tr('Share or export selection…')}
+          style={target}
+          onPress={() => void share()}
+          disabled={busy() || !count()}
+        >
+          <Icon name="share" color={token('glass-accent')} size={21} />
+        </Button>
+      </View>
     </View>
   );
 }

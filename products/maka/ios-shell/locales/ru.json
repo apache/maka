@@ -177,7 +177,7 @@
   "Could not save the proxy password.": "Не удалось сохранить пароль прокси.",
   "Could not save the search API key.": "Не удалось сохранить ключ API поиска.",
   "Could not send the message.": "Не удалось отправить сообщение.",
-  "Could not share the reply.": "Не удалось поделиться ответом.",
+  "Could not share text.": "Не удалось поделиться текстом.",
   "Could not stop the reply. Try again.": "Не удалось остановить ответ. Попробуйте ещё раз.",
   "Could not sync Pending": "Не удалось синхронизировать ожидающие запросы",
   "Could not sync chats": "Не удалось синхронизировать чаты",

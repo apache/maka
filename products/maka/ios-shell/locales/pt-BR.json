@@ -177,7 +177,7 @@
   "Could not save the proxy password.": "Não foi possível salvar a senha do proxy.",
   "Could not save the search API key.": "Não foi possível salvar a chave de API de busca.",
   "Could not send the message.": "Não foi possível enviar a mensagem.",
-  "Could not share the reply.": "Não foi possível compartilhar a resposta.",
+  "Could not share text.": "Não foi possível compartilhar o texto.",
   "Could not stop the reply. Try again.": "Não foi possível parar a resposta. Tente novamente.",
   "Could not sync Pending": "Não foi possível sincronizar as solicitações pendentes",
   "Could not sync chats": "Não foi possível sincronizar as conversas",

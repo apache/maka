@@ -1789,6 +1789,9 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
+  const selectionPositions = computed(
+    () => new Map(turns().map((turn, index) => [turn.key, index + 1])),
+  );
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const candidate = computed(() => selection.candidate(props.turn));
     let mounted = true;
@@ -1819,6 +1822,8 @@ export function ChatScreen(
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
+              sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
+              position={selectionPositions().get(props.turn.key)!}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -1914,6 +1919,7 @@ export function ChatScreen(
                 text={() => row().text}
                 expanded={expandedUserMessages().has(props.turn.key)}
                 onToggle={() => {
+                  if (selection.busy()) return;
                   const message = selection.candidate(props.turn);
                   if (message && selection.selected(message)) selection.toggle(message);
                   toggleUserMessage(props.turn.key);
