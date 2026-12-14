@@ -471,6 +471,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         channel: { type: 'string' },
         tag: { type: 'string' },
         notes: { type: 'string' },
+        'notes-env': { type: 'string' },
         'notes-file': { type: 'string' },
         'notes-out': { type: 'string' },
         'previous-meta': { type: 'string' },
@@ -493,12 +494,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       }
     }
     let extraNotes = values.notes ?? '';
+    if (!extraNotes && values['notes-env']) {
+      extraNotes = process.env[values['notes-env']] ?? '';
+    }
     if (values['notes-file']) {
       try {
         const fileNotes = await readFile(resolve(values['notes-file']), 'utf8');
         if (fileNotes.trim()) extraNotes = fileNotes;
       } catch {
-        // Degrade gracefully to inline --notes if notes file is missing.
+        // Degrade gracefully to inline --notes / --notes-env if notes file is missing.
       }
     }
     const result = await generateNightlyMetadata({

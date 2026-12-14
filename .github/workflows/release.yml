@@ -319,7 +319,7 @@ jobs:
           if [[ -s auto-notes.md ]]; then
             args+=(--notes-file auto-notes.md)
           elif [[ -n "$RELEASE_NOTES" ]]; then
-            args+=(--notes "$RELEASE_NOTES")
+            args+=(--notes-env RELEASE_NOTES)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)

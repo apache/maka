@@ -377,7 +377,7 @@ jobs:
           if [[ -s auto-notes.md ]]; then
             args+=(--notes-file auto-notes.md)
           elif [[ -n "$NIGHTLY_NOTES" ]]; then
-            args+=(--notes "$NIGHTLY_NOTES")
+            args+=(--notes-env NIGHTLY_NOTES)
           fi
           if [[ "$NPM_PUBLISHED" == "true" ]]; then
             args+=(--npm-published)

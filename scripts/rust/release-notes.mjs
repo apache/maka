@@ -69,8 +69,11 @@ const NON_USER_BREAKING_TYPES = new Set(['ci', 'test', 'tests', 'style']);
 
 const COMPARE_PAGE_SIZE = 100;
 const COMPARE_MAX_PAGES = 3;
+const LIST_PAGE_SIZE = 100;
+const LIST_MAX_PAGES = 5;
 const GH_TIMEOUT_MS = 30_000;
 const GH_MAX_BUFFER = 8 * 1024 * 1024;
+const FULL_CHANGELOG_LINE_RE = /^\*\*Full Changelog\*\*:\s+https:\/\/github\.com\/\S+$/;
 
 export function isValidGithubRepo(repo) {
   return typeof repo === 'string' && GITHUB_REPO_RE.test(repo.trim());
@@ -112,10 +115,11 @@ export function compareSemver(a, b) {
   return a.patch - b.patch;
 }
 
-export function findPreviousReleaseTag(entries, currentTag) {
+export function findPreviousReleaseTag(entries, currentTag, { excludeTags = null } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
   const currentParsed = parseStableReleaseTag(currentTag);
   const currentTrimmed = typeof currentTag === 'string' ? currentTag.trim() : '';
+  const excluded = excludeTags instanceof Set ? excludeTags : new Set(excludeTags ?? []);
   const candidates = [];
 
   for (const entry of entries) {
@@ -130,8 +134,9 @@ export function findPreviousReleaseTag(entries, currentTag) {
           : typeof entry?.name === 'string'
             ? entry.name
             : '';
-    if (!rawTag || rawTag.trim() === currentTrimmed) continue;
-    const parsed = parseStableReleaseTag(rawTag);
+    const trimmedTag = rawTag.trim();
+    if (!trimmedTag || trimmedTag === currentTrimmed || excluded.has(trimmedTag)) continue;
+    const parsed = parseStableReleaseTag(trimmedTag);
     if (!parsed) continue;
     if (currentParsed && compareSemver(parsed, currentParsed) >= 0) continue;
     candidates.push(parsed);
@@ -262,6 +267,8 @@ export function formatCommitsChangelog({
   repo = 'apache/maka',
   prevRef = '',
   headRef = '',
+  totalCommits = null,
+  truncated = false,
 }) {
   if (!Array.isArray(commits) || commits.length === 0) return '';
 
@@ -305,6 +312,16 @@ export function formatCommitsChangelog({
 
   if (sections.length === 0) return '';
 
+  if (truncated && typeof totalCommits === 'number' && totalCommits > commits.length) {
+    sections.push(
+      '_Only the first ' +
+        commits.length +
+        ' of ' +
+        totalCommits +
+        ' commits were returned by GitHub; see Full Changelog for the full list._',
+    );
+  }
+
   if (isValidGithubRepo(repo) && isSafeGitRef(prevRef) && isSafeGitRef(headRef)) {
     sections.push(
       '**Full Changelog**: https://github.com/' +
@@ -323,6 +340,64 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function parseFenceStart(trimmedLine) {
+  const first = trimmedLine[0];
+  if (first !== '`' && first !== '~') return null;
+  let len = 0;
+  while (len < trimmedLine.length && trimmedLine[len] === first) {
+    len += 1;
+  }
+  if (len >= 3 && (first === '~' || !trimmedLine.slice(len).includes('`'))) {
+    return { char: first, len };
+  }
+  return null;
+}
+
+function isFenceClose(trimmedLine, activeFence) {
+  let closeLen = 0;
+  while (closeLen < trimmedLine.length && trimmedLine[closeLen] === activeFence.char) {
+    closeLen += 1;
+  }
+  return closeLen >= activeFence.len && trimmedLine.slice(closeLen).trim() === '';
+}
+
+/**
+ * Demotes top-level `# ` and `## ` Markdown headings outside fenced code
+ * blocks to `### ` so generated or manual notes nest cleanly under `## Notes`
+ * and never collide with `RELEASE_NOTES_END_HEADINGS` in
+ * products/maka/updater/src/lib.rs.
+ */
+export function demoteTopLevelHeadings(markdown) {
+  if (typeof markdown !== 'string' || !markdown) return '';
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  let activeFence = null;
+  const out = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (activeFence) {
+      out.push(line);
+      if (isFenceClose(trimmed, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const fence = parseFenceStart(trimmed);
+    if (fence) {
+      activeFence = fence;
+      out.push(line);
+      continue;
+    }
+    if (/^\s*#{1,2}\s+/.test(line)) {
+      out.push(line.replace(/^(\s*)#{1,2}(\s+)/, '$1###$2'));
+    } else {
+      out.push(line);
+    }
+  }
+
+  return out.join('\n');
+}
+
 /**
  * Normalizes markdown returned by GitHub's releases/generate-notes API so it
  * nests cleanly under `## Notes` and displays compact PR links in-app.
@@ -337,6 +412,8 @@ export function normalizeGeneratedReleaseNotes(body, repo) {
   if (/^##\s+What's Changed\s*\n+/i.test(text) && /^###\s+/m.test(text)) {
     text = text.replace(/^##\s+What's Changed\s*\n+/i, '').trim();
   }
+
+  text = demoteTopLevelHeadings(text);
 
   if (isValidGithubRepo(repo)) {
     const normalizedRepo = repo.trim();
@@ -353,6 +430,27 @@ export function normalizeGeneratedReleaseNotes(body, repo) {
   return text;
 }
 
+/**
+ * Trims back an incomplete Markdown link `[text](url)` at the end of a
+ * UTF-8-bounded slice when the full text contains a matching link there.
+ */
+function trimBrokenTrailingMarkdownLink(fullText, sliced) {
+  const linkRe = /\[[^\]\n]*\]\([^)\n]+\)/g;
+  for (const match of fullText.matchAll(linkRe)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    if (start >= sliced.length) break;
+    if (start < sliced.length && end > sliced.length) {
+      const cutAt =
+        start > 0 && sliced[start - 1] === '(' && fullText[end] === ')' ? start - 1 : start;
+      const before = sliced.slice(0, cutAt).trimEnd();
+      if (before) return before;
+      break;
+    }
+  }
+  return sliced;
+}
+
 function sliceUtf8Boundary(text, maxBytes) {
   if (maxBytes <= 0 || !text) return '';
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
@@ -364,41 +462,60 @@ function sliceUtf8Boundary(text, maxBytes) {
     result += ch;
     usedBytes += chBytes;
   }
-  return result.trimEnd();
+  const safe = trimBrokenTrailingMarkdownLink(text, result);
+  return safe.trimEnd();
 }
 
-function activeFenceAfterLines(lines) {
+function activeFenceState(lines) {
   let activeFence = null;
-  for (const line of lines) {
-    const trimmed = line.trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
     if (activeFence) {
-      let closeLen = 0;
-      while (closeLen < trimmed.length && trimmed[closeLen] === activeFence.char) {
-        closeLen += 1;
-      }
-      if (closeLen >= activeFence.len && trimmed.slice(closeLen).trim() === '') {
+      if (isFenceClose(trimmed, activeFence)) {
         activeFence = null;
       }
       continue;
     }
-    const first = trimmed[0];
-    if (first === '`' || first === '~') {
-      let len = 0;
-      while (len < trimmed.length && trimmed[len] === first) {
-        len += 1;
-      }
-      if (len >= 3 && (first === '~' || !trimmed.slice(len).includes('`'))) {
-        activeFence = { char: first, len };
-      }
+    const fence = parseFenceStart(trimmed);
+    if (fence) {
+      activeFence = { ...fence, startIndex: i };
     }
   }
   return activeFence;
 }
 
+function stripTrailingEmptyStructure(lines) {
+  while (lines.length > 0) {
+    const openFence = activeFenceState(lines);
+    if (openFence) {
+      const hasFenceContent = lines
+        .slice(openFence.startIndex + 1)
+        .some((line) => line.trim().length > 0);
+      if (!hasFenceContent) {
+        lines.length = openFence.startIndex;
+        continue;
+      }
+    }
+    const last = lines[lines.length - 1].trim();
+    if (!last || /^#{1,6}\s+/.test(last)) {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+}
+
+function hasBodyLines(lines) {
+  return lines.some((line) => {
+    const trimmed = line.trim();
+    return Boolean(trimmed) && !/^#{1,6}\s+/.test(trimmed) && !parseFenceStart(trimmed);
+  });
+}
+
 /**
  * Truncates Markdown to stay within `maxBytes` UTF-8 bytes while preserving
- * complete lines, valid UTF-8 code points, closed code fences, and an
- * ellipsis notice.
+ * complete lines, valid UTF-8 code points, intact Markdown links, closed code
+ * fences, an optional Full Changelog footer, and an ellipsis notice.
  */
 export function truncateMarkdownBytes(
   markdown,
@@ -411,19 +528,48 @@ export function truncateMarkdownBytes(
   if (Buffer.byteLength(trimmed, 'utf8') <= maxBytes) return trimmed;
 
   const notice = typeof truncationNotice === 'string' ? truncationNotice.trim() : '';
-  const noticeSuffix = notice ? '\n\n' + notice : '';
-  const noticeBytes = Buffer.byteLength(noticeSuffix, 'utf8');
+  const rawLines = trimmed.split('\n');
 
-  if (notice && noticeBytes >= maxBytes) {
+  // Preserve a trailing Full Changelog link across truncation when budget allows.
+  let fullChangelogLine = '';
+  const contentLines = [...rawLines];
+  if (
+    contentLines.length > 1 &&
+    FULL_CHANGELOG_LINE_RE.test(contentLines[contentLines.length - 1].trim())
+  ) {
+    fullChangelogLine = contentLines.pop().trim();
+    while (contentLines.length > 0 && !contentLines[contentLines.length - 1].trim()) {
+      contentLines.pop();
+    }
+  }
+
+  let suffix = '';
+  if (notice && fullChangelogLine) {
+    const withChangelog = '\n\n' + notice + '\n\n' + fullChangelogLine;
+    const noticeOnly = '\n\n' + notice;
+    suffix =
+      Buffer.byteLength(withChangelog, 'utf8') < maxBytes
+        ? withChangelog
+        : Buffer.byteLength(noticeOnly, 'utf8') < maxBytes
+          ? noticeOnly
+          : '';
+  } else if (notice) {
+    const noticeOnly = '\n\n' + notice;
+    suffix = Buffer.byteLength(noticeOnly, 'utf8') < maxBytes ? noticeOnly : '';
+  }
+
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8');
+  if (!suffix && notice) {
     return sliceUtf8Boundary(trimmed, maxBytes);
   }
 
-  const budget = maxBytes - noticeBytes;
-  const lines = trimmed.split('\n');
+  const budget = maxBytes - suffixBytes;
   const kept = [];
   let usedBytes = 0;
+  let nextIdx = 0;
 
-  for (const line of lines) {
+  for (let i = 0; i < contentLines.length; i += 1) {
+    const line = contentLines[i];
     const prefixBytes = kept.length > 0 ? 1 : 0;
     const lineBytes = Buffer.byteLength(line, 'utf8');
     if (usedBytes + prefixBytes + lineBytes > budget) {
@@ -431,43 +577,63 @@ export function truncateMarkdownBytes(
     }
     kept.push(line);
     usedBytes += prefixBytes + lineBytes;
+    nextIdx = i + 1;
   }
 
-  // Avoid leaving trailing blank lines or empty section headings before notice.
-  while (kept.length > 0) {
-    const last = kept[kept.length - 1].trim();
-    if (!last || /^#{1,6}\s+/.test(last)) {
-      kept.pop();
-    } else {
-      break;
+  // If the first body line itself exceeded budget (e.g. "### Highlights\n\n<long single paragraph>"),
+  // slice that body line within the remaining budget instead of dropping the entire body.
+  if (!hasBodyLines(kept) && nextIdx < contentLines.length) {
+    const nextLine = contentLines[nextIdx];
+    const openBefore = activeFenceState(kept);
+    const closerReserve = openBefore
+      ? Buffer.byteLength('\n' + openBefore.char.repeat(openBefore.len), 'utf8')
+      : 0;
+    const prefixBytes = kept.length > 0 ? 1 : 0;
+    const remaining = budget - usedBytes - prefixBytes - closerReserve;
+    if (remaining > 0) {
+      const slicedLine = sliceUtf8Boundary(nextLine, remaining);
+      if (slicedLine) {
+        kept.push(slicedLine);
+      }
     }
   }
 
-  // Close any unclosed fenced code block so downstream Markdown renderers stay balanced.
-  let openFence = activeFenceAfterLines(kept);
+  stripTrailingEmptyStructure(kept);
+
+  // Close any unclosed fenced code block without leaving empty fences or orphan headings.
+  let openFence = activeFenceState(kept);
   if (openFence) {
     const closer = openFence.char.repeat(openFence.len);
     const closerBytes = Buffer.byteLength('\n' + closer, 'utf8');
     while (kept.length > 0 && Buffer.byteLength(kept.join('\n'), 'utf8') + closerBytes > budget) {
       kept.pop();
     }
-    openFence = activeFenceAfterLines(kept);
+    stripTrailingEmptyStructure(kept);
+    openFence = activeFenceState(kept);
     if (openFence) {
-      kept.push(openFence.char.repeat(openFence.len));
+      const hasFenceContent = kept
+        .slice(openFence.startIndex + 1)
+        .some((line) => line.trim().length > 0);
+      if (hasFenceContent) {
+        kept.push(openFence.char.repeat(openFence.len));
+      } else {
+        kept.length = openFence.startIndex;
+        stripTrailingEmptyStructure(kept);
+      }
     }
   }
 
   if (kept.length === 0) {
-    const sliced = sliceUtf8Boundary(lines[0] ?? trimmed, budget);
+    const sliced = sliceUtf8Boundary(trimmed, budget);
     if (!sliced) return sliceUtf8Boundary(trimmed, maxBytes);
-    const candidate = notice ? sliced + noticeSuffix : sliced;
+    const candidate = suffix ? sliced + suffix : sliced;
     return Buffer.byteLength(candidate, 'utf8') <= maxBytes
       ? candidate
       : sliceUtf8Boundary(trimmed, maxBytes);
   }
 
   const body = kept.join('\n').trimEnd();
-  const result = notice ? body + noticeSuffix : body;
+  const result = suffix ? body + suffix : body;
   return Buffer.byteLength(result, 'utf8') <= maxBytes
     ? result
     : sliceUtf8Boundary(result, maxBytes);
@@ -484,9 +650,13 @@ export function composeReleaseNotes({
   truncationNotice = DEFAULT_TRUNCATION_NOTICE,
 }) {
   const trimmedExtra =
-    typeof extraNotes === 'string' ? extraNotes.replace(/\r\n/g, '\n').trim() : '';
+    typeof extraNotes === 'string'
+      ? demoteTopLevelHeadings(extraNotes.replace(/\r\n/g, '\n').trim())
+      : '';
   const trimmedGenerated =
-    typeof generatedNotes === 'string' ? generatedNotes.replace(/\r\n/g, '\n').trim() : '';
+    typeof generatedNotes === 'string'
+      ? demoteTopLevelHeadings(generatedNotes.replace(/\r\n/g, '\n').trim())
+      : '';
 
   const parts = [];
   if (trimmedExtra) {
@@ -513,17 +683,28 @@ async function defaultExecGh(args) {
   return stdout;
 }
 
+export function sanitizeWarningMessage(message) {
+  return String(message ?? '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function defaultWarn(message) {
+  const clean = sanitizeWarningMessage(message);
+  if (!clean) return;
   if (process.env.GITHUB_ACTIONS === 'true') {
-    process.stderr.write('::warning::' + message + '\n');
+    process.stderr.write('::warning::' + clean + '\n');
   } else {
-    process.stderr.write('[release-notes] warning: ' + message + '\n');
+    process.stderr.write('[release-notes] warning: ' + clean + '\n');
   }
 }
 
 async function fetchCompareCommits({ repo, prevRef, headRef, execGh }) {
   const commits = [];
   const seenShas = new Set();
+  let totalCommits = null;
+  let status = '';
 
   for (let page = 1; page <= COMPARE_MAX_PAGES; page += 1) {
     const endpoint =
@@ -539,6 +720,15 @@ async function fetchCompareCommits({ repo, prevRef, headRef, execGh }) {
       page;
     const raw = await execGh(['api', endpoint]);
     const data = JSON.parse(raw);
+    if (!status && typeof data?.status === 'string') {
+      status = data.status;
+    }
+    if (typeof data?.total_commits === 'number') {
+      totalCommits = data.total_commits;
+    }
+    if (status === 'identical' || status === 'behind') {
+      break;
+    }
     const batch = Array.isArray(data?.commits) ? data.commits : [];
     for (const item of batch) {
       const sha = typeof item?.sha === 'string' ? item.sha : '';
@@ -546,18 +736,46 @@ async function fetchCompareCommits({ repo, prevRef, headRef, execGh }) {
       if (sha) seenShas.add(sha);
       commits.push(item);
     }
-    const total = typeof data?.total_commits === 'number' ? data.total_commits : null;
     if (batch.length < COMPARE_PAGE_SIZE) break;
-    if (total !== null && commits.length >= total) break;
+    if (totalCommits !== null && commits.length >= totalCommits) break;
   }
 
-  return commits;
+  const truncated =
+    status !== 'identical' &&
+    status !== 'behind' &&
+    totalCommits !== null &&
+    totalCommits > commits.length;
+
+  return { commits, totalCommits, status, truncated };
+}
+
+async function fetchPaginatedGitHubList({ endpointBase, execGh }) {
+  const items = [];
+  for (let page = 1; page <= LIST_MAX_PAGES; page += 1) {
+    const endpoint = endpointBase + '?per_page=' + LIST_PAGE_SIZE + '&page=' + page;
+    const raw = await execGh(['api', endpoint]);
+    const batch = JSON.parse(raw);
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    items.push(...batch);
+    if (batch.length < LIST_PAGE_SIZE) break;
+  }
+  return items;
 }
 
 async function resolvePreviousReleaseTag({ repo, currentTag, execGh, warn }) {
+  const excludedTags = new Set();
+
   try {
-    const raw = await execGh(['api', 'repos/' + repo + '/releases?per_page=100']);
-    const releases = JSON.parse(raw);
+    const releases = await fetchPaginatedGitHubList({
+      endpointBase: 'repos/' + repo + '/releases',
+      execGh,
+    });
+    for (const rel of releases) {
+      if (rel && typeof rel === 'object' && (rel.draft === true || rel.prerelease === true)) {
+        const tagName = typeof rel.tag_name === 'string' ? rel.tag_name.trim() : '';
+        if (tagName) excludedTags.add(tagName);
+      }
+    }
     const found = findPreviousReleaseTag(releases, currentTag);
     if (found) return found;
   } catch (error) {
@@ -565,9 +783,11 @@ async function resolvePreviousReleaseTag({ repo, currentTag, execGh, warn }) {
   }
 
   try {
-    const raw = await execGh(['api', 'repos/' + repo + '/tags?per_page=100']);
-    const tags = JSON.parse(raw);
-    return findPreviousReleaseTag(tags, currentTag);
+    const tags = await fetchPaginatedGitHubList({
+      endpointBase: 'repos/' + repo + '/tags',
+      execGh,
+    });
+    return findPreviousReleaseTag(tags, currentTag, { excludeTags: excludedTags });
   } catch (error) {
     warn('Failed to query GitHub tags for previous tag: ' + (error?.message ?? String(error)));
     return null;
@@ -617,17 +837,49 @@ export async function generateNightlyNotes({
   }
 
   try {
-    const fetchedCommits = await fetchCompareCommits({
+    const compare = await fetchCompareCommits({
       repo: trimmedRepo,
       prevRef: trimmedPrev,
       headRef: trimmedHead,
       execGh,
     });
+    if (compare.status === 'diverged') {
+      warn(
+        'Compare history diverged between ' +
+          shortRef(trimmedPrev) +
+          ' and ' +
+          shortRef(trimmedHead) +
+          '; automated changelog may be incomplete.',
+      );
+    } else if (compare.status === 'behind') {
+      warn(
+        'Head commit ' +
+          shortRef(trimmedHead) +
+          ' is behind previous commit ' +
+          shortRef(trimmedPrev) +
+          '; skipping automated changelog.',
+      );
+    }
+    if (compare.truncated) {
+      warn(
+        'GitHub compare API returned ' +
+          compare.commits.length +
+          ' of ' +
+          compare.totalCommits +
+          ' commits for ' +
+          shortRef(trimmedPrev) +
+          '...' +
+          shortRef(trimmedHead) +
+          '; see Full Changelog for the full list.',
+      );
+    }
     const generated = formatCommitsChangelog({
-      commits: fetchedCommits,
+      commits: compare.commits,
       repo: trimmedRepo,
       prevRef: trimmedPrev,
       headRef: trimmedHead,
+      totalCommits: compare.totalCommits,
+      truncated: compare.truncated,
     });
     return composeReleaseNotes({ extraNotes, generatedNotes: generated, maxBytes });
   } catch (error) {
@@ -713,17 +965,49 @@ export async function generateOfficialReleaseNotes({
   if (!generated && resolvedPrevTag) {
     const headRef = trimmedHead && isSafeGitRef(trimmedHead) ? trimmedHead : trimmedTag;
     try {
-      const commits = await fetchCompareCommits({
+      const compare = await fetchCompareCommits({
         repo: trimmedRepo,
         prevRef: resolvedPrevTag,
         headRef,
         execGh,
       });
+      if (compare.status === 'diverged') {
+        warn(
+          'Compare fallback history diverged between ' +
+            resolvedPrevTag +
+            ' and ' +
+            shortRef(headRef) +
+            '; changelog may be incomplete.',
+        );
+      } else if (compare.status === 'behind') {
+        warn(
+          'Release target ' +
+            shortRef(headRef) +
+            ' is behind ' +
+            resolvedPrevTag +
+            '; skipping compare fallback changelog.',
+        );
+      }
+      if (compare.truncated) {
+        warn(
+          'GitHub compare fallback returned ' +
+            compare.commits.length +
+            ' of ' +
+            compare.totalCommits +
+            ' commits for ' +
+            resolvedPrevTag +
+            '...' +
+            trimmedTag +
+            '; see Full Changelog for the full list.',
+        );
+      }
       generated = formatCommitsChangelog({
-        commits,
+        commits: compare.commits,
         repo: trimmedRepo,
         prevRef: resolvedPrevTag,
         headRef: trimmedTag,
+        totalCommits: compare.totalCommits,
+        truncated: compare.truncated,
       });
     } catch (error) {
       warn(
