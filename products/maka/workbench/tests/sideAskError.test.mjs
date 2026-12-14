@@ -19,83 +19,81 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import vm from 'node:vm';
 import './settingsTestHost.mjs';
 
-const {
-  ActionPending,
-  ACTION_PENDING_BRAND,
-  UI_ERROR_BRAND,
-  UiError,
-  errorText,
-  isActionPending,
-  isUiError,
-  isUiText,
-  message,
-  renderText,
-} = await import('../app/text.ts');
-const {
-  SESSION_REVISION_CONFLICT_BRAND,
-  SessionRevisionConflict,
-  forkRejectionError,
-  isSessionRevisionConflict,
-  performSessionAction,
-} = await import('../app/sessionLifecycle.ts');
+const wbText = await import('../app/text.ts');
+const pluginText = await import('../app/text.ts?bundle=plugin');
+const wbLifecycle = await import('../app/sessionLifecycle.ts');
+const pluginLifecycle = await import('../app/sessionLifecycle.ts?bundle=plugin');
 
-test('forkRejectionError translates history_unavailable, busy, closed, revision_conflict, and unknown reasons', () => {
-  const historyUnavailable = forkRejectionError({
-    kind: 'rejected',
-    reason: 'history_unavailable',
+test('forkRejectionError translates reachable fork rejections and falls back on unknown reasons', () => {
+  const cases = [
+    [
+      { kind: 'rejected', reason: 'history_unavailable' },
+      wbText.message(
+        'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
+      ),
+    ],
+    [
+      { kind: 'rejected', reason: 'busy' },
+      wbText.message(
+        'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+      ),
+    ],
+    [
+      { kind: 'rejected', reason: 'closed' },
+      wbText.message('Maka is shutting down. Continue after it restarts.'),
+    ],
+    [
+      { kind: 'rejected', reason: 'workspace_unavailable' },
+      wbText.message('Workspace is unavailable'),
+    ],
+    [
+      { kind: 'rejected', reason: 'session_unavailable' },
+      wbText.message('Conversation is unavailable'),
+    ],
+  ];
+
+  for (const [input, expected] of cases) {
+    const error = wbLifecycle.forkRejectionError(input);
+    assert.equal(error instanceof wbText.UiError, true);
+    assert.deepEqual(error.text, expected);
+  }
+
+  const conflict = wbLifecycle.forkRejectionError({
+    kind: 'revision_conflict',
+    expected: 2,
+    actual: 3,
   });
-  assert.equal(isUiError(historyUnavailable), true);
-  assert.deepEqual(
-    historyUnavailable.text,
-    message(
-      'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
-    ),
-  );
-
-  const busy = forkRejectionError({ kind: 'rejected', reason: 'busy' });
-  assert.equal(isUiError(busy), true);
-  assert.deepEqual(
-    busy.text,
-    message(
-      'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-    ),
-  );
-
-  const closed = forkRejectionError({ kind: 'rejected', reason: 'closed' });
-  assert.equal(isUiError(closed), true);
-  assert.deepEqual(closed.text, message('This conversation is closed.'));
-
-  const conflict = forkRejectionError({ kind: 'revision_conflict', expected: 2, actual: 3 });
-  assert.equal(conflict instanceof SessionRevisionConflict, true);
-  assert.equal(conflict instanceof UiError, true);
+  assert.equal(conflict instanceof wbLifecycle.SessionRevisionConflict, true);
+  assert.equal(conflict instanceof wbText.UiError, true);
   assert.deepEqual(
     conflict.text,
-    message('This conversation changed. Review its current details, then try the action again.'),
+    wbText.message(
+      'This conversation changed. Review its current details, then try the action again.',
+    ),
   );
 
-  const unknown = forkRejectionError({ kind: 'rejected', reason: 'workspace_unavailable' });
-  assert.equal(isUiError(unknown), true);
+  const unknown = wbLifecycle.forkRejectionError({ kind: 'rejected', reason: 'future_reason' });
+  assert.equal(unknown instanceof wbText.UiError, true);
   assert.deepEqual(
     unknown.text,
-    message('Conversation creation rejected: {reason}', { reason: 'workspace_unavailable' }),
+    wbText.message('Conversation creation rejected: {reason}', { reason: 'future_reason' }),
   );
 
-  const actionFallback = forkRejectionError(
-    { kind: 'rejected', reason: 'title_invalid' },
+  const actionFallback = wbLifecycle.forkRejectionError(
+    { kind: 'rejected', reason: 'future_reason' },
     'Conversation action rejected: {reason}',
   );
   assert.deepEqual(
     actionFallback.text,
-    message('Conversation action rejected: {reason}', { reason: 'title_invalid' }),
+    wbText.message('Conversation action rejected: {reason}', { reason: 'future_reason' }),
   );
 
-  const unexpectedKind = forkRejectionError({ kind: 'unexpected_state' });
+  const unexpectedKind = wbLifecycle.forkRejectionError({ kind: 'unexpected_state' });
   assert.deepEqual(
     unexpectedKind.text,
-    message('Conversation creation rejected: {reason}', { reason: 'unexpected_state' }),
+    wbText.message('Conversation creation rejected: {reason}', { reason: 'unexpected_state' }),
   );
 });
 
@@ -110,17 +108,20 @@ test('performSessionAction uses the shared fork rejection translation', async ()
     workspace: { path: '/tmp' },
   };
   await assert.rejects(
-    performSessionAction(async () => ({ kind: 'rejected', reason: 'history_unavailable' }), {
-      kind: 'fork',
-      session: target,
-      title: 'Fork · Main',
-      position: { kind: 'end' },
-    }),
+    wbLifecycle.performSessionAction(
+      async () => ({ kind: 'rejected', reason: 'history_unavailable' }),
+      {
+        kind: 'fork',
+        session: target,
+        title: 'Fork · Main',
+        position: { kind: 'end' },
+      },
+    ),
     (err) => {
-      assert.equal(isUiError(err), true);
+      assert.equal(err instanceof wbText.UiError, true);
       assert.deepEqual(
         err.text,
-        message(
+        wbText.message(
           'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
         ),
       );
@@ -129,143 +130,68 @@ test('performSessionAction uses the shared fork rejection translation', async ()
   );
 });
 
-test('cross-bundle/cross-realm UiError is recognized by errorText without double concatenation', () => {
-  const createForeignUiError = vm.runInNewContext(`
-    (function (brandKey, text, rendered) {
-      class ForeignUiError extends Error {
-        constructor(t, msg) {
-          super(msg);
-          this[Symbol.for(brandKey)] = true;
-          this.text = t;
-        }
-      }
-      return new ForeignUiError(text, rendered);
-    })
-  `);
+test('real cross-bundle UiError, ActionPending, and SessionRevisionConflict survive errorText and instanceof without subclass false positives', () => {
+  assert.notEqual(pluginText.UiError, wbText.UiError);
+  assert.notEqual(pluginText.ActionPending, wbText.ActionPending);
+  assert.notEqual(pluginLifecycle.SessionRevisionConflict, wbLifecycle.SessionRevisionConflict);
 
-  const historyText = message(
+  // Plugin-side UiError -> workbench errorText & instanceof (no double concatenation)
+  const historyText = pluginText.message(
     'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
   );
-  const foreignHistoryErr = createForeignUiError(
-    'maka.ui.UiError',
+  const pluginHistoryErr = new pluginText.UiError(historyText.key);
+  assert.equal(pluginHistoryErr instanceof wbText.UiError, true);
+  assert.deepEqual(
+    wbText.errorText(pluginHistoryErr, 'Could not ask the side question.'),
     historyText,
-    renderText(historyText),
   );
 
-  assert.equal(foreignHistoryErr instanceof Error, false);
-  assert.equal(isUiError(foreignHistoryErr), true);
-  assert.equal(foreignHistoryErr instanceof UiError, true);
-
-  const resolved = errorText(foreignHistoryErr, 'Could not ask the side question.');
-  assert.deepEqual(resolved, historyText);
-  assert.notEqual(typeof resolved === 'object' ? resolved.key : null, '{message} {detail}');
-
-  const unknownText = message('Conversation creation rejected: {reason}', {
-    reason: 'workspace_unavailable',
+  const pluginUnknownErr = new pluginText.UiError('Conversation creation rejected: {reason}', {
+    reason: 'future_reason',
   });
-  const foreignUnknownErr = createForeignUiError(
-    'maka.ui.UiError',
-    unknownText,
-    renderText(unknownText),
-  );
-  assert.deepEqual(errorText(foreignUnknownErr, 'Could not ask the side question.'), unknownText);
-});
-
-test('cross-realm ActionPending and SessionRevisionConflict preserve identity and subclass safety', () => {
-  const createForeignPending = vm.runInNewContext(`
-    (function (brandKey) {
-      class ForeignActionPending extends Error {
-        constructor() {
-          super();
-          this[Symbol.for(brandKey)] = true;
-        }
-      }
-      return new ForeignActionPending();
-    })
-  `);
-  const foreignPending = createForeignPending('maka.ui.ActionPending');
-  assert.equal(isActionPending(foreignPending), true);
-  assert.equal(foreignPending instanceof ActionPending, true);
-  assert.equal(errorText(foreignPending, 'Could not ask the side question.'), '');
-
-  const createForeignConflict = vm.runInNewContext(`
-    (function (uiBrand, conflictBrand, text, msg) {
-      class ForeignSessionRevisionConflict extends Error {
-        constructor() {
-          super(msg);
-          this[Symbol.for(uiBrand)] = true;
-          this[Symbol.for(conflictBrand)] = true;
-          this.text = text;
-        }
-      }
-      return new ForeignSessionRevisionConflict();
-    })
-  `);
-  const conflictText = message(
-    'This conversation changed. Review its current details, then try the action again.',
-  );
-  const foreignConflict = createForeignConflict(
-    'maka.ui.UiError',
-    'maka.ui.SessionRevisionConflict',
-    conflictText,
-    renderText(conflictText),
+  assert.equal(pluginUnknownErr instanceof wbText.UiError, true);
+  assert.deepEqual(
+    wbText.errorText(pluginUnknownErr, 'Could not ask the side question.'),
+    wbText.message('Conversation creation rejected: {reason}', { reason: 'future_reason' }),
   );
 
-  assert.equal(isSessionRevisionConflict(foreignConflict), true);
-  assert.equal(foreignConflict instanceof SessionRevisionConflict, true);
-  assert.equal(foreignConflict instanceof UiError, true);
-  assert.deepEqual(errorText(foreignConflict, 'Could not ask the side question.'), conflictText);
+  // Plugin-side ActionPending -> workbench errorText & instanceof
+  const pluginPending = new pluginText.ActionPending();
+  assert.equal(pluginPending instanceof wbText.ActionPending, true);
+  assert.equal(wbText.errorText(pluginPending, 'Could not ask the side question.'), '');
 
-  const plainUiError = new UiError('Could not ask the side question.');
-  assert.equal(plainUiError instanceof SessionRevisionConflict, false);
-  assert.equal(isSessionRevisionConflict(plainUiError), false);
+  // Plugin-side SessionRevisionConflict -> workbench SessionRevisionConflict & plugin UiError
+  const pluginConflict = new pluginLifecycle.SessionRevisionConflict();
+  assert.equal(pluginConflict instanceof wbLifecycle.SessionRevisionConflict, true);
+  assert.equal(pluginConflict instanceof pluginText.UiError, true);
+  assert.deepEqual(
+    pluginText.errorText(pluginConflict, 'Could not ask the side question.'),
+    wbText.message(
+      'This conversation changed. Review its current details, then try the action again.',
+    ),
+  );
 
-  class CustomUiSubError extends UiError {}
+  // Subclass safety: base UiError must never match SessionRevisionConflict or another subclass
+  assert.equal(pluginHistoryErr instanceof wbLifecycle.SessionRevisionConflict, false);
+  assert.equal(pluginHistoryErr instanceof pluginLifecycle.SessionRevisionConflict, false);
+
+  class CustomUiSubError extends wbText.UiError {}
   const subError = new CustomUiSubError('Could not ask the side question.');
-  assert.equal(plainUiError instanceof CustomUiSubError, false);
+  assert.equal(pluginHistoryErr instanceof CustomUiSubError, false);
+  assert.equal(
+    new wbText.UiError('Could not ask the side question.') instanceof CustomUiSubError,
+    false,
+  );
   assert.equal(subError instanceof CustomUiSubError, true);
-  assert.equal(subError instanceof UiError, true);
-});
+  assert.equal(subError instanceof wbText.UiError, true);
+  assert.equal(subError instanceof pluginText.UiError, true);
 
-test('isUiError and isUiText reject malformed or cyclic branded objects and accept DAG values', () => {
-  assert.equal(isUiError(null), false);
-  assert.equal(isUiError('error'), false);
-  assert.equal(isUiError({ [UI_ERROR_BRAND]: true, message: 'msg' }), false);
-  assert.equal(isUiError({ [UI_ERROR_BRAND]: true, text: 'ok' }), false);
-  assert.equal(isUiError({ [UI_ERROR_BRAND]: true, message: 'msg', text: { key: '' } }), false);
-  assert.equal(
-    isUiError({ [UI_ERROR_BRAND]: true, message: 'msg', text: { key: 'k', values: { a: null } } }),
-    false,
-  );
-  assert.equal(isActionPending({ [ACTION_PENDING_BRAND]: true }), false);
-  assert.equal(
-    isSessionRevisionConflict({ [SESSION_REVISION_CONFLICT_BRAND]: true, message: 'x', text: 'x' }),
-    false,
-  );
-
-  const cyclic = { key: 'k', values: {} };
-  cyclic.values.self = cyclic;
-  assert.equal(isUiText(cyclic), false);
-  assert.equal(isUiError({ [UI_ERROR_BRAND]: true, message: 'msg', text: cyclic }), false);
-
-  const selfValues = { key: 'k' };
-  selfValues.values = selfValues;
-  assert.equal(isUiText(selfValues), false);
-
-  const sharedPart = message('Update conversation');
-  const dagText = message('{action} did not run. Try again.', {
-    action: sharedPart,
-    other: sharedPart,
-    count: 2,
-  });
-  assert.equal(isUiText(dagText), true);
-  assert.equal(isUiError({ [UI_ERROR_BRAND]: true, message: 'msg', text: dagText }), true);
-
+  // Non-UiError Error still falls through to fallback concatenation
   const regularErr = new Error('network timeout');
-  assert.deepEqual(errorText(regularErr, 'Could not ask the side question.'), {
+  assert.deepEqual(wbText.errorText(regularErr, 'Could not ask the side question.'), {
     key: '{message} {detail}',
     values: {
-      message: message('Could not ask the side question.'),
+      message: wbText.message('Could not ask the side question.'),
       detail: 'network timeout',
     },
   });

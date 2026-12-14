@@ -116,8 +116,8 @@ import {
 import {
   createText,
   errorMessage,
-  isUiError,
   message,
+  UiError,
 } from '../../../../products/maka/workbench/app/text';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
 import { SkillInput } from '../../../../products/maka/workbench/app/SkillInput';
@@ -924,7 +924,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                     } else if (local) completion.submitPending(local, text, local.confirmation());
                   },
                   error: (reason) => {
-                    if (isUiError(reason)) dictationError.set(reason.text);
+                    if (reason instanceof UiError) dictationError.set(reason.text);
                     else dictationError.set(errorMessage(reason) || message('Dictation'));
                   },
                 });

@@ -17,9 +17,13 @@
  * under the License.
  */
 
-import { isUiError, message as uiMessage, UiError } from './text';
+import { message as uiMessage, UiError } from './text';
 import { tr, type MessageKey } from './locale';
-import type { AgentSession, AgentForkPosition } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentForkPosition,
+  AgentForkResult,
+  AgentSession,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
 
@@ -74,14 +78,7 @@ export type SessionActionResult =
   | { kind: 'updated' | 'forked'; session: AgentSession }
   | { kind: 'removed'; sessionId: string };
 
-export const SESSION_REVISION_CONFLICT_BRAND = Symbol.for('maka.ui.SessionRevisionConflict');
-
-export function isSessionRevisionConflict(reason: unknown): reason is SessionRevisionConflict {
-  return (
-    isUiError(reason) &&
-    (reason as unknown as Record<symbol, unknown>)[SESSION_REVISION_CONFLICT_BRAND] === true
-  );
-}
+const SESSION_REVISION_CONFLICT_BRAND = Symbol.for('maka.ui.SessionRevisionConflict');
 
 export class SessionRevisionConflict extends UiError {
   readonly [SESSION_REVISION_CONFLICT_BRAND] = true as const;
@@ -94,14 +91,21 @@ export class SessionRevisionConflict extends UiError {
     }
     return (
       Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
-      isSessionRevisionConflict(value)
+      (value instanceof UiError &&
+        (value as unknown as Record<symbol, unknown>)[SESSION_REVISION_CONFLICT_BRAND] === true)
     );
   }
 }
 
-export type ForkFailureResult = {
-  readonly kind: string;
-  readonly reason?: string;
+export type ForkFailureResult = Exclude<AgentForkResult, { kind: 'forked' }>;
+
+const FORK_REJECTION_MESSAGES: Readonly<Partial<Record<string, MessageKey>>> = {
+  history_unavailable:
+    'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
+  busy: 'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+  closed: 'Maka is shutting down. Continue after it restarts.',
+  workspace_unavailable: 'Workspace is unavailable',
+  session_unavailable: 'Conversation is unavailable',
 };
 
 export function forkRejectionError(
@@ -111,23 +115,12 @@ export function forkRejectionError(
     | 'Conversation creation rejected: {reason}' = 'Conversation creation rejected: {reason}',
 ): UiError {
   if (result.kind === 'revision_conflict') return new SessionRevisionConflict();
-  if (result.kind === 'rejected') {
-    if (result.reason === 'history_unavailable') {
-      return new UiError(
-        'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
-      );
-    }
-    if (result.reason === 'busy') {
-      return new UiError(
-        'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-      );
-    }
-    if (result.reason === 'closed') {
-      return new UiError('This conversation is closed.');
-    }
-    return new UiError(fallbackKey, { reason: result.reason ?? result.kind });
+  const reason = result.kind === 'rejected' ? result.reason : undefined;
+  if (reason && Object.hasOwn(FORK_REJECTION_MESSAGES, reason)) {
+    const mapped = FORK_REJECTION_MESSAGES[reason];
+    if (mapped) return new UiError(mapped);
   }
-  return new UiError(fallbackKey, { reason: result.reason ?? result.kind });
+  return new UiError(fallbackKey, { reason: reason ?? (result as { kind: string }).kind });
 }
 
 // A prefix stays visible when the sidebar truncates the title, and forking a

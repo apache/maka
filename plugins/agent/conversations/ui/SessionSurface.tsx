@@ -127,8 +127,6 @@ import {
   createTransientText,
   ActionPending,
   UiError,
-  isActionPending,
-  isUiError,
   errorText,
   errorMessage,
   message as uiMessage,
@@ -1457,7 +1455,7 @@ export function createConversationUi(
       if (alive) await browsing.refresh();
     } catch (reason) {
       if (handle() === owner) {
-        if (isUiError(reason) || isActionPending(reason)) report(reason);
+        if (reason instanceof UiError || reason instanceof ActionPending) report(reason);
         else {
           console.warn('Could not change workspace:', reason);
           report(
@@ -2858,7 +2856,7 @@ export function createConversationUi(
             errorMessage(reason) === 'client operation ended before dispatch'
           )
             updatePending({ target: null });
-          if (!isActionPending(reason)) {
+          if (!(reason instanceof ActionPending)) {
             failed = true;
             if ((original.sessionId ?? null) === selected()) report(reason);
           }
