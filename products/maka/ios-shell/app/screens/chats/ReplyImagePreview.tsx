@@ -26,10 +26,10 @@ import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
-import { ImageTooLarge, renderReplyImage } from './replyImage';
+import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
 
 export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close(): void }) {
-  const image = signal<{ url: string; png: Blob; aspect: number } | null>(null);
+  const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
   const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
   let alive = true;
@@ -51,11 +51,15 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
   };
   const render = async () => {
     try {
-      const result = await renderReplyImage(props.rows);
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      if (!alive) return;
+      const result = await renderReplyImage(props.rows, () => alive);
       if (!alive) return;
       if (!result) return finish(tr('No text to share.'));
-      const { png, width, height } = result;
-      image.set({ png, url: URL.createObjectURL(png), aspect: height / width });
+      const { png, width, height, accessible } = result;
+      image.set({ png, url: URL.createObjectURL(png), aspect: height / width, accessible });
     } catch (error) {
       finish(
         error instanceof ImageTooLarge
@@ -133,10 +137,10 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
               <Scroll style={{ flex: 1 }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
                 <Image
                   src={preview().url}
-                  accessibilityLabel={tr('Image preview')}
+                  accessibilityLabel={preview().accessible}
                   style={{
-                    width: width(),
-                    height: width() * preview().aspect,
+                    width: Math.min(width(), replyImageWidth),
+                    height: Math.min(width(), replyImageWidth) * preview().aspect,
                     objectFit: 'contain',
                   }}
                   onLoad={() => {

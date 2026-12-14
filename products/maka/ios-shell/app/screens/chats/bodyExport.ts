@@ -50,7 +50,7 @@ function code(text: string, block: boolean) {
   return fence + padding + text + padding + fence;
 }
 
-export function projectInlines(nodes: TextViewInline[], format: BodyFormat): string {
+export function projectInlines(nodes: TextViewInline[], format: BodyFormat, image = false): string {
   const md = format === 'md';
   return nodes
     .map((node): string => {
@@ -70,7 +70,8 @@ export function projectInlines(nodes: TextViewInline[], format: BodyFormat): str
         case 'footnoteReference':
           return '';
         default: {
-          const content = projectInlines(node.content, format);
+          const content = projectInlines(node.content, format, image);
+          if (image && node.type === 'strikethrough' && content) return '~~' + content + '~~';
           if (!md || !content) return content;
           const mark =
             node.type === 'strong'

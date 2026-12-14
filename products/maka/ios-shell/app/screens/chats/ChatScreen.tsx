@@ -171,7 +171,7 @@ import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged } from './messageSelection';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
-import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
+import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -1511,6 +1511,10 @@ export function ChatScreen(
   const replyImage = signal<readonly HistoryRow[] | null>(null);
   const previewImage = (rows: readonly HistoryRow[]) => {
     if (replyImage()) return;
+    if (!withinPreviewBudget(rows)) {
+      showToast(tr('This reply is too large for one image.'));
+      return;
+    }
     inputRef?.blur();
     replyImage.set(rows);
   };

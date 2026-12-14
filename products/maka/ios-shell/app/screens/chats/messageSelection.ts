@@ -174,6 +174,7 @@ export function createMessageSelection(source: {
       (format) =>
         resolve()
           ?.map((message) => project(message, format))
+          .filter((text) => text.trim())
           .join('\n\n'),
       single?.rows[0].first.role === 'assistant'
         ? () => {
