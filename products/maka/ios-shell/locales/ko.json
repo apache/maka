@@ -509,6 +509,7 @@
   "Rooms": "룸",
   "Root ID": "루트 ID",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "루트 ID에는 ASCII 영문자, 숫자, 밑줄 또는 하이픈만 사용할 수 있습니다.",
+  "Running in loaded chats": "불러온 채팅에서 실행 중",
   "Running": "실행 중",
   "Running now": "실행 중",
   "Running {count, plural, one {# tool} other {# tools}}…": "{count, plural, other {도구 #개 실행 중}}…",

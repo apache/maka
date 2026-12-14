@@ -133,13 +133,23 @@ interface SessionSubscription {
   botRequest?: object;
 }
 const activeSubscriptions = new Map<string, SessionSubscription>();
-const pendingHeads = new Map<string, AgentSessionPage>();
+const pendingHeads = signal<Record<string, AgentSessionPage>>({});
+
+function dropPendingHead(rootId: string) {
+  pendingHeads.update((previous) => {
+    if (!Object.hasOwn(previous, rootId)) return previous;
+    const next = { ...previous };
+    delete next[rootId];
+    return next;
+  });
+}
+
 let browsingScope: string | undefined;
 
 function publishPendingHead(rootId: string) {
-  const page = pendingHeads.get(rootId);
+  const page = pendingHeads()[rootId];
   if (!page) return;
-  pendingHeads.delete(rootId);
+  dropPendingHead(rootId);
   const host = hostById(rootId);
   if (host) applySessionPage(rootId, host.hostName, page);
 }
@@ -148,12 +158,12 @@ export function setCatalogBrowsing(awayFromTop: boolean) {
   const scope = awayFromTop ? (selectedScopeRootId() ?? 'all') : undefined;
   if (scope === browsingScope) return;
   browsingScope = scope;
-  for (const rootId of pendingHeads.keys())
+  for (const rootId of Object.keys(pendingHeads()))
     if (scope !== 'all' && rootId !== scope) publishPendingHead(rootId);
 }
 
 export function catalogHeadDeferred(rootId: string) {
-  return pendingHeads.has(rootId);
+  return Object.hasOwn(pendingHeads(), rootId);
 }
 
 let subSeq = 0;
@@ -168,7 +178,7 @@ export function setSessionSearchQuery(q: string) {
 
 export function setShowingArchivedSessions(archived: boolean) {
   if (showArchived() === archived) return;
-  pendingHeads.clear();
+  pendingHeads.set({});
   for (const sub of activeSubscriptions.values()) sub.headRequest = undefined;
   sessionsByHost.set({});
   showArchived.set(archived);
@@ -231,6 +241,23 @@ export const catalogSessions = computed(() => {
   );
 });
 
+export const runningChats = computed(() => {
+  if (showArchived()) return [];
+  return connectedHosts().flatMap(({ host: { rootId, hostName }, connection }) => {
+    if (!hasAgentEndpoint(connection) || hostSessionSync(rootId).kind !== 'idle') return [];
+    // The visible list can be frozen while reading. Never mix its suffix with a newer head.
+    const sessions =
+      pendingHeads()[rootId]?.sessions ?? sessionsByHost()[rootId]?.snapshot?.catalog.sessions;
+    if (!sessions) return [];
+    const rows: ScopedSession[] = [];
+    for (const session of sessions) {
+      if (session.archived || chatSection({ session }) !== 'working') continue;
+      rows.push({ key: rootId + '::' + session.id, rootId, hostName, session });
+    }
+    return rows;
+  });
+});
+
 export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
   const q = searchQuery().trim().toLowerCase();
   if (!q) return catalogSessions();
@@ -247,7 +274,7 @@ export function filteredSessions(projectName: (item: ScopedSession) => string | 
   });
 }
 
-export function chatSection({ session }: ScopedSession) {
+export function chatSection({ session }: Pick<ScopedSession, 'session'>) {
   if (session.activity === 'waiting') return 'attention';
   if (session.activity === 'working' || session.hasActiveChildren) return 'working';
   return session.pinned && !session.archived ? 'pinned' : 'recent';
@@ -488,7 +515,7 @@ export async function loadMoreSessions() {
     scopedWindows().map(({ host: { rootId, hostName }, window }) => {
       const snapshot = extendableSnapshot(window);
       if (!snapshot) return;
-      if (pendingHeads.has(rootId)) return publishPendingHead(rootId);
+      if (Object.hasOwn(pendingHeads(), rootId)) return publishPendingHead(rootId);
       return extendSessionWindow(rootId, hostName, snapshot);
     }),
   );
@@ -518,7 +545,7 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
   ) {
     // A browse spans transport generations. Keep the last complete head apart
     // from its displayed predecessor until the reader leaves that window.
-    pendingHeads.set(rootId, page);
+    pendingHeads.update((previous) => ({ ...previous, [rootId]: page }));
     if (window.kind === 'extending' || window.kind === 'loadingHead') {
       const retry = window.kind === 'loadingHead' ? window.retry : undefined;
       setWindow(
@@ -530,7 +557,7 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
     }
     return;
   }
-  pendingHeads.delete(rootId);
+  dropPendingHead(rootId);
   return applySessionPage(rootId, hostName, page);
 }
 
@@ -549,7 +576,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
         // list dispatched after the edit can acknowledge the explicit read.
         if (
           page.revision !== window.snapshot?.catalog.revision &&
-          page.revision !== pendingHeads.get(rootId)?.revision
+          page.revision !== pendingHeads()[rootId]?.revision
         )
           sub.headRequest.watchRevision = page.revision;
         return;
@@ -656,7 +683,7 @@ export async function changeSessionArchive(
     showToast(tr('Computer is offline'));
     return;
   }
-  const pending = pendingHeads.get(rootId)?.sessions.find((s) => s.id === session.id);
+  const pending = pendingHeads()[rootId]?.sessions.find((s) => s.id === session.id);
   if (pending && session.revision !== pending.revision) {
     showToast(tr('Refresh and try again.'));
     await refreshHostSessions(rootId, hostName, 'mutation');
@@ -781,7 +808,7 @@ export async function deleteSession(
     return;
   }
   const { id, title, revision } =
-    pendingHeads.get(rootId)?.sessions.find((s) => s.id === item.session.id) ?? item.session;
+    pendingHeads()[rootId]?.sessions.find((s) => s.id === item.session.id) ?? item.session;
   if (!(await confirm(title, hostName))) return;
 
   let res: SessionChange['output'] | undefined;
@@ -973,7 +1000,7 @@ export function startSessionsStore() {
     }
     // Keep the last catalog visible across transport loss; only unpairing forgets it.
     const saved = new Set(savedHosts().map(({ rootId }) => rootId));
-    for (const id of pendingHeads.keys()) if (!saved.has(id)) pendingHeads.delete(id);
+    pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(botsByHost, saved);
     for (const {

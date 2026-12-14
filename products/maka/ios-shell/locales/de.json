@@ -509,6 +509,7 @@
   "Rooms": "Räume",
   "Root ID": "Root-ID",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "Die Root-ID darf nur ASCII-Buchstaben, Ziffern, Unterstriche oder Bindestriche enthalten.",
+  "Running in loaded chats": "Aktiv in geladenen Chats",
   "Running": "Läuft",
   "Running now": "Läuft gerade",
   "Running {count, plural, one {# tool} other {# tools}}…": "{count, plural, one {# Tool läuft} other {# Tools laufen}}…",

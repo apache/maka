@@ -509,6 +509,7 @@
   "Rooms": "Rooms",
   "Root ID": "Root ID",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "Root ID must contain only ASCII letters, digits, underscores, or hyphens.",
+  "Running in loaded chats": "Running in loaded chats",
   "Running": "Running",
   "Running now": "Running now",
   "Running {count, plural, one {# tool} other {# tools}}…": "Running {count, plural, one {# tool} other {# tools}}…",

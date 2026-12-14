@@ -22,6 +22,7 @@ import {
   cleanup,
   createMotion,
   effect,
+  keyboardFrame,
   nativeComponent,
   Overlay,
   platform,
@@ -45,6 +46,7 @@ import {
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
+import { RunningChats } from './screens/chats/RunningChats';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
   ServerEnrollmentScreen,
@@ -122,6 +124,7 @@ import { hapticSelection } from './state/preferences';
 import {
   catalogHeadDeferred,
   findScopedSession,
+  runningChats,
   startSessionsStore,
   type ScopedSession,
 } from './state/sessions';
@@ -300,6 +303,14 @@ function MainTabShell() {
     if (remaining.length !== routes.length) chatsNav.setRoutes(remaining);
   });
 
+  const tabHeight = signal(0);
+  const atRoot = () =>
+    (activeTab() === 0 && chatsNav.routes().length === 1) ||
+    (activeTab() === 1 && inboxNav.routes().length === 1) ||
+    (activeTab() === 2 && settingsNav.routes().length === 1);
+  const showAccessory = () =>
+    atRoot() && !keyboardFrame().height && !isPairingModalOpen() && tabHeight() > 0;
+
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
     return [
@@ -359,11 +370,13 @@ function MainTabShell() {
     known: ScopedSession | undefined,
     {
       pending,
+      fromAccessory,
       stillSelected,
       replaceMirror,
       link,
     }: {
       pending?: InboxRoute;
+      fromAccessory?: boolean;
       stillSelected?: () => boolean;
       replaceMirror?: MirrorDetail;
       link?: SessionLink;
@@ -404,7 +417,7 @@ function MainTabShell() {
       }
       if (!current()) return;
       chatsNav.setRoutes([
-        ...(pending || (link && !link.inChat)
+        ...(pending || fromAccessory || (link && !link.inChat)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -1045,10 +1058,24 @@ function MainTabShell() {
         </NavStack>
       </View>
 
+      <If when={isAvailable && showAccessory() && runningChats().length > 0}>
+        <RunningChats
+          bottom={tabHeight()}
+          onOpen={(item) => {
+            if (currentDeepLink()?.target === 'session') clearDeepLink();
+            openConversation(item.rootId, item.session.id, item.hostName, item, {
+              fromAccessory: true,
+              stillSelected: showAccessory,
+            });
+          }}
+        />
+      </If>
+
       {/* The visible UIKit stack owns the bar’s visibility; keep the bar mounted. */}
       {isAvailable ? (
         <TabBar
           testID="main-tab-bar"
+          onLayout={({ bounds }) => tabHeight.set(bounds.size.height)}
           items={tabItems()}
           selectedIndex={activeTab()}
           onChange={({ index }) => handleTabChange(index)}
@@ -1060,13 +1087,7 @@ function MainTabShell() {
           }}
         />
       ) : (
-        <If
-          when={
-            (activeTab() === 0 && chatsNav.routes().length === 1) ||
-            (activeTab() === 1 && inboxNav.routes().length === 1) ||
-            (activeTab() === 2 && settingsNav.routes().length === 1)
-          }
-        >
+        <If when={atRoot()}>
           <View
             testID="main-tab-bar"
             style={{
