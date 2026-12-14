@@ -92,7 +92,7 @@ impl Codex {
                 .map_err(|e| e.to_string())?,
             configuration_defaults: json!({
                 "baseUrl": ENDPOINT,
-                "serverSideCompaction": false,
+                "serverSideCompaction": true,
                 "requestCompression": "zstd",
             }),
             authentication: vec![Method {
