@@ -5868,6 +5868,46 @@ fn follow_end_keeps_the_tail_when_a_row_shrinks_and_regrows_in_one_frame() {
 }
 
 #[test]
+fn bottom_aligned_follow_end_tracks_a_replacement_tail_across_one_frame() {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(32.0)), false),
+            },
+        ],
+    );
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let height = |index| if index == 99 { 200.0 } else { 50.0 };
+    render_sized_binds(&mut c, &mut next_id, &mut cells, &height, usize::MAX);
+    at = scrolled(&c.commit().unwrap(), at);
+    assert_eq!(at, 99.0 * 50.0 + 200.0 - 400.0);
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+
+    // The replacement starts at the 50 pt estimate. No platform report
+    // separates the shrink from the commit that measures the new tail.
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Splice(99, 1, 1),
+    })
+    .unwrap();
+    at = scrolled(&c.commit().unwrap(), at);
+    let height = |index| if index == 99 { 220.0 } else { 50.0 };
+    render_sized_binds(&mut c, &mut next_id, &mut cells, &height, usize::MAX);
+    at = scrolled(&c.commit().unwrap(), at);
+    assert_eq!(at, 99.0 * 50.0 + 220.0 - 400.0);
+}
+
+#[test]
 fn follow_end_animated_animates_a_large_step_of_the_end() {
     // A chart appears in the last row: 300 pt at once.
     let (mut c, last) = list_following_its_end(true);

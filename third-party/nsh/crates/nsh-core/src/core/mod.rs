@@ -15255,7 +15255,6 @@ impl<M: TextEngine> Core<M> {
         // about where the user is.
         let spliced = list.take_splice_anchor();
         anchor += spliced;
-        let kept = anchor;
         // Reconcile any queued instant outer scroll against this round's
         // refreshed bounds before computing the window (e.g. a nested list
         // truncated in the same commit that asked the outer list to jump).
@@ -15287,7 +15286,7 @@ impl<M: TextEngine> Core<M> {
         list.revealing = revealing;
         // Inverted lists keep their distance from the end instead;
         // `maintainVisibleContentPosition` follows the end near it.
-        anchor += list.anchor_end(kept);
+        anchor += list.anchor_end(anchor);
         let parent_cell_relaid = outer.is_some()
             && !self.source_texts.is_empty()
             && extras
