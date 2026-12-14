@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
+import type { TurnNavigationItem } from './turnNavigationCore';
 import { Button, durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   Canvas,
@@ -183,19 +183,7 @@ function RailFade(props: { bottom: boolean; height: number }) {
   );
 }
 
-export type TurnNavigationItem = {
-  turnKey: string;
-  label: string;
-  order: HistoryOrder;
-  anchor:
-    | { kind: 'loaded'; position: HistoryRowAddress }
-    | {
-        kind: 'landmark';
-        through: number;
-        position: HistoryRowAddress;
-        lastPosition: HistoryRowAddress;
-      };
-};
+export type { TurnNavigationItem };
 
 function NavigationMark(props: {
   item(): TurnNavigationItem;
