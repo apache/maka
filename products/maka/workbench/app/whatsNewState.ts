@@ -17,8 +17,12 @@
  * under the License.
  */
 
-import { platform, signal } from 'nsh';
+import { openUrl, platform, signal } from 'nsh';
 import { appUpdater, type WhatsNewSnapshot } from './appUpdater';
+import { tr } from './locale';
+import { errorText, renderText } from './text';
+import { toast } from './toastStore';
+import { openSafeWhatsNewUrl } from './whatsNewCore';
 
 const AUTO_BANNER_SETTLE_MS = 1800;
 
@@ -117,3 +121,20 @@ const shared = globalThis as {
 };
 
 export const whatsNew = (shared[WHATS_NEW_KEY] ??= createWhatsNewController());
+
+export function openReleaseNotesUrl(url: string | null | undefined): Promise<boolean> {
+  return openSafeWhatsNewUrl(url, {
+    open: openUrl,
+    onFailure: (reason) => {
+      const detail =
+        reason !== undefined
+          ? renderText(errorText(reason, 'Could not open link in browser.'))
+          : '';
+      toast.show({
+        id: 'updater.release-notes',
+        tone: 'danger',
+        message: detail || tr('Could not open link in browser.'),
+      });
+    },
+  });
+}

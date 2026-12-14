@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, openUrl, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, platform, signal, Text, View } from 'nsh';
 import { Popover } from './Workbench';
 import { appUpdater } from './appUpdater';
 import { Icon } from './Icon';
@@ -39,11 +39,8 @@ import {
   fontSizes,
   fontWeights,
 } from './ui';
-import {
-  extractPreUpdateHighlights,
-  extractPreUpdateReleaseUrl,
-  sanitizeWhatsNewExternalUrl,
-} from './whatsNewCore';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl } from './whatsNewState';
 export function SidebarUpdateButton() {
   appUpdater.init();
   const open = signal(false);
@@ -64,16 +61,17 @@ export function SidebarUpdateButton() {
   const version = () => appUpdater.snapshot()?.available?.version ?? '';
   const installing = () => appUpdater.snapshot()?.status === 'installing';
   const highlights = () =>
-    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2, 90).map((text, index) => ({
+    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));
   const releaseUrl = () => extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available);
   const openReleaseNotes = () => {
-    const safe = sanitizeWhatsNewExternalUrl(releaseUrl());
-    if (!safe) return;
-    setOpen(false);
-    void openUrl(safe).catch(() => undefined);
+    const url = releaseUrl();
+    if (!url) return;
+    void openReleaseNotesUrl(url).then((opened) => {
+      if (opened) setOpen(false);
+    });
   };
   const tooltip = () => {
     if (open()) return undefined;

@@ -24,17 +24,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
-import {
-  colorScheme,
-  Image,
-  inputAction,
-  openUrl,
-  platform,
-  signal,
-  Text,
-  View,
-  windowSize,
-} from 'nsh';
+import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
   LanguagePreference,
@@ -59,12 +49,8 @@ import {
   restartMinuteChoices,
   splitRestartTime,
 } from './appUpdater';
-import {
-  extractPreUpdateHighlights,
-  extractPreUpdateReleaseUrl,
-  sanitizeWhatsNewExternalUrl,
-} from './whatsNewCore';
-import { whatsNew } from './whatsNewState';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl, whatsNew } from './whatsNewState';
 import { UiScaleSettings } from './UiScaleSettings';
 import { PredictionSettings } from './PredictionSettings';
 import { uiScale } from './uiScale';
@@ -821,11 +807,8 @@ function UpdatesSection() {
   const preUpdateReleaseUrl = () =>
     isPreUpdateStatus() ? extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available) : null;
   const openReleaseNotes = (url: string) => {
-    const safe = sanitizeWhatsNewExternalUrl(url);
-    if (!safe) return;
-    void openUrl(safe).catch(() => undefined);
+    void openReleaseNotesUrl(url);
   };
-  const isTerminal = platform.idiom === 'terminal';
 
   return (
     <If when={appUpdater.snapshot() !== null}>
@@ -844,12 +827,12 @@ function UpdatesSection() {
                 <If when={preUpdateHighlights().length > 0}>
                   <View
                     style={{
-                      marginTop: isTerminal ? 4 : 8,
-                      paddingHorizontal: isTerminal ? 0 : 10,
-                      paddingVertical: isTerminal ? 2 : 8,
-                      borderRadius: isTerminal ? 0 : radius(8),
-                      backgroundColor: isTerminal ? undefined : C.card,
-                      borderWidth: isTerminal ? 0 : lineWidth(),
+                      marginTop: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: radius(8),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
                       borderColor: C.lineSoft,
                       gap: 6,
                     }}

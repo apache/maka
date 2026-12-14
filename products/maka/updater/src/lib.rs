@@ -627,56 +627,6 @@ struct ManifestHighlightsPayload {
     release_url: Option<serde_json::Value>,
 }
 
-fn strip_list_item_prefix(text: &str) -> &str {
-    if matches!(text, "-" | "*" | "+") {
-        return "";
-    }
-    if let Some(rest) = text
-        .strip_prefix("- ")
-        .or_else(|| text.strip_prefix("* "))
-        .or_else(|| text.strip_prefix("+ "))
-    {
-        return rest.trim_start();
-    }
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 {
-        let rest = &text[digits..];
-        if rest == "." {
-            return "";
-        }
-        if let Some(body) = rest.strip_prefix(". ") {
-            return body.trim_start();
-        }
-    }
-    text
-}
-
-fn normalize_manifest_highlights(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::String(text) => truncate_release_notes(text),
-        serde_json::Value::Array(items) => {
-            let mut lines = Vec::new();
-            for item in items {
-                let Some(raw) = item.as_str() else {
-                    continue;
-                };
-                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-                let cleaned = strip_list_item_prefix(&collapsed).trim();
-                if cleaned.is_empty() {
-                    continue;
-                }
-                lines.push(format!("- {cleaned}"));
-            }
-            if lines.is_empty() {
-                None
-            } else {
-                truncate_release_notes(&lines.join("\n"))
-            }
-        }
-        _ => None,
-    }
-}
-
 const RELEASE_NOTES_END_HEADINGS: &[&str] = &[
     "## Downloads",
     "## Install (Current Nightly)",
@@ -781,7 +731,8 @@ fn parse_manifest_highlights(
     let highlights = payload
         .highlights
         .as_ref()
-        .and_then(normalize_manifest_highlights);
+        .and_then(serde_json::Value::as_str)
+        .and_then(truncate_release_notes);
     let release_url = payload
         .release_url
         .as_ref()
@@ -1993,34 +1944,22 @@ mod tests {
             }
         );
 
-        // Structured string-array highlights normalize cleanly into single-line Markdown bullets,
-        // collapsing embedded newlines and stripping existing unordered/ordered list prefixes.
+        // Non-string highlights values (array/object/etc.) yield None without dropping a valid releaseUrl.
         let array_highlights = br###"{
             "version": "0.4.0",
-            "highlights": [
-                "Faster startup\nwith cache",
-                "   ",
-                "- Improved PDF preview",
-                "1. Ordered release fix",
-                "2.   ",
-                42
-            ],
+            "highlights": ["Faster startup", "Improved PDF preview"],
             "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
         }"###;
         assert_eq!(
             parse_manifest_highlights(array_highlights, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
-                highlights: Some(
-                    "- Faster startup with cache\n- Improved PDF preview\n- Ordered release fix"
-                        .into()
-                ),
+                highlights: None,
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
             }
         );
 
-        // Malformed highlights value yields None without dropping a valid releaseUrl.
         let malformed_highlights = br###"{
             "version": "0.4.0",
             "highlights": { "unexpected": true },

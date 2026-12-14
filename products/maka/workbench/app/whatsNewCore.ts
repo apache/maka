@@ -38,16 +38,7 @@ export function sanitizeWhatsNewExternalUrl(raw: string | null | undefined): str
   }
 }
 
-const DEFAULT_HIGHLIGHT_MAX_LENGTH = 110;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
-const MANIFEST_BOILERPLATE_PATTERNS = [
-  /^Unofficial developer nightly build\s+\S+(?:\s+\([0-9a-f]{7,40}\))?\.?\s*Not an official Apache Software Foundation release\.?$/i,
-  /^Apache Maka\s+\S+(?:\s+\(incubating\))?\s+\([0-9a-f]{7,40}\)\.?$/i,
-];
-const graphemeSegmenter =
-  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-    : null;
 
 function stripInlineMarkdown(line: string): string {
   return line
@@ -59,52 +50,8 @@ function stripInlineMarkdown(line: string): string {
     .trim();
 }
 
-function splitGraphemes(text: string): string[] {
-  if (graphemeSegmenter) {
-    const out: string[] = [];
-    for (const { segment } of graphemeSegmenter.segment(text)) {
-      out.push(segment);
-    }
-    return out;
-  }
-  return Array.from(text);
-}
-
-function clipHighlightLine(text: string, maxLength: number): string {
-  if (maxLength <= 0) return '';
-  const segments = splitGraphemes(text);
-  if (segments.length <= maxLength && text.length <= maxLength) return text;
-  if (maxLength <= 3) {
-    let out = '';
-    for (const seg of segments) {
-      if (out.length + seg.length > maxLength) break;
-      out += seg;
-    }
-    return out;
-  }
-  const target = maxLength - 3;
-  let out = '';
-  for (const seg of segments) {
-    if (out.length + seg.length > target) break;
-    out += seg;
-  }
-  const trimmed = out.trimEnd();
-  return trimmed ? trimmed + '…' : '…';
-}
-
-function isManifestBoilerplateNotes(raw: string | null | undefined): boolean {
-  if (typeof raw !== 'string') return true;
-  const normalized = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
-  if (!normalized) return true;
-  return MANIFEST_BOILERPLATE_PATTERNS.some((pattern) => pattern.test(normalized));
-}
-
-export function summarizeReleaseNotes(
-  raw: string | null | undefined,
-  maxItems = 2,
-  maxLineLength = DEFAULT_HIGHLIGHT_MAX_LENGTH,
-): string[] {
-  if (typeof raw !== 'string' || !raw.trim() || maxItems <= 0 || maxLineLength <= 0) return [];
+export function summarizeReleaseNotes(raw: string | null | undefined, maxItems = 2): string[] {
+  if (typeof raw !== 'string' || !raw.trim() || maxItems <= 0) return [];
   const bullets: string[] = [];
   const paragraphs: string[] = [];
   const seen = new Set<string>();
@@ -120,64 +67,58 @@ export function summarizeReleaseNotes(
     }
     const bulletMatch = /^(?:[-*+]|\d+\.)\s+(.+)$/.exec(line);
     const cleaned = stripInlineMarkdown(bulletMatch ? bulletMatch[1]! : line);
-    if (!cleaned) continue;
-    const clipped = clipHighlightLine(cleaned, maxLineLength);
-    if (!clipped || seen.has(clipped)) continue;
-    seen.add(clipped);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
     if (bulletMatch) {
-      bullets.push(clipped);
+      bullets.push(cleaned);
       if (bullets.length >= maxItems) return bullets;
     } else if (paragraphs.length < maxItems) {
-      paragraphs.push(clipped);
+      paragraphs.push(cleaned);
     }
   }
   return bullets.length > 0 ? bullets : paragraphs.slice(0, maxItems);
 }
 
 export type PreUpdateHighlightSource = {
-  highlights?: string | readonly string[] | null;
-  notes?: string | null;
+  highlights?: string | null;
 };
 
 /**
- * Extracts concise pre-update preview highlights from an available update payload.
- * Prefers structured `highlights` (string array or Markdown string), falling back to
- * `summarizeReleaseNotes(notes, maxItems)` when `highlights` is empty or absent.
+ * Extracts pre-update preview highlights from an available update's `highlights` field.
+ * Visual ellipsis truncation is handled natively by `numberOfLines: 1` + `textOverflow: 'ellipsis'`.
  */
 export function extractPreUpdateHighlights(
   source: PreUpdateHighlightSource | null | undefined,
   maxItems = 3,
-  maxLineLength = DEFAULT_HIGHLIGHT_MAX_LENGTH,
 ): string[] {
-  if (!source || maxItems <= 0 || maxLineLength <= 0) return [];
-  const rawHighlights = source.highlights;
-  if (Array.isArray(rawHighlights)) {
-    const items: string[] = [];
-    const seen = new Set<string>();
-    for (const entry of rawHighlights) {
-      if (typeof entry !== 'string') continue;
-      const flattened = entry.replace(/\r\n?|\n/g, ' ').trim();
-      if (!flattened) continue;
-      const withoutBullet = flattened.replace(/^(?:[-*+]|\d+\.)(?:\s+|$)/, '');
-      const cleaned = stripInlineMarkdown(withoutBullet);
-      if (!cleaned) continue;
-      const clipped = clipHighlightLine(cleaned, maxLineLength);
-      if (!clipped || seen.has(clipped)) continue;
-      seen.add(clipped);
-      items.push(clipped);
-      if (items.length >= maxItems) return items;
-    }
-    if (items.length > 0) return items;
-  } else if (typeof rawHighlights === 'string') {
-    const fromHighlights = summarizeReleaseNotes(rawHighlights, maxItems, maxLineLength);
-    if (fromHighlights.length > 0) return fromHighlights;
-  }
-  if (isManifestBoilerplateNotes(source.notes)) return [];
-  return summarizeReleaseNotes(source.notes, maxItems, maxLineLength);
+  if (!source) return [];
+  return summarizeReleaseNotes(source.highlights, maxItems);
 }
 
 export function extractPreUpdateReleaseUrl(
   source: { releaseUrl?: string | null } | null | undefined,
 ): string | null {
   return sanitizeWhatsNewExternalUrl(source?.releaseUrl);
+}
+
+export async function openSafeWhatsNewUrl(
+  rawUrl: string | null | undefined,
+  deps: {
+    open: (url: string) => Promise<{ opened: boolean }>;
+    onFailure: (reason?: unknown) => void;
+  },
+): Promise<boolean> {
+  const safe = sanitizeWhatsNewExternalUrl(rawUrl);
+  if (!safe) return false;
+  try {
+    const result = await deps.open(safe);
+    if (!result?.opened) {
+      deps.onFailure();
+      return false;
+    }
+    return true;
+  } catch (reason) {
+    deps.onFailure(reason);
+    return false;
+  }
 }

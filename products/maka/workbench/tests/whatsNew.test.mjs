@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   extractPreUpdateHighlights,
   extractPreUpdateReleaseUrl,
+  openSafeWhatsNewUrl,
   sanitizeWhatsNewExternalUrl,
   summarizeReleaseNotes,
 } from '../app/whatsNewCore.ts';
@@ -54,22 +55,8 @@ test('summarizeReleaseNotes extracts deduplicated highlights and skips headings 
   ]);
 });
 
-test('extractPreUpdateHighlights prefers structured highlights over notes and cleans/caps items', () => {
-  assert.deepEqual(
-    extractPreUpdateHighlights({
-      highlights: [
-        '- **Faster** startup	with [links](https://example.com)',
-        'Improved `PDF` preview',
-        'Improved PDF preview',
-        '  ',
-        'Third highlight',
-        'Fourth highlight should be dropped',
-      ],
-      notes: '- Fallback note that should not appear',
-    }),
-    ['Faster startup with links', 'Improved PDF preview', 'Third highlight'],
-  );
-
+test('extractPreUpdateHighlights reads highlights only, cleans markdown, and caps item count without JS truncation', () => {
+  const longLine = 'Improved performance across ' + 'very-long-segment-'.repeat(10) + '🚀';
   assert.deepEqual(
     extractPreUpdateHighlights(
       {
@@ -78,59 +65,20 @@ test('extractPreUpdateHighlights prefers structured highlights over notes and cl
           '```sh',
           'echo ignored',
           '```',
-          '- Markdown highlight one',
-          '- Markdown highlight two',
-          '- Markdown highlight three',
-          '- Markdown highlight four',
+          '- **Faster** startup	with [links](https://example.com)',
+          '- Improved `PDF` preview',
+          '- Improved PDF preview',
+          `- ${longLine}`,
+          '- Fourth highlight should be dropped',
         ].join('\n'),
-        notes: '- Fallback note',
       },
       3,
     ),
-    ['Markdown highlight one', 'Markdown highlight two', 'Markdown highlight three'],
+    ['Faster startup with links', 'Improved PDF preview', longLine],
   );
 });
 
-test('extractPreUpdateHighlights falls back to summarizeReleaseNotes(notes) when highlights are empty', () => {
-  const notes = [
-    '## Bug Fixes',
-    '- Fixed reconnect spinner',
-    '- Improved workspace switching',
-    '- Added offline fallback',
-    '- Fourth fix',
-  ].join('\n');
-
-  assert.deepEqual(extractPreUpdateHighlights({ highlights: null, notes }), [
-    'Fixed reconnect spinner',
-    'Improved workspace switching',
-    'Added offline fallback',
-  ]);
-
-  assert.deepEqual(extractPreUpdateHighlights({ highlights: '   ', notes }, 2), [
-    'Fixed reconnect spinner',
-    'Improved workspace switching',
-  ]);
-
-  assert.deepEqual(extractPreUpdateHighlights({ highlights: ['', '  '], notes }, 2), [
-    'Fixed reconnect spinner',
-    'Improved workspace switching',
-  ]);
-});
-
-test('extractPreUpdateHighlights returns empty array when all fields are empty and clips overlong lines', () => {
-  assert.deepEqual(extractPreUpdateHighlights(null), []);
-  assert.deepEqual(extractPreUpdateHighlights(undefined), []);
-  assert.deepEqual(extractPreUpdateHighlights({ highlights: null, notes: null }), []);
-  assert.deepEqual(extractPreUpdateHighlights({ highlights: '   ', notes: '  \n# Heading  ' }), []);
-
-  const veryLong = 'A'.repeat(160);
-  const [clipped] = extractPreUpdateHighlights({ highlights: [veryLong] }, 3, 60);
-  assert.ok(clipped);
-  assert.ok(clipped.endsWith('…'));
-  assert.ok(clipped.length <= 60);
-});
-
-test('extractPreUpdateHighlights filters nightly and release boilerplate notes while keeping releaseUrl', () => {
+test('extractPreUpdateHighlights ignores notes when highlights is absent or empty while keeping releaseUrl', () => {
   const nightly = {
     highlights: null,
     notes:
@@ -143,48 +91,70 @@ test('extractPreUpdateHighlights filters nightly and release boilerplate notes w
     'https://github.com/apache/maka/releases/tag/nightly',
   );
 
-  const releaseIncubating = {
-    highlights: '',
-    notes: 'Apache Maka 0.4.0 (incubating) (abcdef123456)',
-    releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
-  };
-  assert.deepEqual(extractPreUpdateHighlights(releaseIncubating), []);
-  assert.equal(
-    extractPreUpdateReleaseUrl(releaseIncubating),
-    'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
-  );
-
-  const releaseGraduated = {
-    highlights: undefined,
-    notes: 'Apache Maka 1.0.0 (abcdef123456)',
-  };
-  assert.deepEqual(extractPreUpdateHighlights(releaseGraduated), []);
-
-  // Real single-line user notes without boilerplate still fall back cleanly.
   assert.deepEqual(
     extractPreUpdateHighlights({
-      highlights: null,
-      notes: 'Fixed workspace reconnection when waking from sleep.',
+      highlights: '   \n# Heading  ',
+      notes: '- Should not fall back to notes',
     }),
-    ['Fixed workspace reconnection when waking from sleep.'],
+    [],
   );
+  assert.deepEqual(extractPreUpdateHighlights(null), []);
+  assert.deepEqual(extractPreUpdateHighlights(undefined), []);
 });
 
-test('extractPreUpdateHighlights truncates CJK, emoji, flag, and ZWJ clusters without breaking UTF-16', () => {
-  const cases = [
-    { input: 'a'.repeat(56) + '🚀' + 'b'.repeat(10), expected: 'a'.repeat(56) + '…' },
-    { input: 'a'.repeat(55) + '🚀' + 'b'.repeat(10), expected: 'a'.repeat(55) + '🚀…' },
-    { input: 'a'.repeat(50) + '👨‍👩‍👧‍👦' + 'b'.repeat(10), expected: 'a'.repeat(50) + '…' },
-    { input: 'a'.repeat(55) + '🇨🇳' + 'b'.repeat(10), expected: 'a'.repeat(55) + '…' },
-    { input: '中'.repeat(70), expected: '中'.repeat(57) + '…' },
-    { input: '🚀'.repeat(40), expected: '🚀'.repeat(28) + '…' },
-  ];
-  for (const { input, expected } of cases) {
-    const [clipped] = extractPreUpdateHighlights({ highlights: [input] }, 3, 60);
-    assert.equal(clipped, expected);
-    assert.equal(clipped.isWellFormed(), true);
-    assert.ok(clipped.length <= 60);
-  }
+test('openSafeWhatsNewUrl handles opened true, opened false, rejections, and unsafe URLs', async () => {
+  const url = 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating';
+
+  let openedUrl = null;
+  let failureCount = 0;
+  const ok = await openSafeWhatsNewUrl(url, {
+    open: async (target) => {
+      openedUrl = target;
+      return { opened: true };
+    },
+    onFailure: () => {
+      failureCount += 1;
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(openedUrl, url);
+  assert.equal(failureCount, 0);
+
+  let notOpenedReason = 'unset';
+  const notOpened = await openSafeWhatsNewUrl(url, {
+    open: async () => ({ opened: false }),
+    onFailure: (reason) => {
+      notOpenedReason = reason;
+    },
+  });
+  assert.equal(notOpened, false);
+  assert.equal(notOpenedReason, undefined);
+
+  const boom = new Error('browser unavailable');
+  let rejectedReason = null;
+  const rejected = await openSafeWhatsNewUrl(url, {
+    open: async () => {
+      throw boom;
+    },
+    onFailure: (reason) => {
+      rejectedReason = reason;
+    },
+  });
+  assert.equal(rejected, false);
+  assert.equal(rejectedReason, boom);
+
+  let unsafeCalled = false;
+  const unsafe = await openSafeWhatsNewUrl('javascript:alert(1)', {
+    open: async () => {
+      unsafeCalled = true;
+      return { opened: true };
+    },
+    onFailure: () => {
+      unsafeCalled = true;
+    },
+  });
+  assert.equal(unsafe, false);
+  assert.equal(unsafeCalled, false);
 });
 
 test('extractPreUpdateReleaseUrl allows safe https URLs and filters unsafe schemes', () => {

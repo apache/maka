@@ -468,21 +468,6 @@ test('sameSnapshot tracks available highlights and releaseUrl changes without re
   });
   assert.equal(sameSnapshot(base, changedHighlights), false);
 
-  const arrayHighlightsA = makeSnapshot({
-    ...base,
-    available: { ...base.available, highlights: ['One', 'Two'] },
-  });
-  const arrayHighlightsB = makeSnapshot({
-    ...base,
-    available: { ...base.available, highlights: ['One', 'Two'] },
-  });
-  const arrayHighlightsC = makeSnapshot({
-    ...base,
-    available: { ...base.available, highlights: ['One', 'Three'] },
-  });
-  assert.equal(sameSnapshot(arrayHighlightsA, arrayHighlightsB), true);
-  assert.equal(sameSnapshot(arrayHighlightsA, arrayHighlightsC), false);
-
   const changedReleaseUrl = makeSnapshot({
     ...base,
     available: {

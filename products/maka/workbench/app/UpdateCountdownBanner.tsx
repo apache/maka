@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, openUrl, platform, signal, Text, View, windowSize } from 'nsh';
+import { cleanup, effect, platform, signal, Text, View, windowSize } from 'nsh';
 import { appUpdater, remainingCountdownSeconds } from './appUpdater';
 import { PANEL_INSET } from './chrome';
 import { Icon } from './Icon';
@@ -38,11 +38,8 @@ import {
   quietHoverStyle,
   radius,
 } from './ui';
-import {
-  extractPreUpdateHighlights,
-  extractPreUpdateReleaseUrl,
-  sanitizeWhatsNewExternalUrl,
-} from './whatsNewCore';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl } from './whatsNewState';
 
 export function UpdateCountdownBanner() {
   appUpdater.init();
@@ -75,15 +72,14 @@ export function UpdateCountdownBanner() {
     return available;
   };
   const highlights = () =>
-    extractPreUpdateHighlights(matchedAvailable(), 2, 90).map((text, index) => ({
+    extractPreUpdateHighlights(matchedAvailable(), 2).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));
   const releaseUrl = () => extractPreUpdateReleaseUrl(matchedAvailable());
   const openReleaseNotes = () => {
-    const safe = sanitizeWhatsNewExternalUrl(releaseUrl());
-    if (!safe) return;
-    void openUrl(safe).catch(() => undefined);
+    const url = releaseUrl();
+    if (url) void openReleaseNotesUrl(url);
   };
 
   const skipThisTime = () => {
