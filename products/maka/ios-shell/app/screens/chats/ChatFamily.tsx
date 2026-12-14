@@ -237,7 +237,7 @@ function FamilyContents(props: FamilyProps) {
   };
   const constrained = () => (windowSize().height - keyboardFrame().height) / fontScale() < 430;
   const heading = () => (
-    <>
+    <View>
       <SheetHeader
         title={tr('Related conversations')}
         action={tr('Done')}
@@ -255,7 +255,7 @@ function FamilyContents(props: FamilyProps) {
       >
         {tr('Current conversation: {title}', { title: props.session.title })}
       </Text>
-    </>
+    </View>
   );
   return (
     <View
