@@ -358,6 +358,7 @@ struct MirrorRead {
 struct JoinedServer {
     connection: ServerConnection,
     generation: u64,
+    refresh: Arc<Mutex<()>>,
     sync: DirectorySync,
     revoked: BTreeSet<String>,
 }
@@ -367,6 +368,7 @@ impl JoinedServer {
         Self {
             connection,
             generation,
+            refresh: Arc::default(),
             sync: DirectorySync::Loading,
             revoked: BTreeSet::new(),
         }
@@ -415,6 +417,13 @@ impl State {
     fn next_generation(&mut self) -> u64 {
         self.generation += 1;
         self.generation
+    }
+
+    fn joined_server(&self, generation: u64) -> Result<&JoinedServer, String> {
+        self.server
+            .as_ref()
+            .filter(|server| server.generation == generation)
+            .ok_or_else(|| "Maka Server membership changed".into())
     }
 
     fn mirror_server(&self, generation: u64) -> Result<&ServerConnection, String> {
@@ -523,7 +532,7 @@ struct Bridge {
     profile_path: PathBuf,
     paused_directory_path: PathBuf,
     server_path: PathBuf,
-    server_update: Mutex<()>,
+    server_enrollment: Mutex<()>,
     profile_edits: Mutex<()>,
     pending_uri: SyncMutex<Option<String>>,
     channel: HostChannel,
@@ -601,7 +610,7 @@ impl HostBridge {
             profile_path,
             paused_directory_path,
             server_path,
-            server_update: Mutex::new(()),
+            server_enrollment: Mutex::new(()),
             profile_edits: Default::default(),
             pending_uri: Default::default(),
             runtime,
@@ -892,7 +901,7 @@ impl Bridge {
                 Ok(Value::Null)
             }
             "ios.enrollServer" => {
-                let _update = self.server_update.lock().await;
+                let _enrollment = self.server_enrollment.lock().await;
                 let input: ServerEnrollment = decode(data)?;
                 let previous = self
                     .state
@@ -1389,21 +1398,21 @@ impl Bridge {
         generation: u64,
         manual_root: Option<&str>,
     ) -> Result<Value, String> {
-        let update = self.server_update.lock().await;
-        let server = {
+        // Serialize polls and manual retries only within this membership, never across replacement.
+        let refresh = {
             let state = self.state.lock().await;
-            let server = state
-                .server
-                .as_ref()
-                .filter(|server| server.generation == generation)
-                .ok_or("Maka Server membership changed")?;
-            server.connection.clone()
+            state.joined_server(generation)?.refresh.clone()
         };
-        let response = server.directory().await;
         let (directory, admissions) = {
-            // As in enrollment, serialize publication with profile edits, never the network I/O.
+            let _refresh = refresh.lock().await;
+            let server = {
+                let state = self.state.lock().await;
+                state.joined_server(generation)?.connection.clone()
+            };
+            let response = server.directory().await;
             let _edit = self.profile_edits.lock().await;
             let mut state = self.state.lock().await;
+            state.joined_server(generation)?;
             let mut directory = match response {
                 Ok(directory) => directory,
                 Err(cause) => {
@@ -1504,7 +1513,6 @@ impl Bridge {
             (directory, admissions)
         };
         // Admissions are now fenced by id; a slow dial must not delay the next revocation.
-        drop(update);
         let mut dials = tokio::task::JoinSet::new();
         for (host, id, cancel) in admissions {
             let bridge = self.clone();

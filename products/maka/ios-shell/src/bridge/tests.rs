@@ -221,6 +221,74 @@ async fn directory_membership_survives_failed_sync_and_replacement_retires_old_a
 }
 
 #[tokio::test]
+async fn directory_replacement_does_not_wait_for_or_apply_a_stalled_refresh() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let join = json!({"serverUrl": origin, "inviteToken": "first", "deviceName": "Phone"});
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let directory = roster(bridge, &"a".repeat(64), &peer, false);
+    let call = async |method: &str, input: Value| {
+        directory_fixture(bridge, &listener, method, input, 200, &directory).await
+    };
+    let first = call("ios.enrollServer", join).await;
+    let refresh = bridge.dispatch(
+        "ios.refreshServer",
+        json!({"generation": first["server"]["generation"]}),
+    );
+    let replace = async {
+        let mut stalled = loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut lines = (&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            if request.starts_with("GET /api/v1/directory ") {
+                break socket;
+            }
+            assert!(request.starts_with("GET /api/v1/health "));
+            let health = r#"{"ok":true,"relayUrls":[]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{health}",
+                health.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let next = call(
+            "ios.enrollServer",
+            json!({"serverUrl": origin, "inviteToken": "second", "deviceName": "Phone"}),
+        )
+        .await;
+        let ready = call(
+            "ios.refreshServer",
+            json!({"generation": next["server"]["generation"]}),
+        )
+        .await;
+        assert_eq!(ready["server"]["sync"], "ready");
+        stalled
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        ready
+    };
+    let (stale, ready) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(refresh, replace)
+    })
+    .await
+    .unwrap();
+    assert!(stale.is_err());
+    let snapshot = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    assert_eq!(snapshot["server"], ready["server"]);
+    assert_eq!(snapshot["hosts"], ready["hosts"]);
+}
+
+#[tokio::test]
 async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_pause() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
