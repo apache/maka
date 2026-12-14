@@ -103,7 +103,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   another temporary copy or granting a path. Only external files qualify.
   Entry reports unknown MIME slots up to the limit plus one (forbidden);
   leave fires at release. Failed or timed-out batches deliver empty files.
-  Other views still receive URLs.
+  A later drop supersedes a stalled contents batch; mixed file/non-file drags
+  are consistently rejected. Other views still receive URLs.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its

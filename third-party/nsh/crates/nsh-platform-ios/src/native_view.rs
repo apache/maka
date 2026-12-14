@@ -651,9 +651,6 @@ impl NshView {
         if offer == crate::file_drop::Offer::Files
             && let Some(d) = self.ivars().drop_contents.borrow().as_ref()
         {
-            if d.pending.is_some() {
-                return None;
-            }
             let limit = d.request.limit as usize;
             let count = crate::file_drop::external_count(session, limit)?;
             return Some(crate::file_drop::Offer::Contents {
