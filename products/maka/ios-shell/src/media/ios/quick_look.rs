@@ -24,11 +24,11 @@ use nsh_core::element::JsError;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send,
     rc::{Retained, Weak},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSURL};
-use objc2_ui_kit::UIViewController;
-use std::{cell::Cell, path::Path};
+use objc2_ui_kit::{UIViewController, UIViewControllerTransitionCoordinatorContext};
+use std::{cell::Cell, path::Path, ptr::NonNull};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -93,9 +93,46 @@ struct Presentation {
 
 impl Presentation {
     fn dismiss(&self) {
-        if self.controller.isBeingPresented() || self.controller.isBeingDismissed() {
-            // The presentation completion or the dismissal delegate owns this transition.
+        if self.controller.isBeingPresented() {
+            // The presentation completion will dismiss it.
             return;
+        }
+        if self.controller.isBeingDismissed()
+            && let Some(coordinator) = self.controller.transitionCoordinator()
+        {
+            let controller = Weak::from_retained(&self.controller);
+            let source = self.source.clone();
+            let done = RcBlock::new(
+                move |context: NonNull<
+                    ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>,
+                >| {
+                    // SAFETY: UIKit supplies a live context for this callback.
+                    if unsafe { context.as_ref() }.isCancelled() {
+                        if let Some(controller) = controller.load() {
+                            let mtm = MainThreadMarker::new().expect("main queue");
+                            let pending = MainThreadBound::new(
+                                Presentation {
+                                    controller,
+                                    source: source.clone(),
+                                },
+                                mtm,
+                            );
+                            DispatchQueue::main().exec_async(move || {
+                                pending
+                                    .get(MainThreadMarker::new().expect("main queue"))
+                                    .dismiss();
+                            });
+                        } else {
+                            source.finish();
+                        }
+                    } else {
+                        source.finish();
+                    }
+                },
+            );
+            if coordinator.animateAlongsideTransition_completion(None, Some(&done)) {
+                return;
+            }
         }
         let Some(parent) = self.controller.presentingViewController() else {
             self.source.finish();
