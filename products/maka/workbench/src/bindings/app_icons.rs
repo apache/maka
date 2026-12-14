@@ -1049,6 +1049,10 @@ mod tests {
 
             // Once all shortcuts are writable and succeed, stale ICOs are cleaned up.
             let mut rw_perms = fs::metadata(&matching)?.permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows-only test restores the read-only flag cleared via set_readonly"
+            )]
             rw_perms.set_readonly(false);
             fs::set_permissions(&matching, rw_perms)?;
             windows_shortcuts::sync_shortcuts(&dir, Some(gold), &all, &exe)?;

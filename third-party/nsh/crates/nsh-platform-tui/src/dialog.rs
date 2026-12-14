@@ -230,7 +230,8 @@ impl SystemDialog {
         .into_iter()
         .max()
         .unwrap_or(0)
-        .clamp(12, inner_max);
+        .max(12)
+        .min(inner_max);
         let lines = wrap(message, wanted);
         let buttons_rows = if self.dialog.sheet {
             self.order.len() as u16
@@ -477,16 +478,26 @@ pub(crate) fn put(
     let end = x.saturating_add(room).min(buffer.area.right());
     let mut at = x;
     for grapheme in text.graphemes(true) {
-        let w = grapheme.width() as u16;
+        let text = crate::control::cell_text(grapheme);
+        let w = text.width() as u16;
         if w == 0 {
             continue;
         }
         if at + w > end {
             break;
         }
-        put_one(buffer, at, y, grapheme, color, modifier);
-        for after in 1..w {
-            put_one(buffer, at + after, y, " ", color, modifier);
+        if grapheme.chars().any(char::is_control) || text.bytes().all(|b| b == b' ') {
+            // Continuation Cells of a wide glyph are single spaces; keep
+            // a blank run in that form rather than storing several spaces
+            // as one position's symbol.
+            for cell in at..at + w {
+                put_one(buffer, cell, y, " ", color, modifier);
+            }
+        } else {
+            put_one(buffer, at, y, &text, color, modifier);
+            for after in 1..w {
+                put_one(buffer, at + after, y, " ", color, modifier);
+            }
         }
         at += w;
     }
@@ -659,6 +670,19 @@ mod tests {
         let area = buffer.area;
         dialogs.draw(&mut buffer, area, None);
         assert_eq!(dialogs.press(Position::new(0, 0)), Some(Outcome::Taken));
+    }
+
+    #[test]
+    fn a_dialog_in_a_terminal_narrower_than_twenty_columns_fits_it() {
+        for columns in 6..20 {
+            let mut dialogs = Dialogs::default();
+            dialogs.show(dialog(false));
+            let mut buffer = Buffer::empty(Rect::new(0, 0, columns, 9));
+            let area = buffer.area;
+            dialogs.draw(&mut buffer, area, None);
+            let rect = dialogs.shown[0].rect;
+            assert_eq!(rect.intersection(area), rect, "{columns} columns: {rect:?}");
+        }
     }
 
     #[test]

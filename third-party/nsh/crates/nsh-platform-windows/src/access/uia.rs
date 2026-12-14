@@ -32,7 +32,10 @@ use windows::{
                 VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN, VariantClear,
             },
         },
-        UI::Accessibility::*,
+        UI::{
+            Accessibility::*,
+            WindowsAndMessaging::{KillTimer, SetTimer, USER_TIMER_MINIMUM},
+        },
     },
     core::{
         BOOL, BSTR, Error, HRESULT, IUnknown, IUnknownImpl, Interface, PCWSTR, Result, implement,
@@ -45,6 +48,8 @@ use crate::{
     surface::Surface,
     view::{NshView, ViewState},
 };
+
+mod text;
 
 // --- VARIANTs --------------------------------------------------------------
 
@@ -129,6 +134,18 @@ impl Var {
             }
         }
         Ok(var)
+    }
+
+    /// A COM object (`VT_UNKNOWN`, AddRef'd).
+    fn unknown(v: &IUnknown) -> Var {
+        let mut var = Var::empty();
+        // SAFETY: a fresh VARIANT takes its own reference.
+        unsafe {
+            let inner = &mut *var.0.Anonymous.Anonymous;
+            inner.vt = VT_UNKNOWN;
+            inner.Anonymous.punkVal = ManuallyDrop::new(Some(v.clone()));
+        }
+        var
     }
 
     /// Hands the value over (UIA frees it).
@@ -256,9 +273,34 @@ fn top_elements(surface: &Surface, tree: NodeId) -> Vec<NshView> {
     let Some((root, _)) = window(surface, tree) else {
         return Vec::new();
     };
+    // A modal open in the window leaves the views behind it out, as it
+    // keeps the keyboard from them.
+    let (root, root_is_modal) = match crate::navigation::modal_of(surface, tree) {
+        Some(modal) => (modal, true),
+        None => (root, false),
+    };
+    if root_is_modal && matches!(super::exposed(&root), Ok(Some(e)) if e == root) {
+        return vec![root];
+    }
     let mut kids = super::element_children(&root, true);
     kids.retain(|v| tree_of(surface, v) == tree);
     kids
+}
+
+/// Whether `view` is left out of its tree by a modal open over it.
+fn behind_modal(surface: &Surface, tree: NodeId, view: &NshView) -> bool {
+    crate::navigation::modal_of(surface, tree).is_some_and(|m| !is_within(&m, view))
+}
+
+fn is_within(ancestor: &NshView, view: &NshView) -> bool {
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if &v == ancestor {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Pixels per point in window `window`: a window of the app's own has the
@@ -581,9 +623,68 @@ pub(super) fn notify(surface: &Rc<Surface>, view: Option<&NshView>, text: &str, 
     };
 }
 
-/// The focus moved to `view`.
-pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
+/// An input's text changed: its value and its Text pattern.
+pub(super) fn field_text_changed(surface: &Rc<Surface>, view: &NshView, value: &str) {
     let p = simple(surface.key(), Some(view));
+    property_changed(&p, UIA_ValueValuePropertyId, Var::empty(), Var::str(value));
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Text_TextChangedEventId) };
+}
+
+/// An input's caret or selection moved.
+pub(super) fn field_selection_changed(surface: &Rc<Surface>, view: &NshView) {
+    let p = simple(surface.key(), Some(view));
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Text_TextSelectionChangedEventId) };
+}
+
+/// A live region's content changed.
+pub(super) fn live_region_changed(surface: &Rc<Surface>, view: &NshView) {
+    let p = simple(surface.key(), Some(view));
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_LiveRegionChangedEventId) };
+}
+
+thread_local! {
+    /// The element whose focus event waits for the next turn of the
+    /// message loop, by surface key.
+    static FOCUS_EVENT: std::cell::Cell<Option<(u64, NodeId)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The focus moved to `view`. Raised on the next turn of the message loop:
+/// UI Automation drops a focus event raised while the change that moved it
+/// is still being applied (a menu opening or closing, a dialog presented),
+/// and only the last element of a run of moves (the button that opens a
+/// dialog, then the dialog's field) is read.
+pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
+    let pending = FOCUS_EVENT
+        .replace(Some((surface.key(), view.id())))
+        .is_some();
+    if !pending {
+        // SAFETY: a thread timer with a plain callback; failing, the event
+        // is raised at once.
+        let timer = unsafe { SetTimer(None, 0, USER_TIMER_MINIMUM, Some(raise_focus_changed)) };
+        if timer == 0 {
+            FOCUS_EVENT.set(None);
+            raise_focus(surface.key(), view.id());
+        }
+    }
+}
+
+unsafe extern "system" fn raise_focus_changed(_: HWND, _: u32, id: usize, _: u32) {
+    // SAFETY: the thread timer `focus_changed` set.
+    let _ = unsafe { KillTimer(None, id) };
+    if let Some((key, id)) = FOCUS_EVENT.take() {
+        raise_focus(key, id);
+    }
+}
+
+fn raise_focus(key: u64, id: NodeId) {
+    // The surface or the element may be gone by now.
+    if target(key, id).is_err() {
+        return;
+    }
+    let p: IRawElementProviderSimple = Element { key, id }.into();
     // SAFETY: plain call.
     let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId) };
 }
@@ -748,7 +849,8 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             .and_then(|v| super::exposed(&v).ok().flatten())
             // What an open popup exposes is its tree's: over the window it
             // is the popup that is asked.
-            .filter(|v| tree_of(&surface, v) == self.window);
+            .filter(|v| tree_of(&surface, v) == self.window)
+            .filter(|v| !behind_modal(&surface, self.window, v));
         Ok(match found {
             Some(v) => element(self.key, &v),
             None => self.this(),
@@ -766,7 +868,14 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             crate::popup::exposed(&surface, self.window).map_or(self.window, |p| p.host_root);
         let focused =
             crate::keyboard::focused_in(&surface, keys).or_else(|| super::focused(&surface));
-        match focused.filter(|v| tree_of(&surface, v) == self.window) {
+        // A popup (a menu) has no native focus of its own: the keys stay
+        // with the window it opened over, whose focus is in the popup.
+        let mine = |v: &NshView| {
+            let tree = tree_of(&surface, v);
+            tree == self.window
+                || crate::popup::exposed(&surface, tree).is_some_and(|p| p.host_root == self.window)
+        };
+        match focused.filter(mine) {
             Some(v) => Ok(element(self.key, &v)),
             None => none(),
         }
@@ -916,6 +1025,17 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         let t = self.target()?;
+        if pattern == UIA_TextPatternId {
+            return if t.view.state().kind == ViewKind::Input {
+                Ok(text::Text {
+                    key: self.key,
+                    id: self.id,
+                }
+                .into())
+            } else {
+                none()
+            };
+        }
         let supported = supports_pattern(&t.view.state(), pattern);
         if supported {
             Ok(self.to_object().to_interface())
@@ -973,7 +1093,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             UIA_ItemStatusPropertyId if view.state().props.accessibility.state.busy => {
                 Var::str("busy")
             }
-            UIA_LiveSettingPropertyId => match view.state().props.accessibility.live_region {
+            // An element in a live region is live too (the region may be a
+            // plain view, which exposes no element).
+            UIA_LiveSettingPropertyId => match super::live_region(view) {
                 nsh_core::LiveRegion::None => Var::empty(),
                 nsh_core::LiveRegion::Polite => Var::i32(Polite.0),
                 nsh_core::LiveRegion::Assertive => Var::i32(Assertive.0),
@@ -1029,7 +1151,12 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 // children, not their window's.
                 let tree = tree_of(&t.surface, view);
                 return Ok(match super::parent_element(view) {
-                    Some(p) if tree_of(&t.surface, &p) == tree => element(self.key, &p),
+                    Some(p)
+                        if tree_of(&t.surface, &p) == tree
+                            && !behind_modal(&t.surface, tree, &p) =>
+                    {
+                        element(self.key, &p)
+                    }
                     _ => Root {
                         key: self.key,
                         window: tree,
@@ -1041,14 +1168,14 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
             NavigateDirection_LastChild => super::element_children(view, false).last().cloned(),
             NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
                 let tree = tree_of(&t.surface, view);
+                let inner = |p: &NshView| {
+                    tree_of(&t.surface, p) == tree && !behind_modal(&t.surface, tree, p)
+                };
                 let siblings = match super::parent_element(view) {
-                    Some(p) if tree_of(&t.surface, &p) == tree => {
-                        super::element_children(&p, false)
-                    }
+                    Some(p) if inner(&p) => super::element_children(&p, false),
                     _ => top_elements(&t.surface, tree),
                 };
-                let top =
-                    !super::parent_element(view).is_some_and(|p| tree_of(&t.surface, &p) == tree);
+                let top = !super::parent_element(view).is_some_and(|p| inner(&p));
                 // The dev host's update prompt follows the last top
                 // element.
                 if top

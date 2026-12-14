@@ -55,6 +55,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Models'),
         },
+        memory: {
+          kind: 'settings',
+          title: localizedTitle('Memory'),
+        },
         roles: {
           kind: 'settings',
           title: localizedTitle('Roles'),

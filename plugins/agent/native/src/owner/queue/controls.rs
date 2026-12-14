@@ -501,6 +501,7 @@ impl Owner {
         let change = match followup {
             Some(fence) => self.message_writer(parent)?.prepare(PreparedAgentSend {
                 independent_append: false,
+                copies: None,
                 queue: durable_queue::PreparedEnqueue {
                     session: input.session_id,
                     command,

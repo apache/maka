@@ -55,6 +55,26 @@ test("platform props set the props of the web's and the desktop's objects and ig
   assert.deepEqual(props(), []);
 });
 
+test("a spread of a function sets what it gives on each run and unsets what it no longer gives", () => {
+  const values = new Values();
+  const calls = [];
+  const runs = [];
+  const reactive = { getOwner: () => null, renderEffect: fn => { runs.push(fn); fn(); } };
+  const dom = createDom((op, args) => calls.push([op, args]), values, reactive, () => true, () => {});
+  const view = values.makeNode(2);
+  let given = { class: "p-2", cursor: "pointer" };
+  dom.rt.spread(view, () => given);
+  given = { class: "p-4" };
+  runs[0]();
+  given = null;
+  runs[0]();
+  assert.deepEqual(calls.filter(([op]) => op === 303).map(([, [, name, value]]) => [name, value]), [
+    ["class", "p-2"], ["cursor", "pointer"],
+    ["cursor", undefined], ["class", "p-4"],
+    ["class", undefined],
+  ]);
+});
+
 test("platform backdrops set, update and clear with the matching decoder key", () => {
   const mac = { blending: "behindWindow" };
   const macUpdated = { material: "sidebar" };
@@ -1544,7 +1564,7 @@ test("native mouse payloads preserve positions, modifiers and nullable pressed b
   try {
     assert.deepEqual(f.mouseEvents(), [null, "left", "right", "middle", "back", "forward"].map(pressedButton => ({
       position: { x: 3, y: 4 }, pagePosition: { x: 30, y: 40 },
-      modifiers: { control: false, alt: false, shift: true, platform: false }, pressedButton, button: null,
+      modifiers: { control: false, alt: false, shift: true, platform: false, altGraph: false }, pressedButton, button: null,
     })));
   } finally { f.close(); }
 });
@@ -1567,7 +1587,7 @@ test("a key's payload carries the native host's fields, its time included", { sk
     assert.deepEqual(f.keyEvent(), {
       key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
       cancelled: false, isComposing: false,
-      modifiers: { control: false, alt: false, shift: false, platform: false },
+      modifiers: { control: false, alt: false, shift: false, platform: false, altGraph: false },
     });
   } finally { f.close(); }
 });

@@ -789,6 +789,20 @@ mod tests {
     /// written by it and a narrow one is the bare number. In a date both are
     /// the number and `月`, and Traditional Chinese keeps `10月`.
     #[test]
+    fn traditional_chinese_regions_use_traditional_hour_suffix() {
+        let hour24 = Format {
+            hour: Some(Num::Numeric),
+            hour_cycle: Some(HourCycle::H23),
+            ..Format::default()
+        };
+        assert_eq!(fmt("zh-TW", hour24), "15時");
+        assert_eq!(fmt("zh-HK", hour24), "15時");
+        assert_eq!(fmt("zh-MO", hour24), "15時");
+        assert_eq!(fmt("zh-CN", hour24), "15时");
+        assert_eq!(fmt("zh-SG", hour24), "15时");
+    }
+
+    #[test]
     fn chinese_months_standing_alone() {
         let long = Format {
             month: Some(Month::Text(Text::Long)),

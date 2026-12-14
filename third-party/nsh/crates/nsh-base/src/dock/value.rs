@@ -265,9 +265,14 @@ impl DockRegion {
 
     /// Its state, defaults filled in.
     pub fn to_dock(&self) -> Dock {
+        self.to_dock_with_min(super::PANEL_MIN_SIZE)
+    }
+
+    /// Its state, defaults filled in with an explicit minimum dock size.
+    pub(crate) fn to_dock_with_min(&self, min: Points) -> Dock {
         let mut dock = Dock::default();
         if let Some(size) = self.size.filter(|size| size.is_finite()) {
-            dock.set_size(size);
+            dock.set_size_with_min(size, min);
         }
         dock.set_open(self.open.unwrap_or(true));
         dock.set_collapsible(self.collapsible.unwrap_or(true));
@@ -421,6 +426,14 @@ impl DockAreaLayout {
     /// assigned and unique across the area, each panel in one place (the
     /// first: the center, then left, right, bottom), every tree normalized.
     pub fn to_trees(&self) -> (PaneTree, Vec<(DockPlacement, PaneTree, Dock)>) {
+        self.to_trees_with_dock_min(|_| super::PANEL_MIN_SIZE)
+    }
+
+    /// Like [`Self::to_trees`], applying `dock_min` per dock placement.
+    pub(crate) fn to_trees_with_dock_min(
+        &self,
+        dock_min: impl Fn(DockPlacement) -> Points,
+    ) -> (PaneTree, Vec<(DockPlacement, PaneTree, Dock)>) {
         reserve_ids(&self.center);
         for placement in DockPlacement::DOCKS {
             if let Some(region) = self.dock(placement) {
@@ -434,7 +447,11 @@ impl DockAreaLayout {
             .filter_map(|placement| {
                 let region = self.dock(placement)?;
                 let tree = PaneTree::from_node_in(&region.layout, RootKind::Any, &mut seen);
-                Some((placement, tree, region.to_dock()))
+                Some((
+                    placement,
+                    tree,
+                    region.to_dock_with_min(dock_min(placement)),
+                ))
             })
             .collect();
         (center, docks)

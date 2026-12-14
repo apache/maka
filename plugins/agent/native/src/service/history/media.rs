@@ -271,10 +271,6 @@ fn read_bounded_stream(
 
 /// Resolves an attachment target once under pre/post session authorization and reads its
 /// bytes in a single store transaction (or resolved snapshot handle) with cancellation checks.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-resolution attachment reader bundles scope, version, mode, and cancellation tokens"
-)]
 pub(crate) async fn read_attachment_bytes(
     owner: &Owner,
     scope: &Scope,

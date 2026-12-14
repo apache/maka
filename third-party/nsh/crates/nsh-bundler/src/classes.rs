@@ -8,9 +8,10 @@ use nsh_core::tailwind::{Theme, parse};
 use oxc::{
     ast::ast::{
         Expression, JSXAttribute, JSXAttributeName, JSXAttributeValue, LogicalOperator,
-        ObjectPropertyKind, Program, PropertyKey,
+        ObjectPropertyKind, Program, PropertyKey, StringLiteral,
     },
     ast_visit::{Visit, walk},
+    span::Span,
 };
 
 /// One unknown class.
@@ -163,6 +164,237 @@ fn class_tokens(classes: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+/// Returns `(content_offset, raw_content)` for a quoted string literal `span`
+/// in `source`, stripping the opening quote and (when present) matching closing
+/// quote without panicking on malformed or unterminated spans.
+fn raw_string_inner(source: &str, span: Span) -> Option<(u32, &str)> {
+    let full = source.get(span.start as usize..span.end as usize)?;
+    let quote = full.as_bytes().first().copied()?;
+    if !matches!(quote, b'"' | b'\'') {
+        return None;
+    }
+    let after_open = &full[1..];
+    let inner = after_open.strip_suffix(quote as char).unwrap_or(after_open);
+    Some((span.start + 1, inner))
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex4(bytes: &[u8], start: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for i in 0..4 {
+        let d = hex_digit(*bytes.get(start + i)?)?;
+        value = (value << 4) | u32::from(d);
+    }
+    Some(value)
+}
+
+#[derive(Clone, Copy)]
+enum EscapeMode {
+    /// Decoded bytes match raw source bytes 1:1 (unescaped strings, JSX
+    /// attribute string literals, identifiers).
+    Verbatim,
+    /// JS string literal (`"..."` or `'...'`) with backslash escapes.
+    JsString { lone_surrogates: bool },
+    /// JS template literal quasi (`` `...` ``) with backslash escapes and
+    /// `\r\n`/`\r` line-ending normalization.
+    Template { lone_surrogates: bool },
+}
+
+/// Maps byte offsets in an oxc-decoded JS string or template quasi back to byte
+/// offsets in its raw source slice.
+struct EscapeMapper<'a> {
+    raw: &'a str,
+    raw_pos: usize,
+    dec_pos: usize,
+    mode: EscapeMode,
+}
+
+impl<'a> EscapeMapper<'a> {
+    fn new(raw: &'a str, mode: EscapeMode) -> Self {
+        Self {
+            raw,
+            raw_pos: 0,
+            dec_pos: 0,
+            mode,
+        }
+    }
+
+    /// Returns the byte offset in `self.raw` corresponding to `target_dec` in
+    /// the decoded string. Callers typically query monotonically increasing
+    /// offsets; non-monotonic queries reset to the start.
+    fn raw_offset_for(&mut self, target_dec: usize) -> usize {
+        if matches!(self.mode, EscapeMode::Verbatim) {
+            return target_dec.min(self.raw.len());
+        }
+        if target_dec < self.dec_pos {
+            self.raw_pos = 0;
+            self.dec_pos = 0;
+        }
+        loop {
+            if self.raw_pos >= self.raw.len() {
+                return self.raw.len();
+            }
+            let unit_raw_start = self.raw_pos;
+            let (unit_raw_len, unit_dec_len) = self.next_unit();
+            if self.dec_pos == target_dec {
+                // Skip zero-width line continuations (`\` + line terminator)
+                // immediately preceding the token so diagnostics point at the
+                // token rather than the trailing backslash on the prior line.
+                if unit_dec_len == 0 {
+                    self.raw_pos += unit_raw_len;
+                    continue;
+                }
+                return unit_raw_start;
+            }
+            let next_dec = self.dec_pos + unit_dec_len;
+            if next_dec > target_dec {
+                return unit_raw_start;
+            }
+            self.raw_pos += unit_raw_len;
+            self.dec_pos = next_dec;
+        }
+    }
+
+    /// Consumes one source unit at `self.raw_pos` and returns
+    /// `(raw_byte_len, decoded_byte_len)`, matching oxc's lexer rules.
+    fn next_unit(&self) -> (usize, usize) {
+        let rest = &self.raw[self.raw_pos..];
+        let bytes = rest.as_bytes();
+        let (in_template, lone_surrogates) = match self.mode {
+            EscapeMode::Verbatim => unreachable!(),
+            EscapeMode::JsString { lone_surrogates } => (false, lone_surrogates),
+            EscapeMode::Template { lone_surrogates } => (true, lone_surrogates),
+        };
+        // In template literals, raw `\r\n` and lone `\r` both decode to `\n`.
+        if in_template && bytes[0] == b'\r' {
+            let raw_len = if bytes.get(1) == Some(&b'\n') { 2 } else { 1 };
+            return (raw_len, 1);
+        }
+        if bytes[0] != b'\\' {
+            let ch = rest.chars().next().expect("non-empty rest");
+            let dec_len = decoded_char_len(ch, lone_surrogates);
+            return (ch.len_utf8(), dec_len);
+        }
+        let Some(c) = rest[1..].chars().next() else {
+            return (1, 0);
+        };
+        let char_end = 1 + c.len_utf8();
+        match c {
+            // Line continuation (`\` + LineTerminatorSequence): 0 decoded bytes.
+            '\n' | '\u{2028}' | '\u{2029}' => (char_end, 0),
+            '\r' => {
+                let raw_len = if bytes.get(2) == Some(&b'\n') { 3 } else { 2 };
+                (raw_len, 0)
+            }
+            // SingleEscapeCharacter
+            '\'' | '"' | '\\' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' => (2, 1),
+            // HexEscapeSequence (`\xHH`)
+            'x' => {
+                if let (Some(h1), Some(h2)) = (
+                    bytes.get(2).and_then(|&b| hex_digit(b)),
+                    bytes.get(3).and_then(|&b| hex_digit(b)),
+                ) {
+                    (4, char::from((h1 << 4) | h2).len_utf8())
+                } else if bytes.get(2).is_some_and(|&b| hex_digit(b).is_some()) {
+                    (3, 0)
+                } else {
+                    (2, 0)
+                }
+            }
+            // UnicodeEscapeSequence (`\u{...}`, `\uHHHH`, surrogate pairs)
+            'u' => unicode_escape_unit(bytes, lone_surrogates),
+            // `\0` not followed by a decimal digit
+            '0' if !bytes.get(2).is_some_and(u8::is_ascii_digit) => (2, 1),
+            // LegacyOctalEscapeSequence in non-template string literals
+            '0'..='7' if !in_template => {
+                let first = bytes[1] - b'0';
+                let mut value = first;
+                let mut raw_len = 2;
+                if let Some(&b @ b'0'..=b'7') = bytes.get(2) {
+                    value = value * 8 + (b - b'0');
+                    raw_len = 3;
+                    if first < 4
+                        && let Some(&b @ b'0'..=b'7') = bytes.get(3)
+                    {
+                        value = value * 8 + (b - b'0');
+                        raw_len = 4;
+                    }
+                }
+                (raw_len, char::from(value).len_utf8())
+            }
+            '0' if in_template && bytes.get(2).is_some_and(u8::is_ascii_digit) => (3, 0),
+            '1'..='9' if in_template => (2, 0),
+            // Identity escape (including `\8`, `\9` and non-ASCII characters)
+            other => (char_end, decoded_char_len(other, lone_surrogates)),
+        }
+    }
+}
+
+/// Decoded UTF-8 length of `ch` in oxc's string representation. When the literal
+/// contains lone surrogates, oxc escapes U+FFFD itself as `\u{FFFD}fffd` (7 bytes).
+fn decoded_char_len(ch: char, lone_surrogates: bool) -> usize {
+    if lone_surrogates && ch == '\u{FFFD}' {
+        7
+    } else {
+        ch.len_utf8()
+    }
+}
+
+/// Decodes one `\u...` escape starting at `bytes[0..2] == b"\\u"`, returning
+/// `(raw_byte_len, decoded_byte_len)`.
+fn unicode_escape_unit(bytes: &[u8], lone_surrogates: bool) -> (usize, usize) {
+    if bytes.get(2) == Some(&b'{') {
+        let mut i = 3;
+        let Some(first) = bytes.get(i).and_then(|&b| hex_digit(b)) else {
+            return (i, 0);
+        };
+        let mut value = u32::from(first);
+        i += 1;
+        while let Some(d) = bytes.get(i).and_then(|&b| hex_digit(b)) {
+            value = (value << 4) | u32::from(d);
+            i += 1;
+            if value > 0x0010_FFFF {
+                return (i, 0);
+            }
+        }
+        if bytes.get(i) != Some(&b'}') {
+            return (i, 0);
+        }
+        i += 1;
+        let dec_len = char::from_u32(value).map_or(7, |ch| decoded_char_len(ch, lone_surrogates));
+        return (i, dec_len);
+    }
+
+    let Some(high) = parse_hex4(bytes, 2) else {
+        let mut i = 2;
+        while i < 6 && bytes.get(i).is_some_and(|&b| hex_digit(b).is_some()) {
+            i += 1;
+        }
+        return (i, 0);
+    };
+    if let Some(ch) = char::from_u32(high) {
+        return (6, decoded_char_len(ch, lone_surrogates));
+    }
+    // Surrogate pair `\uHHHH\uLLLL` decodes to a 4-byte astral UTF-8 character.
+    if (0xD800..=0xDBFF).contains(&high)
+        && bytes.get(6..8) == Some(b"\\u")
+        && let Some(low) = parse_hex4(bytes, 8)
+        && (0xDC00..=0xDFFF).contains(&low)
+    {
+        return (12, 4);
+    }
+    // Lone surrogates are encoded by oxc as `\u{FFFD}xxxx` (7 UTF-8 bytes).
+    (6, 7)
+}
+
 struct Checker<'s> {
     source: &'s str,
     theme: &'s Theme,
@@ -170,16 +402,50 @@ struct Checker<'s> {
 }
 
 impl Checker<'_> {
-    /// Checks the classes of the string at byte `offset` of the source.
+    /// Checks the classes of an unescaped string at byte `offset` of the source.
     fn classes(&mut self, classes: &str, offset: u32) {
+        self.check_classes(classes, 0, classes, offset, EscapeMode::Verbatim);
+    }
+
+    /// Checks the classes of a JS string literal (`"..."` or `'...'`), mapping
+    /// decoded offsets back through any escape sequences to source positions.
+    fn js_string(&mut self, s: &StringLiteral<'_>) {
+        let Some((offset, raw)) = raw_string_inner(self.source, s.span) else {
+            return;
+        };
+        let mode = if raw == s.value.as_str() {
+            EscapeMode::Verbatim
+        } else {
+            EscapeMode::JsString {
+                lone_surrogates: s.lone_surrogates,
+            }
+        };
+        self.check_classes(&s.value, 0, raw, offset, mode);
+    }
+
+    /// Checks `classes` (starting at byte offset `slice_start` within the full
+    /// decoded literal whose raw source slice `raw` begins at `offset`).
+    fn check_classes(
+        &mut self,
+        classes: &str,
+        slice_start: usize,
+        raw: &str,
+        offset: u32,
+        mode: EscapeMode,
+    ) {
         let list = parse(self.theme, classes);
+        if list.unknown().is_empty() {
+            return;
+        }
         let mut tokens = class_tokens(classes);
+        let mut mapper = EscapeMapper::new(raw, mode);
         for unknown in list.unknown() {
             // `parse` records unknown classes in `split_ascii_whitespace` order.
             let at = tokens
                 .find_map(|(start, token)| (token == &**unknown).then_some(start))
-                .unwrap_or(0) as u32;
-            let (line, column) = crate::compile::position(self.source, offset + at);
+                .unwrap_or(0);
+            let raw_at = mapper.raw_offset_for(slice_start + at) as u32;
+            let (line, column) = crate::compile::position(self.source, offset + raw_at);
             self.found.push(UnknownClass {
                 line,
                 column,
@@ -193,23 +459,36 @@ impl Checker<'_> {
     /// side of `&&`, and the parts of templates.
     fn expression(&mut self, e: &Expression<'_>) {
         match e {
-            Expression::StringLiteral(s) => self.classes(&s.value, s.span.start + 1),
+            Expression::StringLiteral(s) => self.js_string(s),
             Expression::TemplateLiteral(t) => {
                 let last = t.quasis.len().saturating_sub(1);
                 for (i, q) in t.quasis.iter().enumerate() {
                     // A class touching an interpolation is only part of a
                     // name (`bg-${color}-500`): skip it.
-                    let raw: &str = &q.value.raw;
+                    let Some(cooked) = &q.value.cooked else {
+                        continue;
+                    };
+                    let cooked: &str = cooked;
                     let mut start = 0;
-                    let mut end = raw.len();
-                    if i > 0 && !raw.starts_with(char::is_whitespace) {
-                        start = raw.find(char::is_whitespace).unwrap_or(raw.len());
+                    let mut end = cooked.len();
+                    if i > 0 && !cooked.starts_with(char::is_whitespace) {
+                        start = cooked.find(char::is_whitespace).unwrap_or(cooked.len());
                     }
-                    if i < last && !raw.ends_with(char::is_whitespace) {
-                        end = raw.rfind(char::is_whitespace).unwrap_or(0);
+                    if i < last && !cooked.ends_with(char::is_whitespace) {
+                        end = cooked.rfind(char::is_whitespace).unwrap_or(0);
                     }
-                    if start < end {
-                        self.classes(&raw[start..end], q.span.start + start as u32);
+                    if start < end
+                        && let Some(raw) =
+                            self.source.get(q.span.start as usize..q.span.end as usize)
+                    {
+                        let mode = if raw == cooked {
+                            EscapeMode::Verbatim
+                        } else {
+                            EscapeMode::Template {
+                                lone_surrogates: q.lone_surrogates,
+                            }
+                        };
+                        self.check_classes(&cooked[start..end], start, raw, q.span.start, mode);
                     }
                 }
                 for e in &t.expressions {
@@ -239,7 +518,9 @@ impl<'a> Visit<'a> for Checker<'_> {
         };
         match (name.name.as_str(), &attr.value) {
             ("class" | "contentContainerClass", Some(JSXAttributeValue::StringLiteral(s))) => {
-                self.classes(&s.value, s.span.start + 1);
+                if let Some((offset, _)) = raw_string_inner(self.source, s.span) {
+                    self.classes(&s.value, offset);
+                }
             }
             (
                 "class" | "contentContainerClass",
@@ -254,9 +535,7 @@ impl<'a> Visit<'a> for Checker<'_> {
                     for p in &o.properties {
                         if let ObjectPropertyKind::ObjectProperty(p) = p {
                             match &p.key {
-                                PropertyKey::StringLiteral(s) => {
-                                    self.classes(&s.value, s.span.start + 1)
-                                }
+                                PropertyKey::StringLiteral(s) => self.js_string(s),
                                 PropertyKey::StaticIdentifier(i) => {
                                     self.classes(&i.name, i.span.start)
                                 }
@@ -478,6 +757,133 @@ export function A(p: { on: boolean }) {
                 ("bad-cls", 3, 17),
                 ("bad-nbsp", 4, 21),
                 ("bad-after", 7, 27),
+            ]
+        );
+    }
+
+    #[test]
+    fn escaped_string_with_multibyte_char_does_not_panic() {
+        let source = r#"<View class={"\t\t日 bad"} />"#;
+        let found = check_source(source, SourceType::tsx(), &Theme::default());
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(got, [("日", 1, 19), ("bad", 1, 21)]);
+    }
+
+    #[test]
+    fn escaped_js_strings_and_class_list_report_source_positions() {
+        let source = concat!(
+            "<View>\n",
+            "  <View class={\"p-4\\nbad-cls\"} />\n",
+            "  <View classList={{ \"p-4\\tbad-cls\": true }} />\n",
+            "  <View classList={{ '\\t\\t日 bad': true }} />\n",
+            "  <View class={\"p-4\\u0020bad-u4\"} />\n",
+            "  <View class={\"p-4\\u{20}bad-u6\"} />\n",
+            "  <View class={\"p-4\\u{000020}bad-u0\"} />\n",
+            "  <View class={\"p-4\\x20bad-hex\"} />\n",
+            "  <View class={\"\\xA0\\xA0日 bad-nb\"} />\n",
+            "  <View class={\"p-4\\40bad-oct\"} />\n",
+            "  <View class={\"\\200\\200日 bad-oct2\"} />\n",
+            "  <View class={\"\\uD83D\\uDE00 bad-sp\"} />\n",
+            "  <View class={\"\\uD800 bad-ls\"} />\n",
+            "  <View class={\"\u{FFFD}\\uD800 bad-fffd\"} />\n",
+            "  <View class={\"\\\"\\'\\\\\\a\\日 bad-id\"} />\n",
+            "  <View class={\"p-4 \\u0062ad-esc\\tbad-dup\\tbad-dup\"} />\n",
+            "  <View class={\"p-4 \\\n",
+            "bad-cont\"} />\n",
+            "  <View class={\"p-4 \\\r\n",
+            "bad-crlf-cont\"} />\n",
+            "  <View contentContainerClass={\"p-4\\rbad-cc\"} />\n",
+            "</View>\n",
+        );
+        let found = check_source(source, SourceType::tsx(), &Theme::default());
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("bad-cls", 2, 22),
+                ("bad-cls", 3, 28),
+                ("日", 4, 27),
+                ("bad", 4, 29),
+                ("bad-u4", 5, 26),
+                ("bad-u6", 6, 26),
+                ("bad-u0", 7, 30),
+                ("bad-hex", 8, 24),
+                ("\u{a0}\u{a0}日", 9, 17),
+                ("bad-nb", 9, 27),
+                ("bad-oct", 10, 23),
+                ("\u{80}\u{80}日", 11, 17),
+                ("bad-oct2", 11, 27),
+                ("😀", 12, 17),
+                ("bad-sp", 12, 30),
+                ("\u{fffd}d800", 13, 17),
+                ("bad-ls", 13, 24),
+                ("\u{fffd}fffd\u{fffd}d800", 14, 17),
+                ("bad-fffd", 14, 25),
+                ("\"'\\a日", 15, 17),
+                ("bad-id", 15, 28),
+                ("bad-esc", 16, 21),
+                ("bad-dup", 16, 35),
+                ("bad-dup", 16, 44),
+                ("bad-cont", 18, 1),
+                ("bad-crlf-cont", 20, 1),
+                ("bad-cc", 21, 38),
+            ]
+        );
+    }
+
+    #[test]
+    fn jsx_string_literals_do_not_unescape_backslashes() {
+        let source = concat!(
+            "<View>\n",
+            "  <View class=\"p-4\\t日 bad\" />\n",
+            "  <View class=\"p-4&#x20;bad-ent\" />\n",
+            "</View>\n",
+        );
+        let found = check_source(source, SourceType::tsx(), &Theme::default());
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("p-4\\t日", 2, 16),
+                ("bad", 2, 23),
+                ("p-4&#x20;bad-ent", 3, 16),
+            ]
+        );
+    }
+
+    #[test]
+    fn template_literal_escapes_and_crlf_map_to_source_positions() {
+        let source = concat!(
+            "<View>\n",
+            "  <View class={`\\t\\t日 bad`} />\n",
+            "  <View class={`p-4\\nbad-tpl`} />\n",
+            "  <View class={`bg-${x}\\u0020bad-after`} />\n",
+            "  <View class={`p-4\r\n\r\n日 bad-crlf`} />\n",
+            "</View>\n",
+        );
+        let found = check_source(source, SourceType::tsx(), &Theme::default());
+        let got: Vec<(&str, usize, usize)> = found
+            .iter()
+            .map(|u| (u.class.as_str(), u.line, u.column))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("日", 2, 21),
+                ("bad", 2, 23),
+                ("bad-tpl", 3, 22),
+                ("bad-after", 4, 30),
+                ("日", 7, 1),
+                ("bad-crlf", 7, 3),
             ]
         );
     }

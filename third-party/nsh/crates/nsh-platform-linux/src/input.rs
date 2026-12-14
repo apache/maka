@@ -129,6 +129,9 @@ pub(crate) struct Input {
     control_press: RefCell<Option<(NshView, WindowControl)>>,
     /// The pointers that are down.
     pointers: RefCell<Vec<Pointer>>,
+    /// The views shown with the arrow while the mouse is on a scroll bar
+    /// thumb or drags one, whatever their own cursor ([`thumb_cursor`]).
+    thumb_arrow: RefCell<Vec<NshView>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A touchpad pinch.
@@ -2189,6 +2192,18 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         crate::text_input::blur_in(event_root(surface).upcast_ref());
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
+        // A press in an input's padding or border misses its hosted GTK
+        // editor (`native` is false); focus the editor so clicking anywhere
+        // inside the field's box edits it, as on the other desktops.
+        if hit.view.state().kind == ViewKind::Input {
+            let focusable = {
+                let state = hit.view.state();
+                !state.props.accessibility.state.disabled && state.props.focusable != Some(false)
+            };
+            if focusable && hit.view.is_sensitive() {
+                crate::text_input::focus(&hit.view);
+            }
+        }
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
@@ -2221,7 +2236,7 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     // A text field takes its own clicks, and GTK still gets them; the
     // `Input` itself hears them as a press, after the focus GTK gives it
     // (a combobox opens its list), but no view around it does.
-    let input_view = native && hit.view.state().kind == ViewKind::Input;
+    let input_view = hit.view.state().kind == ViewKind::Input;
     let press = if native && !input_view {
         None
     } else {
@@ -2433,16 +2448,25 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             let (vx, vy) = p.velocity.velocity();
             crate::scroll::drag_end(surface, &view, vx, vy);
         }
-        Mode::Thumb(view, _) => crate::scroll::thumb_end(surface, &view),
+        Mode::Thumb(view, _) => {
+            crate::scroll::thumb_end(surface, &view);
+            // The next move shows the arrow again if still on the thumb.
+            for v in surface.input.thumb_arrow.borrow_mut().drain(..) {
+                update_cursor(&v);
+            }
+        }
         Mode::Idle | Mode::Free => {
             if let Some(mut press) = p.press.take() {
                 let at = (p.x, p.y);
                 if cancelled {
                     press_out(surface, &mut press, false, at);
                 } else {
-                    // A quick tap inside a scroll view: the press in now.
-                    press_in(surface, &mut press, at);
-                    let inside = released_inside(surface, &press.view, p.x, p.y);
+                    let can_release = can_release_press(surface, &press.view);
+                    if can_release {
+                        // A quick tap inside a scroll view: the press in now.
+                        press_in(surface, &mut press, at);
+                    }
+                    let inside = can_release && released_inside(surface, &press.view, p.x, p.y);
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -2748,6 +2772,35 @@ fn click_count(input: &Input, x: f32, y: f32, time: f64) -> u32 {
     };
     input.click.set(Some((time, x, y, count)));
     count
+}
+
+/// Whether `view` is still eligible to complete a press at pointer release:
+/// enabled, attached under the active event root, and neither itself nor any
+/// ancestor hidden or blocking pointer events.
+fn can_release_press(surface: &Surface, view: &NshView) -> bool {
+    if view.state().props.accessibility.state.disabled {
+        return false;
+    }
+    let root = event_root(surface);
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if !takes_pointer(v.upcast_ref()) {
+            return false;
+        }
+        let s = v.state();
+        if s.style.hidden || s.props.pointer_events == PointerEvents::None {
+            return false;
+        }
+        if v != *view && s.props.pointer_events == PointerEvents::BoxOnly {
+            return false;
+        }
+        drop(s);
+        if v == root {
+            return true;
+        }
+        at = v.parent_view();
+    }
+    false
 }
 
 /// Whether a release at `(x, y)` (root coordinates) is on `view`, its hit
@@ -3169,12 +3222,55 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, hit: Option<Hit>) {
         let (lx, ly) = local(surface, v, x, y);
         crate::scroll::hovered(surface, v, lx, ly);
     }
+    let on_thumb = hit.as_ref().is_some_and(|hit| hit.native.is_none())
+        && views.iter().any(|v| {
+            let (lx, ly) = local(surface, v, x, y);
+            crate::scroll::grabs_thumb(v, lx, ly)
+        });
     if !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty() {
         let views = views.into_iter().filter(hoverable).collect();
         set_hovered(surface, views, x, y);
     }
     // The same pick says which link of a text the mouse is over.
     link_cursor(surface, hit.as_ref().map(|hit| &hit.view), x, y);
+    thumb_cursor(surface, hit.as_ref().map(|hit| &hit.view), on_thumb);
+}
+
+/// A scroll bar is the window's chrome, not the content's: over a thumb
+/// the mouse would grab (`on_thumb`, a press there drags it) and while it
+/// drags one, the arrow shows, not the I-beam of text under it (#6001).
+/// GTK takes the cursor of the widget under the pointer (or the one a
+/// press grabbed), so `view`, the one under it, shows the arrow until the
+/// mouse leaves the thumb and no thumb is dragged.
+fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
+    let dragging = surface
+        .input
+        .pointers
+        .borrow()
+        .iter()
+        .any(|p| !p.touch && matches!(p.mode, Mode::Thumb(..)));
+    let mut arrow = surface.input.thumb_arrow.borrow_mut();
+    if on_thumb || dragging {
+        if let Some(view) = view {
+            if view.cursor().and_then(|c| c.name()).as_deref() != Some("default") {
+                view.set_cursor_from_name(Some("default"));
+            }
+            if !arrow.contains(view) {
+                arrow.push(view.clone());
+            }
+        }
+        if !dragging {
+            // Off the thumb's old widget the arrow goes with the mouse.
+            let keep = view.cloned();
+            for v in arrow.extract_if(.., |v| Some(&*v) != keep.as_ref()) {
+                update_cursor(&v);
+            }
+        }
+    } else {
+        for v in arrow.drain(..) {
+            update_cursor(&v);
+        }
+    }
 }
 
 /// The views under the mouse at `(x, y)` (root coordinates) are `views`
@@ -3830,6 +3926,83 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_bar_thumb_shows_the_arrow_over_text_content() {
+        // #6001: content with an I-beam must not lend it to the thumb,
+        // neither under the mouse nor while dragging it off the bar.
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::ScrollContent {
+                        id: 2,
+                        size: size(Points(200.0), Points(1000.0)),
+                    },
+                    MountItem::Create {
+                        id: 4,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 4,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 4,
+                        frame: frame(0.0, 0.0, 200.0, 1000.0),
+                    },
+                ],
+            );
+            surface.root.state_mut().frame = frame(0.0, 0.0, 200.0, 200.0);
+            let scroll = view(&surface, 2);
+            scroll.state_mut().scroll.as_mut().unwrap().indicator = true;
+            let text = view(&surface, 4);
+            text.state_mut().style.cursor = Cursor::Text;
+            update_cursor(&text);
+            let name = || text.cursor().and_then(|c| c.name()).map(|n| n.to_string());
+            assert!(crate::scroll::grabs_thumb(&scroll, 197.0, 10.0));
+
+            let none = gdk::ModifierType::empty();
+            hover(&surface, 50.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("text"));
+            hover(&surface, 197.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("default"));
+            hover(&surface, 50.0, 10.0, None);
+            assert_eq!(name().as_deref(), Some("text"));
+
+            // Dragging the thumb off the bar keeps the arrow.
+            hover(&surface, 197.0, 10.0, None);
+            down(&surface, Key::Mouse, 197.0, 10.0, 0.0, none);
+            assert!(matches!(
+                surface.input.pointers.borrow()[0].mode,
+                Mode::Thumb(..)
+            ));
+            hover(&surface, 50.0, 100.0, None);
+            motion(&surface, Key::Mouse, 50.0, 100.0, 0.05);
+            assert_eq!(name().as_deref(), Some("default"));
+            up(&surface, Key::Mouse, 50.0, 100.0, 0.1, false);
+            assert_eq!(name().as_deref(), Some("text"));
+        });
+    }
+
+    #[test]
     fn cursors() {
         assert_eq!(cursor_name(Cursor::Auto), None);
         assert_eq!(cursor_name(Cursor::Default), Some("default"));
@@ -4205,6 +4378,175 @@ mod tests {
             assert_eq!(hidden, Some(v(2)), "hidden, the page under it does");
             assert!(!dragged_hidden, "and the press is not a window drag");
             assert_eq!(rects_hidden, 1, "only the shown page takes the pointer");
+        });
+    }
+
+    /// Clicking inside an `Input`'s padding or border misses its hosted GTK
+    /// editor (`hit.native` is `None`); the press still focuses the field so
+    /// typing goes into it, unless the field is disabled.
+    #[test]
+    fn a_press_in_an_inputs_padding_focuses_it() {
+        use nsh_core::{InputConfig, MountItem};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            for (id, y, disabled) in [(2, 10.0, false), (4, 60.0, true)] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                });
+                items.push(MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(10.0, y, 200.0, 34.0),
+                });
+                items.push(MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        editable: !disabled,
+                        ..Default::default()
+                    }),
+                });
+                // 14 pt horizontal padding around the hosted editor.
+                items.push(MountItem::InputContent {
+                    id,
+                    content: frame(14.0, 2.0, 172.0, 30.0),
+                });
+            }
+            apply(&surface, &items);
+            let enabled = view(&surface, 2);
+            let disabled = view(&surface, 4);
+            disabled.state_mut().props.accessibility.state.disabled = true;
+            disabled.state_mut().props.focusable = Some(false);
+            let window = show(&surface);
+            let editor = crate::text_input::editor(&enabled).expect("enabled editor");
+            assert!(wait_until(|| {
+                enabled.is_mapped() && enabled.width() > 0 && editor.width() > 0
+            }));
+            // Point (14, 27) is 4 pt into the enabled input's 14 pt left
+            // padding: inside the Input view, outside the hosted GTK editor.
+            let hit = pick(&surface.root, 14.0, 27.0).expect("hit padding");
+            assert_eq!(hit.view, enabled);
+            assert!(hit.native.is_none(), "click is in the padding, not editor");
+
+            down(
+                &surface,
+                Key::Mouse,
+                14.0,
+                27.0,
+                1.0,
+                gdk::ModifierType::empty(),
+            );
+            up(&surface, Key::Mouse, 14.0, 27.0, 2.0, false);
+            let focused_after_enabled = RootExt::focus(&window);
+
+            // Clicking the disabled input's padding must not focus it.
+            crate::text_input::blur(&enabled);
+            down(
+                &surface,
+                Key::Mouse,
+                14.0,
+                77.0,
+                3.0,
+                gdk::ModifierType::empty(),
+            );
+            up(&surface, Key::Mouse, 14.0, 77.0, 4.0, false);
+            let focused_after_disabled = RootExt::focus(&window);
+
+            window.destroy();
+            assert_eq!(
+                focused_after_enabled,
+                Some(editor),
+                "a press in an enabled Input's padding focuses its editor"
+            );
+            assert!(
+                focused_after_disabled.is_none(),
+                "a press in a disabled Input's padding does not focus it"
+            );
+        });
+    }
+
+    #[test]
+    fn release_suppresses_press_when_target_becomes_disabled_hidden_non_interactive_or_detached() {
+        use nsh_core::MountItem;
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 40,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Create {
+                        id: 50,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 40,
+                        before: None,
+                    },
+                    MountItem::Insert {
+                        parent: 40,
+                        child: 50,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 40,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Frame {
+                        id: 50,
+                        frame: frame(10.0, 10.0, 80.0, 40.0),
+                    },
+                ],
+            );
+            let container = view(&surface, 40);
+            let button = view(&surface, 50);
+
+            assert!(can_release_press(&surface, &button));
+
+            // pointerEvents="box-none" on the pressed container itself remains eligible.
+            button.state_mut().props.pointer_events = PointerEvents::BoxNone;
+            assert!(can_release_press(&surface, &button));
+            button.state_mut().props.pointer_events = PointerEvents::Auto;
+
+            // Disabled blocks release.
+            button.state_mut().props.accessibility.state.disabled = true;
+            assert!(!can_release_press(&surface, &button));
+            button.state_mut().props.accessibility.state.disabled = false;
+
+            // Hidden style or GTK child-visible off on an ancestor blocks release.
+            container.state_mut().style.hidden = true;
+            assert!(!can_release_press(&surface, &button));
+            container.state_mut().style.hidden = false;
+            container.set_child_visible(false);
+            assert!(!can_release_press(&surface, &button));
+            container.set_child_visible(true);
+
+            // pointerEvents="none" on self or "box-only" on ancestor blocks release.
+            button.state_mut().props.pointer_events = PointerEvents::None;
+            assert!(!can_release_press(&surface, &button));
+            button.state_mut().props.pointer_events = PointerEvents::Auto;
+            container.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            assert!(!can_release_press(&surface, &button));
+            container.state_mut().props.pointer_events = PointerEvents::Auto;
+            assert!(can_release_press(&surface, &button));
+
+            // Detaching before release blocks release.
+            apply(&surface, &[MountItem::Remove { id: 50 }]);
+            assert!(!can_release_press(&surface, &button));
         });
     }
 }

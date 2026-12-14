@@ -28,6 +28,7 @@ use maka_agent_facts::{
     execution::SandboxMode,
     provider::Credential,
 };
+use maka_agent_state::Store as AgentStore;
 use maka_capabilities::call::Identity;
 use maka_config::{
     ConfigurationStore,
@@ -254,7 +255,6 @@ fn service_tool(name: &str, method: &str) -> Value {
 pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
-    store: Option<Arc<RootStore>>,
     pub(crate) root: Arc<RootOwner>,
     revision: u64,
     access: String,
@@ -421,12 +421,12 @@ impl Boundary {
         ));
 
         let deployment = Uuid::new_v4();
-        let (host, services, store) =
-            Self::activate(root.clone(), deployment, 0, access, bot, external).await;
+        let (store, state) = Self::open_state(root.clone()).await;
+        let (host, services) =
+            Self::activate(store, state, deployment, 0, access, bot, external).await;
         Self {
             services,
             host,
-            store: Some(store),
             root,
             revision: 1,
             access: access.into(),
@@ -440,14 +440,7 @@ impl Boundary {
         }
     }
 
-    async fn activate(
-        root: Arc<RootOwner>,
-        deployment: Uuid,
-        expected_revision: u64,
-        access: &str,
-        bot: bool,
-        external: Option<Value>,
-    ) -> (Arc<Host>, NativeServices, Arc<RootStore>) {
+    async fn open_state(root: Arc<RootOwner>) -> (Arc<RootStore>, AgentStore) {
         let mut migrations = ROOT_MIGRATIONS.to_vec();
         migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
         let store = Arc::new(
@@ -456,12 +449,23 @@ impl Boundary {
                 .expect("open root store"),
         );
         let data = store.data_writer().expect("data writer");
-        let state = maka_agent_state::Store::new(
+        let state = AgentStore::new(
             data.clone(),
             maka_agent_state::DriverDomain::new(data).expect("driver domain"),
         )
         .expect("agent state");
+        (store, state)
+    }
 
+    async fn activate(
+        store: Arc<RootStore>,
+        state: AgentStore,
+        deployment: Uuid,
+        expected_revision: u64,
+        access: &str,
+        bot: bool,
+        external: Option<Value>,
+    ) -> (Arc<Host>, NativeServices) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
         let mut native = NativeRegistry::default();
@@ -600,7 +604,7 @@ impl Boundary {
                 .expect("select launch");
         }
         let host = Host::open_with_options(
-            store.clone(),
+            store,
             deployment,
             native,
             None,
@@ -612,18 +616,26 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"), store)
-    }
-
-    pub(crate) fn root_store(&self) -> Arc<RootStore> {
-        self.store.as_ref().expect("active root store").clone()
+        (host, rx.await.expect("gateway services"))
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
-        self.store = None;
+        self.reactivate_external_with_seed(external, async |_, _, _| {})
+            .await;
+    }
+
+    pub(super) async fn reactivate_external_with_seed<T>(
+        &mut self,
+        external: Option<Value>,
+        seed: impl AsyncFnOnce(&AgentStore, Uuid, &str) -> T,
+    ) -> T {
         self.host.shutdown().await.expect("shutdown prior host");
-        let (host, services, store) = Self::activate(
-            self.root.clone(),
+        let (store, state) = Self::open_state(self.root.clone()).await;
+        // A live queue can advance a newly admitted Run before the fixture claims it.
+        let seeded = seed(&state, self.deployment, &self.ws_path).await;
+        let (host, services) = Self::activate(
+            store,
+            state,
             self.deployment,
             self.revision,
             &self.access,
@@ -634,7 +646,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
-        self.store = Some(store);
+        seeded
     }
 
     pub(crate) fn request(&self) -> NativeRequest {

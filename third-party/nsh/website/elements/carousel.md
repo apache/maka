@@ -152,7 +152,7 @@ animated, when the app keeps the `index` it had. Without `index` the carousel ke
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `index` | `.index(..)` | `number` | none | The slide shown, from 0, held to the slides there are. The app owns it: changes are reported with `onChange`, and a new `index` scrolls there, animated. |
+| `index` | `.index(..)` | `number` | none | The slide shown, counted from 0 in view-tree order in either track direction and clamped to the available slides. The app owns it: changes are reported with `onChange`, and a new `index` scrolls there, animated. |
 | `defaultIndex` | `.default_index(..)` | `number` | `0` | The slide shown at first, while `index` is not set. |
 | `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"horizontal"` | The direction the slides follow each other; read when the carousel is made. A vertical carousel's arrow keys are Up and Down. |
 | `looping` | `.looping(..)` | `boolean` | `false` | The slides go around: after the last comes the first, and before the first the last, seamlessly, for a swipe, previous, next, the keys and the app's `index` alike ([Looping](#looping)). Read when the carousel is made. |

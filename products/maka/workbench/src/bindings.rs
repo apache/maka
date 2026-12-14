@@ -25,6 +25,7 @@ mod browser_export;
 mod community;
 mod diagrams;
 mod dictation;
+mod exchange_rates;
 mod file_search;
 mod files;
 mod links;
@@ -1258,6 +1259,14 @@ impl ApplicationHost {
         execute(owner, community::inspect(repo, locale)).await
     }
 
+    pub async fn exchange_rates(
+        this: Instance<Self>,
+    ) -> Result<exchange_rates::ExchangeRates, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, exchange_rates::fetch()).await
+    }
+
     pub async fn installed_applications(
         this: Instance<Self>,
     ) -> Result<Vec<quick_tools::InstalledApplication>, String> {
@@ -1424,6 +1433,16 @@ impl ApplicationHost {
         let filesystem = this.with(|host| host.owner.filesystem.clone());
         drop(this);
         nsh_core::element::reveal_path(translate_host_path(&filesystem, path)?).await
+    }
+
+    pub async fn trash_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        let (owner, filesystem) =
+            this.with(|host| (host.owner.clone(), host.owner.filesystem.clone()));
+        drop(this);
+        if matches!(filesystem, HostFilesystem::Remote) {
+            return Err("Requires local Host".into());
+        }
+        execute(owner, quick_tools::trash_local_path(path)).await
     }
 
     pub async fn frontmost_application(this: Instance<Self>) -> Result<Option<String>, String> {
@@ -2353,7 +2372,7 @@ impl ApplicationHost {
     ) -> Result<JsonValue, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
-        let req: media_viewer::MediaRequest = serde_json::from_value(request.into())
+        let req: media_viewer::MediaRequest = serde_json::from_value(request)
             .map_err(|err| format!("Invalid media viewer request: {err}"))?;
         let desktop = owner
             .desktop_owner
@@ -2374,10 +2393,10 @@ impl ApplicationHost {
                 .await?
                 .clone();
             let (token, url) = server.open(owner.client().clone(), req).await?;
-            Ok(JsonValue::from(serde_json::json!({
+            Ok(serde_json::json!({
                 "token": token,
                 "url": url,
-            })))
+            }))
         })
         .await
     }

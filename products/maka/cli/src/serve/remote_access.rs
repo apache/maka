@@ -1421,11 +1421,10 @@ async fn sync_directory(
                 && let Ok(Some(next_client)) = membership
                     .roam_to_reachable(host.root_owner().clone())
                     .await
+                && client.server_url() != next_client.server_url()
             {
-                if client.server_url() != next_client.server_url() {
-                    client.switch_endpoint(&next_client);
-                    web_enabled.send_modify(|_| {});
-                }
+                client.switch_endpoint(&next_client);
+                web_enabled.send_modify(|_| {});
             }
             router.network_change().await;
             delay = HEARTBEAT;

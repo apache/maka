@@ -13,7 +13,8 @@
 //! largest); a `<text>` with different radii is masked.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, ObjectPosition, ResizeMode, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, ResizeMode,
+    ViewStyle,
     geometry::{px, size},
 };
 use nsh_platform_apple::border_parts::parts_path;
@@ -25,8 +26,8 @@ use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction,
-    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAGravityResize,
-    kCALineCapRound,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear,
+    kCAFilterNearest, kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -78,6 +79,8 @@ pub(crate) struct Decor {
     mode: ResizeMode,
     /// Where the fitted image sits.
     position: ObjectPosition,
+    /// `imageRendering`: how the picture is magnified.
+    rendering: ImageRendering,
     /// The image, kept to switch between plain and tinted display.
     contents: Option<(Retained<CGImage>, CGFloat)>,
     /// `tintColor`: the image layer shows this color through a mask of the
@@ -245,12 +248,18 @@ impl Decor {
         self.mode
     }
 
-    /// How an image view fits its image (`objectFit`) and where it places
-    /// it (`objectPosition`).
-    pub(crate) fn set_fit(&mut self, mode: ResizeMode, position: ObjectPosition) {
-        if self.mode != mode || self.position != position {
+    /// How an image view fits its image (`objectFit`), where it places
+    /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
+    pub(crate) fn set_fit(
+        &mut self,
+        mode: ResizeMode,
+        position: ObjectPosition,
+        rendering: ImageRendering,
+    ) {
+        if self.mode != mode || self.position != position || self.rendering != rendering {
             self.mode = mode;
             self.position = position;
+            self.rendering = rendering;
             quiet(|| self.fit_contents());
         }
     }
@@ -280,6 +289,18 @@ impl Decor {
                 fitted.size.height.0 as CGFloat,
             ),
         );
+        // SAFETY: immutable Core Animation constants.
+        let filter = unsafe {
+            if self.rendering.is_pixelated() {
+                kCAFilterNearest
+            } else {
+                kCAFilterLinear
+            }
+        };
+        picture.setMagnificationFilter(filter);
+        if let Some(mask) = self.tint.as_ref().and_then(|(_, t)| t.mask()) {
+            mask.setMagnificationFilter(filter);
+        }
         picture.setFrame(frame);
         if let Some((_, tint)) = &self.tint {
             let inner = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);

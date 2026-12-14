@@ -528,15 +528,30 @@ fn ime_fallback_isolated(mtm: MainThreadMarker) {
     let len = fixture.editor.string().length();
     fixture.editor.setSelectedRange(NSRange::new(len, 0));
     // SAFETY: NSTextInputClient geometry query; no actual range asked.
+    let mut actual = NSRange::new(usize::MAX, usize::MAX);
+    let query = NSRange::new(len, 0);
     let ime_rect = unsafe {
         fixture
             .editor
-            .firstRectForCharacterRange_actualRange(NSRange::new(len, 0), std::ptr::null_mut())
+            .firstRectForCharacterRange_actualRange(query, &mut actual)
     };
-    println!("IME fallback probe rect {ime_rect:?}");
+    println!("IME fallback probe rect {ime_rect:?} actual {actual:?}");
     assert!(
-        ime_rect.size.width > 100.0,
+        ime_rect.size.width > 100.0 && ime_rect.size.height > 0.0,
         "TextArea no longer keeps the IME visible-rect fallback: {ime_rect:?}"
+    );
+    assert_eq!(
+        actual, query,
+        "IME visible-rect fallback must report the queried range in actualRange"
+    );
+    let out_of_range = unsafe {
+        fixture
+            .editor
+            .firstRectForCharacterRange_actualRange(NSRange::new(len + 1, 0), std::ptr::null_mut())
+    };
+    assert_eq!(
+        out_of_range.size.height, 0.0,
+        "out-of-range IME query must not fall back to the visible rect: {out_of_range:?}"
     );
     pump(500);
     let reports = lock(&REPORTS).clone();

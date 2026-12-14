@@ -276,7 +276,7 @@ pub(crate) struct Condition {
     /// `data-*` attributes the group of [`Condition::group`] must have
     /// (`group-data-<name>:`).
     group_data: Vec<Box<str>>,
-    /// Allowed [`position`] bits (any of them).
+    /// Required [`position`] bits (all of them).
     position: u8,
     /// Applies to an input's placeholder.
     placeholder: bool,
@@ -304,7 +304,7 @@ impl Condition {
         {
             return false;
         }
-        if self.position != 0 && cx.position & self.position == 0 {
+        if cx.position & self.position != self.position {
             return false;
         }
         if !self.data.iter().all(|d| (data.data)(None, d)) {
@@ -1142,10 +1142,12 @@ impl TokenCache {
     /// be substitutions whose old values did not parse.
     fn retain_token_independent(&mut self) {
         self.entries.retain(|_, parsed| {
-            matches!(
-                parsed,
-                Some(Token::Rule(_) | Token::Group(_) | Token::Ignored)
-            )
+            match parsed {
+                // `rounded-md` read a `radius-md` token.
+                Some(Token::Rule(rule)) => !rule.theme,
+                Some(Token::Group(_) | Token::Ignored) => true,
+                _ => false,
+            }
         });
     }
 }
@@ -1402,7 +1404,9 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         decls: Rc::from(decls),
         rank,
         important,
-        theme: false,
+        // `rounded-md` with a `radius-md` token: one rule, since numbers
+        // are the same in both appearances, that follows the tokens.
+        theme: utilities::reads_token(theme, utility),
     }))
 }
 

@@ -49,7 +49,7 @@ fn native(registry: &mut Registry) {
 
 支持的文件：`.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`、`.heic`，以及 `.svg`（[SVG 图片](#svg-图片)）。
 
-**尺寸以点为单位。** 文件名中的 `@2x` 或 `@3x` 后缀表示文件每个点有 2 或 3 个像素，因此 128×128 像素的 `logo@2x.png` 是一个 64×64 点的资源。没有后缀时，一个像素就是一个点。带后缀的文件显示的就是该文件本身；不带后缀的文件如果有[像素密度变体](#像素密度)，会显示适合屏幕的那一个。
+**尺寸以点为单位。** 文件名中的 `@2x` 或 `@3x` 后缀表示文件每个点有 2 或 3 个像素，因此 128×128 像素的 `logo@2x.png` 是一个 64×64 点的资源。倍数写作普通正十进制数（如 `@1.5x`、`@2.5x`）；其他形式都视为没有密度后缀。没有有效后缀时，一个像素就是一个点。带后缀的文件显示的就是该文件本身；不带后缀的文件如果有[像素密度变体](#像素密度)，会显示适合屏幕的那一个。
 
 **自然尺寸。** 当样式没有指定宽度或高度时，来自资源的图片按自然尺寸布局，所以 `image(LOGO)` 和 `<Image src={logo} />` 不需要任何样式。若要改变大小，设置其中一边加宽高比，或同时设置两边。
 
@@ -229,6 +229,10 @@ image(photo).object_fit(ResizeMode::Cover).object_top().w(px(220.0)).h(px(160.0)
 ```
 
 Tailwind 类与 Tailwind 相同：`object-top`、`object-bottom`、`object-left`、`object-right`、`object-center`、`object-top-left`、`object-top-right`、`object-bottom-left`、`object-bottom-right`，以及任意值（`object-[25%_75%]`）。
+
+### 像素画
+
+`imageRendering` 样式即 CSS 的 `image-rendering`：`"pixelated"` 让放大的图片像素保持清晰的方块而不做平滑，16 像素的精灵图画到 64 点时仍然锐利。`"auto"`（默认）进行平滑。其他 CSS 值会被拒绝。
 
 ## 图片样式
 

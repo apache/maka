@@ -47,12 +47,13 @@ impl Manifest {
         let cargo = dir.join("Cargo.toml");
         let cargo = cargo.is_file().then_some(cargo);
         let config: Option<serde_json::Value> =
-            match nsh_bundler::app_dir::read(&dir.join("nsh.json")) {
-                Ok(text) => Some(
+            match nsh_bundler::app_dir::read_optional(&dir.join("nsh.json")) {
+                Ok(Some(text)) => Some(
                     serde_json::from_str(&text)
                         .with_context(|| format!("{what}: nsh.json is not JSON"))?,
                 ),
-                Err(_) => None,
+                Ok(None) => None,
+                Err(e) => return Err(e).with_context(|| format!("{what}: read nsh.json")),
             };
         let config = config.filter(|c| {
             cargo.is_none() || c.get("exports").is_some() || c.get("platform").is_some()
@@ -372,6 +373,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("src")).unwrap();
         d
+    }
+
+    #[test]
+    fn an_unreadable_manifest_is_an_error() {
+        let d = dir("unreadable");
+        fs::write(d.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = Manifest::read(&d, "acme-gauge").unwrap_err();
+        assert!(format!("{error:#}").contains("invalid utf-8"), "{error:#}");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

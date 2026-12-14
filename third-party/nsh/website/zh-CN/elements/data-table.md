@@ -145,7 +145,7 @@ const page = signal({ start: 0, rows: load(0) });
 | `columnSelectable`（默认 `true`） | 一列：它的标题 | `{ column }` |
 | `cellSelectable`（默认 `false`） | 一个单元格；行号列（开启时默认显示）选择行 | `{ row, column }` |
 
-开启 `cellSelectable` 并隐藏行号列（`rowHeader={false}`）时，再次按下已选中的单元格会选中它所在的行。`selectOnModifierPress` 为真（默认）时，按住 Shift 或平台的命令键按下会像没有按住那样选中行、单元格或标题。应用自己保存多行、多个单元格或多列的选择时把它设为 false：表格保留已有的选择，并报告这次按下。`onRowPress` 报告表体的每一次按下，带有所在行、指针下的列、连续点击次数和按住的修饰键。`onColumnPress` 以同样的方式报告标题被按下（`{ column, clicks, shift, control, alt, platform }`），`selectable` 为 false 的列也包括在内。排序按钮报告 `onSortChange`，拖动标题并完成移动则报告 `onColumnMove`。
+开启 `cellSelectable` 并隐藏行号列（`rowHeader={false}`）时，再次按下已选中的单元格会选中它所在的行。`selectOnModifierPress` 为真（默认）时，按住 Shift 或平台的命令键按下会像没有按住那样选中行、单元格或标题。应用自己保存多行、多个单元格或多列的选择时把它设为 false：表格保留已有的选择，并报告这次按下。`onRowPress` 报告表体的每一次按下，带有所在行、指针下的列、连续点击次数和按住的修饰键。只有落在同一单元格或行号上的按下才连续计数：紧接着按另一行只是单击，不是双击。`onColumnPress` 以同样的方式报告标题被按下（`{ column, clicks, shift, control, alt, platform }`），`selectable` 为 false 的列也包括在内。排序按钮报告 `onSortChange`，拖动标题并完成移动则报告 `onColumnMove`。
 
 `cellClasses` 按数据行号和列在 `columns` 中的下标（与 `onRowPress` 报告的数字相同）给单个单元格附加类名，画在部件类和该列 `cellClass` 之后。单元格的文字仍由表格绘制。应用选中的列用该列的 `headerClass` 和 `cellClass` 上色。点击和键盘导航会跳过 `selectable: false` 的列。按下这类列的标题仍会触发 `onColumnPress`，选中整行时也包含这些列。
 

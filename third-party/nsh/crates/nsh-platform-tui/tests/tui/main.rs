@@ -9,6 +9,7 @@ mod animation;
 mod app;
 
 mod canvas;
+mod control_characters;
 mod controls;
 mod data_table;
 mod degraded;

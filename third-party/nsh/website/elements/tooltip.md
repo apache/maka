@@ -12,9 +12,10 @@ On the desktops and in desktop browsers it shows once the pointer has rested on 
 hides when the pointer leaves or presses the trigger. Once one tooltip has shown, the pointer reads on without
 waiting: moving to another trigger within 300 ms of leaving shows that one's tooltip at once, so each
 tool of a toolbar tells what it is as the pointer passes; a press on a trigger ends it, and the next
-tooltip waits for its `delay` again. On every device it also shows at once when the keyboard moves
-the focus to its trigger (Tab, the arrow keys, a shortcut, or the app's `focus()` after a key), and hides when the
-focus leaves, so keyboard users read the same hints. A click or a tap that focuses the trigger
+tooltip waits for its `delay` again. On macOS and iOS, the pointer or the app opens the tooltip.
+On other platforms and in terminals, the tooltip also opens at once when the keyboard moves focus to the trigger.
+This includes Tab, arrow keys, shortcuts and the app's `focus()` after a key. Moving focus away hides it.
+A click or a tap that focuses the trigger
 leaves the tooltip to the pointer, as `focus-visible:` styles do: the press hides it, and the pointer resting on the
 trigger again shows it. Phones and tablets otherwise show a tooltip only when the app opens it (`open`). It never
 takes the pointer, presses or keys, so the trigger, and Escape, work exactly as they do without it.
@@ -69,7 +70,8 @@ fn save_button(on_save: impl Fn() + 'static) -> impl IntoElement {
 
 It goes above its trigger by default (`placement`), on the other side when there is no room, and stays inside the safe
 area. With `open` the app decides when it shows: it follows `onOpenChange`, which reports the pointer resting on the
-trigger or leaving it and the keyboard moving the focus to it or the focus leaving, and can show it on any device.
+trigger or leaving it. Where keyboard focus opens tooltips, the event also reports focus arriving or leaving.
+An app can open a tooltip on any device.
 
 In a terminal a tooltip is a line, as terminal apps show a hint: what it says shows at once on the bottom row of
 the screen, in the terminal's own colors, while the focus the keyboard moved or the pointer is on its trigger, and the
@@ -101,7 +103,7 @@ once hidden, which it keeps while the `transition-*` classes of its `class` run;
 | `endingClass`, `endingStyle` | `.ending_class(..)`, `.ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Its look once hidden: it stays while its transitions run. |
 | `open` | `.open(..)` | `boolean` | none | Shown, controlled by the app. |
 | `defaultOpen` | `.default_open(..)` | `boolean` | `false` | Shown at first, without `open`. |
-| `delay` | `.delay(..)` | `number` | `500` | Milliseconds the pointer rests on the trigger before it shows (the focus the keyboard moves there shows it at once); `Infinity`: never by itself, neither for the pointer nor the focus, only when the app opens it. |
+| `delay` | `.delay(..)` | `number` | `500` | Milliseconds the pointer rests on the trigger before the tooltip shows. On platforms that open tooltips on keyboard focus, focus opens it immediately. With `Infinity`, the app opens it with `open`. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It never shows. |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"top"` | The side of the trigger it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the trigger along that side. |
@@ -112,7 +114,7 @@ once hidden, which it keeps while the `transition-*` classes of its `class` run;
 
 | Event | Rust | Description |
 |---|---|---|
-| `onOpenChange` | `.on_open_change(\|e\| ..)` | The pointer rested on the trigger, or left or pressed it (`reason` `"hover"`); the keyboard moved the focus to it, or the focus left it (`"focus"`). |
+| `onOpenChange` | `.on_open_change(\|e\| ..)` | Reports pointer changes with reason `"hover"`. Where keyboard focus opens tooltips, it reports focus changes with reason `"focus"`. |
 | `onOpen` | `.on_open(\|\| ..)` | It is shown. |
 | `onClose` | `.on_close(\|\| ..)` | It is gone, after its exit; also when the app hid it. |
 

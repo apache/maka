@@ -174,7 +174,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drawn: Drawn) -> String {
     let process = &s.process;
     format!(
         "fps {:.0}/{:.0} frame {} gap {} over {:.0}% tick {} drain {} paint {} present {} canvas {} \
-         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} mem {} drawn {:.0}% whole {}",
+         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} mem {} drawn {:.0}% whole {} gc {}/{:.1} auto {}/{:.1}",
         s.fps,
         s.refresh_rate.unwrap_or(0.0),
         ms(&s.frame),
@@ -196,6 +196,10 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drawn: Drawn) -> String {
             .map_or("-".into(), |m| format!("{:.1} MB", m as f64 / 1e6)),
         drawn.mean * 100.0,
         drawn.whole,
+        s.gc.count,
+        s.gc.longest.as_secs_f64() * 1e3,
+        s.gc.auto,
+        s.gc.auto_longest.as_secs_f64() * 1e3,
     )
 }
 

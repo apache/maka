@@ -674,6 +674,99 @@ fn focused_rich_editor_yields_copy_to_page_selection_and_keeps_select_all_copy_b
     }
 }
 
+#[test]
+fn bare_ctrl_c_copies_active_selection_before_app_interrupt_binding() {
+    use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
+    use nsh_platform_tui::{AppOptions, Bundle, MouseButton::Left, MouseKind};
+    use std::sync::Arc;
+
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r#"
+        import { keymap, mount, signal, Text, View } from "nsh";
+        import { Input } from "nsh/base";
+        function App() {
+          const interrupts = signal(0);
+          const value = signal("hello");
+          keymap.bind("ctrl+c", () => interrupts.update((n) => n + 1), { when: "always" });
+          return <View style={{ flex: 1 }}>
+            <View selectable>
+              <Text>page text</Text>
+            </View>
+            <Text>{`interrupts:${interrupts()}`}</Text>
+            <Input value={value()} onChange={({ value: v }) => value.set(v)} autoFocus style={{ width: 160, height: 16 }} />
+          </View>;
+        }
+        mount(App);
+        "#,
+        &[],
+    )
+    .unwrap();
+
+    let clipboard = Arc::new(MemoryClipboard::default());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut options = AppOptions::default();
+    options.clipboard = Some(clipboard.clone());
+    options.cache = nsh_platform_tui::CacheOptions::off();
+    options.wake = Some(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    options.ui_sets = vec![nsh_base::registry()];
+    let mut view = AppView::new(options);
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "hello");
+
+    let ctrl = |k: &str| Input::Key {
+        key: k.into(),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        release: false,
+    };
+    let shift = |k: &str| Input::Key {
+        key: k.into(),
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        release: false,
+    };
+
+    // 1. No selection: bare Ctrl+C reaches the app'''s explicit ctrl+c interrupt binding.
+    assert_eq!(view.handle(ctrl("c")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "interrupts:1");
+
+    // 2. Non-empty field selection: bare Ctrl+C copies instead of firing interrupt.
+    view.handle(key("End"));
+    view.handle(shift("Home"));
+    assert_eq!(view.handle(ctrl("c")), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("hello"));
+    // Collapse field selection; bare Ctrl+C reaches interrupt again.
+    view.handle(key("ArrowRight"));
+    assert_eq!(view.handle(ctrl("c")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "interrupts:2");
+
+    // 3. Non-empty page selection: bare Ctrl+C copies instead of firing interrupt.
+    let page_row = (0..terminal.backend().buffer().area.height)
+        .find(|&y| {
+            let buf = terminal.backend().buffer();
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            row.contains("page text")
+        })
+        .unwrap();
+    view.handle(mouse(MouseKind::Down(Left), 0, page_row));
+    view.handle(mouse(MouseKind::Move, 4, page_row));
+    view.handle(mouse(MouseKind::Up(Left), 4, page_row));
+    assert_eq!(view.handle(ctrl("c")), Handled::Yes);
+    assert_eq!(clipboard.text().as_deref(), Some("page"));
+    // Escape cancels page selection while the unselected Input stays focused.
+    assert_eq!(view.handle(key("Escape")), Handled::Yes);
+    assert_eq!(view.handle(ctrl("c")), Handled::Yes);
+    draw_until(&mut view, &mut terminal, &rx, "interrupts:3");
+}
+
 /// A terminal between two controls, reporting what it is sent.
 #[component]
 fn TerminalBetween() -> impl IntoElement {

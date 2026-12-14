@@ -19,7 +19,7 @@
 
 /// <reference lib="es2024.arraybuffer" />
 
-import { cleanup, effect, signal, untracked, type Accessor } from 'nsh';
+import { cleanup, effect, Image, signal, untracked, type Accessor } from 'nsh';
 import type {
   AgentAttachmentImagePage,
   AgentAttachmentImageRead,
@@ -199,7 +199,9 @@ async function queryPage(
   return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, rootId, epoch);
 }
 
-function replyImageInfo(page: AgentAttachmentImagePage): AttachmentInfo {
+function replyImageInfo(
+  page: Pick<AgentAttachmentImagePage, 'mimeType' | 'totalBytes'>,
+): AttachmentInfo {
   if (!isPreviewableImage(page.mimeType)) throw new Error('Unsupported reply image');
   // Tool projections have extensionless names. UIKit infers the share item's type from the URL.
   return {
@@ -315,28 +317,26 @@ export function createAttachmentPreview(
   generation: Accessor<number | undefined>,
 ) {
   // Only the active chat keeps a cache. Draft URLs belong to the composer.
-  const cache = new Map<
-    string,
-    {
-      url: string;
-      blob: Blob;
-      epoch: number;
-      digest: string;
-      validatedSource: string;
-    }
-  >();
+  type Entry = {
+    url: string;
+    blob: Blob;
+    epoch: number;
+    digest: string;
+    validatedSource: string;
+    size?: ReturnType<typeof Image.getSize>;
+  };
+  type Row = {
+    epoch: number;
+    source: ReplyImage['location']['source'];
+    listeners: Set<(entry?: Entry) => void>;
+    bytes: number;
+    failed: boolean;
+  };
+  const rows = new Map<string, Row>();
+  const cache = new Map<string, Entry>();
   const durations = new Map<string, Promise<number | undefined>>();
   let cachedBytes = 0;
   const state = signal<PreviewState | null>(null);
-  let downloading: Download | undefined;
-  const cancelDownload = () => {
-    if (downloading) releaseDownload(downloading);
-    downloading = undefined;
-  };
-  const close = () => {
-    cancelDownload();
-    state.set(null);
-  };
   const keyFor = (source: AgentAttachmentImageSource) =>
     JSON.stringify([rootId, sessionId, ...sourceKey(source, false)]);
 
@@ -344,12 +344,30 @@ export function createAttachmentPreview(
     const entry = cache.get(key)!;
     cache.delete(key);
     cachedBytes -= entry.blob.size;
+    for (const notify of rows.get(key)?.listeners ?? []) notify();
     URL.revokeObjectURL(entry.url);
   };
   const clearCache = () => {
+    cancelDownload();
     durations.clear();
     for (const key of cache.keys()) evict(key);
   };
+
+  let cacheEpoch: number | undefined | null = null;
+  function syncEpoch() {
+    const epoch = active() ? generation() : null;
+    if (epoch !== cacheEpoch) {
+      cacheEpoch = epoch;
+      untracked(() => {
+        const preview = state();
+        if (epoch === null) state.set(null);
+        else if (preview && preview.request.location.kind === 'remote' && preview.kind !== 'failed')
+          state.set({ request: preview.request, kind: 'failed' });
+        clearCache();
+      });
+    }
+    return epoch;
+  }
 
   function verifiedEntry(key: string, expectedSource: string, info: AttachmentInfo) {
     const entry = cache.get(key);
@@ -361,119 +379,240 @@ export function createAttachmentPreview(
       return entry;
   }
 
-  async function open(preview: Preview) {
-    if (!active()) return;
-    cancelDownload();
-    if (!isRemote(preview)) {
-      state.set({ request: preview, kind: 'ready', url: preview.location.url });
-      return;
+  // readAttachment already pipelines a window of Host calls. Run one window
+  // per chat so a scroll cannot multiply it, and reserve space before assembly.
+  type Read = Download & {
+    key: string;
+    preview?: Preview;
+    done?: Promise<void>;
+    abandoned?: boolean;
+  };
+  let reading: Read | undefined;
+  function cancelDownload() {
+    if (reading) releaseDownload(reading);
+    reading = undefined;
+  }
+
+  function pinned(key: string, entry: Entry, preview: PreviewState | null) {
+    return rows.has(key) || (preview?.kind === 'ready' && preview.url === entry.url);
+  }
+
+  function pump() {
+    const epoch = syncEpoch();
+    if (epoch == null || reading || !rows.size) return;
+    const preview = state();
+    let bytes = maxCacheBytes;
+    let slots = maxCacheEntries;
+    for (const [key, entry] of cache) {
+      if (pinned(key, entry, preview)) {
+        bytes -= entry.blob.size;
+        slots--;
+      }
     }
-    const { location } = preview;
-    const epoch = generation();
-    if (epoch === undefined) {
-      state.set({ request: preview, kind: 'failed' });
-      return;
-    }
-    const key = keyFor(location.source);
-    const expectedSource = JSON.stringify(sourceKey(location.source));
-    if (preview.info) {
-      const cached = verifiedEntry(key, expectedSource, preview.info);
-      if (cached) {
-        cache.delete(key);
-        cache.set(key, cached);
-        state.set({ request: preview, kind: 'ready', url: cached.url });
+    if (!slots || !bytes) return;
+    for (const [key, row] of rows) {
+      if (row.epoch === epoch && !row.failed && !cache.has(key) && row.bytes <= bytes) {
+        start(key, row.source, epoch);
         return;
       }
-    }
-    const previous = cache.get(key);
-    const download: Download = {};
-    downloading = download;
-    state.set({ request: preview, kind: 'loading' });
-    // A Host query doesn't expose an abort handle. Stop after the in-flight
-    // window and discard its replies (including when reopening the same image).
-    const current = () => downloading === download && active() && generation() === epoch;
-    try {
-      const input = await queryPage(rootId, sessionId, location.source, epoch, 0, preview.info);
-      if (!current()) return;
-      const info = preview.info ?? replyImageInfo(input);
-      const { page } = decodePage(input, expectedSource, 0, info);
-      const request = { ...preview, info };
-      // A newer history fence must authorize this address again. Matching content
-      // can then reuse the already verified bytes without downloading them again.
-      if (
-        previous &&
-        previous.digest === page.digest &&
-        previous.blob.size === page.totalBytes &&
-        previous.blob.type === page.mimeType
-      ) {
-        previous.validatedSource = expectedSource;
-        cache.delete(key);
-        cache.set(key, previous);
-        state.set({ request, kind: 'ready', url: previous.url });
-        return;
-      }
-      if (previous) evict(key);
-      while (
-        cache.size &&
-        (cache.size >= maxCacheEntries || cachedBytes + page.totalBytes > maxCacheBytes)
-      ) {
-        evict(cache.keys().next().value!);
-      }
-      const blob = await readAttachment(
-        rootId,
-        sessionId,
-        location.source,
-        info,
-        page,
-        download,
-        epoch,
-        current,
-      );
-      if (!blob || !current()) return;
-      const url = URL.createObjectURL(blob);
-      cache.set(key, {
-        url,
-        blob,
-        epoch,
-        digest: page.digest,
-        validatedSource: expectedSource,
-      });
-      cachedBytes += blob.size;
-      while (cache.size > maxCacheEntries || cachedBytes > maxCacheBytes) {
-        evict(cache.keys().next().value!);
-      }
-      state.set({ request, kind: 'ready', url });
-    } catch (cause) {
-      if (!current()) return;
-      console.warn('Could not load attachment', cause);
-      state.set({ request: preview, kind: 'failed' });
-    } finally {
-      if (downloading === download) cancelDownload();
     }
   }
 
-  effect(() => {
-    const shown = active();
-    generation();
-    untracked(() => {
-      if (!shown) close();
-      else {
-        cancelDownload();
-        const preview = state();
-        if (preview && preview.request.location.kind === 'remote' && preview.kind !== 'failed') {
-          state.set({ request: preview.request, kind: 'failed' });
-        }
+  function inlineImage(id: Accessor<string>) {
+    const image = signal<{ url: string; size: { width: number; height: number } } | undefined>(
+      undefined,
+    );
+    effect(() => {
+      const epoch = syncEpoch();
+      if (epoch == null) return;
+      const source = { kind: 'artifact', id: id() } as const;
+      const key = keyFor(source);
+      let row = rows.get(key);
+      if (row?.epoch !== epoch) {
+        row = { epoch, source, listeners: new Set(), bytes: 0, failed: false };
+        rows.set(key, row);
       }
-      clearCache();
+      const notify = (entry?: Entry) => {
+        if (!entry) return image.set(undefined);
+        const current = () => row.listeners.has(notify) && cache.get(key) === entry;
+        const { url } = entry;
+        void (entry.size ??= Image.getSize(url)).then(
+          (size) => {
+            if (current()) image.set({ url, size });
+          },
+          (cause) => {
+            if (current()) console.warn('Could not load reply image', cause);
+          },
+        );
+      };
+      row.listeners.add(notify);
+      const cached = cache.get(key);
+      if (cached) notify(cached);
+      else untracked(pump);
+      cleanup(() => {
+        row.listeners.delete(notify);
+        image.set(undefined);
+        if (row.listeners.size || rows.get(key) !== row) return;
+        rows.delete(key);
+        if (reading?.key === key && !reading.preview) {
+          // Host calls cannot be aborted. Keep their slot until the window settles.
+          reading.abandoned = true;
+          releaseDownload(reading);
+        }
+        untracked(pump);
+      });
     });
+    return image;
+  }
+
+  function start(
+    key: string,
+    source: AgentAttachmentImageSource,
+    epoch: number,
+    preview?: Preview,
+  ) {
+    const job: Read = { key, preview };
+    reading = job;
+    job.done = load(job, source, epoch);
+    return job.done;
+  }
+
+  async function load(job: Read, source: AgentAttachmentImageSource, epoch: number) {
+    const { key } = job;
+    const current = () => reading === job && !job.abandoned && active() && generation() === epoch;
+    const expectedSource = JSON.stringify(sourceKey(source));
+    try {
+      const input = await queryPage(rootId, sessionId, source, epoch, 0, job.preview?.info);
+      if (!current()) return;
+      const info = job.preview?.info ?? replyImageInfo(input);
+      const { page } = decodePage(input, expectedSource, 0, info);
+      const row = rows.get(key);
+      if (row) row.bytes = info.bytes;
+      let entry = cache.get(key);
+      // A newer history fence must authorize this address again.
+      if (
+        entry &&
+        entry.digest === page.digest &&
+        entry.blob.size === page.totalBytes &&
+        entry.blob.type === page.mimeType
+      ) {
+        entry.validatedSource = expectedSource;
+        cache.delete(key);
+      } else {
+        if (entry) evict(key);
+        const full = () =>
+          cache.size >= maxCacheEntries || cachedBytes + info.bytes > maxCacheBytes;
+        const preview = state();
+        for (const [other, cached] of cache) {
+          if (!full()) break;
+          if (!pinned(other, cached, preview)) evict(other);
+        }
+        // A tap outranks thumbnails. Displaced rows resume when space returns.
+        if (!job.preview && full()) return;
+        while (full()) evict(cache.keys().next().value!);
+        const blob = await readAttachment(
+          rootId,
+          sessionId,
+          source,
+          info,
+          page,
+          job,
+          epoch,
+          current,
+        );
+        if (!blob || !current()) return;
+        entry = {
+          url: URL.createObjectURL(blob),
+          blob,
+          epoch,
+          digest: page.digest,
+          validatedSource: expectedSource,
+        };
+        cachedBytes += blob.size;
+      }
+      cache.set(key, entry);
+      if (row) row.failed = false;
+      if (job.preview)
+        state.set({
+          request: { ...job.preview, info: job.preview.info ?? info },
+          kind: 'ready',
+          url: entry.url,
+        });
+      for (const notify of rows.get(key)?.listeners ?? []) notify(entry);
+    } catch (cause) {
+      if (!current()) return;
+      console.warn('Could not load attachment', cause);
+      const row = rows.get(key);
+      if (row) row.failed = true;
+      if (job.preview) state.set({ request: job.preview, kind: 'failed' });
+    } finally {
+      if (reading === job) {
+        cancelDownload();
+        pump();
+      }
+    }
+  }
+
+  function close() {
+    if (reading?.preview) {
+      if (rows.has(reading.key)) reading.preview = undefined;
+      else cancelDownload();
+    }
+    state.set(null);
+    pump();
+  }
+
+  async function open(preview: Preview) {
+    const epoch = syncEpoch();
+    if (epoch === null) return;
+    if (isRemote(preview) && epoch !== undefined) {
+      const source = preview.location.source;
+      const key = keyFor(source);
+      const entry = cache.get(key);
+      const cached = preview.info
+        ? verifiedEntry(key, JSON.stringify(sourceKey(source)), preview.info)
+        : entry;
+      if (cached) {
+        if (reading?.preview) cancelDownload();
+        cache.delete(key);
+        cache.set(key, cached);
+        const info =
+          preview.info ??
+          replyImageInfo({
+            mimeType: cached.blob.type,
+            totalBytes: cached.blob.size,
+          });
+        state.set({
+          request: { ...preview, info },
+          kind: 'ready',
+          url: cached.url,
+        });
+        pump();
+        return;
+      }
+      state.set({ request: preview, kind: 'loading' });
+      if (source.kind === 'artifact' && reading?.key === key && !reading.abandoned) {
+        reading.preview = preview;
+        return reading.done;
+      }
+      cancelDownload();
+      return start(key, source, epoch, preview);
+    }
+    if (reading?.preview) cancelDownload();
+    if (!isRemote(preview))
+      state.set({ request: preview, kind: 'ready', url: preview.location.url });
+    else state.set({ request: preview, kind: 'failed' });
+    pump();
+  }
+
+  effect(() => {
+    syncEpoch();
   });
-  cleanup(() => {
-    close();
-    clearCache();
-  });
+  cleanup(clearCache);
 
   return {
     state,
+    inlineImage,
     replyImage() {
       const preview = state();
       if (preview?.kind !== 'ready' || !active()) return;
@@ -491,8 +630,8 @@ export function createAttachmentPreview(
       };
     },
     duration(source: AgentAttachmentImageSource) {
-      const epoch = generation();
-      if (epoch === undefined || !active()) return;
+      const epoch = syncEpoch();
+      if (epoch == null) return;
       const key = keyFor(source);
       const cached = durations.get(key);
       if (cached) return cached;
@@ -510,6 +649,7 @@ export function createAttachmentPreview(
       if (!gallery || Math.abs(gallery.index - index) !== 1) return;
       const { location, info } = gallery.items[index];
       if (location.kind === 'local') return location.url;
+      syncEpoch();
       return verifiedEntry(
         keyFor(location.source),
         JSON.stringify(sourceKey(location.source)),
@@ -530,9 +670,14 @@ export function createAttachmentPreview(
       const preview = state();
       if (preview?.kind !== 'ready' || preview.url !== url) return;
       console.warn('Could not display attachment', message);
-      if (preview.request.location.kind === 'remote')
-        evict(keyFor(preview.request.location.source));
+      if (preview.request.location.kind === 'remote') {
+        const key = keyFor(preview.request.location.source);
+        const row = rows.get(key);
+        if (row) row.failed = true;
+        evict(key);
+      }
       state.set({ request: preview.request, kind: 'failed' });
+      pump();
     },
   };
 }

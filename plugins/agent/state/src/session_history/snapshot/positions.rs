@@ -134,7 +134,7 @@ pub(super) fn index(
             *internal,
         ),
     };
-    c.execute("INSERT INTO agent_history_snapshot_positions(snapshot,kind,major,minor,run,admission_sequence,fact,internal,compact) VALUES(?,?,?,?,?,?,?,?,?)",params![snapshot.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,run,admission,fact,internal,compact])?;
+    c.prepare_cached("INSERT INTO agent_history_snapshot_positions(snapshot,kind,major,minor,run,admission_sequence,fact,internal,compact) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![snapshot.to_string(),kind,bind_u64(major)?,bind_u64(minor)?,run,admission,fact,internal,compact])?;
     Ok(())
 }
 

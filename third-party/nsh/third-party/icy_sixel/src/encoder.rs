@@ -3,11 +3,11 @@
 //! This encoder uses the quantette library (MIT/Apache licensed) for optimal
 //! color palette generation and dithering, then encodes the result to SIXEL format.
 
-use std::io::{self, Write};
+use std::io::Write;
 
 // Re-export QuantizeMethod for public API
 pub use quantette::QuantizeMethod;
-use quantette::{ImageRef, PaletteSize, Pipeline, deps::palette::Srgb, dither::FloydSteinberg};
+use quantette::{deps::palette::Srgb, dither::FloydSteinberg, ImageRef, PaletteSize, Pipeline};
 
 use crate::{BackgroundMode, PixelAspectRatio, Result, SixelError};
 
@@ -191,67 +191,109 @@ fn sixel_encode_impl_into<W: Write + ?Sized>(
         });
     }
 
-    // Single pass over the RGBA buffer building both the transparency mask
-    // (set bit = opaque) and the Srgb<u8> pixels used for quantization
-    // (quantette uses palette crate types).
     let pixel_count = width * height;
+    let max_colors = opts.max_colors.clamp(2, 256) as usize;
     let mut opacity_mask = BitMask::zeros(pixel_count);
-    let mut rgb_pixels: Vec<Srgb<u8>> = Vec::with_capacity(pixel_count);
+    let mut all_opaque = true;
+
+    // Fast exact-palette path when the frame/tile has <= max_colors unique RGB values
+    // (common for crisp UI surfaces and dirty tiles). Falls back to quantette on overflow.
+    const TABLE_SIZE: usize = 1024;
+    const TABLE_MASK: usize = TABLE_SIZE - 1;
+    let mut keys = [u32::MAX; TABLE_SIZE];
+    let mut vals = [0u8; TABLE_SIZE];
+    let mut palette: Vec<Rgb> = Vec::with_capacity(max_colors.min(64));
+    let mut indices: Vec<u8> = vec![0u8; pixel_count];
+    let mut exact_ok = true;
+
     for (i, c) in rgba.chunks_exact(4).enumerate() {
         if c[3] >= 128 {
             opacity_mask.set(i);
+            let rgb_key = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+            let mut slot = ((rgb_key.wrapping_mul(0x9E37_79B1)) >> 22) as usize & TABLE_MASK;
+            loop {
+                let k = keys[slot];
+                if k == rgb_key {
+                    indices[i] = vals[slot];
+                    break;
+                }
+                if k == u32::MAX {
+                    if palette.len() >= max_colors {
+                        exact_ok = false;
+                        break;
+                    }
+                    let idx = palette.len() as u8;
+                    keys[slot] = rgb_key;
+                    vals[slot] = idx;
+                    palette.push(Rgb {
+                        r: c[0],
+                        g: c[1],
+                        b: c[2],
+                    });
+                    indices[i] = idx;
+                    break;
+                }
+                slot = (slot + 1) & TABLE_MASK;
+            }
+            if !exact_ok {
+                break;
+            }
+        } else {
+            all_opaque = false;
         }
-        rgb_pixels.push(Srgb::new(c[0], c[1], c[2]));
     }
 
-    // Set up quantette pipeline
-    let max_colors = opts.max_colors.clamp(2, 256) as u8;
-    let palette_size = PaletteSize::try_from(max_colors).unwrap_or(PaletteSize::MAX);
+    if !exact_ok {
+        all_opaque = true;
+        opacity_mask = BitMask::zeros(pixel_count);
+        let mut rgb_pixels: Vec<Srgb<u8>> = Vec::with_capacity(pixel_count);
+        for (i, c) in rgba.chunks_exact(4).enumerate() {
+            if c[3] >= 128 {
+                opacity_mask.set(i);
+            } else {
+                all_opaque = false;
+            }
+            rgb_pixels.push(Srgb::new(c[0], c[1], c[2]));
+        }
 
-    // Create image reference for quantette
-    let image = ImageRef::new(width as u32, height as u32, &rgb_pixels)
-        .map_err(|e| SixelError::Quantization(e.to_string()))?;
+        let palette_size = PaletteSize::try_from(max_colors as u8).unwrap_or(PaletteSize::MAX);
+        let image = ImageRef::new(width as u32, height as u32, &rgb_pixels)
+            .map_err(|e| SixelError::Quantization(e.to_string()))?;
 
-    // Use configured quantization method with diffusion-based dithering
-    let diffusion = opts.diffusion.clamp(0.0, 1.0);
-    let pipeline = Pipeline::new()
-        .palette_size(palette_size)
-        .quantize_method(opts.quantize_method.clone());
+        let diffusion = opts.diffusion.clamp(0.0, 1.0);
+        let pipeline = Pipeline::new()
+            .palette_size(palette_size)
+            .quantize_method(opts.quantize_method.clone());
 
-    // Apply dithering based on diffusion setting
-    let indexed_image = if diffusion <= 0.0 {
-        // No dithering - sharp edges, may show banding
-        pipeline
-            .ditherer(None)
-            .input_image(image)
-            .output_srgb8_indexed_image()
-    } else {
-        // Use Floyd-Steinberg dithering with specified diffusion strength
-        let ditherer = FloydSteinberg::with_error_diffusion(diffusion).unwrap_or_default();
-        pipeline
-            .ditherer(ditherer)
-            .input_image(image)
-            .output_srgb8_indexed_image()
-    };
+        let indexed_image = if diffusion <= 0.0 {
+            pipeline
+                .ditherer(None)
+                .input_image(image)
+                .output_srgb8_indexed_image()
+        } else {
+            let ditherer = FloydSteinberg::with_error_diffusion(diffusion).unwrap_or_default();
+            pipeline
+                .ditherer(ditherer)
+                .input_image(image)
+                .output_srgb8_indexed_image()
+        };
 
-    // Extract palette and indices
-    let palette: Vec<Rgb> = indexed_image
-        .palette()
-        .iter()
-        .map(|c| Rgb {
-            r: c.red,
-            g: c.green,
-            b: c.blue,
-        })
-        .collect();
+        palette = indexed_image
+            .palette()
+            .iter()
+            .map(|c| Rgb {
+                r: c.red,
+                g: c.green,
+                b: c.blue,
+            })
+            .collect();
+        indices = indexed_image.indices().to_vec();
+    }
 
-    let indices: Vec<u8> = indexed_image.indices().to_vec();
-
-    // Encode to SIXEL with transparency support
-    encode_indexed_to_sixel(
+    encode_indexed_to_sixel_fast(
         &palette,
         &indices,
-        &opacity_mask,
+        (!all_opaque).then_some(&opacity_mask),
         (width, height),
         pixel_aspect_ratio,
         background_mode,
@@ -268,6 +310,7 @@ pub fn sixel_encode_default(rgba: &[u8], width: usize, height: usize) -> Result<
     sixel_encode(rgba, width, height, &EncodeOptions::default())
 }
 
+#[cfg(test)]
 fn encode_indexed_to_sixel<W: Write + ?Sized>(
     palette: &[Rgb],
     indices: &[u8],
@@ -277,159 +320,170 @@ fn encode_indexed_to_sixel<W: Write + ?Sized>(
     background_mode: BackgroundMode,
     out: &mut W,
 ) -> Result<()> {
+    encode_indexed_to_sixel_fast(
+        palette,
+        indices,
+        Some(opacity_mask),
+        size,
+        aspect_ratio,
+        background_mode,
+        out,
+    )
+}
+
+#[inline]
+fn push_number(buf: &mut Vec<u8>, mut n: usize) {
+    if n == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    while n > 0 {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf.extend_from_slice(&digits[i..]);
+}
+
+fn encode_indexed_to_sixel_fast<W: Write + ?Sized>(
+    palette: &[Rgb],
+    indices: &[u8],
+    opacity_mask: Option<&BitMask>,
+    size: (usize, usize),
+    aspect_ratio: PixelAspectRatio,
+    background_mode: BackgroundMode,
+    out: &mut W,
+) -> Result<()> {
     let (width, height) = size;
-    // DCS introducer for SIXEL: ESC P p1 ; p2 ; p3 q
-    // p1=aspect ratio, p2=background mode, p3=0 (grid size default)
+    let mut buf = Vec::with_capacity(width.saturating_mul(height / 4).clamp(1024, 512 * 1024));
     out.write_all(b"\x1bP")?;
-    write_number(out, aspect_ratio.to_p1_value() as usize)?;
+    push_number(&mut buf, aspect_ratio.to_p1_value() as usize);
+    out.write_all(&buf)?;
+    buf.clear();
     out.write_all(b";")?;
-    write_number(out, background_mode.to_p2_value() as usize)?;
+    push_number(&mut buf, background_mode.to_p2_value() as usize);
+    out.write_all(&buf)?;
+    buf.clear();
     out.write_all(b";0q")?;
+    buf.push(b'"');
+    push_number(&mut buf, aspect_ratio.pad() as usize);
+    buf.push(b';');
+    push_number(&mut buf, aspect_ratio.pan() as usize);
+    buf.push(b';');
+    push_number(&mut buf, width);
+    buf.push(b';');
+    push_number(&mut buf, height);
 
-    // Set raster attributes: " Pan ; Pad ; Ph ; Pv
-    // Pan:Pad is vertical:horizontal, so it mirrors the P1 macro parameter.
-    // Emitting this is required for terminals and multiplexers (e.g. tmux) that
-    // drop or rewrite P1 but forward the raster attributes.
-    out.write_all(b"\"")?;
-    write_number(out, aspect_ratio.pad() as usize)?;
-    out.write_all(b";")?;
-    write_number(out, aspect_ratio.pan() as usize)?;
-    out.write_all(b";")?;
-    write_number(out, width)?;
-    out.write_all(b";")?;
-    write_number(out, height)?;
-
-    // Define palette in RGB percent (0-100)
     for (i, c) in palette.iter().enumerate() {
         let r = (c.r as u32 * 100) / 255;
         let g = (c.g as u32 * 100) / 255;
         let b = (c.b as u32 * 100) / 255;
-        out.write_all(b"#")?;
-        write_number(out, i)?;
-        out.write_all(b";")?;
-        out.write_all(b"2")?;
-        out.write_all(b";")?;
-        write_number(out, r as usize)?;
-        out.write_all(b";")?;
-        write_number(out, g as usize)?;
-        out.write_all(b";")?;
-        write_number(out, b as usize)?;
+        buf.push(b'#');
+        push_number(&mut buf, i);
+        buf.extend_from_slice(b";2;");
+        push_number(&mut buf, r as usize);
+        buf.push(b';');
+        push_number(&mut buf, g as usize);
+        buf.push(b';');
+        push_number(&mut buf, b as usize);
     }
+    out.write_all(&buf)?;
+    buf.clear();
 
     let bands = height.div_ceil(6);
     let palette_len = palette.len();
-
-    // Scratch buffer holding the 6-bit sixel value for every (color, column)
-    // pair in the current band. Reused across bands; only the rows of colors
-    // actually used in a band are cleared, so this stays cheap.
     let mut sixels = vec![0u8; palette_len * width];
     let mut colors_used = vec![false; palette_len];
+    let mut used_list: Vec<usize> = Vec::with_capacity(palette_len.min(64));
 
     for band in 0..bands {
         let y0 = band * 6;
         let y_max = usize::min(y0 + 6, height);
 
-        // Reset only the rows touched by the previous band.
-        for (color_index, used) in colors_used.iter_mut().enumerate() {
-            if *used {
-                sixels[color_index * width..(color_index + 1) * width].fill(0);
-                *used = false;
-            }
+        for &color_index in &used_list {
+            sixels[color_index * width..(color_index + 1) * width].fill(0);
+            colors_used[color_index] = false;
         }
+        used_list.clear();
 
-        // Single pass over the band: scatter each opaque pixel's bit into the
-        // scratch buffer keyed by its color. This replaces the previous
-        // O(colors x pixels) re-scan with a single O(pixels) pass.
-        for y in y0..y_max {
-            let bit = 1u8 << (y - y0);
-            let row = y * width;
-            for x in 0..width {
-                let pixel_idx = row + x;
-                if opacity_mask.get(pixel_idx) {
-                    let color_index = indices[pixel_idx] as usize;
+        if let Some(mask) = opacity_mask {
+            for y in y0..y_max {
+                let bit = 1u8 << (y - y0);
+                let row = y * width;
+                for x in 0..width {
+                    let pixel_idx = row + x;
+                    if mask.get(pixel_idx) {
+                        let color_index = indices[pixel_idx] as usize;
+                        sixels[color_index * width + x] |= bit;
+                        if !colors_used[color_index] {
+                            colors_used[color_index] = true;
+                            used_list.push(color_index);
+                        }
+                    }
+                }
+            }
+        } else {
+            for y in y0..y_max {
+                let bit = 1u8 << (y - y0);
+                let idx_row = &indices[y * width..(y + 1) * width];
+                for (x, &ci) in idx_row.iter().enumerate() {
+                    let color_index = ci as usize;
                     sixels[color_index * width + x] |= bit;
-                    colors_used[color_index] = true;
+                    if !colors_used[color_index] {
+                        colors_used[color_index] = true;
+                        used_list.push(color_index);
+                    }
                 }
             }
         }
 
-        // Emit each used color, run-length encoding consecutive identical sixels.
-        for color_index in 0..palette_len {
-            if !colors_used[color_index] {
-                continue; // Skip colors not used in this band
-            }
-
-            // Select color map register
-            out.write_all(b"#")?;
-            write_number(out, color_index)?;
+        used_list.sort_unstable();
+        for &color_index in &used_list {
+            buf.push(b'#');
+            push_number(&mut buf, color_index);
 
             let row = &sixels[color_index * width..(color_index + 1) * width];
+            let mut end = width;
+            while end > 0 && row[end - 1] == 0 {
+                end -= 1;
+            }
             let mut x = 0;
-            while x < width {
+            while x < end {
                 let bits = row[x];
-
-                // Run-length encode consecutive identical sixel values
                 let mut run_len = 1usize;
-                while x + run_len < width && row[x + run_len] == bits {
+                while x + run_len < end && row[x + run_len] == bits {
                     run_len += 1;
                 }
-
-                // Zero-bit tails draw nothing, and '$' resets x for the next color.
-                if bits == 0 && x + run_len == width {
-                    break;
-                }
-
-                // Write RLE or raw sixels
+                let ch = 63 + bits;
                 if run_len > 3 {
-                    out.write_all(b"!")?;
-                    write_number(out, run_len)?;
-                    out.write_all(&[63 + bits])?;
+                    buf.push(b'!');
+                    push_number(&mut buf, run_len);
+                    buf.push(ch);
                 } else {
-                    let ch = 63 + bits;
-                    for _ in 0..run_len {
-                        out.write_all(&[ch])?;
-                    }
+                    buf.resize(buf.len() + run_len, ch);
                 }
                 x += run_len;
             }
-
-            // Carriage return to start of band for next color overlay
-            out.write_all(b"$")?;
+            buf.push(b'$');
         }
-
-        // Move to next band
-        out.write_all(b"-")?;
+        buf.push(b'-');
+        if buf.len() >= 64 * 1024 {
+            out.write_all(&buf)?;
+            buf.clear();
+        }
     }
 
-    // String terminator: ESC \
-    out.write_all(b"\x1b")?;
-    out.write_all(b"\\")?;
-
+    buf.extend_from_slice(b"\x1b\\");
+    out.write_all(&buf)?;
     Ok(())
-}
-
-/// Fast number to string without allocation
-#[inline]
-fn write_number<W: Write + ?Sized>(out: &mut W, mut n: usize) -> io::Result<()> {
-    if n == 0 {
-        return out.write_all(b"0");
-    }
-
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-
-    out.write_all(&buf[i..])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     #[test]
     fn writer_output_preserves_the_string_api_and_image_colours() {

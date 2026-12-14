@@ -166,7 +166,7 @@ pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, Prop
             let drawing = drawing(&args.index(1)?)?;
             host.ops.borrow_mut().push(Op::Draw {
                 id,
-                drawing: Box::new(drawing),
+                drawing: std::sync::Arc::new(drawing),
             });
             Ok(Value(0))
         }

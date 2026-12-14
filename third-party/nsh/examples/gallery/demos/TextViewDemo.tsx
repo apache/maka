@@ -1,7 +1,7 @@
-import { cleanup, keymap, signal, Text, View } from "nsh";
+import { cleanup, keymap, Scroll, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
-import { TextView, type TextViewImage, type TextViewRef } from "nsh/base";
-import { Button, Caption, Card, colors, DemoPage, Segmented, textViewCaretClass, textViewLinkClasses } from "../ui";
+import { Input, TextView, type TextViewImage, type TextViewRange, type TextViewRef } from "nsh/base";
+import { Button, Caption, Card, colors, DemoPage, inputLook, Segmented, textViewCaretClass, textViewLinkClasses } from "../ui";
 import { ImageViewer } from "./ImageViewer";
 import { LucideIcon } from "../icons";
 
@@ -478,6 +478,77 @@ function SelectionRead() {
   );
 }
 
+/** A conversation's long reply: wrapped lines, styles, links, code and emoji, a word that comes back. */
+const FIND_DOC = `**Trip notes** 🗺️ — the café list for Lisbon, kept by Ana.
+
+The first café is in Alfama, up the hill past the tram stop 🚋: order a *galão* and a pastel de nata, and ask for the window seat, because the café looks over the river and the light is best before noon.
+
+- Café A Brasileira, in Chiado: the [statue of Pessoa](https://example.com/pessoa) sits outside ☕
+- A small café by the \`Miradouro\` with a long bench, quiet in the morning 🌅
+- The bakery café near the market, open late on Fridays
+
+Back home, a note for next time: the last café closes at 19:00, so plan the walk back along the river 🌊 and leave the café crawl for the morning.`;
+
+/** The matches of `query` in the reply's plain text (UTF-16, as JS strings index), any case. */
+function rangesOf(text: string, query: string): TextViewRange[] {
+  if (!query) return [];
+  const hay = text.toLowerCase();
+  const needle = query.toLowerCase();
+  const out: TextViewRange[] = [];
+  for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) {
+    out.push({ start: at, end: at + needle.length });
+  }
+  return out;
+}
+
+const FIND_TEXT = TextView.plainText(TextView.parse(FIND_DOC));
+
+function Find() {
+  let view: TextViewRef | undefined;
+  const query = signal("café");
+  const current = signal(0);
+  const matches = () => rangesOf(FIND_TEXT, query());
+  const go = (step: number) => {
+    const n = matches().length;
+    if (!n) return;
+    current.set((current() + step + n) % n);
+    view?.revealRange(matches()[current()]);
+  };
+  return (
+    <Card icon="search" title="Find in a reply" subtitle="searchMatches and currentSearchMatch; revealRange scrolls to it">
+      <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+        <Input
+          testID="find"
+          value={query()}
+          placeholder="Find"
+          onChange={(e) => {
+            query.set(e.value);
+            current.set(0);
+          }}
+          onSubmit={() => go(1)}
+          {...inputLook({ style: { flex: 1, minWidth: 100 } })}
+        />
+        <Text testID="count" style={{ fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] }}>
+          {matches().length ? `${current() + 1} of ${matches().length}` : "No matches"}
+        </Text>
+        <Button label="Previous" variant="secondary" onPress={() => go(-1)} />
+        <Button label="Next" variant="secondary" onPress={() => go(1)} />
+      </View>
+      <Scroll style={{ height: 260 }}>
+        <TextView
+          ref={(r) => (view = r)}
+          testID="reply"
+          selectable
+          markdown={FIND_DOC}
+          searchMatches={matches()}
+          currentSearchMatch={matches().length ? current() : null}
+          classes={textViewLinkClasses}
+        />
+      </Scroll>
+    </Card>
+  );
+}
+
 function Selection() {
   return (
     <View style={{ gap: 16 }}>
@@ -493,6 +564,7 @@ const TABS = [
   { value: "Extensions", label: "Extensions", body: Extensions },
   { value: "Streaming", label: "Streaming", body: Streaming },
   { value: "Selection", label: "Selection", body: Selection },
+  { value: "Find", label: "Find", body: Find },
 ] as const;
 
 type Tab = (typeof TABS)[number]["value"];

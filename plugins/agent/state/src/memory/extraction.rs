@@ -131,12 +131,19 @@ impl AutomaticSource {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SessionBackend {
+    Current,
+    IncomingModel,
+}
+
 pub(super) fn eligible_session(
     c: &Connection,
     owner: &maka_agent_facts::durable::RunOwner,
     session: &str,
+    backend: SessionBackend,
 ) -> Result<bool, StoreError> {
-    let backend: Option<Option<String>> = c.query_row(
+    let configured: Option<Option<String>> = c.query_row(
             "SELECT s.configuration->>'$.backend.kind' FROM session_control s JOIN session_creations r ON r.session_id=s.id
              WHERE s.id=?1 AND r.ready=1 AND r.visible=1 AND s.archived=0
              AND coalesce(s.configuration->>'incognito',0)=0
@@ -144,9 +151,10 @@ pub(super) fn eligible_session(
              AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?2 AND r.session=s.id)
              AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=s.id AND remove_session=1)",
             params![session, serde_json::to_string(owner)?], |r| r.get(0)).optional()?;
-    Ok(match backend {
+    Ok(match configured {
         None => false,
         Some(Some(kind)) => kind == "model",
+        Some(None) if matches!(backend, SessionBackend::IncomingModel) => true,
         Some(None) => matches!(
             crate::store::latest_message_backend(c, owner, session)?,
             None | Some((_, BackendSpec::Model { .. }))
@@ -203,8 +211,12 @@ impl Guard {
         crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after, |e| {
             self.source_error(e)
         })?;
-        if !eligible_session(c, &self.cut.owner, &self.cut.session)?
-            || self.after > self.cut.through_sequence
+        if !eligible_session(
+            c,
+            &self.cut.owner,
+            &self.cut.session,
+            SessionBackend::Current,
+        )? || self.after > self.cut.through_sequence
         {
             return Err(invalid("memory extraction source changed"));
         }

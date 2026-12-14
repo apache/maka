@@ -55,6 +55,11 @@ pub struct AppError {
     pub stack: Option<String>,
     /// The signed package the app came from, if it did.
     pub package: Option<Arc<PackageInfo>>,
+    /// The extension package whose code threw it
+    /// (`docs/dev/extensions.md`): the innermost frame of its stack with a
+    /// place is in the extension's module (`ext/<id>.js`). Such an error
+    /// (uncaught or fatal) fails the extension's trial, never the app's.
+    pub extension: Option<String>,
 }
 
 impl AppError {
@@ -67,7 +72,14 @@ impl AppError {
             message: message.to_owned(),
             stack: stack.map(str::to_owned),
             package: None,
+            extension: None,
         }
+    }
+
+    /// Sets the extension whose code threw it ([`AppError::extension`]).
+    pub fn with_extension(mut self, extension: Option<String>) -> AppError {
+        self.extension = extension;
+        self
     }
 
     /// Sets the package the app came from.
@@ -100,6 +112,41 @@ impl fmt::Display for AppError {
 }
 
 impl std::error::Error for AppError {}
+
+/// The extension whose module the innermost placed frame of `text`'s stack
+/// (QuickJS's `    at name (file:line:column)` lines, as the VM wrote
+/// them, before they are mapped to sources) is in. Frames without a place
+/// (`native`) are skipped: a callback a built-in called is still the
+/// extension's.
+#[cfg_attr(not(feature = "js-core"), allow(dead_code))]
+pub(crate) fn extension_in_stack(text: &str) -> Option<String> {
+    let (_, stack) = split_stack(text);
+    stack?
+        .lines()
+        .filter_map(frame_module)
+        .next()
+        .and_then(nsh_core::js::extension_of_chunk)
+        .map(str::to_owned)
+}
+
+/// The module of a stack frame line (`at f (file:1:2)`, `at file:1:2`),
+/// without its line and column; `None` for a frame without a place
+/// (`at f (native)`).
+#[cfg_attr(not(feature = "js-core"), allow(dead_code))]
+fn frame_module(line: &str) -> Option<&str> {
+    let frame = line.trim().strip_prefix("at ")?;
+    let place = match frame.strip_suffix(')') {
+        Some(inner) => &inner[inner.rfind('(')? + 1..],
+        None => frame,
+    };
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let (rest, _) = place.rsplit_once(':').filter(|(_, n)| number(n))?;
+    // `file:line:column`, or `file:line`.
+    Some(match rest.rsplit_once(':') {
+        Some((file, n)) if number(n) => file,
+        _ => rest,
+    })
+}
 
 /// `text` split before its first stack frame line (QuickJS writes them
 /// as `    at name (file:line:column)`), at a line break, so that joining
@@ -142,6 +189,44 @@ mod tests {
         assert_eq!(plain.to_string(), "the app ran out of memory");
         // A message that starts like a frame is still a message.
         assert_eq!(AppError::new(AppErrorKind::Uncaught, "at once").stack, None);
+    }
+
+    #[test]
+    fn errors_are_attributed_to_the_extension_that_threw() {
+        let text = "Error: boom
+    at <anonymous> (native)
+    at activate (ext/com.example.tools.js:4:11)
+    at run (bundle.js:9:3)
+";
+        assert_eq!(
+            extension_in_stack(text).as_deref(),
+            Some("com.example.tools")
+        );
+        // The app's own frame first: the app's.
+        let app = "Error: boom
+    at f (bundle.js:9:3)
+    at g (ext/tools.js:1:1)
+";
+        assert_eq!(extension_in_stack(app), None);
+        // Anonymous frames, a chunk, no stack.
+        assert_eq!(
+            extension_in_stack(
+                "Error: x
+    at ext/tools.js:2:5
+"
+            )
+            .as_deref(),
+            Some("tools")
+        );
+        assert_eq!(
+            extension_in_stack(
+                "Error: x
+    at f (Screen.js:1:1)
+"
+            ),
+            None
+        );
+        assert_eq!(extension_in_stack("the app ran out of memory"), None);
     }
 
     #[test]

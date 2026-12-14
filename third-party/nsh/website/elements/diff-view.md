@@ -58,7 +58,7 @@ fn review() -> impl IntoElement {
 }
 ```
 
-The view fills the box the app gives it (`flex-1`, a height) and scrolls inside: vertically through the rows, and
+Without a height of its own the view is as tall as its rows, plus the `contentInset`, up to its `max-h-*` (`class="max-h-96"`), and scrolls from there, as a multiline `Input` grows. It fills the box the app gives it otherwise (`flex-1`, a height) and scrolls inside: vertically through the rows, and
 sideways to the longest line, the two sides of a split view together. With `softWrap` long lines wrap at the side's
 width instead, and a split row is as tall as its taller side, so the sides stay aligned. Lines break where the
 [`Editor`](./editor.md)'s rows do: code and Latin text at spaces, Chinese, Japanese and Korean text where Unicode's line
@@ -283,6 +283,7 @@ size; the last one called wins, and `setScrollOffset` drops a waiting one.
 | `previousHunk()` | `Promise<number \| null>`: scrolls the previous change to the top and gives its index (before the first, the last). |
 | `currentHunk()` | `Promise<number \| null>`: the change gone to last while the view stays there, else the one at the top of the view or the first in view. |
 | `selectedLines()` | `Promise<DiffLineRange \| null>`: the lines selected on the line numbers. |
+| `lineInfo(side, line)` | `Promise<DiffLine \| null>`: line `line` (0-based) of a side with its gutter `number` and, for a patch, its `file`; use it on the ends of a `DiffLineRange`. `null` past the last line. |
 | `setSelectedLines(range)` | Selects lines of a side (`null`: none), without `onLineSelectionChange`. |
 | `selectedText()` | `Promise<string>`: the selected lines' text. |
 | `files()` | `Promise<DiffFile[]>`: the patch's files, in order, with their counts (none for two texts). |
@@ -310,6 +311,14 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   <Button onPress={() => diff.nextHunk()}><Text>Next</Text></Button>
 </View>
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
+```
+
+### Counting without a view
+
+`DiffView.stats(oldText, newText, options?)` (`DiffView::stats(old_text, new_text, options)` in Rust) returns the same `DiffStats` a view showing the two texts would report, without mounting one, for a "+12 −3" on a collapsed row or a list of changed files. `options.ignoreWhitespace` counts as the prop does. It diffs synchronously on the calling thread.
+
+```tsx
+const { added, deleted } = DiffView.stats(before, after, { ignoreWhitespace: true });
 ```
 
 ## An overview ruler
@@ -474,7 +483,7 @@ works as below, beside it.
 The line numbers select lines of a side: a press selects one, a Shift-press extends the selection to it, and dragging
 the mouse over the numbers selects those it goes over. `onLineSelectionChange` reports the lines as `range` (`DiffLineRange`:
 `{ side, start, end }`, lines from 0, `null` for none), and a press of a number also reports
-`onLineNumberPress({ line })` (`{ side, line, number }`: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
+`onLineNumberPress({ line })` (`{ side, line, number, file }`, `file` the index of its file among `files()` for a patch: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
 
 `annotations` puts the app's content under lines: each `{ id, side, line }` is drawn by `renderAnnotation` across its
 line's side (the whole view when unified), as tall as it lays out, and shows while its line does. `renderAddAnnotation`
@@ -589,7 +598,7 @@ and the rows and sides grow with it.
 | Event | Rust | Description |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | A change was kept or reverted: `{ change }`, the texts now (`{ oldValue, newValue }`). |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number }`. |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number, file }`. |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | The selected lines changed: `{ range }`, a `{ side, start, end }` or `null`. |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | The counts changed: `{ stats }`, a `{ added, deleted, hunks }`. It fires once when the view is made and again each time the texts are diffed to other counts, for a "+8 −8 · 5 changes" line. |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | A file of the patch was collapsed or expanded (its header, or the ref): `{ file }`, the `DiffFile` now. |

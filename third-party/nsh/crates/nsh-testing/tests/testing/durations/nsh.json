@@ -1,0 +1,6 @@
+{
+  "capabilities": {
+    "windows": true,
+    "host": ["timerInfinity", "timerHuge", "timer1e22", "timerAfterHuge", "echo"]
+  }
+}

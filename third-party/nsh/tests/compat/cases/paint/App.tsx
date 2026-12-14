@@ -8,6 +8,7 @@ import PaintBorders from "./paint-borders";
 import PaintClipPath from "./paint-clip-path";
 import PaintCurrentColor from "./paint-current-color";
 import PaintEffects from "./paint-effects";
+import PaintImageRendering from "./paint-image-rendering";
 import PaintInlineAlign from "./paint-inline-align";
 import PaintMisc from "./paint-misc";
 import PaintMotion from "./paint-motion";
@@ -29,6 +30,7 @@ const cases: Record<string, () => JSX.Element> = {
   "paint-clip-path": PaintClipPath,
   "paint-current-color": PaintCurrentColor,
   "paint-effects": PaintEffects,
+  "paint-image-rendering": PaintImageRendering,
   "paint-misc": PaintMisc,
   "paint-motion": PaintMotion,
   "paint-object-position": PaintObjectPosition,
