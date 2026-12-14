@@ -47,6 +47,7 @@ pub(crate) struct Shared {
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
+    pub(crate) menu_releases: std::cell::OnceCell<crate::desktop::MenuReleases>,
     /// Native animation nodes and composites collected meanwhile.
     pub(crate) animation_releases: RefCell<Vec<nsh_core::animation::AnimationOp>>,
     timers: RefCell<Timers>,
@@ -973,7 +974,15 @@ impl Host {
     /// Drains pending promise jobs (the runtime modules' work runs as core
     /// tasks, whose results arrive through the core).
     pub fn run_system(&self) {
-        self.guarded(Phase::Call, || self.run_jobs());
+        self.guarded(Phase::Call, || {
+            if let Some(queue) = self.shared.menu_releases.get() {
+                for screen in queue.screens.try_iter() {
+                    self.cx
+                        .with(|cx| crate::desktop::release_menus(cx.as_raw().as_ptr(), screen));
+                }
+            }
+            self.run_jobs();
+        });
     }
 
     /// Whether JS work is still pending in this VM: evaluations, timers or

@@ -826,9 +826,9 @@ async fn live_fork_defers_navigation_index_until_search_and_handles_cancellation
         "Edit::Reset during cold upgrade must purge incomplete navigation chunks and FTS terms"
     );
 
-    let upgraded_landmarks = snap_tree.landmarks(32, stop.clone()).await.unwrap();
+    let upgraded_landmarks = snap_tree.landmarks(32, &[], stop.clone()).await.unwrap();
     let full_tree = SourceTree::snapshot(&full_snapshot).await.unwrap();
-    let full_landmarks = full_tree.landmarks(32, stop.clone()).await.unwrap();
+    let full_landmarks = full_tree.landmarks(32, &[], stop.clone()).await.unwrap();
     assert_eq!(upgraded_landmarks.len(), full_landmarks.len());
     assert!(!upgraded_landmarks.is_empty());
 

@@ -21,67 +21,33 @@ import { randomUUID } from 'crypto';
 import { cleanup, signal, Storage } from 'nsh';
 import type {
   AgentCreated,
-  AgentHistoryChunk,
   AgentSession,
   AgentSessionPosition,
-  OperationReply,
   UiMutation,
   UiService,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Output } from '../../../../products/maka/workbench/app/host';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+import { currentLocale, tr } from '../../../../products/maka/workbench/app/locale';
 import {
   formatQuickQaPrompt,
-  type QuickQaQuote,
+  normalizeQuickQaQuote,
 } from '../../../../products/maka/workbench/app/quickQaSelection';
 import {
   notifyQuickToolsLocalChange,
   subscribeQuickToolsExternalApply,
 } from '../../../../products/maka/workbench/app/quickToolsSettingsBus';
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
+import {
+  createQuickQuestionController,
+  promoteQuickThread,
+  type PromotedThreadRef,
+  type QuickThread,
+  type QuickThreadQuote,
+} from './questionCore';
+
+export type { QuickThread, QuickThreadQuote };
 
 const SYNC_QUESTIONS_KEY = 'maka.quick-launcher.sync-questions';
-const QUICK_HISTORY_PREFIX = 'maka.quick-history.';
-
-interface SampleResult {
-  modelId: string;
-  text: string;
-  usage: NonNullable<AgentHistoryChunk['replyInfo']>['usage'];
-  durationMs: number;
-}
-
-function returnedSample(reply: OperationReply): SampleResult {
-  const receipt = reply.receipt;
-  const outcome = receipt.kind === 'recorded' ? receipt.outcome : receipt;
-  const failure = outcome.kind === 'returned' ? outcome.result : outcome;
-  if (failure.kind === 'success') return failure.value as SampleResult;
-  if ('diagnostic' in failure) {
-    throw Error(
-      failure.diagnostic === 'agent_sample_model_unavailable'
-        ? tr('Select a model for Maka Bot first.')
-        : failure.diagnostic,
-    );
-  }
-  throw Error(tr('Quick question failed.'));
-}
-
-export interface QuickThreadQuote {
-  text: string;
-  truncated?: boolean;
-}
-
-export interface QuickThread {
-  id: string;
-  turns: {
-    question: string;
-    answer: string;
-    askedAt?: number;
-    answeredAt?: number;
-    replyInfo?: AgentHistoryChunk['replyInfo'];
-    quote?: QuickThreadQuote;
-  }[];
-  updatedAt: number;
-}
 
 export interface QuickHistoryItem {
   id: string;
@@ -94,180 +60,21 @@ export function createQuickQuestion(
   openBot: () => Promise<string>,
   beginSample?: (input: unknown) => Promise<UiMutation>,
   isPromoted?: (threadId: string) => boolean,
+  getUiLocale: () => string | null | undefined = () => currentLocale(),
 ) {
-  const thread = signal<QuickThread | null>(null);
-  const running = signal(false);
-  const error = signal('');
-  let runId = 0;
-  let active: UiMutation | undefined;
-  let stopped = false;
-  const prefix = async () => QUICK_HISTORY_PREFIX + (await openBot()) + '.';
-  const save = (runScope: string, value: QuickThread) =>
-    Storage.setItem(runScope + value.id, JSON.stringify(value));
-  const list = async (): Promise<QuickThread[]> => {
-    const root = await prefix();
-    const keys = (await Storage.keys()).filter((key) => key.startsWith(root));
-    const values = await Promise.all(keys.map((key) => Storage.getItem(key)));
-    return values.flatMap((value) => (value ? [JSON.parse(value) as QuickThread] : []));
-  };
-  const stop = () => {
-    stopped = true;
-    active?.cancel();
-  };
-  const reset = () => {
-    runId += 1;
-    stopped = true;
-    const previous = active;
-    active = undefined;
-    previous?.cancel();
-    running.set(false);
-    thread.set(null);
-    error.set('');
-  };
-  cleanup(stop);
-  const ask = async (
-    text: string,
-    existing: QuickThread | null,
-    quote?: QuickQaQuote | QuickThreadQuote | null,
-  ) => {
-    const question = text.trim();
-    if (!question || running()) return;
-    if (existing && isPromoted?.(existing.id)) {
-      error.set(tr('Continue in the main window to keep chatting.'));
-      return;
-    }
-    const previous = existing?.turns ?? [];
-    if (previous.length >= 32) {
-      error.set(tr('Continue in the main window to keep chatting.'));
-      return;
-    }
-    const turnQuote: QuickThreadQuote | undefined = quote
-      ? { text: quote.text, ...(quote.truncated ? { truncated: true } : {}) }
-      : undefined;
-    const run = ++runId;
-    const isCurrent = () => run === runId;
-    let runScope = '';
-    error.set('');
-    running.set(true);
-    stopped = false;
-    const askedAt = Date.now();
-    let value: QuickThread = {
-      id: existing?.id ?? randomUUID(),
-      updatedAt: askedAt,
-      turns: [
-        ...previous,
-        { question, askedAt, answer: '', ...(turnQuote ? { quote: turnQuote } : {}) },
-      ],
-    };
-    thread.set(value);
-    try {
-      const sessionId = await openBot();
-      if (!isCurrent()) return;
-      runScope = QUICK_HISTORY_PREFIX + sessionId + '.';
-      await save(runScope, value);
-      if (!isCurrent() || stopped) return;
-      if (!beginSample) throw Error(tr('Quick question failed.'));
-      const messages: { role: 'user' | 'assistant'; content: string }[] = [];
-      for (const turn of previous) {
-        messages.push({
-          role: 'user',
-          content: formatQuickQaPrompt(turn.question, turn.quote ?? null),
-        });
-        if (turn.answer) messages.push({ role: 'assistant', content: turn.answer });
-      }
-      messages.push({ role: 'user', content: formatQuickQaPrompt(question, turnQuote ?? null) });
-      const mutation = await beginSample({
-        system: "Answer the user's question directly and concisely in their language.",
-        sessionId,
-        messages,
-        thinkingLevel: 'least',
-        maxTokens: 2048,
-      });
-      if (!isCurrent()) {
-        mutation.cancel();
-        return;
-      }
-      active = mutation;
-      if (stopped) mutation.cancel();
-      let answer = '';
-      for (;;) {
-        const event = await mutation.next();
-        if (!isCurrent()) {
-          mutation.cancel();
-          return;
-        }
-        if (!event || event.kind === 'not_dispatched') throw Error(tr('Quick question failed.'));
-        if (
-          event.kind === 'progress' &&
-          event.value &&
-          typeof event.value === 'object' &&
-          'text' in event.value &&
-          typeof event.value.text === 'string'
-        ) {
-          answer += event.value.text;
-          value = {
-            ...value,
-            turns: [
-              ...previous,
-              { question, askedAt, answer, ...(turnQuote ? { quote: turnQuote } : {}) },
-            ],
-          };
-          thread.set(value);
-        }
-        if (event.kind === 'finished') {
-          const output = returnedSample(event.reply);
-          const replyInfo: AgentHistoryChunk['replyInfo'] = {
-            modelId: output.modelId,
-            durationMs: output.durationMs,
-            usage: output.usage,
-          };
-          value = {
-            ...value,
-            turns: [
-              ...previous,
-              {
-                question,
-                askedAt,
-                answer: output.text || answer,
-                answeredAt: Date.now(),
-                replyInfo,
-                ...(turnQuote ? { quote: turnQuote } : {}),
-              },
-            ],
-          };
-          thread.set(value);
-          if (event.cleanupError) throw Error(event.cleanupError);
-          break;
-        }
-      }
-    } catch (cause) {
-      if (isCurrent() && !stopped) error.set(String(cause));
-    } finally {
-      try {
-        if (runScope && (isCurrent() || value.turns.some((turn) => turn.answer.length > 0))) {
-          await save(runScope, value);
-        }
-      } catch (cause) {
-        if (isCurrent()) error.set(String(cause));
-      }
-      if (isCurrent()) {
-        active = undefined;
-        running.set(false);
-      }
-    }
-  };
-  return {
-    thread,
-    running,
-    error,
-    ask,
-    stop,
-    reset,
-    list,
-    async remove(id: string) {
-      await Storage.removeItem((await prefix()) + id);
-    },
-  };
+  return createQuickQuestionController({
+    createSignal: signal,
+    storage: Storage,
+    onCleanup: cleanup,
+    translate: tr,
+    getUiLocale,
+    formatPrompt: formatQuickQaPrompt,
+    normalizeSelection: normalizeQuickQaQuote,
+    openBot,
+    beginSample,
+    isPromoted,
+    newId: randomUUID,
+  });
 }
 
 export function createQuickQaStore(agent: UiService) {
@@ -277,7 +84,7 @@ export function createQuickQaStore(agent: UiService) {
     if (result.kind !== 'opened') throw Error(result.reason);
     return result.sessionId;
   };
-  let promoted: { threadId: string; sessionId: string } | null = null;
+  let promoted: PromotedThreadRef | null = null;
   const question = createQuickQuestion(
     openBot,
     (input) => agent.beginMutation('sample', input),
@@ -344,20 +151,19 @@ export function createQuickQaStore(agent: UiService) {
     return result.session.id;
   };
 
-  const promote = async (openMainSession: (id: string) => Promise<boolean>) => {
-    const item = question.thread();
-    if (!item || promoting() || question.running() || !item.turns.length) return;
-    promoting.set(true);
-    question.error.set('');
-    try {
-      let id = promoted?.threadId === item.id ? promoted.sessionId : undefined;
-      if (!id) {
-        const existing = (await formalQuestions()).find((s) =>
-          s.labels.includes('quick:' + item.id),
-        );
-        id = existing?.id;
-      }
-      if (!id) {
+  const promote = (openMainSession: (id: string) => Promise<boolean>) =>
+    promoteQuickThread({
+      thread: question.thread,
+      running: question.running,
+      error: question.error,
+      promoting,
+      getPromoted: () => promoted,
+      setPromoted: (next) => {
+        promoted = next;
+      },
+      findExistingSessionId: async (threadId) =>
+        (await formalQuestions()).find((s) => s.labels.includes('quick:' + threadId))?.id,
+      importThread: async (item) => {
         const sessionId = await openBot();
         const bot = (await agent.query('observe', { sessionId })) as Output<'agent', 'observe'>;
         const receipt = await agent.mutation('import', {
@@ -374,22 +180,12 @@ export function createQuickQaStore(agent: UiService) {
         });
         const result = roomResult<Output<'agent', 'import'>>(receipt.reply);
         if (result.kind !== 'imported') throw Error(result.kind);
-        id = result.session.id;
-      }
-      promoted = { threadId: item.id, sessionId: id };
-      await question.remove(item.id);
-      const opened = await openMainSession(id);
-      if (!opened) {
-        question.error.set(tr('Could not open the conversation.'));
-        return;
-      }
-      promoted = null;
-    } catch (reason) {
-      question.error.set(String(reason));
-    } finally {
-      promoting.set(false);
-    }
-  };
+        return result.session.id;
+      },
+      removeLocal: (threadId) => question.remove(threadId),
+      openMainSession,
+      openFailedMessage: () => tr('Could not open the conversation.'),
+    });
 
   const loadHistory = async (stillActive: () => boolean) => {
     const request = ++loadingLibrary;
