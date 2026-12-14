@@ -107,10 +107,11 @@ struct BackdropSpec {
     material: BackdropMaterial,
     dark: bool,
     glass: GlassEffect,
+    container_spacing: f32,
     /// The glass tint: `Some` (even transparent) where one was asked for,
     /// `None` for the system's own.
     tint: Option<Color>,
-    /// Interactive glass that holds the view's children
+    /// Whether the effect holds the view's children
     /// ([`hosts_glass`]).
     interactive: bool,
     /// The view is masked: a [`PlainBlur`].
@@ -125,6 +126,7 @@ impl BackdropSpec {
             && self.material == other.material
             && self.dark == other.dark
             && self.glass == other.glass
+            && self.container_spacing == other.container_spacing
             && self.interactive == other.interactive
             && self.plain == other.plain
     }
@@ -200,15 +202,16 @@ pub(crate) fn has_glass() -> bool {
     AnyClass::get(c"UIGlassEffect").is_some()
 }
 
-/// Whether a view of `style` holds its children in interactive glass: UIKit's
-/// glass reacts to a touch only when the touched view is inside it, so the
-/// children and the paint behind them move into the glass's content view
-/// ([`crate::decor::Decor`]), which clips them to the glass shape.
+/// UIKit requires both interactive glass targets and grouped glass descendants
+/// to live inside the corresponding effect's content view.
 pub(crate) fn hosts_glass(style: &ViewStyle) -> bool {
     hosts_glass_with(style, has_glass)
 }
 
 fn hosts_glass_with(style: &ViewStyle, available: impl FnOnce() -> bool) -> bool {
+    if style.glass_container_spacing.0 > 0.0 {
+        return AnyClass::get(c"UIGlassContainerEffect").is_some();
+    }
     style.glass_interactive && style.glass_effect != GlassEffect::None && available()
 }
 
@@ -369,7 +372,8 @@ fn blur_animator(
 
 /// Whether `style` draws a backdrop: a blur, or glass where UIKit has it.
 pub(crate) fn has_backdrop(style: &ViewStyle) -> bool {
-    (style.glass_effect != GlassEffect::None && has_glass())
+    (style.glass_container_spacing.0 > 0.0 && hosts_glass(style))
+        || (style.glass_effect != GlassEffect::None && has_glass())
         || style.effects.as_ref().is_some_and(|e| {
             e.backdrop_filters
                 .iter()
@@ -496,6 +500,11 @@ impl Visual {
             material: style.backdrop_material,
             dark,
             glass: style.glass_effect,
+            container_spacing: if glass.is_some() {
+                style.glass_container_spacing.0
+            } else {
+                0.0
+            },
             tint: style.glass_tint_color,
             interactive: glass.is_some(),
             plain: effects.is_some_and(|e| !e.mask_images.is_empty()),
@@ -822,7 +831,7 @@ impl Visual {
         mtm: MainThreadMarker,
     ) {
         // A blur needs a radius to draw; glass draws without one.
-        if spec.radius <= 0.0 && spec.glass == GlassEffect::None {
+        if spec.radius <= 0.0 && spec.glass == GlassEffect::None && spec.container_spacing == 0.0 {
             self.backdrop = None;
             return;
         }
@@ -842,7 +851,19 @@ impl Visual {
             // Glass wherever UIKit has it. Where it does not (before iOS
             // 26), the view falls back to its blur, and one that asked for
             // glass alone draws nothing.
-            let effect = glass_effect(spec.glass, spec.interactive);
+            let effect = if spec.container_spacing > 0.0 {
+                let class = AnyClass::get(c"UIGlassContainerEffect")
+                    .expect("hosts_glass checked UIKit availability");
+                // SAFETY: UIKit's UIVisualEffect subclass, created on the main
+                // thread; its spacing property takes a CGFloat.
+                unsafe {
+                    let effect: Retained<UIVisualEffect> = msg_send![class, new];
+                    let _: () = msg_send![&effect, setSpacing: spec.container_spacing as CGFloat];
+                    Some(effect)
+                }
+            } else {
+                glass_effect(spec.glass, spec.interactive)
+            };
             if effect.is_none() && spec.radius <= 0.0 {
                 return;
             }
@@ -914,7 +935,8 @@ impl Visual {
                         crate::decor::corner_mask(&radii),
                         radii.continuous,
                     );
-                    b.view.setClipsToBounds(true);
+                    b.view
+                        .setClipsToBounds(spec.container_spacing == 0.0 || r > 0.0);
                 }
                 None => {
                     b.view.setClipsToBounds(false);
@@ -1162,6 +1184,7 @@ mod tests {
             material: BackdropMaterial::Regular,
             dark: false,
             glass,
+            container_spacing: 0.0,
             tint,
             interactive: false,
             plain: false,

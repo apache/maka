@@ -18,7 +18,20 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
+import {
+  Clipboard,
+  computed,
+  createAnimatedValue,
+  effect,
+  reduceMotion,
+  Image,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  type ViewRef,
+} from 'nsh';
 import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
@@ -33,7 +46,7 @@ import {
 } from '../../state/chat';
 import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
-import { spacing, type } from '../../theme/tokens';
+import { motion, spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
 
 function isQuotable(row: HistoryRow) {
@@ -437,7 +450,17 @@ export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['qu
   );
 }
 
-export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void }) {
+export function QuoteReturnButton(props: {
+  joined: boolean;
+  seeking: boolean;
+  onPress: () => void;
+}) {
+  const offset = createAnimatedValue(0);
+  effect(() => {
+    const x = props.joined ? 16 : 0;
+    if (reduceMotion()) offset.set(x);
+    else void offset.timing(x, { duration: motion.normal, easing: 'easeOut' });
+  });
   return (
     <Button
       accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
@@ -445,6 +468,7 @@ export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void
       activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),
+        transform: [{ translateX: offset }],
         width: 44,
         height: 44,
         alignItems: 'center',

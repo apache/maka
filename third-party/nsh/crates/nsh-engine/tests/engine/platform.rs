@@ -1182,7 +1182,7 @@ fn macos_props_apply_on_macos_through_the_mount() {
 const GLASS_APP: &str = r#"import { mount, View } from "nsh";
 
 mount(() => (
-  <View>
+  <View style={{ glassContainerSpacing: 16 }}>
     <View style={{ backdropFilter: "blur(20px)", glassEffect: "clear interactive" }} />
     <View style={{ backdropFilter: "blur(20px)", glassEffect: "regular" }} />
   </View>
@@ -1194,12 +1194,16 @@ mount(() => (
 #[test]
 fn interactive_glass_reaches_ios_through_the_mount() {
     use nsh_core::GlassEffect;
-    let glass = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
+    let styles = first_frame_of(GLASS_APP, "ios-glass", Os::Ios, Idiom::Phone)
         .into_iter()
         .filter_map(|item| match item {
             MountItem::ViewStyle { style, .. } => Some(*style),
             _ => None,
         })
+        .collect::<Vec<_>>();
+    assert!(styles.iter().any(|s| s.glass_container_spacing.0 == 16.0));
+    let glass = styles
+        .iter()
         .filter(|style| style.glass_effect != GlassEffect::None)
         .map(|style| (style.glass_effect, style.glass_interactive))
         .collect::<Vec<_>>();

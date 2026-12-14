@@ -582,6 +582,7 @@ impl Decor {
             || stroke
             || ring
             || style.effects.is_some()
+            || style.glass_container_spacing.0 > 0.0
             || style.glass_effect != nsh_core::GlassEffect::None
             || style.outline.is_visible();
 

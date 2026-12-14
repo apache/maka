@@ -820,8 +820,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -2165,6 +2164,7 @@ export function ChatScreen(
       }
       return count;
     });
+    const joinLatest = computed(() => !compact() && showLatest() && newMessages() === 0);
     const latestLabel = () =>
       newMessages()
         ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
@@ -3000,16 +3000,17 @@ export function ChatScreen(
               bottom: composerHeight() + 8,
               marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
               flexDirection: 'row',
-              gap: 8,
+              gap: 20,
+              glassContainerSpacing: 16,
               alignItems: 'center',
               pointerEvents: 'box-none',
             }}
           >
             <If when={quoteJump()?.kind === 'seeking'}>
-              <QuoteReturnButton seeking onPress={cancelJump} />
+              <QuoteReturnButton joined={joinLatest()} seeking onPress={cancelJump} />
             </If>
             <If when={quoteJump()?.kind === 'position'}>
-              <QuoteReturnButton seeking={false} onPress={returnFromQuote} />
+              <QuoteReturnButton joined={joinLatest()} seeking={false} onPress={returnFromQuote} />
             </If>
             <If when={!compact() && showLatest()}>
               <Button
