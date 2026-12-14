@@ -798,6 +798,11 @@ fn screen_for(cx: *mut JsContext, rendered: JsValue, popped: JsValue) -> JsValue
     let node = if dom::node_tag(cx, rendered) == Some(Tag::Screen) {
         // SAFETY: a dup returned.
         unsafe { qjs::JS_DupValue(cx, rendered) }
+    } else if let Some(screen) = sole_screen(cx, rendered) {
+        // A context provider or a fragment around the `<NavPage>` renders a
+        // list of it: the page is the screen. Wrapped in another, it would
+        // be a screen whose parent is no stack, which is never laid out.
+        screen
     } else {
         // SAFETY: new props for a screen around the content.
         let props = unsafe { qjs::JS_NewObject(cx) };
@@ -819,6 +824,26 @@ fn screen_for(cx: *mut JsContext, rendered: JsValue, popped: JsValue) -> JsValue
         dom::set_popped(cx, node, popped);
     }
     node
+}
+
+/// The screen `rendered` (borrowed) holds as its one item, when it is a list
+/// of one screen (owned).
+fn sole_screen(cx: *mut JsContext, rendered: JsValue) -> Option<JsValue> {
+    let mut len: i64 = 0;
+    // SAFETY: an inline tag check, then a live array's length.
+    if !unsafe { qjs::JS_IsArray(rendered) }
+        || unsafe { qjs::JS_GetLength(cx, rendered, &mut len) } != 0
+        || len != 1
+    {
+        return None;
+    }
+    // SAFETY: the array's one element (owned).
+    let item = unsafe { qjs::JS_GetPropertyUint32(cx, rendered, 0) };
+    if dom::node_tag(cx, item) == Some(Tag::Screen) {
+        return Some(item);
+    }
+    free(cx, item);
+    None
 }
 
 // --- Screen -------------------------------------------------------------------------

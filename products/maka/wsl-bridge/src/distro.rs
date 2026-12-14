@@ -69,13 +69,15 @@ pub fn decode_wsl_output(bytes: &[u8]) -> String {
     }
     let looks_utf16_le = bytes.starts_with(&[0xFF, 0xFE])
         || (bytes.len() >= 2
-            && bytes.len() % 2 == 0
+            && bytes.len().is_multiple_of(2)
             && bytes.iter().skip(1).step_by(2).take(16).any(|b| *b == 0));
     let decoded = if looks_utf16_le {
         let slice = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
         let units: Vec<u16> = slice
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16_lossy(&units)
     } else {

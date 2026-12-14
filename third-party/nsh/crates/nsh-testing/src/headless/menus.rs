@@ -6,11 +6,14 @@
 
 use nsh_core::{
     ContextMenuEvent, EditAction, EventKind, EventPayload, MouseButton, MouseEvent, PasteEvent,
-    PayloadValue, PointerType, ROOT_ID, element::PropEnum, geometry::point, platform::Os,
+    PayloadValue, PointerType, ROOT_ID,
+    element::PropEnum,
+    geometry::point,
+    platform::{Idiom, Os},
 };
 
 use super::Headless;
-use crate::{menu, selector::Selector};
+use crate::{menu, screen::RightClick, selector::Selector};
 
 impl Headless {
     /// The step `rightClick(<selector>)`: the mouse's secondary button over
@@ -18,6 +21,17 @@ impl Headless {
     /// `platform`): the view, or the nearest around it listening, hears
     /// `onContextMenu`; its handler shows a menu (`Menu.popup`) or its own
     /// UI. A phone has no mouse: there it fails.
+    ///
+    /// While an overlay watching presses is shown (an open menu), the click
+    /// goes where the platform sends it. On macOS, Windows and Linux one
+    /// outside the overlays shown in its window only closes them, wherever
+    /// it lands: the window's root hears it, whether it listens or not
+    /// (`Screen::right_click_target`). The web and a terminal send it to
+    /// the nearest view listening, as any other right click, and the core
+    /// skips that view's `onContextMenu` when the click closes an overlay
+    /// the view is outside of. Where no view listens there, the click
+    /// reaches none: on the web a secondary button's press is no press
+    /// (`nsh.js`'s `pointerDown`).
     pub fn right_click(&mut self, selector: &str) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
         self.step(format!("rightClick({selector})"));
@@ -36,7 +50,15 @@ impl Headless {
             .ok_or_else(|| format!("`{selector}` is not on screen"))?
             .center();
         self.activate_window_of(target);
-        if let Some(id) = self.screen.context_menu_target(target) {
+        let to = if self.right_clicks_as_desktops() {
+            self.screen.right_click_target(target)
+        } else {
+            self.screen
+                .context_menu_listener(target)
+                .map(RightClick::Listener)
+        };
+        if let Some(to) = to {
+            let (RightClick::Listener(id) | RightClick::Dismiss(id)) = to;
             let origin = self
                 .screen
                 .bounds_in_root(id)
@@ -47,7 +69,18 @@ impl Headless {
                 Default::default(),
                 Some(PointerType::Mouse),
             );
-            self.send(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            let payload = EventPayload::ContextMenu(event);
+            match to {
+                RightClick::Listener(id) => self.send(id, EventKind::ContextMenu, payload),
+                // The root hears it whether it listens or not, as the
+                // desktops report it: the core hands out the overlays'
+                // `onPressOutside` in its place.
+                RightClick::Dismiss(root) => {
+                    self.engine
+                        .control()
+                        .dispatch_event(root, EventKind::ContextMenu, payload);
+                }
+            }
         }
         // A click releases its button, as the desktop hosts report it.
         for id in self.screen.mouse_up_targets(target) {
@@ -64,6 +97,15 @@ impl Headless {
             self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
         }
         self.done()
+    }
+
+    /// Whether a right click goes where macOS, Windows and Linux send it
+    /// ([`crate::screen::Screen::right_click_target`]): outside an open menu
+    /// it only closes it. The web and a terminal send it to the nearest
+    /// view listening.
+    fn right_clicks_as_desktops(&self) -> bool {
+        matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux)
+            && self.environment.idiom != Idiom::Terminal
     }
 
     /// The actions of the context menu the app shows (`Menu.popup`), `None`
@@ -241,9 +283,8 @@ impl Headless {
         let Some(at) = self
             .screen
             .match_inside(&parsed, target)
-            .and_then(|inner| self.screen.bounds_in_root(inner))
-            .or_else(|| self.screen.bounds_in_root(target))
-            .map(|b| b.center())
+            .and_then(|inner| self.screen.drawn_center(inner))
+            .or_else(|| self.screen.drawn_center(target))
         else {
             return Err(format!("`{selector}` has no frame to drop on"));
         };

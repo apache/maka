@@ -181,29 +181,30 @@ export function createChatProjects() {
     return choice === 'grouped' ? choice : choice?.key;
   };
   const enabled = computed(() => open() || selection() !== null);
-  const rows = computed(() =>
-    enabled()
-      ? catalogSessions()
-          .filter(({ session }) => session.kind === 'agent')
-          .map(({ rootId, session }) => ({
-            ref: { rootId, sessionId: session.id, kind: session.kind },
-            session,
-          }))
-      : [],
-  );
+  const catalogRows = (limit = Infinity) => {
+    const result: ScopedCatalogRow[] = [];
+    for (const { rootId, session } of catalogSessions()) {
+      if (session.kind !== 'agent') continue;
+      result.push({
+        ref: { rootId, sessionId: session.id, kind: session.kind },
+        session,
+      });
+      if (result.length === limit) break;
+    }
+    return result;
+  };
+  const rows = computed(() => (enabled() ? catalogRows() : []));
   const hosts = new Map<string, ReturnType<typeof hostResolver>>();
   const version = signal(0);
   const metadata = computed(() => {
     version();
     const projects = new Map<string, CatalogProject[]>();
     const identities = new Map<string, string | null>();
-    if (enabled()) {
-      for (const { rootId } of scopedHosts()) {
-        const cache = hosts.get(rootId)?.cache();
-        if (!cache) continue;
-        projects.set(rootId, cache.projects);
-        for (const [key, repo] of cache.identities) identities.set(key, repo);
-      }
+    for (const { rootId } of scopedHosts()) {
+      const cache = hosts.get(rootId)?.cache();
+      if (!cache) continue;
+      projects.set(rootId, cache.projects);
+      for (const [key, repo] of cache.identities) identities.set(key, repo);
     }
     return { projects, identities };
   });
@@ -302,20 +303,85 @@ export function createChatProjects() {
     };
   });
 
+  const preview = computed(() => catalogRows(24), {
+    equals: (a, b) =>
+      a?.length === b.length &&
+      a.every(({ ref, session }, i) => {
+        const row = b[i]!;
+        return (
+          ref.rootId === row.ref.rootId &&
+          session.workspace.projectId === row.session.workspace.projectId &&
+          session.workspace.path === row.session.workspace.path &&
+          checkoutPath(session) === checkoutPath(row.session)
+        );
+      }),
+  });
+
   const membership = computed(() => {
+    // The menu can preview loaded chats without enabling the host resolvers.
+    const candidates = enabled() ? groups() : groupRows(preview());
     const bySession = new Map<CatalogSession, LogicalProjectGroup>();
     const names = new Set<string>();
     const duplicates = new Set<string>();
-    if (selection()) {
-      for (const group of groups()) {
-        const name = projectName(group);
-        if (names.has(name)) duplicates.add(name);
-        names.add(name);
+    const filtering = selection() !== null;
+    for (const group of candidates) {
+      const name = projectName(group);
+      if (names.has(name)) duplicates.add(name);
+      names.add(name);
+      if (filtering) {
         for (const row of group.sessions) bySession.set(row.session, group);
       }
     }
-    return { bySession, duplicates };
+    return { bySession, duplicates, candidates };
   });
+
+  const menu = computed(
+    () => {
+      const { candidates, duplicates } = membership();
+      const multipleHosts = scopedHosts().length > 1;
+      const shortcuts: {
+        key: string;
+        checkout: ProjectCheckout;
+        label: string;
+      }[] = [];
+      for (const group of candidates) {
+        if (group.checkouts.length !== 1 || duplicates.has(projectName(group))) continue;
+        const checkout = group.checkouts[0]!;
+        shortcuts.push({
+          key: group.key,
+          checkout,
+          label: multipleHosts ? checkoutLabel(checkout) : projectName(group),
+        });
+        if (shortcuts.length === 3) break;
+      }
+      return {
+        shortcuts,
+        selected: selected(),
+        scope: selectedScopeRootId(),
+        archived: showingArchivedSessions(),
+      };
+    },
+    { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) },
+  );
+
+  const chooseShortcut = (key: string, checkout: ProjectCheckout) => {
+    // A displayed shortcut can have moved out of the preview or resolved to a repo.
+    const current = enabled() ? groups() : groupRows(catalogRows());
+    const group =
+      current.find((item) => item.key === key) ??
+      (!key.startsWith('repo:') &&
+        current.find(
+          (item) =>
+            item.key.startsWith('repo:') &&
+            item.checkouts.some(
+              (c) =>
+                c.rootId === checkout.rootId &&
+                c.path === checkout.path &&
+                c.projectId === checkout.projectId,
+            ),
+        ));
+    if (group) choose(group);
+  };
 
   const title = (group: LogicalProjectGroup) => {
     const name = projectName(group);
@@ -328,6 +394,8 @@ export function createChatProjects() {
   };
   return {
     open,
+    menu,
+    chooseShortcut,
     groups,
     selected,
     choose,

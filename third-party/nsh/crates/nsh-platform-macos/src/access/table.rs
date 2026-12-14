@@ -223,7 +223,7 @@ pub(crate) fn columns(view: &NshView, visible: bool) -> Option<Retained<NSArray>
         return None;
     }
     let count = column_count(view);
-    let mut s = view.state_mut();
+    let mut s = view.try_state_mut()?;
     let columns = &mut s.access_mut().columns;
     columns.truncate(count);
     while columns.len() < count {

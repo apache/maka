@@ -98,3 +98,5 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 nsh-bundler = { workspace = true, default-features = false }
+# A GPU view's renderer (`src/gpu_view.rs`'s tests).
+nsh-gpu.workspace = true

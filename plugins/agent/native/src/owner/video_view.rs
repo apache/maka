@@ -394,14 +394,14 @@ fn local_exec_context(owner: &Arc<Owner>) -> Result<local::LocalExecContext, Too
             .store
             .owned_root()
             .map_err(|e| ToolError::Failed(format!("State root unavailable: {e}")))?;
-        return Ok(local::LocalExecContext {
+        Ok(local::LocalExecContext {
             backend: Some(Arc::new(maka_host_runtime::sandbox::windows::Backend::new(
                 root.canonical_path(),
                 &owner.helper,
             ))),
             state_root: Some(root.canonical_path().to_path_buf()),
             helper: Some(owner.helper.clone()),
-        });
+        })
     }
     #[cfg(not(windows))]
     {

@@ -11,8 +11,8 @@ use nsh_core::{
 
 use super::{
     PlotContext, STROKE_ROOM, ValueScale, layer,
-    line::{Curve, trace, trace_back},
-    mark_canvas, mark_canvas_with, reach,
+    line::{Curve, Edges},
+    mark_canvas, mark_canvas_with,
     scale::AxisMap,
     series::{self, HoverDot, Series},
 };
@@ -188,6 +188,7 @@ pub fn Area(props: AreaProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         );
         series
     });
+    let edges = series.map(|series| series.edges(curve));
     let (data, color) = (props.data, props.color);
     let colors = plot.map(|plot| {
         series::colors(
@@ -208,43 +209,44 @@ pub fn Area(props: AreaProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     };
     // How far past the plot it draws: its edges' swing, or its baseline.
     let bleed = move || {
-        let (Some(plot), Some(series)) = (plot, series) else {
+        let (Some(plot), Some(edges)) = (plot, edges) else {
             return STROKE_ROOM;
         };
         let height = plot.size.get().height.0;
-        let swing = series.points.with(|ps| reach(ps, curve.get(), height));
-        let past = series.lows.with(|lows| match lows.is_empty() {
-            true => {
-                let floor = base(plot);
-                (-floor).max(floor - height)
-            }
-            false => reach(lows, curve.get(), height),
+        let (swing, past) = edges.with(|e| {
+            let past = match e.bottom.is_empty() {
+                true => {
+                    let floor = base(plot);
+                    (-floor).max(floor - height)
+                }
+                false => e.bottom.reach(height),
+            };
+            (e.top.reach(height), past)
         });
         STROKE_ROOM + swing.max(past).ceil()
     };
     // Its shape: the top edge, to the baseline or the plot's edge, and
     // back. Both edges of a band and a baseline at a value move with the y
     // scale's domain; the plot's edge stays.
-    let shape =
-        move |p: Painter, plot: PlotContext, points: &[Point<Points>], lows: &[Point<Points>]| {
-            let (first, last) = (points[0], points[points.len() - 1]);
-            let p = plot.traced(p.begin_path(), true, Some(scale.get()), |p| {
-                trace(p.move_to(first.x, first.y), points, curve.get())
-            });
-            let p = match lows.last() {
-                Some(end) => plot.traced(p, true, Some(scale.get()), |p| {
-                    trace_back(p.line_to(end.x, end.y), lows, curve.get())
-                }),
-                None => {
-                    let base = base(plot);
-                    let at_value = y0.with(|y0| y0.as_ref().and_then(AreaY0::value).is_some());
-                    plot.traced(p, true, at_value.then(|| scale.get()), |p| {
-                        p.line_to(last.x, px(base)).line_to(first.x, px(base))
-                    })
-                }
-            };
-            p.close_path()
+    let shape = move |p: Painter, plot: PlotContext, first: Point<Points>, edges: &Edges| {
+        let last = edges.top.end().unwrap_or(first);
+        let p = plot.traced(p.begin_path(), true, Some(scale.get()), |p| {
+            edges.top.trace(p.move_to(first.x, first.y))
+        });
+        let p = match edges.bottom.end() {
+            Some(end) => plot.traced(p, true, Some(scale.get()), |p| {
+                edges.bottom.trace_back(p.line_to(end.x, end.y))
+            }),
+            None => {
+                let base = base(plot);
+                let at_value = y0.with(|y0| y0.as_ref().and_then(AreaY0::value).is_some());
+                plot.traced(p, true, at_value.then(|| scale.get()), |p| {
+                    p.line_to(last.x, px(base)).line_to(first.x, px(base))
+                })
+            }
         };
+        p.close_path()
+    };
     let (background_class, background_style) = (props.background_class, props.background_style);
     let has_background = move || {
         background_class.with(Option::is_some) || background_style.with(|s| *s != Style::default())
@@ -262,29 +264,30 @@ pub fn Area(props: AreaProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 bleed,
                 move || nothing(Painter::new()),
                 move |p, bleed| {
-                    let (Some(plot), Some(series)) = (plot, series) else {
+                    let (Some(plot), Some(edges)) = (plot, edges) else {
                         return nothing(p);
                     };
-                    let (points, lows) = (series.points.get(), series.lows.get());
-                    if points.is_empty() {
+                    let edges = edges.get();
+                    let (Some(first), Some(last)) = (edges.top.start(), edges.top.end()) else {
                         return nothing(p);
-                    }
+                    };
                     // From its highest point to its lowest, the baseline's
-                    // or the bottom edge's included.
-                    let start = match lows.is_empty() {
+                    // or the bottom edge's included (the edges keep every
+                    // column's highest and lowest point).
+                    let start = match edges.bottom.is_empty() {
                         true => base(plot),
-                        false => points[0].y.0,
+                        false => first.y.0,
                     };
-                    let (first, last) = (points[0], points[points.len() - 1]);
-                    let (top, bottom) = points
-                        .iter()
-                        .chain(lows.iter())
+                    let (top, bottom) = edges
+                        .top
+                        .vertices()
+                        .chain(edges.bottom.vertices())
                         .fold((start, start), |(lo, hi), q| (lo.min(q.y.0), hi.max(q.y.0)));
                     let area = Bounds::new(
                         point(first.x, px(top)),
                         size(last.x - first.x, px(bottom - top)),
                     );
-                    shape(plot.clip(p, bleed), plot, &points, &lows).fill_background_from_view(area)
+                    shape(plot.clip(p, bleed), plot, first, &edges).fill_background_from_view(area)
                 },
             )
             .app_class(background_class)
@@ -299,20 +302,20 @@ pub fn Area(props: AreaProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                 colors.and_then(series::first_color),
                 initial,
             ));
-            let (Some(plot), Some(series)) = (plot, series) else {
+            let (Some(plot), Some(edges)) = (plot, edges) else {
                 return p;
             };
-            let (points, lows) = (series.points.get(), series.lows.get());
-            let Some(first) = points.first() else {
+            let edges = edges.get();
+            let Some(first) = edges.top.start() else {
                 return p;
             };
-            let p = shape(plot.clip(p, bleed), plot, &points, &lows)
+            let p = shape(plot.clip(p, bleed), plot, first, &edges)
                 .fill()
                 .stroke_style_from_view(SvgPaint::None)
                 .line_width_from_view()
                 .line_dash_from_view();
             plot.traced(p.begin_path(), true, Some(scale.get()), |p| {
-                trace(p.move_to(first.x, first.y), &points, curve.get())
+                edges.top.trace(p.move_to(first.x, first.y))
             })
             .stroke()
         }))

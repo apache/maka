@@ -41,6 +41,7 @@ enum Part {
     SafeArea,
     Keyboard,
     ColorScheme,
+    AccentColor,
     FontScale,
     ScreenReader,
     ReduceMotion,
@@ -62,7 +63,7 @@ enum Part {
     InputModality,
 }
 
-const PARTS: usize = 23;
+const PARTS: usize = 24;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -579,9 +580,28 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     if let Err(err) = crate::dom::push_op(cx, op) {
         return err;
     }
-    let value = string(cx, scheme(e, &current(cx)));
+    let env = current(cx);
+    let value = string(cx, scheme(e, &env));
     reactive::set_signal(cx, e.signals[Part::ColorScheme as usize].get(), value);
+    // The accent's shade follows the appearance shown.
+    let value = accent(cx, e, &env);
+    reactive::set_signal(cx, e.signals[Part::AccentColor as usize].get(), value);
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// The system's accent in the shade of the appearance shown, as `#RRGGBB`;
+/// `null` where the system reports none.
+fn accent(cx: *mut JsContext, e: &Env, env: &Environment) -> JsValue {
+    match env.accent_color {
+        Some(color) => {
+            let shade = match e.appearance.get().resolve(env.color_scheme) {
+                ColorScheme::Light => color.light,
+                ColorScheme::Dark => color.dark,
+            };
+            string(cx, &shade.to_hex())
+        }
+        None => qjs::JS_NULL,
+    }
 }
 
 /// `"light"` / `"dark"` / `"system"`.
@@ -612,6 +632,58 @@ unsafe extern "C" fn set_color_scheme(
             )
         },
     }
+}
+
+/// `setFontScale(scale)`: a number above 0, or `"system"`.
+unsafe extern "C" fn set_font_scale(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let value = arg(argc, argv, 0);
+    // SAFETY: inline tag checks, then a conversion of a number.
+    let scale = unsafe {
+        if qjs::JS_IsNumber(value) {
+            let mut n = 0f64;
+            qjs::JS_ToFloat64(cx, &mut n, value);
+            // Checked as the f32 the core keeps: 1e300 is no scale.
+            Some(n as f32)
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(Some)
+        } else if qjs::JS_IsString(value) {
+            crate::dom::string_arg(cx, value)
+                .filter(|name| name == "system")
+                .map(|_| None)
+        } else {
+            None
+        }
+    };
+    let Some(scale) = scale else {
+        // SAFETY: throws on a live context.
+        return unsafe {
+            qjs::JS_ThrowTypeError(
+                cx,
+                c"setFontScale: expected a finite number above 0 or \"system\"".as_ptr(),
+            )
+        };
+    };
+    if let Some(scale) = scale {
+        show_font_scale(cx, scale);
+    }
+    // The engine keeps it over what the platform reports, and gives the
+    // core and JS the system's again for `"system"`.
+    let op = nsh_core::Op::Rust(nsh_core::element::RustOp {
+        call: 0,
+        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+            nsh_core::element::set_font_scale(scale);
+            Ok(Box::new(()))
+        })),
+    });
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
 }
 
 /// Takes in what the platform reports: writes the parts that changed.
@@ -689,6 +761,9 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.color_scheme == next.color_scheme) {
         writes.push((Part::ColorScheme, string(cx, scheme(e, next))));
+    }
+    if changed(&|p| p.accent_color == next.accent_color && p.color_scheme == next.color_scheme) {
+        writes.push((Part::AccentColor, accent(cx, e, next)));
     }
     if changed(&|p| p.font_scale == next.font_scale) {
         writes.push((Part::FontScale, number(next.font_scale)));
@@ -957,6 +1032,22 @@ pub(crate) fn show_locale(cx: *mut JsContext, locale: nsh_core::platform::Locale
     );
 }
 
+/// Shows the app's text at `scale` at once (`setFontScale`):
+/// `fontScale()` reads it from now on; the engine keeps it in the
+/// environment it reports after.
+fn show_font_scale(cx: *mut JsContext, scale: f32) {
+    let e = env(cx);
+    let mut current = e.current.borrow_mut();
+    let mut next = current.unwrap_or_default();
+    if next.font_scale == scale {
+        return;
+    }
+    next.font_scale = scale;
+    *current = Some(next);
+    drop(current);
+    reactive::set_signal(cx, e.signals[Part::FontScale as usize].get(), number(scale));
+}
+
 /// The user's locale (`Intl`'s default), read where it is used: a change
 /// applies to what is formatted next.
 pub(crate) fn locale(cx: *mut JsContext) -> nsh_core::platform::Locale {
@@ -1188,6 +1279,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         ),
     ),
     (
+        "accentColor",
+        Export::Value(|cx| accessor(cx, Part::AccentColor)),
+        Ts::value(
+            "The accent color the user chose in the system's settings, as `#RRGGBB`\nin the shade of the appearance shown (reactive): macOS's accent color,\nWindows' accent color, the desktop portal's `accent-color`, Android's\ndynamic colors, a browser's `AccentColor`. `null` where the system has\nnone (iOS, the terminal) or does not say.",
+            "Accessor<string | null>",
+        ),
+    ),
+    (
         "setColorScheme",
         Export::Function(set_color_scheme, 1),
         Ts::function(
@@ -1223,8 +1322,16 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         "fontScale",
         Export::Value(|cx| accessor(cx, Part::FontScale)),
         Ts::value(
-            "The user's preferred text size relative to the default (reactive):\nthe system's, unless the embedding app set its own.",
+            "The user's preferred text size relative to the default (reactive):\nthe system's, unless the embedding app set its own; the app's own while\nit sets one (`setFontScale`).",
             "Accessor<number>",
+        ),
+    ),
+    (
+        "setFontScale",
+        Export::Function(set_font_scale, 1),
+        Ts::function(
+            "Shows the app's text at `scale` times its size whatever the user's text\nsize, at once: `fontScale()` reads it and every text that allows font\nscaling is laid out again, as when the user changes the setting; lengths\nand `rem` stay as they are. It holds when the system's setting changes\nand over an embedding app's text size; `\"system\"` follows them again.\nA desktop app gives its users a text size of its own with it. A scale\nthat is not a finite number above 0 throws a `TypeError`.",
+            &["(scale: number | \"system\"): void"],
         ),
     ),
     (

@@ -1068,11 +1068,11 @@ async fn upload_receipt_connection(
     Uuid,
     tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
 ) {
-    let generation = bridge
-        .state
-        .lock()
-        .await
-        .start_admission("root", CancellationToken::new());
+    let generation = bridge.state.lock().await.start_admission(
+        "root",
+        CancellationToken::new(),
+        Authority::Independent,
+    );
     let session = Uuid::new_v4();
     let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
     let (snapshot, anchor) = tokio::join!(

@@ -70,7 +70,7 @@ import {
   encodeChannelSearchTarget,
   isChannelSettingsContribution,
 } from './channelSettingsCore';
-import { filterSettings, type SearchDestination } from './settingsSearch';
+import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
   SettingsButton,
@@ -201,7 +201,10 @@ export function ModelSettings(props: {
       });
     }
     const fallback =
-      channelsPage ?? pages().find((item) => matches(item, props.defaultRoute)) ?? pages()[0];
+      channelsPage ??
+      resolveSettingsPage(pages(), requested, (item) => matches(item, requested)) ??
+      pages().find((item) => matches(item, props.defaultRoute)) ??
+      pages()[0];
     props.route.set(fallback ? { instance: fallback.instance.instance, id: fallback.id } : null);
   });
   // The page may hold the exit behind a prompt, so the request is checked again when it runs.
@@ -403,13 +406,38 @@ export function ModelSettings(props: {
       if (!requestedPage || !alive || busy()) return;
       const targetRoute = {
         instance: props.context.instance,
-        id: requestedPage === 'external-agents' ? 'connections' : requestedPage,
+        id:
+          requestedPage === 'external-agents'
+            ? 'connections'
+            : requestedPage === 'tray-menu'
+              ? 'general'
+              : requestedPage,
       };
-      const target =
-        pages().find((item) => matches(item, targetRoute)) ??
-        pages().find((item) => item.id === requestedPage);
+      const target = resolveSettingsPage(pages(), targetRoute, (item) =>
+        matches(item, targetRoute),
+      );
       if (!target) return;
       const from = contributed()?.key ?? null;
+      if (requestedPage === 'tray-menu') {
+        const targetRow: SearchDestination = {
+          page: target.key,
+          id: 'tray-menu',
+          title: '',
+          group: '',
+          keywords: [],
+        };
+        leave(() => {
+          if (!alive || busy() || (contributed()?.key ?? null) !== from) return;
+          if (!operations.pending().length) {
+            operations.error.set('');
+            operations.notice.set('');
+          }
+          anchor.set(null);
+          props.route.set({ instance: target.instance.instance, id: target.id });
+          pending.set(targetRow);
+        });
+        return;
+      }
       if (from === target.key) {
         const current = page();
         if (current?.nested() && current.returnToRoot) {

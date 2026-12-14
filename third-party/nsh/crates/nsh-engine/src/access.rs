@@ -81,8 +81,10 @@ pub(crate) fn next(access: &Access, followed: &mut Followed, mut response: HttpH
         response.url.clone()
     };
     let url = nsh_core::access::resolve_reference(&base, location);
-    // Fetch: 303 (and 301 / 302 after a POST) become GET without a body.
-    if response.status == 303 || (matches!(response.status, 301 | 302) && request.method == "POST")
+    // Fetch: 303 (except after GET or HEAD) and 301 / 302 after a POST become
+    // GET without a body.
+    if (response.status == 303 && !matches!(request.method.as_str(), "GET" | "HEAD"))
+        || (matches!(response.status, 301 | 302) && request.method == "POST")
     {
         request.method = "GET".to_owned();
         request.body = HttpBody::Empty;
@@ -158,6 +160,23 @@ mod tests {
             nsh_core::access::resolve_reference("https://a.com/x/y?q", "z"),
             "https://a.com/x/z"
         );
+    }
+
+    #[test]
+    fn a_303_keeps_get_and_head() {
+        let (access, mut followed) = credentialed("https://a.com/x");
+        for method in ["HEAD", "GET"] {
+            followed.request.method = method.into();
+            followed.request.body = HttpBody::Empty;
+            hop_headers(&access, &mut followed, 303, "/y");
+            assert_eq!(followed.request.method, method);
+        }
+        // Any other method becomes a GET without a body.
+        followed.request.method = "PUT".into();
+        followed.request.body = HttpBody::Bytes(b"x".to_vec());
+        hop_headers(&access, &mut followed, 303, "/z");
+        assert_eq!(followed.request.method, "GET");
+        assert!(followed.request.body.is_empty());
     }
 
     #[test]

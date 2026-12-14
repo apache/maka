@@ -413,6 +413,12 @@ impl Native for WindowsNative {
             .unwrap_or_else(|| Err(self.gone()))
     }
 
+    fn compose(&self, text: &str) -> Result<(), String> {
+        let text = text.to_owned();
+        self.in_focused(move |s| crate::text_input::compose_focused(s, &text))
+            .unwrap_or_else(|| Err(self.gone()))
+    }
+
     fn mouse(&self) -> bool {
         true
     }

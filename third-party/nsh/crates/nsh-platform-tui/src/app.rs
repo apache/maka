@@ -1164,7 +1164,16 @@ impl AppView {
             Input::Mouse(mouse) if matches!(mouse.kind, crate::MouseKind::Down(_)) => {
                 Some(nsh_core::platform::InputModality::Pointer)
             }
-            Input::Key { release: false, .. } | Input::KeyRepeat { .. } => {
+            // A shortcut (held with Control, Alt or Super) is no keyboard
+            // input for `focus-visible:`.
+            Input::Key {
+                release: false,
+                modifiers,
+                ..
+            }
+            | Input::KeyRepeat { modifiers, .. }
+                if !modifiers.holds_shortcut() =>
+            {
                 Some(nsh_core::platform::InputModality::Keyboard)
             }
             _ => None,

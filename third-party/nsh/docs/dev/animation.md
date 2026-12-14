@@ -72,8 +72,11 @@
 - **First frame**: an animation counts from the first frame anyone sees. The change that starts it often mounts and
   lays out what it shows, which can hold the UI thread right after its first step; display frames step the graph with
   `Graph::tick_frame`, which then counts that animation (or composite) from about the next frame instead of skipping
-  its beginning, once. Deadline steps use `Graph::tick` and keep real time. Linux (frame clock and deadlines share one
-  path) and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; `pan` lets drags drive animated values
+  its beginning, once. Deadline steps use `Graph::tick` and keep real time. A view's transitions (`transition::Live`:
+  layout, style, text color, appearing and disappearing) follow the same rule: display frames step them with
+  `Live::step_frame` (iOS a text's color with `TextColor::step_frame`), deadlines with `Live::step`, since a deadline
+  is the earliest end of any of the surface's transitions and would shift a longer one that has no frame. Keyframes
+  count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; `pan` lets drags drive animated values
   directly, and JS receives the velocity when the drag ends. Animated values referenced by a view's style (or `pan`, `scrollValue`, ...) are kept by its node
   (`nsh-js` `dom.rs`) and derived nodes hold their inputs, so bindings do not break when JS objects are collected. In
   Rust components `AnimatedValue` / `AnimatedNode` are `Copy` handles their owner keeps; the element's bindings, a
@@ -189,6 +192,16 @@
   honor it while nothing else wants frames (macOS: `macos.md` "Frames"; iOS: the graph's display link and Core
   Animation's keyframes; Android: `Native.tick` skips intermediate `Choreographer` frames without touching views);
   the others run at the screen's rate.
+
+## Page transitions
+
+A page comes and goes with its `animation`. `"shared"` is a fade around the page's shared elements (heroes):
+`core/shared.rs` pairs each one keyed in the commit that pushes the page on top with `shared_source` on the page
+below, noted as leaving without leaving, and on the pop that source with the leaving hero, as same-commit pairs
+(`pair_heroes`). The backends only fade the page. The pages hear `onTransitionStart` / `onTransitionEnd` /
+`onGestureCancel` (payload `navigation::transition_payload`) from the backend that runs the motion: `Nav::start` /
+`end` on the desktops, `moveScreens` on the web, `StackBox` on Android, the navigation delegate's `willShow` and its
+coordinator on iOS; a change at once sends start and end together.
 
 ## Pointer-driven motion follows the pointer
 

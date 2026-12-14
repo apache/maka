@@ -166,6 +166,7 @@ pub(super) fn slider(
                 max: Some(spec.max as f32),
                 now: Some(now as f32),
                 text: Some(spec.format(now).into()),
+                ..Default::default()
             })
         })
         .accessibility_actions(vec![action("increment"), action("decrement")])
@@ -329,6 +330,7 @@ pub(super) fn area(
                 max: Some(100.0),
                 now: Some(m.channel(ColorSpace::Hsb, ColorChannel::Brightness) as f32),
                 text: Some(m.format(ColorFormat::Hex).into()),
+                ..Default::default()
             })
         })
         .accessibility_actions(vec![action("increment"), action("decrement")])

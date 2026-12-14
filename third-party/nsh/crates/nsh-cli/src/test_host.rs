@@ -235,16 +235,18 @@ fn start(
     }
     if target == Target::Windows {
         // The window and its notifications show the app's name and icon.
-        command.args(crate::windows::host_args(&entry, &dir.join(".nsh")));
+        command.args(
+            crate::windows::host_args(&entry, &dir.join(".nsh")).map_err(|e| format!("{e:#}"))?,
+        );
     }
     if target == Target::Macos {
         // A window AppKit restored from an earlier run would not be this one.
         command.args(["-ApplePersistenceIgnoreState", "YES"]);
         // As the app runs (`--background` takes precedence): a menu bar app
-        // run `--foreground` has no Dock icon either. As `nsh run` does, a
-        // test runs as a regular app when `nsh.json` does not read (the
+        // run `--foreground` has no Dock icon either. As `nsh run` does (the
         // keys only packages use are checked there too).
-        let config = crate::package::read_config(&entry).unwrap_or_default();
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)
+            .map_err(|e| format!("{e:#}"))?;
         command.args(config.macos_host_args());
     }
     if opens_on_a_display(target) {
@@ -400,9 +402,12 @@ pub(crate) fn serve(
         AppInfo {
             capabilities,
             url_schemes: built.url_schemes,
+            // The test build has already read the manifest; this id is only
+            // the app info the dev server carries.
             id: android_id.or_else(|| crate::package::app_id(entry).ok()),
             window: crate::package::window_json(entry),
             application: crate::package::application_json(entry),
+            extensions: Vec::new(),
         },
         None,
         built.ui_sets,

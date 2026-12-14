@@ -118,6 +118,7 @@ fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mu
             | Inline::Strikethrough { content }
             | Inline::Underline { content }
             | Inline::Highlight { content, .. }
+            | Inline::SearchMatch { content, .. }
             | Inline::TextStyle { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }
@@ -388,6 +389,21 @@ fn rewrite_inlines(
                     wrap_or_lift(content, |content| Inline::Highlight { content, color }),
                 );
             }
+            Inline::SearchMatch {
+                mut content,
+                index,
+                current,
+            } => {
+                rewrite_inlines(&mut content, next_leaf, leaf_marks, marks);
+                push_inline(
+                    &mut out,
+                    wrap_or_lift(content, |content| Inline::SearchMatch {
+                        content,
+                        index,
+                        current,
+                    }),
+                );
+            }
             Inline::TextStyle { mut content, color } => {
                 rewrite_inlines(&mut content, next_leaf, leaf_marks, marks);
                 push_inline(
@@ -595,6 +611,7 @@ mod tests {
                 | Inline::Strikethrough { content }
                 | Inline::Underline { content }
                 | Inline::Highlight { content, .. }
+                | Inline::SearchMatch { content, .. }
                 | Inline::TextStyle { content, .. }
                 | Inline::Superscript { content }
                 | Inline::Subscript { content }

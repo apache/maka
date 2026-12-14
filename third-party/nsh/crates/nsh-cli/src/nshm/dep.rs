@@ -301,9 +301,10 @@ impl Dep {
 /// The `"dependencies"` of the `nsh.json` `config` (an app's or an
 /// nshm's), in its order.
 pub(crate) fn read_all(config: &serde_json::Value) -> anyhow::Result<Vec<Dep>> {
-    // The lists of earlier development builds, never released.
+    // The lists of earlier development builds, never released. An object
+    // `"extensions"` is the extension API an app offers (`updater.rs`).
     for old in ["extensions", "modules"] {
-        if config.get(old).is_some() {
+        if config.get(old).is_some_and(serde_json::Value::is_array) {
             bail!(
                 "nsh.json: \"{old}\" is now \"dependencies\", an object by package name: \
                  {{ \"acme-ui\": \"^1.2\", \"acme-chart\": {{ \"github\": \"acme/chart\" }} }}"
@@ -524,6 +525,8 @@ mod tests {
             assert!(read_all(&bad).is_err(), "{bad}");
         }
         assert!(read_all(&json!({})).unwrap().is_empty());
+        let api = json!({ "extensions": { "api": "1.0", "roots": [] } });
+        assert!(read_all(&api).unwrap().is_empty());
     }
 
     #[test]

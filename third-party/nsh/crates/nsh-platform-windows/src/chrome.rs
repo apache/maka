@@ -717,6 +717,7 @@ fn popup_local(
                     icon: None,
                     symbol: None,
                     destructive: false,
+                    subtitle: None,
                 })
             }
         })
@@ -3439,6 +3440,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         let text = |labels: &MenuLabels| String::from_utf16(&item_text(&action, labels)).unwrap();
         assert_eq!(text(&MenuLabels::default()), "Copy\tCtrl+C\0");
@@ -3459,6 +3461,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         })
     }
 
@@ -4200,6 +4203,7 @@ mod tests {
         tray.menu = vec![MenuItem::Action(MenuAction {
             id: 1,
             label: "Open".into(),
+            subtitle: None,
             shortcut: None,
             enabled: true,
             checked: None,
@@ -4248,7 +4252,7 @@ mod tests {
             assert_eq!(popup_screen_point(&surface, other, queued.at), anchor);
         }
 
-        crate::tray::remove();
+        crate::tray::set(&surface, None);
         app.stop();
         // SAFETY: both windows belong to this test thread.
         unsafe {
