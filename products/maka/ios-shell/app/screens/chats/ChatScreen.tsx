@@ -824,8 +824,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -1797,14 +1796,20 @@ export function ChatScreen(
       mounted = false;
     });
     const share = computed(() => {
-      const scope = shareScope();
-      if (!scope || selection.active() || props.turn.role !== 'assistant') return;
+      if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
       const reply = candidate();
       if (!reply) return;
       return replyShare(
         reply,
-        () =>
-          mounted && scope === shareScope() && !selection.active() && unchanged(reply, candidate()),
+        () => {
+          const scope = shareScope();
+          return () =>
+            mounted &&
+            !!scope &&
+            scope === shareScope() &&
+            !selection.active() &&
+            unchanged(reply, candidate());
+        },
         previewImage,
       );
     });
