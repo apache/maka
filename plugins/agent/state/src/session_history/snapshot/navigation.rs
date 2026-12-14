@@ -411,6 +411,7 @@ struct Write {
 impl Statement for Write {
     type Value = Option<i64>;
     type Output = Self::Value;
+    const PREPARE_OFF_THREAD: bool = true;
     fn needs_prepare(&self) -> bool {
         matches!(&self.edit, Edit::Append { .. })
     }

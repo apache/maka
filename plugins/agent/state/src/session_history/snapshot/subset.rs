@@ -666,6 +666,8 @@ impl Statement for CaptureFork {
             });
         }
         self.guard.validate(c)?;
+        let owner_json = serde_json::to_string(&self.history.owner)?;
+        crate::cold_archive::ensure_thawed_in_tx(c, &owner_json, &self.history.session)?;
         if let Some(marker) = self.baseline {
             fork::validate_baseline(c, &self.history, &self.guard_cut, marker)?;
         } else {
@@ -718,7 +720,7 @@ impl Statement for CaptureFork {
                     "INSERT INTO agent_history_snapshots VALUES(?,?,?,?,?)",
                     params![
                         self.id.to_string(),
-                        serde_json::to_string(&self.history.owner)?,
+                        &owner_json,
                         &self.history.session,
                         "{}",
                         content_id(c, &footer)?
