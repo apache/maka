@@ -246,6 +246,11 @@ pub struct WorkEffects {
     lifetime: Arc<WorkLifetime>,
 }
 impl WorkEffects {
+    pub fn settlement_observer(&self) -> WorkSettlementObserver {
+        WorkSettlementObserver {
+            signal: self.lifetime.settlement.clone(),
+        }
+    }
     pub fn is_idle(&self) -> bool {
         self.lifetime.effects.is_idle()
     }
