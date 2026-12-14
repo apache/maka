@@ -1,10 +1,12 @@
 //! `nsh/desktop`'s local files: opening a file or folder in its default
-//! app, showing one in the file manager and the save dialog, the TSX side
-//! of [`crate::prelude::open_path`], [`crate::prelude::reveal_path`] and
+//! app, showing one in the file manager, moving one to the trash and the
+//! save dialog, the TSX side of [`crate::prelude::open_path`],
+//! [`crate::prelude::reveal_path`], [`crate::prelude::move_to_trash`] and
 //! [`crate::prelude::pick_save_path`]. Desktops only: on iOS, Android and
 //! the web each rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
 //! `openPath` and `revealPath` need the path granted by
 //! `capabilities.fs.read` (or picked, pasted or dropped by the user);
+//! `moveToTrash` removes it, so it needs `capabilities.fs.write`;
 //! `pickSavePath` needs the `picker` capability.
 
 use std::path::Path;
@@ -38,6 +40,27 @@ fn readable(sys: &System, path: &str) -> Result<String, JsError> {
         .map_err(|error| JsError::from(error).with("path", path))?;
     let real = real.display().to_string();
     super::fs::grant(sys, &real, false)?;
+    Ok(real)
+}
+
+/// Checks `path` is absolute and granted for writing, as written and with
+/// its folder resolved through links. The last name stays as written: the
+/// trash takes a link itself, not what it points to, and a link inside a
+/// granted folder is the app's to remove. Gives the path the system is
+/// asked to trash.
+fn removable(sys: &System, path: &str) -> Result<String, JsError> {
+    let given = Path::new(path);
+    if !given.is_absolute() {
+        return Err(JsError::Type(format!("`{path}` is not an absolute path")));
+    }
+    super::fs::grant(sys, path, true)?;
+    let (Some(folder), Some(name)) = (given.parent(), given.file_name()) else {
+        return Err(JsError::Type(format!("`{path}` has no name to trash")));
+    };
+    let folder = crate::access::canonicalize(folder)
+        .map_err(|error| JsError::from(error).with("path", path))?;
+    let real = folder.join(name).display().to_string();
+    super::fs::grant(sys, &real, true)?;
     Ok(real)
 }
 
@@ -84,6 +107,28 @@ impl DesktopFiles {
             crate::prelude::reveal_path(real)
                 .await
                 .map_err(|error| failed(error, &path))
+        }))
+    }
+
+    /// Moves the file or folder at `path` (absolute) to the trash (the
+    /// Recycle Bin on Windows). Resolves with where it went when the
+    /// system says (macOS), `null` otherwise, which is no failure; rejects
+    /// when it could not (it does not exist, the volume has no trash). A
+    /// link is moved itself, not what it points to. It rejects with a
+    /// `TypeError` for a relative path, with `ERR_ACCESS_DENIED` when
+    /// `capabilities.fs.write` does not grant it, and with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
+    pub(crate) fn move_to_trash(
+        path: String,
+        sys: System,
+    ) -> Result<Later<Option<String>>, JsError> {
+        desktop_only(&sys, "moveToTrash")?;
+        let real = removable(&sys, &path)?;
+        Ok(Later::new(async move {
+            match crate::prelude::move_to_trash(real).await {
+                Ok(moved) => Ok(moved.map(|moved| moved.display().to_string())),
+                Err(error) => Err(failed(error, &path)),
+            }
         }))
     }
 

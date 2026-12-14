@@ -174,9 +174,7 @@ impl ShaderView {
     pub fn set_slot(&mut self, _slot: u16, _value: AnimationValue) {}
 
     /// Does nothing.
-    pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) -> SizeChange {
-        SizeChange::Unchanged
-    }
+    pub fn set_size(&mut self, _size: Size<Points>, _scale: f32) {}
 
     /// Does nothing.
     #[doc(hidden)]

@@ -78,7 +78,7 @@ text("提交前先运行 ")
     .child("。")
 ```
 
-Tailwind 类同样适用：`<Text class="bg-gray-100 rounded px-1">`。水平内边距会在片段两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致；垂直内边距会让背景向文字上下延伸，但不改变行高；边框对片段不起作用。
+Tailwind 类同样适用：`<Text class="bg-gray-100 rounded px-1">`。水平内边距会在片段两端的行内占位，背景也覆盖这段空间，与 CSS 行内盒一致，并随片段文字一起换行；`verticalAlign: "super"` 或 `"sub"`（`align-super`、`align-sub`）会抬高或降低片段中的字符，与 `<sup>`、`<sub>` 一致（见[文本](../docs/text.md)）；垂直内边距会让背景向文字上下延伸，但不改变行高；边框对片段不起作用。
 
 ### 隐藏片段
 
@@ -132,7 +132,7 @@ text("继续即表示你同意")
 
 ### 行内视图和图片
 
-文本中的其他元素（视图、图片，即使位于片段内）都是行内附件：按自身尺寸布局，坐落在基线上（或由样式 `verticalAlign` 决定位置：`"text-top"`、`"text-bottom"`、`"middle"`，与 CSS 一致；所在行会撑高以容纳它；在基线上时，内部有文字的视图以其首行文字的基线对齐所在行，与 `inline-flex` 盒子一致），并随文字一起换行。它们可以单独响应按压。
+文本中的其他元素（视图、图片，即使位于片段内）都是行内附件：与 CSS 的 `inline-block` 一样在文本内容区的宽度内布局（比它窄时保持自身尺寸，比它宽时内容换行；百分比宽度按文本的宽度计算），坐落在基线上（或由样式 `verticalAlign` 决定位置：`"text-top"`、`"text-bottom"`、`"middle"`，与 CSS 一致；所在行会撑高以容纳它；在基线上时，内部有文字的视图以其首行文字的基线对齐所在行，与 `inline-flex` 盒子一致），并随文字一起换行。它们可以单独响应按压。
 
 ```tsx tabs
 <Text style={{ fontSize: 16, lineHeight: 26 }}>
@@ -254,4 +254,4 @@ Rust 用 `measure_text(..)` 在布局之前测量字符串。
 - 选区在一个文本块（一个文本及其片段）之内。iOS 显示其编辑菜单（拷贝、全选、查询、翻译、共享），Android 显示浮动工具栏（复制、全选、分享）。
 - 在 iOS 上，非实线单线的文本装饰线（`double`、`dotted`、`dashed`、`wavy`）由 NSH 自行绘制。
 - iOS 上的文本绘制纯色背景和外阴影。
-- [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()`（Rust 中为 `font_scale()`）给出当前系统的文字缩放比例。
+- [`nsh` 的设备 API](../modules/nsh.md#device) 的 `fontScale()`（Rust 中为 `font_scale()`）给出当前系统的文字缩放比例；应用设置了自己的文字大小（`setFontScale`）时给出应用的值。

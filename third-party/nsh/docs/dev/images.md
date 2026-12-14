@@ -2,7 +2,8 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing). Android's reusable bitmaps are entries of the process
+  `BitmapFactory` power-of-two sampling, same coalescing). With `cover`, iOS and Android decode large enough to fill
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. Android's reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
   baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
@@ -13,7 +14,9 @@
   pixels). `placeholder` loads after the image request and shows until the image arrives; the image then fades in over
   `fadeDuration` (iOS: `CATransition`; Android: alpha over the placeholder; default 0 on iOS and 300ms on Android, as in React
   Native). Animated images: iOS decodes up to 600 frames into an animated `UIImage` (frames repeated by their delays' common
-  divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame); Android
+  divisor) played by a discrete `CAKeyframeAnimation` on `contents` (a tinted animated image shows its first frame).
+  On macOS the keyframe animation uses ImageIO's total play count for GIF and WebP. For finite playback the model layer
+  holds the last frame so removing the animation leaves it visible. Android
   (API 28+) uses `ImageDecoder` → `AnimatedImageDrawable`, not cached (each view plays its own copy; no blur); a GIF below
   API 30 (from API 26) plays from a `Movie` of its own (see the pitfall in `pitfalls.md`). Windows, Linux and GPUI decode
   GIF and WebP with `nsh_core::image::animation` at the view's size bucket: frames over 48 MiB stream on Windows and
@@ -102,7 +105,10 @@
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
   `scale-down`, on every platform). The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
-  sends that item again, not a `ViewStyle`. iOS and macOS show the image in a picture layer inside the clipped image
+  sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
+  `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
+  `NEAREST_NEIGHBOR`, GSK's `Nearest`, Android's unfiltered bitmap paint, CSS's `image-rendering`; shrinking still
+  smooths, as CSS's). iOS and macOS show the image in a picture layer inside the clipped image
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
@@ -192,10 +198,12 @@
   its source when its last image reference goes away (reserving backing storage plus a display copy). Buffers with
   transparency premultiply directly into an sRGB `'BGRA'` `IOSurface` (reserving a single page-rounded store, falling
   back to bitmap storage if surface allocation fails).
-  The other backends copy into their own format; every other path
-  reading `ImageData::bytes()` (iOS's `NSData`, Android's `Native.imageBytes`, the web's `image_bytes`, `getSize`)
-  gets an uncompressed PNG (stored deflate blocks) built once on first use. Old frames leave the caches as any
-  unshown source does (L3 never keeps in-memory bytes; L4 entries without a lease are evicted).
+  iOS makes its images the same way (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
+  pixels into its bitmap, premultiplied, with no decode (`Native.pixels`), and keeps that bitmap cached like any
+  image's until the buffer's last source goes, so a view shown again finds it. The browser's `<img>` shows files
+  only: it gets a PNG made when the source is handed over and not kept. The other backends copy into their own
+  format. `ImageData::bytes()` still encodes a PNG for a caller that asks for one. Old frames leave the caches as
+  any unshown source does.
 - **Picked images** (`nsh`'s `Picker`, `nsh_core::picker`): `Picker.pickImages` sends the root `Command::PickImages` with a
   `PickRequest` checked in Rust (`limit`: 1 for a single pick, at most `MAX_PICKED` = 100; `max_dimension`, `quality`
   as a `Percentage`, `PickFormat::Compatible` / `Current`); the `picker` capability gates it (denied: `[]` and a log
@@ -247,6 +255,10 @@
   for any source) or `onError`, then `onLoadEnd`. `Image.getSize` / `Image.prefetch` pick the same way, so a prefetch
   warms the bytes the views load; `getSize` returns the imported dimensions after a successful load, including when a variant has mismatched
   dimensions. Without imported dimensions it divides the variant's pixels by its scale.
+  Every layer reads an `@<n>x` suffix by the same rule: ASCII digits with at most one decimal point (digits on both
+  sides of it), a positive finite `f32` whose division of the largest bitmap dimension stays finite. Anything else
+  (a sign, exponent, hexadecimal number, whitespace, `inf` or `NaN`, zero, or a tiny number that can overflow the
+  division) is no density: the file is its pixels at 1x and does not suppress density variants of its own stem.
   The bundler finds the variants: its image `load` hook (`plugin.rs`) stats the fixed names `<stem>@<s>x.<ext>` for the
   scales of `IMAGE_SCALES` above 1 (no directory listing), only for bitmap imports without a density suffix
   (`logo@3x.png` probes nothing and ships alone; an SVG, drawn for the screen at any ratio, ships no variants). The ones

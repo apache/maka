@@ -154,7 +154,11 @@ impl Producer {
         }
         Ok(self.catalog)
     }
-    pub async fn document(&mut self, row: &SnapshotPosition) -> Result<(), StoreError> {
+    pub(super) async fn document(
+        &mut self,
+        row: &SnapshotPosition,
+        batch: &mut Batch,
+    ) -> Result<(), StoreError> {
         check(&self.stop)?;
         match row {
             SnapshotPosition::Canonical {
@@ -163,17 +167,23 @@ impl Producer {
                 fact,
                 item_index,
                 ..
-            } => Box::pin(self.canonical_document(row, *run, *sequence, *fact, *item_index)).await,
+            } => {
+                Box::pin(self.canonical_document(batch, row, *run, *sequence, *fact, *item_index))
+                    .await
+            }
             SnapshotPosition::Imported {
                 message_ordinal,
                 part_ordinal,
                 ..
-            } => Box::pin(self.imported_document(row, *message_ordinal, *part_ordinal)).await,
+            } => {
+                Box::pin(self.imported_document(batch, row, *message_ordinal, *part_ordinal)).await
+            }
         }
     }
 
     async fn canonical_document(
         &mut self,
+        batch: &mut Batch,
         row: &SnapshotPosition,
         run: RunId,
         sequence: u64,
@@ -212,6 +222,7 @@ impl Producer {
         };
         if matches!(rule, Rule::Admission | Rule::QueueSources) {
             match Box::pin(self.canonical_input_source(
+                batch,
                 row,
                 sequence,
                 item_index,
@@ -235,7 +246,7 @@ impl Producer {
             .query(FactBody(self.snapshot.clone(), sequence, fact))
             .await?;
         let raw = reader.source(&body).await.map_err(io_error)?;
-        let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+        let mut doc = Document::new(batch, row, metadata).await?;
         match rule {
             Rule::Admission => {
                 Box::pin(admission_document(
@@ -352,6 +363,7 @@ impl Producer {
     #[allow(clippy::too_many_arguments)]
     async fn canonical_input_source(
         &self,
+        batch: &mut Batch,
         row: &SnapshotPosition,
         sequence: u64,
         item_index: u64,
@@ -374,7 +386,7 @@ impl Producer {
                 Some(v) if v.kind != JsonKind::Null => Some(small(v, &self.budget).await?),
                 _ => None,
             };
-            let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+            let mut doc = Document::new(batch, row, metadata).await?;
             input(
                 &mut doc,
                 required(&json, &["content"], &self.budget).await?.source,
@@ -419,7 +431,7 @@ impl Producer {
                 Some(value) => Some(small(value, &self.budget).await?),
                 None => None,
             };
-            let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+            let mut doc = Document::new(batch, row, metadata).await?;
             input(
                 &mut doc,
                 required(&source.source, &["content"], &self.budget)
@@ -437,7 +449,7 @@ impl Producer {
     #[allow(clippy::too_many_arguments)]
     async fn external_document(
         &mut self,
-        doc: &mut Document,
+        doc: &mut Document<'_>,
         run: RunId,
         sequence: u64,
         fact: &Fact,
@@ -515,6 +527,7 @@ impl Producer {
 
     async fn imported_document(
         &mut self,
+        batch: &mut Batch,
         row: &SnapshotPosition,
         message_ordinal: u64,
         part_ordinal: u64,
@@ -547,7 +560,7 @@ impl Producer {
             role: AuthorRole::Imported(message.role),
             origin: None,
         };
-        let mut doc = Document::new(&self.snapshot, row, metadata, &self.stop).await?;
+        let mut doc = Document::new(batch, row, metadata).await?;
         doc.preview_requested = true;
         if eq(&kind, "input", &self.budget).await? {
             input(
@@ -615,7 +628,7 @@ fn canonical_role(rule: &Rule<'_>, compact: bool) -> Option<Role> {
 }
 
 async fn admission_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     spec_input: &ContentRef,
     budget: &Arc<dyn SourceBudget>,
@@ -646,7 +659,7 @@ async fn admission_document(
 }
 
 async fn model_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     part: &ModelPart,
     raw: &JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -661,7 +674,7 @@ async fn model_document(
 }
 
 async fn external_prepared_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     descriptor: &ContentRef,
     budget: &Arc<dyn SourceBudget>,
@@ -685,7 +698,7 @@ async fn external_prepared_document(
 }
 
 async fn external_returned_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     output: &ContentRef,
@@ -710,7 +723,7 @@ async fn external_returned_document(
 }
 
 async fn returned_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     result: &ContentRef,
@@ -729,7 +742,7 @@ async fn returned_document(
 }
 
 async fn accepted_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     result: &ContentRef,
@@ -807,7 +820,7 @@ async fn accepted_document(
 }
 
 async fn cell_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     fact: &Fact,
     raw: &JsonSource,
@@ -953,7 +966,7 @@ async fn cell_document(
 }
 
 async fn receipt_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     raw: &JsonSource,
     reply: &maka_agent_facts::operation::RecordedOperationReply,
@@ -973,7 +986,7 @@ async fn receipt_document(
 }
 
 async fn compaction_document(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     reader: &ToolResultReader,
     baseline: &ContentRef,
     budget: &Arc<dyn SourceBudget>,
@@ -1028,7 +1041,7 @@ async fn small<T: DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 async fn append(
-    field: &mut FieldWriter<'_>,
+    field: &mut FieldWriter<'_, '_>,
     source: SourceBytes,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1043,13 +1056,13 @@ async fn append(
         }
     }
 }
-async fn literal(doc: &mut Document, kind: Field, text: &str) -> Result<(), StoreError> {
+async fn literal(doc: &mut Document<'_>, kind: Field, text: &str) -> Result<(), StoreError> {
     let mut field = doc.field(kind, false).await?;
     field.push(text.as_bytes()).await?;
     field.finish().await
 }
 async fn raw_field(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -1059,7 +1072,7 @@ async fn raw_field(
     field.finish().await
 }
 async fn text_field(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     internal: bool,
     text: JsonValue,
@@ -1075,7 +1088,7 @@ async fn text_field(
     field.finish().await
 }
 async fn flatten_field(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -1085,7 +1098,7 @@ async fn flatten_field(
     field.finish().await
 }
 async fn flatten(
-    field: &mut FieldWriter<'_>,
+    field: &mut FieldWriter<'_, '_>,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1137,7 +1150,7 @@ async fn flatten(
     Ok(())
 }
 async fn input(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1199,7 +1212,7 @@ async fn input(
     Ok(())
 }
 async fn model(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     _part: &ModelPart,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
@@ -1207,7 +1220,7 @@ async fn model(
     model_source(doc, source, budget).await
 }
 async fn model_source(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: JsonSource,
     budget: &Arc<dyn SourceBudget>,
 ) -> Result<(), StoreError> {
@@ -1290,7 +1303,7 @@ async fn model_source(
     Ok(())
 }
 async fn returned(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: ToolResultSource,
     budget: &Arc<dyn SourceBudget>,
     child_output: bool,
@@ -1303,7 +1316,7 @@ async fn returned(
     returned_projection(doc, &fields, budget, child_output).await
 }
 async fn returned_projection(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     fields: &ToolResultFields,
     budget: &Arc<dyn SourceBudget>,
     child_output: bool,
@@ -1387,7 +1400,7 @@ async fn returned_projection(
     Ok(())
 }
 async fn final_cell(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     cell: CellId,
     source: JsonSource,
     completed: bool,
@@ -1435,7 +1448,7 @@ async fn final_cell(
     Ok(())
 }
 async fn flatten_field_opt(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     kind: Field,
     source: JsonSource,
     omit_empty: bool,
@@ -1479,7 +1492,7 @@ async fn flatten_field_opt(
     Ok(())
 }
 async fn cell_text(
-    doc: &mut Document,
+    doc: &mut Document<'_>,
     source: JsonSource,
     omit_empty: bool,
     budget: &Arc<dyn SourceBudget>,

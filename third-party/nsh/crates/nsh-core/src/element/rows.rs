@@ -10,7 +10,7 @@ use super::{
     Callback, JsValue, PropError, SharedString, TsTypes,
     callback::CallbackHandle,
     class::{Arg, Ret},
-    js::{JsHost, JsIn, JsKind, JsOwned},
+    js::{JsHost, JsIn, JsKind, JsOwned, RowField},
 };
 
 /// Rows of data a component takes, `T[]` in TypeScript (its props generic
@@ -139,44 +139,41 @@ impl JsValue for Rows {
         let len = value
             .array_len()?
             .ok_or_else(|| value.expected("an array of objects"))?;
-        let mut columns: Vec<(SharedString, Vec<f64>)> = Vec::new();
-        let mut texts: Vec<(SharedString, Vec<SharedString>)> = Vec::new();
-        for i in 0..len {
-            let row = value.index(i)?;
-            let row = row.get();
-            if row.kind() != JsKind::Object {
-                continue;
-            }
-            for key in row.keys()? {
-                let field = row.field(&key)?;
-                let field = field.get();
-                if let Some(n) = field.as_number() {
-                    let at = match columns.iter().position(|(k, _)| **k == *key) {
-                        Some(at) => at,
-                        None => {
-                            columns.push((SharedString::from(key), vec![f64::NAN; len]));
-                            columns.len() - 1
-                        }
-                    };
+        // The host reads every row's fields in one pass, each name given a
+        // key once; a key's column (of numbers, of texts) is made where it
+        // first holds one.
+        let mut keys = Vec::new();
+        let mut number_columns: Vec<Option<usize>> = Vec::new();
+        let mut text_columns: Vec<Option<usize>> = Vec::new();
+        let mut columns: Vec<(usize, Vec<f64>)> = Vec::new();
+        let mut texts: Vec<(usize, Vec<SharedString>)> = Vec::new();
+        value.host().row_fields(
+            value.raw(),
+            len,
+            &mut keys,
+            &mut |i, key, field| match field {
+                RowField::Number(n) => {
+                    let at = column_of(&mut number_columns, &mut columns, key, || {
+                        vec![f64::NAN; len]
+                    });
                     columns[at].1[i] = n;
-                } else if field.kind() == JsKind::String {
-                    let Some(text) = field.as_string() else {
-                        continue;
-                    };
-                    let at = match texts.iter().position(|(k, _)| **k == *key) {
-                        Some(at) => at,
-                        None => {
-                            let column = vec![SharedString::default(); len];
-                            texts.push((SharedString::from(key), column));
-                            texts.len() - 1
-                        }
-                    };
-                    texts[at].1[i] = text.into();
                 }
-            }
-        }
+                RowField::String(text) => {
+                    let at = column_of(&mut text_columns, &mut texts, key, || {
+                        vec![SharedString::default(); len]
+                    });
+                    texts[at].1[i] = SharedString::from(Arc::<str>::from(text));
+                }
+            },
+        )?;
+        let columns = columns
+            .into_iter()
+            .map(|(key, values)| (keys[key].clone(), values));
+        let texts = texts
+            .into_iter()
+            .map(|(key, t)| (keys[key].clone(), t.into()));
         let mut rows = Rows::from_columns(len, columns);
-        rows.texts = texts.into_iter().map(|(k, t)| (k, t.into())).collect();
+        rows.texts = texts.collect();
         rows.js = value.host().retain(value.raw());
         Ok(rows)
     }
@@ -202,6 +199,23 @@ impl JsValue for Rows {
         let raws = rows.into_iter().map(JsOwned::into_raw).collect();
         Ok(JsOwned::new(host, host.new_array(raws)?))
     }
+}
+
+/// The column of `key` in `columns` (`at` tells where each key's is),
+/// made by `empty` where the key has none yet.
+fn column_of<T>(
+    at: &mut Vec<Option<usize>>,
+    columns: &mut Vec<(usize, T)>,
+    key: usize,
+    empty: impl FnOnce() -> T,
+) -> usize {
+    if key >= at.len() {
+        at.resize(key + 1, None);
+    }
+    *at[key].get_or_insert_with(|| {
+        columns.push((key, empty()));
+        columns.len() - 1
+    })
 }
 
 /// A row of [`Rows`] as the app's JS value: the first argument of the
@@ -573,5 +587,71 @@ mod tests {
         assert_ne!(rows, before);
         assert_eq!(rows.text_column("region").map(<[_]>::len), Some(3));
         assert_eq!(rows.text_column("name"), None);
+    }
+
+    /// Rows read from JS through a host's default pass (name by name):
+    /// rows of mixed shapes, items that are no objects, fields that are
+    /// neither numbers nor strings, a field that is a string in some rows
+    /// and a number in others.
+    #[test]
+    fn rows_read_from_js_by_name() {
+        let json = serde_json::json!([
+            {"a": 1, "b": 2},
+            {"b": 3},
+            {"a": "y", "c": "x"},
+            null,
+            5,
+            [1],
+            {"a": null, "b": true, "c": {"d": 1}},
+            {}
+        ]);
+        let rows = crate::element::from_json::<Rows>(&json).unwrap();
+        assert_eq!(rows.len(), 8);
+        let gaps = |values: &[f64]| {
+            values
+                .iter()
+                .map(|v| (!v.is_nan()).then_some(*v))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            gaps(rows.column("a").unwrap()),
+            [Some(1.0), None, None, None, None, None, None, None]
+        );
+        assert_eq!(
+            gaps(rows.column("b").unwrap()),
+            [Some(2.0), Some(3.0), None, None, None, None, None, None]
+        );
+        assert_eq!(rows.column("c"), None);
+        let texts = |key| {
+            rows.text_column(key)
+                .unwrap()
+                .iter()
+                .map(|t| &**t)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts("a"), ["", "", "y", "", "", "", "", ""]);
+        assert_eq!(texts("c"), ["", "", "x", "", "", "", "", ""]);
+        assert_eq!(rows.text_column("b"), None);
+    }
+
+    /// Many rows of a few shapes.
+    #[test]
+    fn many_rows_read_from_js() {
+        let json = serde_json::Value::Array(
+            (0..3000)
+                .map(|i| match i % 3 {
+                    0 => serde_json::json!({"close": i + 1, "t": i}),
+                    1 => serde_json::json!({"t": i, "label": format!("r{i}")}),
+                    _ => serde_json::json!({"t": i}),
+                })
+                .collect(),
+        );
+        let rows = crate::element::from_json::<Rows>(&json).unwrap();
+        assert_eq!(rows.len(), 3000);
+        let t = rows.column("t").unwrap();
+        assert!(t.iter().enumerate().all(|(i, v)| *v == i as f64));
+        let close = rows.column("close").unwrap();
+        assert_eq!((close[2997], close[2998].is_nan()), (2998.0, true));
+        assert_eq!(&*rows.text_column("label").unwrap()[2998], "r2998");
     }
 }

@@ -14,6 +14,96 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 
+#[component]
+fn KeyboardDivider() -> impl IntoElement {
+    let focus = signal("");
+    let reports = signal(0);
+    let stop = move |name: &'static str| {
+        view()
+            .focusable(true)
+            .on_focus(move || focus.set(name))
+            .child(text(name))
+    };
+    view()
+        .child(stop("Before"))
+        .child(
+            h_resizable()
+                .w(px(240.0))
+                .h(px(50.0))
+                .on_resize(move |_: &Vec<Points>| reports.update(|count| *count += 1))
+                .child(
+                    resizable_panel()
+                        .test_id("first")
+                        .size(px(100.0))
+                        .size_range(px(70.0)..px(115.0)),
+                )
+                .child(resizable_panel()),
+        )
+        .child(stop("After"))
+        .child(text(move || format!("{}:{}", focus.get(), reports.get())))
+}
+
+#[test]
+fn desktop_divider_keys_follow_the_platform_tab_order() {
+    use nsh_core::platform::{Idiom, Os};
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<KeyboardDivider>());
+        config.environment.os = os;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("text:Before").unwrap();
+        let width = |app: &Headless| {
+            app.screen()
+                .layout("id:first")
+                .unwrap()
+                .unwrap()
+                .bounds
+                .size
+                .width
+        };
+        app.press_key("tab").unwrap();
+        app.wait_for("text:Before:0").unwrap();
+        app.press_key("tab").unwrap();
+        if os == Os::MacOs {
+            app.wait_for("text:After:0").unwrap();
+            app.press_key("right").unwrap();
+            assert_eq!(width(&app), px(100.0));
+            app.press_key("shift+tab").unwrap();
+            app.wait_for("text:Before:0").unwrap();
+        } else {
+            for (expected, reports) in [(110.0, 1), (115.0, 2), (115.0, 2)] {
+                app.press_key("right").unwrap();
+                assert_eq!(width(&app), px(expected));
+                app.wait_for(&format!("text:Before:{reports}")).unwrap();
+            }
+            app.press_key("tab").unwrap();
+            app.wait_for("text:After:2").unwrap();
+            app.press_key("left").unwrap();
+            assert_eq!(width(&app), px(115.0));
+            app.press_key("shift+tab").unwrap();
+            app.press_key("left").unwrap();
+            assert_eq!(width(&app), px(105.0));
+        }
+    }
+}
+
+#[test]
+fn a_terminal_divider_keeps_its_place_in_the_tab_order() {
+    use nsh_core::platform::{Idiom, Os};
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<KeyboardDivider>());
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Terminal;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Before").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("text:Before:0").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:Before:1").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("text:After:1").unwrap();
+}
+
 /// The sizes, rounded, as the app shows them.
 fn shown(sizes: &[Points]) -> String {
     sizes
@@ -39,12 +129,14 @@ fn Columns() -> impl IntoElement {
     let reported = signal(String::from("none"));
     let sidebar = signal(String::from("none"));
     let third = signal(false);
+    let locked = signal(false);
     let [a, b, c] = widths;
     view()
         .child(
             view().w(px(400.0)).h(px(100.0)).child(
                 h_resizable()
                     .handle_class("w-px")
+                    .disabled(move || locked.get())
                     .on_resize(move |sizes: &Vec<Points>| reported.set(shown(sizes)))
                     .child(
                         resizable_panel()
@@ -72,6 +164,12 @@ fn Columns() -> impl IntoElement {
                 .test_id("third")
                 .h(px(20.0))
                 .on_press(move || third.set(!third.get_untracked())),
+        )
+        .child(
+            view()
+                .test_id("lock")
+                .h(px(20.0))
+                .on_press(move || locked.set(!locked.get_untracked())),
         )
 }
 
@@ -126,6 +224,48 @@ fn a_drag_resizes_the_panels_and_reports_once_it_ends() {
     app.wait_for("Widths 100 299 0").unwrap();
     app.wait_for("Reported 100, 299").unwrap();
     app.wait_for("Sidebar 100").unwrap();
+}
+
+#[test]
+fn a_double_click_restores_the_declared_width_after_a_drag() {
+    let mut app = start::<Columns>();
+    let handle = "role:adjustable";
+    app.wait_for("Widths 150 249 0").unwrap();
+    app.drag(handle, point(px(30.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("Widths 180 219 0").unwrap();
+
+    app.press("id:lock").unwrap();
+    app.press(handle).unwrap();
+    app.press(handle).unwrap();
+    assert!(app.shows("Widths 180 219 0"));
+    app.press("id:lock").unwrap();
+    app.press(handle).unwrap();
+    assert!(app.shows("Widths 180 219 0"));
+    app.press(handle).unwrap();
+    app.wait_for("Widths 150 249 0").unwrap();
+}
+
+#[test]
+fn a_double_click_resets_only_the_panels_beside_that_handle() {
+    let mut app = start::<Columns>();
+    app.wait_for("Widths 150 249 0").unwrap();
+    app.drag(
+        "role:adjustable",
+        point(px(20.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Widths 170 229 0").unwrap();
+    app.press("id:third").unwrap();
+    app.wait_for("Widths 170 128 100").unwrap();
+    let second = "role:adjustable >> nth=1";
+    app.drag(second, point(px(-20.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for("Widths 170 108 120").unwrap();
+    app.press(second).unwrap();
+    app.press(second).unwrap();
+    app.wait_for("Widths 170 128 100").unwrap();
 }
 
 #[test]
@@ -258,6 +398,11 @@ fn a_vertical_group_shares_its_height_and_resizes_up_and_down() {
     .unwrap();
     app.wait_for("Heights 199 100").unwrap();
     app.wait_for("Reported 199, 100").unwrap();
+
+    // Both panels have an override after the drag. They share the height again.
+    app.press("role:adjustable").unwrap();
+    app.press("role:adjustable").unwrap();
+    app.wait_for("Heights 150 149").unwrap();
 }
 
 #[test]

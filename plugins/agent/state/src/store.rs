@@ -996,7 +996,7 @@ impl Store {
                 })
                 .await?
             {
-                ScopedRunRead::Hot(view) => return Ok(view),
+                ScopedRunRead::Hot(view) => return Ok(view.map(|view| *view)),
                 ScopedRunRead::Cold => {
                     let _ = crate::cold_archive::ensure_thawed(&self.data, owner, session).await?;
                 }
@@ -2137,7 +2137,7 @@ impl Query for FindRun {
     }
 }
 enum ScopedRunRead {
-    Hot(Option<RunView>),
+    Hot(Option<Box<RunView>>),
     Cold,
 }
 struct FindRunInSession {
@@ -2160,12 +2160,12 @@ impl Query for FindRunInSession {
         if crate::cold_archive::is_archived_sync(c, &self.owner_json, &self.session)? {
             return Ok(ScopedRunRead::Cold);
         }
-        Ok(ScopedRunRead::Hot(Some(sql::load(
+        Ok(ScopedRunRead::Hot(Some(Box::new(sql::load(
             c,
             self.run,
             &[],
             false,
-        )?)))
+        )?))))
     }
 }
 #[derive(Clone)]

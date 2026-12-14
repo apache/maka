@@ -96,6 +96,7 @@ const textSourceExtensions = new Set([
   '.jsonl',
   '.lock',
   '.m',
+  '.manifest',
   '.matrix',
   '.md',
   '.mjs',

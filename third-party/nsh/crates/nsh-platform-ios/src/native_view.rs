@@ -47,6 +47,7 @@ pub(crate) struct NshViewIvars {
     /// mounter (`key_capture` and `on_key_down` / `on_key_up`).
     events: std::cell::Cell<EventMask>,
     drop_contents: RefCell<Option<Box<crate::file_drop::Destination>>>,
+    url_drop: RefCell<Option<Arc<()>>>,
     /// A tap that focuses this view when it is `focusable` without taking
     /// presses (it neither claims nor cancels touches).
     focus_tap: RefCell<Option<Retained<FocusTap>>>,
@@ -605,6 +606,9 @@ impl NshView {
 
     /// Sets the touch, accessibility and test properties.
     pub(crate) fn set_props(&self, props: ViewProps, control: &EngineControl) {
+        if self.ivars().props.borrow().native_id != props.native_id {
+            self.cancel_url_drop();
+        }
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
         *self.ivars().control.borrow_mut() = Some(control.clone());
@@ -623,6 +627,9 @@ impl NshView {
     /// The events the app listens to (`MountItem::Events`).
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);
+        if !events.contains(EventKind::FileDrop) {
+            self.cancel_url_drop();
+        }
         if !events.contains(EventKind::FileDrop)
             && let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut()
         {
@@ -634,6 +641,9 @@ impl NshView {
         let mut current = self.ivars().drop_contents.borrow_mut();
         if matches!((&*current, &request), (Some(d), Some(r)) if Arc::ptr_eq(&d.request, r)) {
             return;
+        }
+        if current.is_some() || request.is_some() {
+            self.cancel_url_drop();
         }
         *current = request.map(|request| {
             Box::new(crate::file_drop::Destination {
@@ -647,18 +657,30 @@ impl NshView {
         &self,
         session: &objc2::runtime::AnyObject,
     ) -> Option<crate::file_drop::Offer> {
-        let offer = crate::file_drop::offer(session, self.events())?;
-        if offer == crate::file_drop::Offer::Files
-            && let Some(d) = self.ivars().drop_contents.borrow().as_ref()
-        {
-            let limit = d.request.limit as usize;
-            let count = crate::file_drop::external_count(session, limit)?;
-            return Some(crate::file_drop::Offer::Contents {
-                count: count.min(limit + 1),
-                allowed: count <= limit,
-            });
-        }
-        Some(offer)
+        let limit = self
+            .ivars()
+            .drop_contents
+            .borrow()
+            .as_ref()
+            .map(|drop| drop.request.limit as usize);
+        crate::file_drop::offer(session, self.events(), limit)
+    }
+
+    pub(crate) fn cancel_url_drop(&self) -> bool {
+        self.ivars().url_drop.borrow_mut().take().is_some()
+    }
+
+    pub(crate) fn begin_url_drop(&self) -> SyncWeak<()> {
+        let mut current = self.ivars().url_drop.borrow_mut();
+        Arc::downgrade(current.insert(Arc::new(())))
+    }
+
+    pub(crate) fn finish_url_drop(&self, token: &SyncWeak<()>) -> bool {
+        self.ivars()
+            .url_drop
+            .borrow_mut()
+            .take_if(|current| token.ptr_eq(&Arc::downgrade(current)))
+            .is_some()
     }
 
     pub(crate) fn begin_drop(
@@ -1101,6 +1123,24 @@ mod tests {
     use nsh_core::AccessibilityActionDef;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn old_url_drop_cannot_finish_after_rebinding_or_a_new_drop() {
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let view = NshView::new(mtm);
+        let first = view.begin_url_drop();
+        let second = view.begin_url_drop();
+        assert!(!view.finish_url_drop(&first));
+        assert!(view.finish_url_drop(&second));
+        let before_rebind = view.begin_url_drop();
+        view.set_drop_request(Some(Arc::new(nsh_core::picker::FilePickRequest::default())));
+        view.set_drop_request(None);
+        assert!(!view.finish_url_drop(&before_rebind));
+        let before_listener_removed = view.begin_url_drop();
+        view.set_events(EventMask::default());
+        assert!(!view.finish_url_drop(&before_listener_removed));
+    }
 
     fn props(role: AccessibilityRole, actions: &[&str]) -> ViewProps {
         let mut props = ViewProps::default();

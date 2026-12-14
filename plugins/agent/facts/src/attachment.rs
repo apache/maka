@@ -283,7 +283,12 @@ fn sniff_isobmff(bytes: &[u8]) -> Option<&'static str> {
     let avail_end = box_size.min(bytes.len());
     let compat_slice = bytes.get(header_end + 8..avail_end).unwrap_or(&[]);
     let has_brand = |target: &[u8; 4]| {
-        major == target || compat_slice.chunks_exact(4).any(|brand| brand == target)
+        major == target
+            || compat_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|brand| brand == target)
     };
     // AVIF and HEIC share the ISO BMFF ftyp header; classify AVIF explicitly and never fall
     // through into video/mp4 for still-image brands.
@@ -619,7 +624,7 @@ fn scan_ebml_track_types(buf: &[u8]) -> (bool, bool) {
 fn is_valid_id3_mp3(bytes: &[u8]) -> bool {
     bytes.len() >= 10
         && &bytes[0..3] == b"ID3"
-        && matches!(bytes[3], 2 | 3 | 4)
+        && matches!(bytes[3], 2..=4)
         && bytes[4] != 0xFF
         && (bytes[6] | bytes[7] | bytes[8] | bytes[9]) & 0x80 == 0
 }

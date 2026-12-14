@@ -110,6 +110,7 @@ impl Journal {
             owner.validate_current()?;
             file.persist(owner.canonical_path().join(FILE))
                 .map_err(|e| e.error)?;
+            #[cfg(unix)]
             std::fs::File::open(owner.canonical_path())?.sync_all()?;
             Ok::<_, HostError>(())
         })
@@ -176,5 +177,56 @@ impl Record {
             return Err("activation_commit_reference_missing".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::root::RootNamespaces;
+
+    #[tokio::test]
+    async fn open_save_and_read_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let namespaces = RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        };
+        let owner = Arc::new(RootOwner::create(&state, &namespaces).unwrap());
+        let request: Request = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "activationId": Uuid::new_v4(),
+            "agentId": Uuid::new_v4(),
+            "start": { "kind": "new" },
+            "stimulus": { "kind": "message", "text": "hello" },
+            "timeoutMillis": 30_000,
+            "tokenBudget": 10_000,
+            "permissions": { "access": "danger_full_access", "requestPermissions": false },
+            "ceiling": { "sandbox": { "kind": "disabled" }, "tools": [] },
+            "tools": [],
+            "acceptExternalWritersRisk": true,
+        }))
+        .unwrap();
+        let paths = Paths {
+            workspace: temp.path().join("workspace"),
+            configuration: temp.path().join("config"),
+            repository: temp.path().join("repo"),
+        };
+
+        let mut journal = Journal::open(owner.clone(), request.clone(), paths.clone())
+            .await
+            .unwrap();
+        assert_eq!(journal.record.phase, "preparing");
+
+        journal.record.phase = "running".into();
+        journal.save().await.unwrap();
+
+        let reopened = Journal::open(owner, request.clone(), paths).await.unwrap();
+        assert_eq!(reopened.record.phase, "running");
+
+        let read = Journal::read(state).await.unwrap();
+        assert_eq!(read.request, request);
+        assert_eq!(read.phase, "running");
     }
 }

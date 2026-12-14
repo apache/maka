@@ -180,11 +180,6 @@ fn providers(items: &NSArray<AnyObject>) -> impl Iterator<Item = Retained<AnyObj
         .map(|item| unsafe { msg_send![&item, itemProvider] })
 }
 
-/// Whether `session` offers at least one file.
-fn offers_files(session: &AnyObject) -> bool {
-    providers(&items(session)).any(|p| file_type(&p).is_some())
-}
-
 /// Whether `provider` offers text (plain or rich; a link alone is no text).
 fn has_text(provider: &AnyObject) -> bool {
     let text = NSString::from_str("public.text");
@@ -203,15 +198,50 @@ pub(crate) enum Offer {
     Text,
 }
 
+fn classify_files(files: impl IntoIterator<Item = bool>, all_required: bool) -> (bool, bool) {
+    let mut any_file = false;
+    let mut all_files = true;
+    for file in files {
+        any_file |= file;
+        all_files &= file;
+        if any_file && !all_required {
+            break;
+        }
+    }
+    (any_file, any_file && all_files)
+}
+
 /// What `session` gives a view that listens to `events`, if anything.
-pub(crate) fn offer(session: &AnyObject, events: nsh_core::EventMask) -> Option<Offer> {
+pub(crate) fn offer(
+    session: &AnyObject,
+    events: nsh_core::EventMask,
+    contents_limit: Option<usize>,
+) -> Option<Offer> {
     use nsh_core::EventKind;
-    let files = offers_files(session);
-    if files && events.contains(EventKind::FileDrop) {
-        Some(Offer::Files)
-    } else if !files
+    let items = items(session);
+    let (any_file, all_files) = classify_files(
+        providers(&items).map(|provider| file_type(&provider).is_some()),
+        contents_limit.is_some(),
+    );
+    if any_file && events.contains(EventKind::FileDrop) {
+        if let Some(limit) = contents_limit {
+            // SAFETY: UIDropSession.localDragSession is nil for inter-app drags.
+            let local: Option<Retained<AnyObject>> =
+                unsafe { msg_send![session, localDragSession] };
+            if local.is_some() || !all_files {
+                return None;
+            }
+            let count = items.len();
+            Some(Offer::Contents {
+                count: count.min(limit + 1),
+                allowed: count <= limit,
+            })
+        } else {
+            Some(Offer::Files)
+        }
+    } else if !any_file
         && events.contains(EventKind::TextDrop)
-        && providers(&items(session)).any(|p| has_text(&p))
+        && providers(&items).any(|p| has_text(&p))
     {
         Some(Offer::Text)
     } else {
@@ -282,19 +312,6 @@ fn file_name(suggested: &str, written: &std::path::Path) -> String {
 pub(crate) struct Destination {
     pub(crate) request: Arc<FilePickRequest>,
     pub(crate) pending: Option<Arc<Pending>>,
-}
-
-pub(crate) fn external_count(session: &AnyObject, _limit: usize) -> Option<usize> {
-    // SAFETY: UIDropSession.localDragSession is nil for inter-app drags.
-    let local: Option<Retained<AnyObject>> = unsafe { msg_send![session, localDragSession] };
-    if local.is_some() {
-        return None;
-    }
-    let items = items(session);
-    let count = items.len();
-    providers(&items)
-        .all(|p| file_type(&p).is_some())
-        .then_some(count)
 }
 
 fn read_file(
@@ -584,6 +601,25 @@ mod tests {
     use nsh_core::picker::PickedStatus;
 
     use super::{file_name, read_file};
+
+    #[test]
+    fn file_offers_scan_each_provider_once_and_reject_mixed_batches() {
+        use std::cell::Cell;
+        for flags in [vec![true, false], vec![false, true]] {
+            let scanned = Cell::new(0);
+            let result = super::classify_files(
+                flags
+                    .into_iter()
+                    .inspect(|_| scanned.set(scanned.get() + 1)),
+                true,
+            );
+            assert_eq!(result, (true, false));
+            assert_eq!(scanned.get(), 2);
+        }
+        assert_eq!(super::classify_files([true, true], true), (true, true));
+        assert_eq!(super::classify_files([false, false], true), (false, false));
+        assert_eq!(super::classify_files([], true), (false, false));
+    }
 
     #[test]
     fn drops_read_only_regular_files_within_the_limit() {

@@ -140,6 +140,7 @@ impl DevSession {
                 window,
                 application,
                 limits,
+                extensions,
             } => {
                 let result = (|| -> Result<_, String> {
                     let mut bundle = match format {
@@ -159,6 +160,7 @@ impl DevSession {
                         .with_app_id(app_id.as_deref())
                         .with_main_window(window.as_deref())
                         .with_application(application.as_deref())
+                        .with_extensions(dev_extensions(extensions))
                         .with_capabilities_json(capabilities.as_deref())?;
                     Ok((bundle, Limits::development(limits.as_deref())?))
                 })();
@@ -427,12 +429,17 @@ impl Diagnostics {
             }
             self.lines = String::from_utf8_lossy(&bytes)
                 .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control() || *c == '\n')
                 .collect();
             for error in &self.errors {
                 self.lines.push('\n');
-                self.lines
-                    .extend(error.chars().filter(|c| !c.is_control() || *c == '\t'));
+                self.lines.extend(
+                    error
+                        .chars()
+                        .map(|c| if c == '\t' { ' ' } else { c })
+                        .filter(|c| !c.is_control()),
+                );
             }
             self.refresh = Instant::now() + Duration::from_millis(250);
         }
@@ -463,4 +470,29 @@ impl Diagnostics {
         )
         .render(hint, buffer);
     }
+}
+
+/// The extensions the dev server sends with the app (`nsh run --extension`),
+/// as the engine runs them: from source, on no trial.
+fn dev_extensions(
+    extensions: Vec<nsh_dev::protocol::DevExtension>,
+) -> Vec<nsh_engine::LaunchedExtension> {
+    extensions
+        .into_iter()
+        .filter_map(|e| {
+            let id = e.id.clone();
+            let extension = nsh_engine::LaunchedExtension::development(
+                e.id,
+                e.version,
+                e.build,
+                &e.api,
+                e.source,
+                e.source_map,
+            );
+            if extension.is_none() {
+                log::warn!("extension {id}: API {:?} is not MAJOR.MINOR", e.api);
+            }
+            extension
+        })
+        .collect()
 }

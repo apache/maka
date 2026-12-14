@@ -282,6 +282,11 @@ fn prepare_native(
             "native Windows process security environments are unavailable".into(),
         ));
     }
+    if !mxc::supports_deny_paths() {
+        return Ok(NativePreparation::Unsupported(
+            "this Windows build cannot enforce native MXC deny paths".into(),
+        ));
+    }
     let registry = guards::registry_root()?;
     maka_event_log::root::private_directory(&registry)?;
     let ceiling = Policy {

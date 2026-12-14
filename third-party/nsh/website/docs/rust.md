@@ -726,8 +726,9 @@ The rest of the function (tokens, setups, files, modules, any other code) is kep
 even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
 `cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
 never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
-with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
-whole set.
+with that code ([Split bundles](./web.md#split-bundles)). A Rust app's root (`"root"`) on the web registers the set
+in the same parts: a component it makes only by name (`ComponentElement::by_name`) is downloaded the first time it is
+made, and the rest is in `nsh.wasm` ([Rust apps](./web.md#rust-apps)). Native runners link the whole set.
 
 The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
 from the function as written and from its parts, and links the set whole if they register anything differently

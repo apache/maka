@@ -77,6 +77,8 @@ static NEXT_ROOT_INSTANCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::
 
 pub struct RootOwner {
     instance_id: u64,
+    configuration_connection: std::sync::Arc<crate::connection::SharedConnectionSlot>,
+    configuration_change_revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     configuration_policy_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     runtime_policy_revision: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
     capability_changes: tokio::sync::watch::Sender<()>,
@@ -207,6 +209,18 @@ impl RootOwner {
         self.runtime_policy_revision.clone()
     }
 
+    /// Shares the single physical configuration SQLite writer across ConfigurationStore handles on this Root.
+    pub fn configuration_connection_slot(
+        &self,
+    ) -> std::sync::Arc<crate::connection::SharedConnectionSlot> {
+        self.configuration_connection.clone()
+    }
+
+    /// Monotonic configuration mutation counter shared across ConfigurationStore handles on this Root.
+    pub fn configuration_change_revision(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.configuration_change_revision.clone()
+    }
+
     /// Invalidates capability reads in this live Root; never a grant or a physical proof.
     pub fn capability_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.capability_changes.subscribe()
@@ -293,6 +307,8 @@ impl RootOwner {
             open_verified_marker(&marker_path, &marker)?;
         Ok(Self {
             instance_id: NEXT_ROOT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            configuration_connection: Default::default(),
+            configuration_change_revision: Default::default(),
             configuration_policy_gate: Default::default(),
             runtime_policy_revision: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
             capability_changes: tokio::sync::watch::channel(()).0,

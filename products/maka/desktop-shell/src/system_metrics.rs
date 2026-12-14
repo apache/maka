@@ -24,10 +24,10 @@
 //! formatted display text.
 
 use nsh_engine::{HostCall, HostChannel, JsonValue};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use serde::Serialize;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CpuMetrics {
@@ -38,7 +38,7 @@ pub(crate) struct CpuMetrics {
     pub(crate) tick_wrap_bits: u8,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MemoryMetrics {
@@ -52,7 +52,7 @@ pub(crate) struct MemoryMetrics {
     pub(crate) page_size_bytes: u64,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiskMetrics {
@@ -62,7 +62,7 @@ pub(crate) struct DiskMetrics {
     pub(crate) used_bytes: u64,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum PowerSource {
@@ -71,7 +71,7 @@ pub(crate) enum PowerSource {
     Unknown,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BatteryMetrics {
@@ -85,7 +85,7 @@ pub(crate) struct BatteryMetrics {
     pub(crate) time_to_full_minutes: Option<i64>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SystemMetricsSnapshot {
@@ -154,7 +154,7 @@ pub(crate) fn collect_snapshot() -> SystemMetricsSnapshot {
 
 /// Computes memory metrics aligned with macOS Activity Monitor:
 /// `used_bytes = (internal_pages - purgeable_pages) * page_size + wired_bytes + compressed_bytes`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn compute_memory_metrics(
     total_bytes: u64,
     active_pages: u64,
@@ -188,7 +188,7 @@ fn compute_memory_metrics(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn compute_battery_percent(current: i64, max: i64) -> f64 {
     if max <= 0 {
         return 0.0;
@@ -198,7 +198,7 @@ fn compute_battery_percent(current: i64, max: i64) -> f64 {
 
 /// Filters IOKit time-remaining estimates by active battery state so plugged-in
 /// or full states never leak stale `0`-minute placeholders from IOKit.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn normalize_battery_times(
     power_source: PowerSource,
     is_charging: bool,

@@ -471,7 +471,7 @@ impl RootStore {
             let fetch = self
                 .log
                 .connection
-                .run(|connection| crate::content::packs::fetch_repack_candidates(connection))
+                .run(crate::content::packs::fetch_repack_candidates)
                 .await?;
             match fetch {
                 crate::content::packs::RepackFetch::Done => break,

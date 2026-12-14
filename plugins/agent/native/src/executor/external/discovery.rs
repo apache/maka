@@ -67,6 +67,7 @@ pub(super) async fn discover_runtime(
         runtime::Resolution::Missing => {
             serde_json::json!({"installation":{"kind":"not_found"},"authentication":{"kind":"unknown"},"models":{"kind":"unavailable"}})
         }
+        #[cfg(windows)]
         runtime::Resolution::UnsupportedBatch => {
             serde_json::json!({"installation":{"kind":"unsupported","detail":runtime::BATCH_SHIM_UNSUPPORTED},"authentication":{"kind":"unknown"},"models":{"kind":"unavailable"}})
         }

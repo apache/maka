@@ -1546,3 +1546,257 @@ mount(App);
     );
     assert!(frames > 2, "the tabs were paced over frames ({frames})");
 }
+
+/// `onPrefetch` tells the app which rows come next, past the rendered
+/// ones, as a list opens and as it scrolls, each once.
+#[test]
+fn list_prefetch_reports_the_rows_ahead() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = Array.from({ length: 200 }, (_, i) => i);
+const seen = signal("none");
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`prefetch ${seen()}`}</Text>
+      <List each={rows} estimatedItemSize={50} style={{ flex: 1 }}
+            onPrefetch={(e) => seen.set(`${e.first}-${e.last}`)}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let drain = |wait: u64| {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(wait)).ok()).collect::<Vec<_>>()
+    };
+    let label = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(texts)
+            .rfind(|t| t.starts_with("prefetch "))
+    };
+    let batches = drain(500);
+    let shown: Vec<String> = batches.iter().flat_map(texts).collect();
+    let rendered = (0..200)
+        .filter(|i| shown.contains(&format!("row {i}")))
+        .max()
+        .expect("rows rendered");
+    // The six rows past the last rendered one, before they render.
+    let opened = label(&batches).expect("onPrefetch ran as the list opened");
+    assert_eq!(
+        opened,
+        format!("prefetch {}-{}", rendered + 1, rendered + 6)
+    );
+    assert!(!shown.contains(&format!("row {}", rendered + 1)));
+    let list = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    // Scrolled down: rows further on, past the first lookahead.
+    engine.control().scroll(
+        list,
+        nsh_core::geometry::point(px(0.0), px(1000.0)),
+        u32::MAX,
+    );
+    let next = label(&drain(500)).expect("onPrefetch ran as the list scrolled");
+    let first: u32 = next["prefetch ".len()..]
+        .split('-')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(first > rendered + 6, "{next}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scroll_deltas_do_not_cross_observed_phase_boundaries() {
+    use nsh_core::{EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+const note = (value: string) => log.update(s => s + value + " ");
+const rows = Array.from({ length: 50 }, (_, i) => i);
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <List testID="reader" each={rows} estimatedItemSize={40} style={{ height: 180 }}
+          scrollEventThrottle={60000}
+          onScroll={e => note(e.delta.y + "@" + e.offset.y)}
+          onScrollDragStart={() => note("start")} onScrollDragEnd={() => note("release")}
+          onMomentumStart={() => note("glide")} onMomentumEnd={() => note("stop")}
+          onScrollEnd={() => note("rest")}>
+      {() => <View style={{ height: 40 }} />}
+    </List>
+    <Scroll testID="peer" style={{ height: 100 }} onScroll={e => note("peer:" + e.delta.y)}>
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let id = |name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let reader = id("reader");
+    let peer = id("peer");
+    let control = app.engine.control();
+    let at = |y| point(px(0.0), px(y));
+    let phase = |event, y| control.dispatch_event(reader, event, EventPayload::Scroll(at(y)));
+    control.scroll(peer, at(5.0), u32::MAX);
+    control.scroll(reader, at(60.0), u32::MAX);
+    phase(EventKind::ScrollDragStart, 60.0);
+    control.scroll(reader, at(100.0), u32::MAX);
+    control.scroll(reader, at(108.0), u32::MAX);
+    phase(EventKind::ScrollDragEnd, 108.0);
+    phase(EventKind::MomentumStart, 108.0);
+    control.scroll(peer, at(12.0), u32::MAX);
+    control.scroll(reader, at(128.0), u32::MAX);
+    app.settle(|_, _| {});
+    let first = "60@60 start 48@108 release glide peer:12";
+    assert!(
+        app.texts.values().any(|s| s.trim() == first),
+        "{:?}",
+        app.texts
+    );
+
+    phase(EventKind::MomentumEnd, 128.0);
+    phase(EventKind::ScrollEnd, 128.0);
+    control.scroll(reader, at(110.0), u32::MAX);
+    phase(EventKind::ScrollEnd, 110.0);
+    app.settle(|_, _| {});
+    let expected = format!("{first} 20@128 stop rest -18@110 rest");
+    assert!(
+        app.texts.values().any(|s| s.trim() == expected),
+        "{:?}",
+        app.texts
+    );
+}
+
+/// A `<List>` growing in small increments reports committed measured content
+/// sizes through `onContentSizeChange({ size })` without scrolling, skips
+/// transient `estimatedItemSize` values while new visible rows bind, and
+/// suppresses duplicate callbacks when the content size does not change.
+#[test]
+fn list_reports_on_content_size_change_in_small_steps() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const tailHeight = signal(36);
+const rows = signal<number[]>([]);
+const log = signal<string[]>([]);
+const bumps = signal(0);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`sizes:${log().join(",")}`}</Text>
+      <Text>{`bumps:${bumps()}`}</Text>
+      <View testID="append" onPress={() => rows.set([1])}>
+        <Text>append</Text>
+      </View>
+      <View testID="grow" onPress={() => tailHeight.update((h) => h + 20)}>
+        <Text>grow</Text>
+      </View>
+      <View testID="noop" onPress={() => bumps.update((n) => n + 1)}>
+        <Text>noop</Text>
+      </View>
+      <List
+        each={rows()}
+        estimatedItemSize={80}
+        style={{ width: 300, height: 200 }}
+        onContentSizeChange={({ size }) =>
+          log.update((items) => [...items, `${Math.round(size.width)}x${Math.round(size.height)}`])
+        }
+      >
+        {() => <View style={{ height: tailHeight() }}><Text>tail</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let drain = |wait: u64| {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(wait)).ok()).collect::<Vec<_>>()
+    };
+    let last_text = |batches: &[MountBatch], prefix: &str| {
+        batches
+            .iter()
+            .flat_map(texts)
+            .rfind(|t| t.starts_with(prefix))
+    };
+    let batches = drain(400);
+    let mut ids = rustc_hash::FxHashMap::default();
+    for item in batches.iter().flat_map(|b| &b.items) {
+        if let MountItem::ViewProps { id, props } = item
+            && let Some(test_id) = props.test_id.as_deref()
+        {
+            ids.insert(test_id.to_owned(), *id);
+        }
+    }
+    assert_eq!(
+        last_text(&batches, "sizes:").as_deref(),
+        Some("sizes:300x0"),
+        "initial empty list size"
+    );
+
+    // Append a 36 pt row with estimatedItemSize=80: must report 300x36 directly,
+    // never a transient 300x80 estimate.
+    engine.control().dispatch_event(
+        ids["append"],
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    let after_append = drain(400);
+    assert_eq!(
+        last_text(&after_append, "sizes:").as_deref(),
+        Some("sizes:300x0,300x36")
+    );
+
+    // Grow the tail row in small 20 pt steps (36 -> 56 -> 76 -> 96) without scrolling.
+    for expected in [
+        "sizes:300x0,300x36,300x56",
+        "sizes:300x0,300x36,300x56,300x76",
+        "sizes:300x0,300x36,300x56,300x76,300x96",
+    ] {
+        engine.control().dispatch_event(
+            ids["grow"],
+            nsh_core::EventKind::Press,
+            nsh_core::EventPayload::None,
+        );
+        let step = drain(300);
+        assert_eq!(last_text(&step, "sizes:").as_deref(), Some(expected));
+    }
+
+    // Unrelated update must not emit a duplicate `onContentSizeChange`.
+    engine.control().dispatch_event(
+        ids["noop"],
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    let after_noop = drain(300);
+    assert_eq!(last_text(&after_noop, "bumps:").as_deref(), Some("bumps:1"));
+    assert_eq!(last_text(&after_noop, "sizes:"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

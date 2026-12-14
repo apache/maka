@@ -142,7 +142,9 @@ pub async fn snapshot_prompt(
         let mut cursor = source.open(0);
         while let Some(message) = cursor.next().await? {
             check(cancellation)?;
-            builder.append_recipe(&message).await?;
+            builder
+                .append_recipe(&message, Some(source.as_ref()))
+                .await?;
         }
         let captured = builder.finish_captured().await?;
         let (released, done) = tokio::sync::oneshot::channel();

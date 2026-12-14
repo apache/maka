@@ -94,19 +94,19 @@ pub fn provide_with_configuration_root(
                             .store()
                             .owned_root()
                             .map_err(|_| "settings_root_unavailable")?;
+                        let storage_tracker_root_id =
+                            (implementation == IMPLEMENTATION).then(|| root.root_id().to_owned());
                         let store = Arc::new(
                             maka_config::ConfigurationStore::for_root(injected.unwrap_or(root))
                                 .await
                                 .map_err(|_| "settings_store_unavailable")?,
                         );
-                        if implementation == IMPLEMENTATION {
-                            storage::spawn_background_warmup(persistence.store().clone());
-                        }
                         Ok::<_, String>(Arc::new(service::Settings {
                             source: persistence.source().clone(),
                             catalog,
                             configuration: store,
                             log: persistence.store().clone(),
+                            storage_tracker_root_id,
                             channel_deployment: Arc::new(channels::DeploymentIndex::new(
                                 persistence.plan(),
                             )),

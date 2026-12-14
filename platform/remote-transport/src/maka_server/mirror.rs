@@ -2023,9 +2023,11 @@ PRAGMA user_version = 2;
             },
         );
 
-        let mut limits = crate::maka_server::MakaServerLimits::default();
-        limits.mirror_transcript_bytes = std::num::NonZeroUsize::new(1200).unwrap();
-        limits.mirror_transcript_rows = std::num::NonZeroU32::new(3).unwrap();
+        let limits = crate::maka_server::MakaServerLimits {
+            mirror_transcript_bytes: std::num::NonZeroUsize::new(1200).unwrap(),
+            mirror_transcript_rows: std::num::NonZeroU32::new(3).unwrap(),
+            ..Default::default()
+        };
 
         let mut cursor = None;
         let mut pages = Vec::new();
@@ -2037,7 +2039,7 @@ PRAGMA user_version = 2;
                 true,
                 cursor,
                 None,
-                limits.clone(),
+                limits,
             )
             .unwrap();
             let encoded = serde_json::to_vec(&page).unwrap().len();
@@ -2130,11 +2132,11 @@ PRAGMA user_version = 2;
             true,
             None,
             None,
-            limits.clone(),
+            limits,
         )
         .unwrap();
         let exact_tight_bytes = serde_json::to_vec(&full_tight).unwrap().len();
-        let mut tight_limits = limits.clone();
+        let mut tight_limits = limits;
         tight_limits.mirror_transcript_bytes =
             std::num::NonZeroUsize::new(exact_tight_bytes + 5).unwrap();
         let tight_page = transcript::get_session_transcript(
@@ -2144,7 +2146,7 @@ PRAGMA user_version = 2;
             true,
             None,
             None,
-            tight_limits.clone(),
+            tight_limits,
         )
         .unwrap();
         assert_eq!(tight_page.messages.len(), 1);
@@ -2175,7 +2177,7 @@ PRAGMA user_version = 2;
             true,
             None,
             None,
-            tight_limits.clone(),
+            tight_limits,
         )
         .unwrap();
         assert!(

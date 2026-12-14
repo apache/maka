@@ -59,6 +59,10 @@ pub(super) struct Finger {
     /// Milliseconds since the drag began: a display frame per step of the
     /// drag, then the app's time while `dragAndHold` leaves it down.
     time: f64,
+    /// The app's time ([`Headless::event_time`]) when the finger went
+    /// down: its touches are timed from there by `time`, so a drag's
+    /// speed is its frames', however fast the host runs them.
+    down: f64,
     velocity: VelocityTracker,
     target: NodeId,
     /// Where the target's bounds start in the root, for touches' locations.
@@ -227,16 +231,21 @@ impl Headless {
             .then_some(press.as_ref())
             .flatten()
             .filter(|press| press.events.contains(EventKind::LongPress))
-            .and_then(|press| {
-                Duration::try_from_secs_f64(f64::from(press.long_delay.max(0.0)) / 1000.0).ok()
+            .map(|press| {
+                let delay = crate::duration::long_press_delay(press.long_delay)?;
+                self.clock
+                    .now()
+                    .checked_add(delay)
+                    .ok_or_else(crate::duration::clock_range)
             })
-            .map(|delay| self.clock.now() + delay);
+            .transpose()?;
 
         let mut finger = Finger {
             pointer,
             start,
             at: start,
             time: 0.0,
+            down: self.event_time(self.clock.now()),
             velocity: VelocityTracker::default(),
             target,
             origin: bounds.origin,
@@ -373,7 +382,9 @@ impl Headless {
             self.cancel_press(finger);
         }
         match finger.mode {
-            Mode::Pan(view) => self.animator.pan_moved(view, point(tx, ty)),
+            Mode::Pan(view) => self
+                .animator
+                .pan_moved(view, point(tx, ty), &mut self.screen),
             Mode::Scroll(view, from, origin) => {
                 let along = if self.scroll_horizontal(view) {
                     origin.x - at.x
@@ -411,7 +422,8 @@ impl Headless {
         match finger.mode {
             Mode::Pan(view) => {
                 let (tx, ty) = (finger.at.x - finger.start.x, finger.at.y - finger.start.y);
-                self.animator.pan_moved(view, point(tx, ty));
+                self.animator
+                    .pan_moved(view, point(tx, ty), &mut self.screen);
                 self.pan_end(view, &finger);
             }
             Mode::Scroll(view, ..) => self.scroll_released(view),
@@ -444,9 +456,10 @@ impl Headless {
     fn finger_touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
         let event = TouchEvent {
             phase,
-            // The app's clock now, as keys are timed: a drag's frames move
-            // it, and on the system's clock they take what they take.
-            timestamp: self.event_time(self.clock.now()),
+            // On the app's clock, as keys are timed, but spaced by the
+            // finger's own frames: on the system's clock a frame that
+            // renders early must not speed the drag up (#5346).
+            timestamp: finger.down + finger.time,
             points: vec![TouchPoint {
                 id: 1,
                 target: finger.target,
@@ -496,7 +509,7 @@ impl Headless {
     }
 
     fn pan_start(&mut self, view: NodeId, finger: &Finger) {
-        self.animator.pan_began(view);
+        self.animator.pan_began(view, &mut self.screen);
         let payload = self.pan_payload(view, Point::default(), finger);
         self.send(view, EventKind::PanStart, payload);
     }
@@ -593,7 +606,7 @@ impl Headless {
         if offset < Points::ZERO {
             self.scroll_to(view, Points::ZERO);
         }
-        self.animator.scroll_ended(view);
+        self.animator.scroll_ended(view, &mut self.screen);
         self.send(view, EventKind::ScrollEnd, self.scroll_payload(view));
     }
 
@@ -676,9 +689,10 @@ impl Headless {
         }
         let (x, y, applied, horizontal) = (scroll.x, scroll.y, scroll.applied, scroll.horizontal);
         self.engine.control().scroll(view, point(x, y), applied);
-        self.animator.scrolled(view, point(x, y));
+        self.animator.scrolled(view, point(x, y), &mut self.screen);
         if !horizontal {
-            self.animator.pulled(view, Points((-y.0).max(0.0)));
+            self.animator
+                .pulled(view, Points((-y.0).max(0.0)), &mut self.screen);
         }
     }
 
@@ -719,11 +733,10 @@ impl Headless {
         }
         let pick = self.screen.view(&parsed);
         let target = self.picked(pick, selector, "view")?;
-        let bounds = self
+        let at = self
             .screen
-            .bounds_in_root(target)
+            .drawn_center(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
-        let at = bounds.center();
         // A view around the target that takes the pointer hears it with the
         // target inside (a chart's plot over its labels): only a view over
         // it (a hit layer) takes its place.
@@ -768,14 +781,11 @@ impl Headless {
     }
 
     /// The mouse at `at` in the root, as view `id` hears it: where it is in
-    /// the view, no modifier keys and no button down.
+    /// the view (its transforms undone), no modifier keys and no button
+    /// down.
     fn mouse_at(&self, id: NodeId, at: Point<Points>) -> EventPayload {
-        let origin = self
-            .screen
-            .bounds_in_root(id)
-            .map_or(Point::default(), |b| b.origin);
         EventPayload::Mouse(nsh_core::MouseEvent::new(
-            point(at.x - origin.x, at.y - origin.y),
+            self.screen.local_point(id, at).unwrap_or_default(),
             at,
             self.held,
             None,

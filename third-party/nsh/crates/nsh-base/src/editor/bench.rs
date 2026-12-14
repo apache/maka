@@ -398,3 +398,248 @@ fn bench_diff_wrap_200k() {
     );
     bench_diff_wrap("25k flags, one line", &"🇨🇳".repeat(25_000));
 }
+
+#[test]
+#[ignore]
+fn bench_rows_height_and_widest_200k() {
+    let rust = corpus("rs", &["crates"], LINES);
+    let rust_15k = corpus("rs", &["crates"], 15_000);
+    println!(
+        "200k Rust corpus ({:.2} MB, {} lines), 15k eager corpus ({:.2} KB)",
+        rust.len() as f64 / (1024.0 * 1024.0),
+        LINES,
+        rust_15k.len() as f64 / 1024.0,
+    );
+
+    // 1. rows_height after an edit with soft_wrap enabled (200k lines).
+    {
+        let mut st = state(&rust, "rust");
+        st.display.set_wrap_width(Some(px(600.0)));
+        st.relayout();
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            std::hint::black_box(super::view::rows_content_height(&st));
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_after_edit_soft_wrap_200k",
+            median(&mut times)
+        );
+    }
+
+    // 2. rows_height after an edit unwrapped (200k lazy & 15k eager).
+    {
+        let mut st = state(&rust, "rust");
+        st.display.measure_rows(100..100 + VIEW);
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            std::hint::black_box(super::view::rows_content_height(&st));
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_after_edit_unwrapped_200k",
+            median(&mut times)
+        );
+    }
+    {
+        let mut st = state(&rust_15k, "rust");
+        // Cold eager state: rows_height should not trigger eager measurement of 15k rows.
+        let t_cold = Instant::now();
+        std::hint::black_box(super::view::rows_content_height(&st));
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_cold_15k_eager",
+            t_cold.elapsed()
+        );
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            std::hint::black_box(super::view::rows_content_height(&st));
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "rows_height_after_edit_15k_eager",
+            median(&mut times)
+        );
+    }
+
+    // 3. measure_rows + widest_row after editing a non-widest line (200k unwrapped).
+    {
+        let mut st = state(&rust, "rust");
+        // Put a uniquely wide line at row 50 so line 100 is never the widest.
+        let wide_at = st.buffer.line_end(50);
+        typed(&mut st, wide_at, &"W".repeat(400));
+        st.display.measure_rows(45..165);
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            typed(&mut st, at, "a");
+            let t = Instant::now();
+            st.display.measure_rows(100..100 + VIEW);
+            std::hint::black_box(st.content_size().width);
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "measure_and_widest_after_edit_200k",
+            median(&mut times)
+        );
+    }
+
+    // 4. Edit + widest_row on a 15k eager file (non-widest line vs shrinking widest line).
+    {
+        let mut st = state(&rust_15k, "rust");
+        let wide_at = st.buffer.line_end(50);
+        typed(&mut st, wide_at, &"W".repeat(400));
+        let _ = st.content_size().width;
+        let mut times = Vec::new();
+        for _ in 0..25 {
+            let at = st.buffer.line_end(100);
+            let t = Instant::now();
+            typed(&mut st, at, "a");
+            std::hint::black_box(st.content_size().width);
+            times.push(t.elapsed());
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "edit_and_widest_15k_eager",
+            median(&mut times)
+        );
+
+        // Control: shrinking the unique widest line (still requires rescanning).
+        let mut shrink_times = Vec::new();
+        for _ in 0..15 {
+            let start = st.buffer.line_start(50);
+            let end = st.buffer.line_end(50);
+            let t = Instant::now();
+            if let Outcome::Edited(changes) =
+                st.editing(40, |e| e.replace(vec![(end - 1..end, String::new())]))
+            {
+                st.changed(&changes);
+            }
+            std::hint::black_box(st.content_size().width);
+            shrink_times.push(t.elapsed());
+            assert_eq!(st.buffer.line_end(50), end - 1);
+            assert!(st.buffer.line_end(50) > start + 200);
+        }
+        println!(
+            "{:<38} {:>9.2?}",
+            "shrink_widest_15k_eager_control",
+            median(&mut shrink_times)
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_local_folding_200k() {
+    let rust = corpus("rs", &["crates"], LINES);
+    let mut st = state(&rust, "rust");
+    println!(
+        "200k Rust corpus ({:.2} MB, {} lines)",
+        rust.len() as f64 / (1024.0 * 1024.0),
+        st.buffer.line_count(),
+    );
+
+    // Warm up and measure full-file fold_ranges (used by foldAll / foldLevel).
+    let mut full_times = Vec::new();
+    let mut full_count = 0usize;
+    for _ in 0..7 {
+        let t = Instant::now();
+        let ranges = super::fold::fold_ranges(&st.buffer, st.options.tab_size);
+        full_count = std::hint::black_box(ranges.len());
+        full_times.push(t.elapsed());
+    }
+    println!(
+        "fold_ranges_full_200k:       {:>9.2?} ({full_count} folds)",
+        median(&mut full_times)
+    );
+
+    // Find a foldable line near line 100 for toggle / recursive fold tests.
+    let fold_line = (100..500)
+        .find(|&l| st.gutter_row(st.display.line_row(l)).fold.is_some())
+        .expect("a foldable line near line 100");
+
+    // 1. Typing + 60 visible gutter rows at top / mid / end.
+    for (name, line) in [
+        ("type_and_gutter_top", 100usize),
+        ("type_and_gutter_mid", LINES / 2),
+        ("type_and_gutter_end", LINES - 100),
+    ] {
+        let mut times = Vec::new();
+        let top = line.saturating_sub(10);
+        for _ in 0..15 {
+            let at = st.buffer.line_end(line);
+            let t = Instant::now();
+            typed(&mut st, at, "a");
+            for r in top..(top + VIEW).min(st.display.row_count()) {
+                std::hint::black_box(st.gutter_row(r));
+            }
+            times.push(t.elapsed());
+        }
+        println!("{name:<28} {:>9.2?}", median(&mut times));
+    }
+
+    // 2. Gutter-only cost for 60 visible rows right after an edit.
+    let mut gutter_times = Vec::new();
+    for _ in 0..15 {
+        let at = st.buffer.line_end(100);
+        typed(&mut st, at, "a");
+        let t = Instant::now();
+        for r in 100..100 + VIEW {
+            std::hint::black_box(st.gutter_row(r));
+        }
+        gutter_times.push(t.elapsed());
+    }
+    println!(
+        "{:<28} {:>9.2?}",
+        "gutter_60_rows_after_edit",
+        median(&mut gutter_times)
+    );
+
+    // 3. Fold + unfold right after an edit.
+    let mut toggle_times = Vec::new();
+    for _ in 0..11 {
+        let at = st.buffer.line_end(fold_line.saturating_sub(5));
+        typed(&mut st, at, "a");
+        let t = Instant::now();
+        assert!(st.set_fold(fold_line, Some(true)));
+        assert!(st.set_fold(fold_line, Some(false)));
+        toggle_times.push(t.elapsed());
+    }
+    println!(
+        "{:<28} {:>9.2?}",
+        "fold_toggle_after_edit",
+        median(&mut toggle_times)
+    );
+
+    // 4. Recursive fold + unfold right after an edit.
+    let mut rec_times = Vec::new();
+    for _ in 0..11 {
+        let at = st.buffer.line_end(fold_line.saturating_sub(5));
+        typed(&mut st, at, "a");
+        let t = Instant::now();
+        assert!(st.fold_recursive(fold_line));
+        assert!(st.unfold_recursive(fold_line));
+        rec_times.push(t.elapsed());
+    }
+    println!(
+        "{:<28} {:>9.2?}",
+        "fold_recursive_after_edit",
+        median(&mut rec_times)
+    );
+}

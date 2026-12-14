@@ -30,6 +30,7 @@ pub(crate) struct Settings {
     pub catalog: Arc<maka_providers::catalog::Catalog>,
     pub configuration: Arc<maka_config::ConfigurationStore>,
     pub log: Arc<maka_event_log::root_store::RootStore>,
+    pub storage_tracker_root_id: Option<String>,
     pub channel_deployment: Arc<super::channels::DeploymentIndex>,
     pub usage_limits_cache:
         Arc<super::usage_cache::UsageLimitsCache<super::usage_cache::UsageLimitsKey>>,
@@ -828,7 +829,12 @@ impl NativeOwner for Settings {
     fn close(&self) -> BoxFuture<'static, Result<(), String>> {
         let store = self.configuration.clone();
         let usage_limits_cache = self.usage_limits_cache.clone();
+        let storage_tracker_root_id = self.storage_tracker_root_id.clone();
+        let instance_id = self.log.instance_id();
         Box::pin(async move {
+            if let Some(root_id) = storage_tracker_root_id {
+                super::storage::evict_tracker_for_root(&root_id, instance_id);
+            }
             let cache_closed = usage_limits_cache.close().await;
             let store_closed = store
                 .shutdown()

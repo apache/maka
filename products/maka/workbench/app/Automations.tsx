@@ -115,7 +115,7 @@ import {
   selectedRowStyle,
   stateLayer,
   textTooltip,
-  toolbarControlStyle,
+  headerControlStyle,
   type BrowserHeader,
 } from './ui';
 
@@ -2547,7 +2547,7 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
         tooltip={textTooltip(() => tr('Automations ({count})', { count: activeCount() }), 'bottom')}
         onPress={props.open}
         style={{
-          ...toolbarControlStyle(),
+          ...headerControlStyle(),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 4,

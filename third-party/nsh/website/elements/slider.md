@@ -161,6 +161,21 @@ const price = signal<[number, number]>([200, 800]);
 | `onChange` | `.on_change(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | The user asked for a new value: a press on the track, a step of a drag, a key, a screen reader's increment or decrement. |
 | `onChangeEnd` | `.on_change_end(\|value: &SliderValue\| ..)` | `{ value: number \| [number, number] }` | The change ended: the pointer lifted, a key or a screen reader's step was done. Once per change. |
 
+## Ref methods
+
+Use `SliderRef` from `nsh/base` to move the keyboard focus to a thumb. For example, a volume control can call
+`volume.focus()` when its popover opens so the arrow keys adjust the volume immediately. Focusing a thumb leaves
+the value unchanged. A disabled slider leaves the focus where it is.
+
+| TypeScript | Rust (`SliderApi`) | Target |
+|---|---|---|
+| `focus()` | `focus(None)` | The only thumb, or the first Tab stop of a range (its start). |
+| `focus("start")` | `focus(Some(SliderThumb::Start))` | The lower value. |
+| `focus("end")` | `focus(Some(SliderThumb::End))` | The upper value. |
+
+For a single value, all three calls focus the same thumb. For the slider's host view, use `ref.node` in TypeScript
+and `ComponentRef::node()` in Rust.
+
 ## Parts
 
 | Part | Inside | Styled with |
@@ -254,8 +269,9 @@ keys:
 | Page Up, Page Down | A tenth of the range up or down (along the scale), by at least one step. |
 | Home, End | As far down or up as the thumb goes (a range's start up to its end). |
 
-In a right-to-left layout a horizontal slider runs from the right, its `min` at the right end: Left is a step up and
-Right a step down, and a drag to the left raises the value. A vertical slider keeps Right and Up as a step up.
+The horizontal slider follows its track's layout direction, including a `direction` set by an ancestor.
+In a right-to-left track its `min` is at the right end: Left is a step up, Right a step down, and a drag to the left
+raises the value. A vertical slider keeps Right and Up as a step up.
 
 Each key that changes the value reports `onChange` and then `onChangeEnd`. Arrows and pages repeat while held. The keys
 reach the slider only while no text input edits.
@@ -264,7 +280,8 @@ reach the slider only while no text input edits.
 
 - Each thumb is an adjustable element (`"adjustable"`, a slider in the browser) with its label, its value and the
   values it can take: a range's start from `min` up to the end, its end from the start up to `max`, so screen readers
-  read and set both. The value is spoken as the number with the step's decimals (`2.5`).
+  read and set both. The value is spoken with the decimals of `min`, `max`, and `step` (`2.5`). When `step` is `0`, 1%
+  of the range sets the step's decimals.
 - A screen reader's increment and decrement actions (VoiceOver's swipe up and down) step the thumb, as the arrow keys
   do.
 - The thumbs are the slider's elements for screen readers, named by `accessibilityLabel` (and a range's start by
