@@ -20,6 +20,7 @@
 import { computed, keymap, platform, View } from 'nsh';
 import { quickToolsSettings } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { appearance } from './appearance';
+import { appUpdater } from './appUpdater';
 import { tr } from './locale';
 import {
   SettingsBody,
@@ -108,8 +109,15 @@ export function TrayMenuSettings() {
     for (const tool of liveTools()) map.set(tool.key, tool);
     return map;
   });
+  const updatesAvailable = computed(() => {
+    if (!appUpdater.supported) return false;
+    const state = appUpdater.snapshot();
+    return state !== null && state.channel !== 'dev';
+  });
   const unaddedSystem = computed(() =>
-    ALL_TRAY_SYSTEM_ACTIONS.filter((id) => !hasTraySystemAction(items(), id)),
+    ALL_TRAY_SYSTEM_ACTIONS.filter(
+      (id) => !hasTraySystemAction(items(), id) && (id !== 'check-updates' || updatesAvailable()),
+    ),
   );
   const unaddedTools = computed(() =>
     liveTools().filter((tool) => !hasTrayToolAction(items(), tool.key)),
@@ -246,10 +254,13 @@ export function TrayMenuSettings() {
             }
             if (current().kind === 'system') {
               const id = () => (current() as Extract<TrayMenuEntry, { kind: 'system' }>).id;
-              const hidden = () => id() === 'quick-launcher' && !quickToolsEnabled();
+              const hiddenByQuickTools = () => id() === 'quick-launcher' && !quickToolsEnabled();
+              const hiddenByUpdates = () => id() === 'check-updates' && !updatesAvailable();
+              const hidden = () => hiddenByQuickTools() || hiddenByUpdates();
               const description = () => {
                 if (id() === 'quit') return tr('Always kept in the menu');
-                if (hidden()) return tr('Hidden while quick tools are off');
+                if (hiddenByQuickTools()) return tr('Hidden while quick tools are off');
+                if (hiddenByUpdates()) return tr('Hidden while updates are unavailable');
                 const shortcut = systemShortcut(id());
                 return shortcut ? `${tr('System')} · ${shortcut}` : tr('System');
               };

@@ -4653,5 +4653,6 @@
   "Open quick tools": "Открыть быстрые инструменты",
   "All available quick tools are in the menu.": "Все доступные быстрые инструменты уже добавлены в меню.",
   "Shown when icon is visible": "Доступно при видимом значке",
-  "{count} items": "{count} пунктов"
+  "{count} items": "{count} пунктов",
+  "Hidden while updates are unavailable": "Скрыто, пока обновления недоступны"
 }

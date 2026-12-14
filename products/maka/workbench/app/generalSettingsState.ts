@@ -18,7 +18,7 @@
  */
 
 import { host as nativeHost } from 'maka/host';
-import { batch, cleanup, signal } from 'nsh';
+import { batch, cleanup, platform, signal } from 'nsh';
 import type { Host } from './host';
 import { applyLanguagePreference, currentLocale, localeAuthorityRoot, tr } from './locale';
 import { errorText, isObservationCancelled, message, UiError } from './text';
@@ -736,7 +736,9 @@ export function createGeneralSettings(
       editor()?.kind === 'appIcon'
         ? tr('appIcon.title')
         : editor()?.kind === 'trayMenu'
-          ? tr('Menu bar menu')
+          ? platform.os === 'macos'
+            ? tr('Menu bar menu')
+            : tr('System tray menu')
           : editor()?.kind === 'theme'
             ? tr('Theme')
             : editor()?.kind === 'promptTemplates'
@@ -988,6 +990,7 @@ export function createGeneralSettings(
         form.kind === 'dictation' ||
         form.kind === 'theme' ||
         form.kind === 'appIcon' ||
+        form.kind === 'trayMenu' ||
         form.kind === 'promptTemplates'
       )
         return;

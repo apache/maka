@@ -4653,5 +4653,6 @@
   "Open quick tools": "빠른 도구 열기",
   "All available quick tools are in the menu.": "사용 가능한 모든 빠른 도구가 메뉴에 추가되어 있습니다.",
   "Shown when icon is visible": "아이콘이 표시될 때 적용됨",
-  "{count} items": "{count}개 항목"
+  "{count} items": "{count}개 항목",
+  "Hidden while updates are unavailable": "업데이트를 사용할 수 없을 때 숨김"
 }

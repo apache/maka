@@ -27,16 +27,13 @@ import {
   defaultTrayClickMode,
   defaultTrayMenuConfig,
   insertTraySeparator,
-  isDefaultTrayMenuConfig,
   moveTrayMenuItem,
-  normalizeTrayMenuConfig,
   normalizeTrayMenuItems,
-  parseTrayMenuConfig,
   removeTrayMenuItem,
   sanitizeTrayMenuShortcut,
-  serializeTrayMenuConfig,
   TRAY_MENU_CONFIG_VERSION,
 } from '../app/trayMenuCore.ts';
+import { resolveSettingsPage } from '../app/settingsSearch.ts';
 
 function makeContext(overrides = {}) {
   const ranSystem = [];
@@ -121,27 +118,49 @@ test('normalizeTrayMenuItems guarantees unique separator IDs even when payload r
   assert.notEqual(sepIds[0], sepIds[1]);
 });
 
-test('parseTrayMenuConfig handles malformed JSON and versioned roundtrip', () => {
-  assert.equal(isDefaultTrayMenuConfig(parseTrayMenuConfig(null, 'macos'), 'macos'), true);
-  assert.equal(
-    isDefaultTrayMenuConfig(parseTrayMenuConfig('{bad json', 'windows'), 'windows'),
-    true,
-  );
+test('resolveSettingsPage resolves cross-plugin quickTools route on initial mount', () => {
+  const settingsInstance = ['settings-ui'];
+  const workbenchInstance = ['workbench-ui'];
+  const pages = [
+    { id: 'general', instance: settingsInstance },
+    { id: 'connections', instance: settingsInstance },
+    { id: 'quickTools', instance: workbenchInstance },
+  ];
+  const sameInstance = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-  const custom = normalizeTrayMenuConfig(
-    {
-      version: 1,
-      clickMode: 'focus',
-      items: [
-        { kind: 'system', id: 'open-maka' },
-        { kind: 'tool', key: 'calculator-ui/tool/calc' },
-      ],
-    },
-    'macos',
+  // Cold start or remote-to-local switch requests quickTools stamped with settings-ui's instance.
+  const requested = { instance: settingsInstance, id: 'quickTools' };
+  const resolved = resolveSettingsPage(
+    pages,
+    requested,
+    (page) => page.id === requested.id && sameInstance(page.instance, requested.instance),
   );
-  const roundtripped = parseTrayMenuConfig(serializeTrayMenuConfig(custom), 'macos');
-  assert.deepEqual(roundtripped, custom);
-  assert.equal(roundtripped.items[roundtripped.items.length - 1]?.id, 'quit');
+  assert.equal(resolved?.id, 'quickTools');
+  assert.deepEqual(resolved?.instance, workbenchInstance);
+
+  // Exact same-instance route still takes precedence when multiple contributions share an id.
+  const duplicatePages = [
+    { id: 'general', instance: workbenchInstance },
+    { id: 'general', instance: settingsInstance },
+  ];
+  const exactReq = { instance: settingsInstance, id: 'general' };
+  const exactResolved = resolveSettingsPage(
+    duplicatePages,
+    exactReq,
+    (page) => page.id === exactReq.id && sameInstance(page.instance, exactReq.instance),
+  );
+  assert.deepEqual(exactResolved?.instance, settingsInstance);
+
+  // Unknown id returns undefined so caller falls back to defaultRoute.
+  const missingReq = { instance: settingsInstance, id: 'nonexistent' };
+  assert.equal(
+    resolveSettingsPage(
+      pages,
+      missingReq,
+      (page) => page.id === missingReq.id && sameInstance(page.instance, missingReq.instance),
+    ),
+    undefined,
+  );
 });
 
 test('system.quit can be reordered freely but can never be removed', () => {

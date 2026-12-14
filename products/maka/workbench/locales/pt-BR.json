@@ -4653,5 +4653,6 @@
   "Open quick tools": "Abrir ferramentas rápidas",
   "All available quick tools are in the menu.": "Todas as ferramentas rápidas disponíveis já estão no menu.",
   "Shown when icon is visible": "Ativo quando o ícone está visível",
-  "{count} items": "{count} itens"
+  "{count} items": "{count} itens",
+  "Hidden while updates are unavailable": "Oculto enquanto as atualizações estão indisponíveis"
 }

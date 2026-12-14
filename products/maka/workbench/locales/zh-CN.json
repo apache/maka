@@ -4653,5 +4653,6 @@
   "Open quick tools": "前往快捷工具",
   "All available quick tools are in the menu.": "所有可用的快捷工具均已添加到菜单中。",
   "Shown when icon is visible": "图标可见时生效",
-  "{count} items": "{count} 项"
+  "{count} items": "{count} 项",
+  "Hidden while updates are unavailable": "更新不可用时自动隐藏"
 }

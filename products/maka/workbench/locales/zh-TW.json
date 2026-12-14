@@ -4653,5 +4653,6 @@
   "Open quick tools": "前往快速工具",
   "All available quick tools are in the menu.": "所有可用的快速工具都已加入選單。",
   "Shown when icon is visible": "圖示可見時生效",
-  "{count} items": "{count} 個項目"
+  "{count} items": "{count} 個項目",
+  "Hidden while updates are unavailable": "更新無法使用時自動隱藏"
 }

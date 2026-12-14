@@ -4653,5 +4653,6 @@
   "Open quick tools": "Open quick tools",
   "All available quick tools are in the menu.": "All available quick tools are in the menu.",
   "Shown when icon is visible": "Shown when icon is visible",
-  "{count} items": "{count} items"
+  "{count} items": "{count} items",
+  "Hidden while updates are unavailable": "Hidden while updates are unavailable"
 }

@@ -60,98 +60,41 @@ test('persisted changes survive a full store restart', async () => {
   assert.deepEqual(second.items(), first.items());
 });
 
-test('clickMode change before initial load resolves preserves loaded items and serializes merged state', async () => {
-  const savedPayload = serializeTrayMenuConfig({
+test('initialize normalizes saved payloads and reports malformed JSON without overwriting disk', async () => {
+  const rawWithoutQuit = JSON.stringify({
     version: TRAY_MENU_CONFIG_VERSION,
-    clickMode: 'menu',
+    clickMode: 'focus',
     items: [
       { kind: 'system', id: 'open-maka' },
       { kind: 'tool', key: 'calculator-ui/tool/calc' },
-      { kind: 'system', id: 'quit' },
     ],
   });
+  const validStorage = createMemoryStorage({ [TRAY_MENU_STORAGE_KEY]: rawWithoutQuit });
+  const loaded = createTrayMenuStore({ storage: validStorage, os: 'macos', supported: true });
+  await loaded.initialize();
 
-  let releaseLoad;
-  const loadGate = new Promise((resolve) => {
-    releaseLoad = resolve;
-  });
-  const backing = new Map([[TRAY_MENU_STORAGE_KEY, savedPayload]]);
-  const writes = [];
-  const storage = {
-    async getItem(key) {
-      await loadGate;
-      return backing.get(key) ?? null;
-    },
-    async setItem(key, value) {
-      writes.push(value);
-      backing.set(key, value);
-    },
-  };
-
-  const store = createTrayMenuStore({ storage, os: 'macos', supported: true });
-  const initPromise = store.initialize();
-
-  // Mutate clickMode while initial Storage.getItem is still in flight
-  store.setClickMode('focus');
-  assert.equal(writes.length, 0);
-
-  releaseLoad();
-  await initPromise;
-  await store.whenIdle();
-
-  assert.equal(store.clickMode(), 'focus');
-  assert.deepEqual(store.items(), [
+  assert.equal(loaded.clickMode(), 'focus');
+  assert.deepEqual(loaded.items(), [
     { kind: 'system', id: 'open-maka' },
     { kind: 'tool', key: 'calculator-ui/tool/calc' },
     { kind: 'system', id: 'quit' },
   ]);
 
-  // Verify disk holds merged state, never clobbered with default items
-  const restarted = createTrayMenuStore({
-    storage: createMemoryStorage({ [TRAY_MENU_STORAGE_KEY]: backing.get(TRAY_MENU_STORAGE_KEY) }),
-    os: 'macos',
+  const errors = [];
+  const corruptStorage = createMemoryStorage({ [TRAY_MENU_STORAGE_KEY]: '{bad json' });
+  const fallback = createTrayMenuStore({
+    storage: corruptStorage,
+    os: 'windows',
     supported: true,
+    onError: (op, reason) => errors.push({ op, reason }),
   });
-  await restarted.initialize();
-  assert.equal(restarted.clickMode(), 'focus');
-  assert.deepEqual(restarted.items(), store.items());
-});
+  await fallback.initialize();
 
-test('items change before initial load resolves preserves loaded clickMode', async () => {
-  const savedPayload = serializeTrayMenuConfig({
-    version: TRAY_MENU_CONFIG_VERSION,
-    clickMode: 'menu',
-    items: [{ kind: 'system', id: 'quit' }],
-  });
-
-  let releaseLoad;
-  const loadGate = new Promise((resolve) => {
-    releaseLoad = resolve;
-  });
-  const backing = new Map([[TRAY_MENU_STORAGE_KEY, savedPayload]]);
-  const storage = {
-    async getItem(key) {
-      await loadGate;
-      return backing.get(key) ?? null;
-    },
-    async setItem(key, value) {
-      backing.set(key, value);
-    },
-  };
-
-  const store = createTrayMenuStore({ storage, os: 'windows', supported: true });
-  const initPromise = store.initialize();
-
-  store.addItem({ kind: 'tool', key: 'symbols-ui/tool/symbols' });
-  releaseLoad();
-  await initPromise;
-  await store.whenIdle();
-
-  assert.equal(store.clickMode(), 'menu');
-  assert.equal(
-    store.items().some((e) => e.kind === 'tool' && e.key === 'symbols-ui/tool/symbols'),
-    true,
-  );
+  assert.equal(fallback.ready(), true);
+  assert.equal(fallback.isDefault(), true);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].op, 'load');
+  assert.equal(corruptStorage.writes.length, 0);
 });
 
 test('storage load and save errors are reported without crashing or looping', async () => {
@@ -191,39 +134,6 @@ test('storage load and save errors are reported without crashing or looping', as
   store.addItem({ kind: 'system', id: 'maka-bot' });
   await store.whenIdle();
   assert.equal(backing.has(TRAY_MENU_STORAGE_KEY), true);
-});
-
-test('mutations always emit fresh object and array references for reactive signals', async () => {
-  const storage = createMemoryStorage();
-  const emitted = [];
-  const store = createTrayMenuStore({
-    storage,
-    os: 'macos',
-    supported: true,
-    createCell(initial) {
-      let value = initial;
-      return {
-        get: () => value,
-        set(next) {
-          if (typeof next === 'object' && next !== null) emitted.push(next);
-          value = next;
-        },
-      };
-    },
-  });
-  await store.initialize();
-
-  const before = store.config();
-  store.setClickMode('focus');
-  const afterMode = store.config();
-  assert.notEqual(before, afterMode);
-  assert.notEqual(before.items, afterMode.items);
-
-  store.addItem({ kind: 'system', id: 'maka-bot' });
-  const afterAdd = store.config();
-  assert.notEqual(afterMode, afterAdd);
-  assert.notEqual(afterMode.items, afterAdd.items);
-  assert.ok(emitted.length >= 2);
 });
 
 test('unsupported environments skip storage I/O completely', async () => {

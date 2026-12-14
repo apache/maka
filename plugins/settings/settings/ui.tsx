@@ -619,11 +619,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                   ? form.page() === 'advanced'
                     ? tr('Advanced')
                     : tr('Add a DeepSeek connection')
-                  : general.editor()?.kind === 'trayMenu'
-                    ? platform.os === 'macos'
-                      ? tr('Menu bar menu')
-                      : tr('System tray menu')
-                    : general.title(),
+                  : general.title(),
               titleIcon: () => (
                 <If when={adding()}>
                   <BrandIcon id="deepseek" />

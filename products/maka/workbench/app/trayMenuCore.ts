@@ -300,25 +300,6 @@ export function normalizeTrayMenuItems(raw: unknown): TrayMenuEntry[] {
   return collapsed;
 }
 
-export function normalizeTrayMenuConfig(raw: unknown, os: string): TrayMenuConfig {
-  if (!raw || typeof raw !== 'object') return defaultTrayMenuConfig(os);
-  const record = raw as Record<string, unknown>;
-  return {
-    version: TRAY_MENU_CONFIG_VERSION,
-    clickMode: normalizeTrayClickMode(record.clickMode, os),
-    items: 'items' in record ? normalizeTrayMenuItems(record.items) : defaultTrayMenuItems(),
-  };
-}
-
-export function parseTrayMenuConfig(rawJson: string | null, os: string): TrayMenuConfig {
-  if (!rawJson) return defaultTrayMenuConfig(os);
-  try {
-    return normalizeTrayMenuConfig(JSON.parse(rawJson), os);
-  } catch {
-    return defaultTrayMenuConfig(os);
-  }
-}
-
 export function serializeTrayMenuConfig(config: TrayMenuConfig): string {
   return JSON.stringify({
     version: TRAY_MENU_CONFIG_VERSION,
@@ -609,8 +590,6 @@ function defaultStateCell<T>(initial: T): TrayStateCell<T> {
   };
 }
 
-type TrayConfigField = 'clickMode' | 'items';
-
 export function createTrayMenuStore(options: {
   storage: TrayStorageLike;
   os: string;
@@ -627,7 +606,6 @@ export function createTrayMenuStore(options: {
     });
   const configCell = makeCell<TrayMenuConfig>(defaultTrayMenuConfig(os));
   const readyCell = makeCell<boolean>(!supported);
-  const dirty = new Set<TrayConfigField>();
   let initialized = false;
   let loading: Promise<void> | null = null;
   let saving: Promise<void> | null = null;
@@ -673,7 +651,6 @@ export function createTrayMenuStore(options: {
       items: nextItems,
     };
     if (sameTrayMenuConfig(current, next)) return;
-    dirty.add('items');
     setConfig(next);
     persist();
   };
@@ -691,7 +668,6 @@ export function createTrayMenuStore(options: {
       const normalized = normalizeTrayClickMode(mode, os);
       const current = configCell.get();
       if (current.clickMode === normalized) return;
-      dirty.add('clickMode');
       setConfig({
         version: TRAY_MENU_CONFIG_VERSION,
         clickMode: normalized,
@@ -712,10 +688,7 @@ export function createTrayMenuStore(options: {
       mutateItems((items) => insertTraySeparator(items));
     },
     resetDefault() {
-      const defaults = defaultTrayMenuConfig(os);
-      dirty.add('clickMode');
-      dirty.add('items');
-      setConfig(defaults);
+      setConfig(defaultTrayMenuConfig(os));
       persist();
     },
     whenIdle: async () => {
@@ -745,21 +718,13 @@ export function createTrayMenuStore(options: {
           if (!parsed || typeof parsed !== 'object') return;
           const record = parsed as Record<string, unknown>;
           const current = configCell.get();
-          const clickMode = dirty.has('clickMode')
-            ? current.clickMode
-            : normalizeTrayClickMode(record.clickMode, os);
-          const items = dirty.has('items')
-            ? current.items
-            : 'items' in record
-              ? normalizeTrayMenuItems(record.items)
-              : current.items;
-          const merged: TrayMenuConfig = {
+          const loaded: TrayMenuConfig = {
             version: TRAY_MENU_CONFIG_VERSION,
-            clickMode,
-            items,
+            clickMode: normalizeTrayClickMode(record.clickMode, os),
+            items: 'items' in record ? normalizeTrayMenuItems(record.items) : current.items,
           };
-          if (!sameTrayMenuConfig(current, merged)) {
-            setConfig(merged);
+          if (!sameTrayMenuConfig(current, loaded)) {
+            setConfig(loaded);
           }
         })
         .catch((reason) => {
