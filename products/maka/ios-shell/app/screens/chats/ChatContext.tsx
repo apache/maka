@@ -77,82 +77,85 @@ export function ChatContext(props: {
         </Each>
       </View>
       <Each of={[layout()]} key={(key) => key}>
-        {() => (
-          <Scroll
-            testID="chat-context-pages"
-            pagingEnabled
-            scrollable={multiple()}
-            bounces={false}
-            scrollsToTop={false}
-            scrollbar={false}
-            style={{ flex: 1, minWidth: 0, height: height() }}
-            contentOffset={{ y: page() * height() }}
-            onScrollEnd={({ offset }) => {
-              const pin = props.pins[Math.round(offset.y / height())];
-              if (pin) props.onSelect(pin.id);
-            }}
-          >
-            <Each of={props.pins} key={(pin) => pin.id}>
-              {(pin) => (
-                <Button
-                  testID={'chat-context-' + pin().id}
-                  accessibilityLabel={[
-                    pin().title,
-                    pin().detail,
-                    props.subtitle,
-                    hostStatusText(props.rootId),
-                  ].join(' · ')}
-                  onPress={() => props.onOpen(pin().id)}
-                  style={{
-                    height: height(),
-                    justifyContent: 'center',
-                    alignItems: 'stretch',
-                    flexDirection: 'column',
-                  }}
-                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Text
-                      style={{
-                        ...type.caption,
-                        color: token('glass-accent'),
-                        numberOfLines: 1,
-                        textOverflow: 'ellipsis',
-                        flexShrink: 1,
-                      }}
-                    >
-                      {pin().title}
-                    </Text>
-                    <StatusDot kind={hostStatusKind(props.rootId)} size={6} />
-                    <Text
-                      style={{
-                        ...type.caption,
-                        color: token('glass-muted'),
-                        numberOfLines: 1,
-                        textOverflow: 'ellipsis',
-                        flex: 1,
-                        minWidth: 0,
-                      }}
-                    >
-                      {props.subtitle}
-                    </Text>
-                  </View>
-                  <Text
-                    testID={'chat-context-label-' + pin().id}
+        {() => {
+          const initialOffset = { y: page() * height() };
+          return (
+            <Scroll
+              testID="chat-context-pages"
+              pagingEnabled
+              scrollable={multiple()}
+              bounces={false}
+              scrollsToTop={false}
+              scrollbar={false}
+              style={{ flex: 1, minWidth: 0, height: height() }}
+              contentOffset={initialOffset}
+              onScrollEnd={({ offset }) => {
+                const pin = props.pins[Math.round(offset.y / height())];
+                if (pin) props.onSelect(pin.id);
+              }}
+            >
+              <Each of={props.pins} key={(pin) => pin.id}>
+                {(pin) => (
+                  <Button
+                    testID={'chat-context-' + pin().id}
+                    accessibilityLabel={[
+                      pin().title,
+                      pin().detail,
+                      props.subtitle,
+                      hostStatusText(props.rootId),
+                    ].join(' · ')}
+                    onPress={() => props.onOpen(pin().id)}
                     style={{
-                      ...type.subheadline,
-                      color: token('glass-foreground'),
-                      numberOfLines: 1,
-                      textOverflow: 'ellipsis',
+                      height: height(),
+                      justifyContent: 'center',
+                      alignItems: 'stretch',
+                      flexDirection: 'column',
                     }}
+                    activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
                   >
-                    {pin().detail}
-                  </Text>
-                </Button>
-              )}
-            </Each>
-          </Scroll>
-        )}
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text
+                        style={{
+                          ...type.caption,
+                          color: token('glass-accent'),
+                          numberOfLines: 1,
+                          textOverflow: 'ellipsis',
+                          flexShrink: 1,
+                        }}
+                      >
+                        {pin().title}
+                      </Text>
+                      <StatusDot kind={hostStatusKind(props.rootId)} size={6} />
+                      <Text
+                        style={{
+                          ...type.caption,
+                          color: token('glass-muted'),
+                          numberOfLines: 1,
+                          textOverflow: 'ellipsis',
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        {props.subtitle}
+                      </Text>
+                    </View>
+                    <Text
+                      testID={'chat-context-label-' + pin().id}
+                      style={{
+                        ...type.subheadline,
+                        color: token('glass-foreground'),
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {pin().detail}
+                    </Text>
+                  </Button>
+                )}
+              </Each>
+            </Scroll>
+          );
+        }}
       </Each>
       <If when={multiple()}>
         <MenuButton

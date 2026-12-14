@@ -198,6 +198,7 @@ import type {
   SliderProps,
   SplitViewProps,
   ColumnVisibility,
+  SplitColumnWidth,
   SliderScale,
   SliderValue,
   StatusBarForeground,

@@ -368,7 +368,9 @@ pub(crate) struct State {
     /// the app, so a busy app passes back a text the user has typed past.
     /// Such a `value` is an echo, not an edit (taking it would undo the
     /// newer keystrokes and type them again where the caret went).
-    pub(crate) unechoed: std::collections::VecDeque<nsh_core::element::SharedString>,
+    /// Kept as `(length, hash)` of each text, so a long burst costs no
+    /// copies of the document.
+    pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
     /// controlled): only then is a `value` in `unechoed` read as an echo.
     pub(crate) echoes: bool,
@@ -544,12 +546,13 @@ impl State {
     }
 
     /// The decorations' fonts after the decorations or the editor's font
-    /// changed: the lines whose fonts changed are laid out again.
-    fn update_fonts(&mut self) {
+    /// changed: the lines whose fonts changed are laid out again. Returns
+    /// whether the layout changed.
+    fn update_fonts(&mut self) -> bool {
         let (fonts, runs) = self.font_runs();
         let measure = self.measure_font.clone();
         self.display
-            .set_fonts(&self.buffer, fonts, runs, |font| measure(font));
+            .set_fonts(&self.buffer, fonts, runs, |font| measure(font))
     }
 
     /// The decorations' fonts found again before everything is laid out
@@ -734,28 +737,60 @@ impl State {
     // outermost ones.
 
     /// Where folds can start: the app's `foldRanges` when it gives them,
-    /// else the indentation's.
+    /// else the indentation's. Used for whole-file fold operations
+    /// (`foldAll`, `foldLevel`); per-line gutter checks and local fold
+    /// commands use [`Self::can_fold_at`], [`Self::fold_at`], and
+    /// [`Self::fold_for`] without scanning the whole file.
     pub(crate) fn fold_candidates(&mut self) -> &[FoldRange] {
+        if !self.folding {
+            return &[];
+        }
+        if let Some(ranges) = &self.app_folds {
+            return ranges;
+        }
         if self.fold_candidates.is_none() {
-            let ranges = if !self.folding {
-                Vec::new()
-            } else if let Some(ranges) = &self.app_folds {
-                ranges.clone()
-            } else {
-                fold::fold_ranges(&self.buffer, self.options.tab_size)
-            };
+            let ranges = fold::fold_ranges(&self.buffer, self.options.tab_size);
             self.fold_candidates = Some(ranges);
         }
         self.fold_candidates.as_deref().unwrap_or_default()
     }
 
+    /// Whether a fold can start on `line` (O(1) local indentation lookahead
+    /// when using indentation folding; binary search when using `foldRanges`).
+    pub(crate) fn can_fold_at(&self, line: usize) -> bool {
+        if !self.folding {
+            return false;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges.binary_search_by_key(&line, |f| f.start).is_ok(),
+            None => fold::can_fold(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
     /// The fold that can start on `line`.
-    pub(crate) fn fold_at(&mut self, line: usize) -> Option<FoldRange> {
-        let candidates = self.fold_candidates();
-        candidates
-            .binary_search_by_key(&line, |f| f.start)
-            .ok()
-            .map(|i| candidates[i])
+    #[cfg(test)]
+    pub(crate) fn fold_at(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => ranges
+                .binary_search_by_key(&line, |f| f.start)
+                .ok()
+                .map(|i| ranges[i]),
+            None => fold::fold_starting_at(&self.buffer, line, self.options.tab_size),
+        }
+    }
+
+    /// The fold starting on `line`, else the innermost fold containing `line`.
+    fn fold_for(&self, line: usize) -> Option<FoldRange> {
+        if !self.folding {
+            return None;
+        }
+        match &self.app_folds {
+            Some(ranges) => fold_set::fold_for(ranges, line),
+            None => fold::fold_for(&self.buffer, line, self.options.tab_size),
+        }
     }
 
     /// The app's fold ranges (`foldRanges`; None: by indentation).
@@ -784,7 +819,7 @@ impl State {
             }
             (None, false) => self.unfold_hiding(line),
             (None, true) => {
-                let Some(range) = fold_set::fold_for(self.fold_candidates(), line) else {
+                let Some(range) = self.fold_for(line) else {
                     return false;
                 };
                 self.add_folds(vec![range])
@@ -796,11 +831,23 @@ impl State {
     /// Folds the fold on `line` (as [`Self::set_fold`] finds it) and every
     /// fold inside it.
     pub(crate) fn fold_recursive(&mut self, line: usize) -> bool {
-        let candidates = self.fold_candidates();
-        let Some(outer) = fold_set::fold_for(candidates, line) else {
+        if !self.folding {
             return false;
+        }
+        let ranges = match &self.app_folds {
+            Some(candidates) => {
+                let Some(outer) = fold_set::fold_for(candidates, line) else {
+                    return false;
+                };
+                fold_set::within(candidates, outer).copied().collect()
+            }
+            None => {
+                let Some(outer) = fold::fold_for(&self.buffer, line, self.options.tab_size) else {
+                    return false;
+                };
+                fold::fold_ranges_in(&self.buffer, outer.start..=outer.end, self.options.tab_size)
+            }
         };
-        let ranges = fold_set::within(candidates, outer).copied().collect();
         self.add_folds(ranges)
     }
 
@@ -810,7 +857,7 @@ impl State {
         let folded = self.folded.iter().find(|f| f.start == line).copied();
         let outer = match folded {
             Some(f) => Some(f),
-            None => fold_set::fold_for(self.fold_candidates(), line),
+            None => self.fold_for(line),
         };
         let Some(outer) = outer else {
             return self.unfold_hiding(line);
@@ -1160,6 +1207,7 @@ impl State {
         cuts.sort_unstable();
         cuts.dedup();
         let mut spans: Vec<Span> = Vec::new();
+        let mut inline_labels = labels.iter().filter(|(r, _)| r.is_empty()).peekable();
         for pair in cuts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
             if start >= end {
@@ -1170,6 +1218,21 @@ impl State {
             // after it.
             if let Some((_, span)) = composed.take_if(|(at, _)| *at <= start) {
                 spans.push(span);
+            }
+            // Empty-range (inline) labels at `start` appear before the text
+            // or replacing label starting there.
+            while let Some((r, item)) = inline_labels.next_if(|(r, _)| r.start <= start) {
+                let font = self.label_font(r.start);
+                let key = self.label_key(*item, font.as_ref());
+                spans.push(Span {
+                    text: String::new(),
+                    token: None,
+                    font,
+                    decorations: Vec::new(),
+                    tags: SpanTags::default(),
+                    label: Some(SpanLabel { item: *item, key }),
+                    composition: false,
+                });
             }
             // A replaced range is one span, its label, whatever styles its
             // text.
@@ -1245,6 +1308,19 @@ impl State {
             }
         }
         spans.extend(composed.map(|(_, span)| span));
+        for (r, item) in inline_labels {
+            let font = self.label_font(r.start);
+            let key = self.label_key(*item, font.as_ref());
+            spans.push(Span {
+                text: String::new(),
+                token: None,
+                font,
+                decorations: Vec::new(),
+                tags: SpanTags::default(),
+                label: Some(SpanLabel { item: *item, key }),
+                composition: false,
+            });
+        }
         let folded = info.first
             && self
                 .display
@@ -1350,7 +1426,8 @@ impl State {
         &mut self,
         marks: Vec<Mark<usize>>,
         items: Vec<EditorDecoration>,
-    ) {
+    ) -> bool {
+        let had_gutter_marks = self.has_gutter_marks();
         self.decoration_reach = app_highlight::Reach::of(&marks);
         // A labeled decoration the app gives again (its range and look)
         // keeps the width its box was laid out at.
@@ -1391,12 +1468,16 @@ impl State {
             .iter()
             .any(|d| d.font_family.is_some() || valid_size(d.font_size).is_some());
         self.decoration_items = items;
-        if self.has_fonts || had_fonts {
-            self.update_fonts();
-        }
+        let fonts_changed = if self.has_fonts || had_fonts {
+            self.update_fonts()
+        } else {
+            false
+        };
         // After the fonts: a label is drawn in the font around it.
         self.labels_dirty = true;
-        self.sync_labels();
+        let labels_changed = self.sync_labels();
+        let gutter_changed = had_gutter_marks != self.has_gutter_marks();
+        fonts_changed || labels_changed || gutter_changed
     }
 
     /// Sets the app's blocks (`blocks`): the first of each id. Whether
@@ -1495,18 +1576,41 @@ impl State {
         }
         self.labels_dirty = false;
         let mut shown = Vec::new();
-        // The end of the last range kept: one overlapping it is not.
+        // The end of the last non-empty range kept: another non-empty range
+        // overlapping it is skipped; `last_shown_end` tracks an actively
+        // replaced range so empty-range labels strictly inside it are skipped.
         let mut last_end = None;
+        let mut last_shown_end = None;
         for (i, m) in self.labeled.iter().enumerate() {
             let range = &m.range;
-            if range.is_empty()
-                || last_end.is_some_and(|end| range.start < end)
+            if range.is_empty() {
+                // Only decorations declared with an empty range act as inline
+                // labels; a non-empty replacing decoration collapsed to empty
+                // by an edit stays hidden until the app updates decorations.
+                let inline = self
+                    .decoration_items
+                    .get(m.item)
+                    .is_some_and(|d| d.range.start == d.range.end);
+                if !inline || last_shown_end.is_some_and(|end| range.start < end) {
+                    continue;
+                }
+                shown.push(Mark {
+                    range: range.clone(),
+                    item: Label {
+                        item: m.item,
+                        width: self.label_width(m.item, range.start),
+                    },
+                });
+                continue;
+            }
+            if last_end.is_some_and(|end| range.start < end)
                 || self.buffer.line_of(range.start) != self.buffer.line_of(range.end)
             {
                 continue;
             }
             last_end = Some(range.end);
             if touched.binary_search(&i).is_err() {
+                last_shown_end = Some(range.end);
                 shown.push(Mark {
                     range: range.clone(),
                     item: Label {
@@ -1522,6 +1626,7 @@ impl State {
 
     /// The labeled decorations (indexes into `labeled`) a selection
     /// touches, inside or at either end, while the editor has the focus.
+    /// Empty-range labels hide no text and stay shown under a selection.
     fn touched_labels(&self) -> Vec<usize> {
         if !self.focused || self.labeled.is_empty() {
             return Vec::new();
@@ -1531,7 +1636,9 @@ impl State {
             let (start, end) = (s.start(), s.end());
             touched.extend(
                 app_highlight::near(&self.labeled, &self.label_reach, start, end)
-                    .filter(|(_, m)| m.range.start <= end && m.range.end >= start)
+                    .filter(|(_, m)| {
+                        !m.range.is_empty() && m.range.start <= end && m.range.end >= start
+                    })
                     .map(|(i, _)| i),
             );
         }
@@ -1587,12 +1694,30 @@ impl State {
         row + 1 >= self.display.row_count() || self.display.row(row + 1).first
     }
 
+    /// Whether display row `row` has a fold marker in the gutter (folded or
+    /// foldable), without running selection or diagnostic lookups.
+    pub(crate) fn row_has_fold(&self, row: usize) -> bool {
+        if !self.folding || row >= self.display.row_count() {
+            return false;
+        }
+        let info = self.display.row(row);
+        if !info.first {
+            return false;
+        }
+        let line = info.line;
+        self.display
+            .folds()
+            .binary_search_by_key(&line, |f| f.start)
+            .is_ok()
+            || self.can_fold_at(line)
+    }
+
     /// What the gutter shows on row `row`.
-    pub(crate) fn gutter_row(&mut self, row: usize) -> GutterRow {
+    pub(crate) fn gutter_row(&self, row: usize) -> GutterRow {
         if row >= self.display.row_count() {
             return GutterRow::default();
         }
-        let info = self.display.row(row).clone();
+        let info = self.display.row(row);
         if !info.first {
             return GutterRow::default();
         }
@@ -1611,16 +1736,19 @@ impl State {
             .is_ok();
         let fold = if folded {
             Some(true)
-        } else if self.folding && self.fold_at(line).is_some() {
+        } else if self.can_fold_at(line) {
             Some(false)
         } else {
             None
         };
-        let severity =
+        let severity = if self.diagnostics.is_empty() {
+            None
+        } else {
             diagnostics::line_severities(&self.diagnostics, &self.buffer, line..line + 1)
                 .into_iter()
                 .next()
-                .map(|(_, s)| s);
+                .map(|(_, s)| s)
+        };
         GutterRow {
             number: Some(line + 1),
             active,
@@ -3211,21 +3339,22 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_overlapping_label_does_not_show() {
+    fn overlapping_labels_do_not_show_and_empty_labels_insert_inline() {
         let mut st = state(DUE);
         decorate(
             &mut st,
             vec![
                 labeled(0, 4, 15, "A"),
                 labeled(0, 8, 12, "B"),
+                labeled(0, 10, 10, "InsideA"),
                 labeled(0, 16, 16, "C"),
                 labeled(0, 16, 18, "D"),
                 labeled(0, 17, 24, "E"),
             ],
         );
-        assert_eq!(replaced(&st), vec![4..15, 16..18]);
+        assert_eq!(replaced(&st), vec![4..15, 16..16, 16..18]);
         let items: Vec<usize> = st.display.replaced().iter().map(|m| m.item.item).collect();
-        assert_eq!(items, vec![0, 3]);
+        assert_eq!(items, vec![0, 3, 4]);
     }
 
     #[test]
@@ -3632,5 +3761,78 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].block.id.as_ref(), "after");
         assert_eq!(st.content_size().height, px(100.0));
+    }
+
+    #[test]
+    fn rows_content_height_never_measures_widths() {
+        use std::cell::Cell;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let counted = calls.clone();
+        let font = Font {
+            family: "monospace".into(),
+            size: px(13.0),
+            line_height: px(20.0),
+        };
+        let measure: Rc<dyn Fn(&str) -> Points> = Rc::new(move |text: &str| {
+            counted.set(counted.get() + 1);
+            px(text.chars().count() as f32 * 8.0)
+        });
+        let mut st = State::new(
+            "fn main() {\n    let x = 1;\n}\n",
+            &crate::editor::language::PLAIN_TEXT,
+            EditOptions::default(),
+            font,
+            measure,
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height must not call widest_row"
+        );
+        insert(&mut st, 0, "x");
+        assert_eq!(super::super::view::rows_content_height(&st), px(80.0));
+        assert_eq!(
+            calls.get(),
+            0,
+            "rows_content_height after edit must not measure"
+        );
+    }
+
+    #[test]
+    fn gutter_and_local_fold_commands_do_not_scan_the_whole_file() {
+        let mut st = state(TEXT);
+        assert!(st.fold_candidates.is_none());
+
+        // Gutter rendering and fold_hit checks use O(1) local lookahead.
+        for row in 0..st.display.row_count() {
+            let g = st.gutter_row(row);
+            assert_eq!(st.row_has_fold(row), g.fold.is_some());
+        }
+        assert!(st.fold_candidates.is_none());
+        assert_eq!(st.gutter_row(0).fold, Some(false));
+        assert_eq!(st.gutter_row(1).fold, Some(false));
+        assert_eq!(st.gutter_row(2).fold, None);
+
+        // Toggling, recursive fold/unfold, and fold_at stay local too.
+        assert_eq!(st.fold_at(0), Some(FoldRange { start: 0, end: 4 }));
+        assert!(st.set_fold(1, Some(true)));
+        assert_eq!(st.gutter_row(st.display.line_row(1)).fold, Some(true));
+        assert!(st.fold_candidates.is_none());
+        assert!(st.fold_recursive(0));
+        assert_eq!(pairs(st.folded()), vec![(0, 4), (1, 2)]);
+        assert!(st.fold_candidates.is_none());
+        assert!(st.unfold_recursive(0));
+        assert!(st.folded().is_empty());
+        assert!(st.fold_candidates.is_none());
+
+        // After an edit, gutter rendering still never populates fold_candidates.
+        insert(&mut st, 0, "// ");
+        for row in 0..st.display.row_count() {
+            let _ = st.gutter_row(row);
+        }
+        assert!(st.fold_candidates.is_none());
     }
 }

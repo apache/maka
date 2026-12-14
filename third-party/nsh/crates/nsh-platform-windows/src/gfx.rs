@@ -652,10 +652,19 @@ impl SwapChain {
     }
 
     /// Underlying swap-chain COM pointer identity, for tests verifying that a
-    /// pre-painted swap chain is preserved across first show.
+    /// pre-painted swap chain is preserved across first show. It tells only
+    /// swap chains alive at the same time apart: a new one can get the address
+    /// of one released before it.
     #[cfg(test)]
     pub(crate) fn raw_ptr(&self) -> usize {
         self.swap.as_raw() as usize
+    }
+
+    /// The generation of the device it was made on: tests tell a swap chain
+    /// made again after a device loss by it.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// True when it was made on a device that is gone.

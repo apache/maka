@@ -125,6 +125,12 @@ final class StackBox extends FrameLayout implements Node {
         boolean pushing = !shown.isEmpty() && desired.size() >= shown.size() && !shown.contains(newTop);
         List<ScreenBox> leaving = new ArrayList<>(shown);
         leaving.removeAll(desired);
+        // A pop slides the old top off over the screen it reveals (as the
+        // back button's `pop` does), so it stays drawn above it until
+        // `settle` removes it (#5298). Only the old top: another leaving
+        // screen still showing from a slide this change cuts short stays
+        // under the revealed one.
+        if (!pushing && oldTop != null && leaving.contains(oldTop)) oldTop.bringToFront();
         shown.clear();
         shown.addAll(desired);
         if (transition != null) transition.cancel();
@@ -133,27 +139,32 @@ final class StackBox extends FrameLayout implements Node {
             syncBottomBar(false);
             return;
         }
-        if (shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving)) {
+        if (shaderAnimate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, leaving,
+                false)) {
             syncBottomBar(true);
             return;
         }
         int animation = pushing ? newTop.animation : oldTop.animation;
         if (animation == 2) {
             settle(leaving);
+            tellAtOnce(pushing ? newTop : oldTop, !pushing);
             syncBottomBar(false);
             return;
         }
-        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, 0, leaving);
+        animate(pushing ? oldTop : newTop, pushing ? newTop : oldTop, pushing, animation == 1, 0, leaving, false);
         syncBottomBar(true);
     }
 
     /**
      * `upper` comes over `lower` (`push`) or goes from it through its
      * `transitionShader`, once the screens are laid out; false where none
-     * runs (no shader, before Android 10, less motion).
+     * runs (no shader, before Android 10, less motion). `started`: the page
+     * already heard its transition start (a back gesture told it).
      */
-    private boolean shaderAnimate(ScreenBox lower, ScreenBox upper, boolean push, List<ScreenBox> leaving) {
+    private boolean shaderAnimate(ScreenBox lower, ScreenBox upper, boolean push,
+                                  List<ScreenBox> leaving, boolean started) {
         if (!NavTransition.wanted(mounter, upper.id)) return false;
+        if (!started) tell(upper, Native.TRANSITION_START, !push);
         // What showed stays until the shader's first frame covers it.
         lower.setVisibility(push ? VISIBLE : INVISIBLE);
         upper.setVisibility(push ? INVISIBLE : VISIBLE);
@@ -161,6 +172,8 @@ final class StackBox extends FrameLayout implements Node {
             s.setTranslationX(0);
             s.setAlpha(1);
         }
+        // The shader draws its own motion: no scrim or edge shadow from a back gesture's preview.
+        depthCue(null, 0);
         View[] both = {lower, upper}, one = {lower};
         navLeaving = leaving;
         navPending = new android.view.ViewTreeObserver.OnPreDrawListener() {
@@ -178,6 +191,7 @@ final class StackBox extends FrameLayout implements Node {
                         }, () -> {
                             navTransition = null;
                             settle(leaving);
+                            tell(upper, Native.TRANSITION_END, !push);
                         }, () -> {
                             navTransition = null;
                             ownMotion(lower, upper, push, leaving);
@@ -196,8 +210,24 @@ final class StackBox extends FrameLayout implements Node {
 
     /** `upper` comes over `lower` (`push`) or goes from it with its own animation. */
     private void ownMotion(ScreenBox lower, ScreenBox upper, boolean push, List<ScreenBox> leaving) {
-        if (upper.animation == 2) settle(leaving);
-        else animate(lower, upper, push, upper.animation == 1, 0, leaving);
+        if (upper.animation == 2) {
+            settle(leaving);
+            tell(upper, Native.TRANSITION_END, !push);
+        } else {
+            animate(lower, upper, push, upper.animation == 1, 0, leaving, true);
+        }
+    }
+
+    /** Tells `page` its transition started, ended or was cancelled
+     * (`kind`), when it listens; `closing`: it goes rather than comes. */
+    private void tell(ScreenBox page, int kind, boolean closing) {
+        if (mounter.wants(page.id, kind)) mounter.event(page.id, kind, null, closing ? 1 : 0, 0, 0);
+    }
+
+    /** A page that came or went at once: its transition starts and ends together. */
+    private void tellAtOnce(ScreenBox page, boolean closing) {
+        tell(page, Native.TRANSITION_START, closing);
+        tell(page, Native.TRANSITION_END, closing);
     }
 
     /**
@@ -232,6 +262,7 @@ final class StackBox extends FrameLayout implements Node {
             s.setLayerType(LAYER_TYPE_NONE, null);
             s.setVisibility(top ? VISIBLE : GONE);
         }
+        depthCue(null, 0);
         transition = null;
         mounter.updateBack();
     }
@@ -263,10 +294,12 @@ final class StackBox extends FrameLayout implements Node {
 
     /**
      * Moves `upper` over `lower` (push) or away from it (pop), from
-     * `progress` (0..1 of the way to the popped state).
+     * `progress` (0..1 of the way to the popped state). `started`: the page
+     * already heard its transition start.
      */
     private void animate(ScreenBox lower, ScreenBox upper, boolean push, boolean fade, float progress,
-                         List<ScreenBox> leaving) {
+                         List<ScreenBox> leaving, boolean started) {
+        if (!started) tell(upper, Native.TRANSITION_START, !push);
         float w = getWidth();
         lower.setVisibility(VISIBLE);
         upper.setVisibility(VISIBLE);
@@ -292,6 +325,8 @@ final class StackBox extends FrameLayout implements Node {
             @Override
             public void onAnimationEnd(Animator animation) {
                 if (!cancelled) settle(leaving);
+                // Ended, or cut short by the next change: its motion is over.
+                tell(upper, Native.TRANSITION_END, !push);
             }
         });
         place(lower, upper, push ? 1 : progress, w, fade);
@@ -305,15 +340,86 @@ final class StackBox extends FrameLayout implements Node {
      * part of their position, so a fractional offset each frame blurs every
      * shadow the screens draw again, frame after frame.
      */
-    private static void place(View lower, View upper, float t, float w, boolean fade) {
+    private void place(View lower, View upper, float t, float w, boolean fade) {
         if (fade) {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
             upper.setAlpha(1 - t);
+            depthCue(null, 0);
         } else {
             upper.setTranslationX(Math.round(t * w));
             lower.setTranslationX(Math.round(-(1 - t) * w * 0.25f));
+            depthCue(upper, t);
         }
+    }
+
+    // --- Depth ----------------------------------------------------------------
+
+    /** The darkest the scrim over the page below a sliding page gets (`t` 0). */
+    static final float SCRIM_ALPHA = 0.12f;
+    /** The edge shadow's darkest alpha, right at the sliding page's leading edge. */
+    static final float EDGE_SHADOW_ALPHA = 0.2f;
+    /** How far the edge shadow reaches over the page below, in dp. */
+    static final float EDGE_SHADOW_DP = 12;
+
+    /** The page sliding over the one below (null: none), and how far it is off (`t` as in {@link #place}). */
+    private View depthUpper;
+    private float depthT;
+    private final android.graphics.Paint scrimPaint = new android.graphics.Paint();
+    private final android.graphics.Paint edgePaint = new android.graphics.Paint();
+    private float edgeShadowWidth = -1;
+    /** The display density the edge shadow's gradient was built for. */
+    private float edgeShadowDensity;
+
+    /**
+     * Marks where a sliding page ends, as the platform's own page motion
+     * does: the page below dims under a scrim and the sliding page casts a
+     * shadow along its leading edge, both fading as it goes. Without them two
+     * pages of one background read as a single surface cut in half (#5980).
+     * The stack draws them between the two pages ({@link #drawChild}), so the
+     * pages keep their layers and only the stack redraws each frame.
+     */
+    private void depthCue(View upper, float t) {
+        if (depthUpper == upper && depthT == t) return;
+        depthUpper = upper;
+        depthT = t;
+        invalidate();
+    }
+
+    /** The scrim and edge shadow's strength now (0: none), for tests. */
+    float depthAmount() {
+        return depthUpper == null ? 0 : 1 - Math.max(0, Math.min(1, depthT));
+    }
+
+    @Override
+    protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
+        if (child == depthUpper && child.getVisibility() == VISIBLE) drawDepth(canvas, child);
+        return super.drawChild(canvas, child, drawingTime);
+    }
+
+    private void drawDepth(Canvas canvas, View upper) {
+        float amount = depthAmount();
+        float edge = upper.getLeft() + upper.getTranslationX();
+        if (amount <= 0 || edge <= 0) return;
+        float top = upper.getTop() + upper.getTranslationY(), bottom = upper.getBottom() + upper.getTranslationY();
+        scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * SCRIM_ALPHA * amount), 0, 0, 0));
+        canvas.drawRect(0, top, edge, bottom, scrimPaint);
+        float density = getResources().getDisplayMetrics().density;
+        if (edgeShadowWidth < 0 || density != edgeShadowDensity) {
+            edgeShadowDensity = density;
+            edgeShadowWidth = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, EDGE_SHADOW_DP,
+                    getResources().getDisplayMetrics());
+            int dark = android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA), 0, 0, 0);
+            // Eases off rather than fading linearly, like a soft shadow's falloff.
+            edgePaint.setShader(new android.graphics.LinearGradient(-edgeShadowWidth, 0, 0, 0,
+                    new int[] {0, android.graphics.Color.argb(Math.round(255 * EDGE_SHADOW_ALPHA * 0.3f), 0, 0, 0), dark},
+                    new float[] {0, 0.6f, 1}, android.graphics.Shader.TileMode.CLAMP));
+        }
+        edgePaint.setAlpha(Math.round(255 * amount));
+        int saved = canvas.save();
+        canvas.translate(edge, 0);
+        canvas.drawRect(-Math.min(edgeShadowWidth, edge), top, 0, bottom, edgePaint);
+        canvas.restoreToCount(saved);
     }
 
     /** Whether any shown screen in this stack hides the bottom tab bar. */
@@ -418,6 +524,7 @@ final class StackBox extends FrameLayout implements Node {
         slideLayer(lower);
         slideLayer(top());
         place(lower, top(), 0, getWidth(), false);
+        tell(top(), Native.TRANSITION_START, true);
     }
 
     /** Predictive back: the finger moved (`progress` 0..1). */
@@ -444,6 +551,7 @@ final class StackBox extends FrameLayout implements Node {
             }
         });
         a.start();
+        tell(upper, Native.GESTURE_CANCEL, true);
     }
 
     /** The back button (or a completed back gesture): pops the top screen. */
@@ -454,19 +562,22 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox upper = top();
         ScreenBox lower = shown.get(shown.size() - 2);
         mounter.hideKeyboardIn(upper);
-        float progress = backProgress >= 0 ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
+        boolean gesture = backProgress >= 0;
+        float progress = gesture ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
         backProgress = -1;
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();
         leaving.add(upper);
-        if (progress == 0 && shaderAnimate(lower, upper, false, leaving)) {
+        if (progress == 0 && shaderAnimate(lower, upper, false, leaving, gesture)) {
             syncBottomBar(true);
         } else if (upper.animation == 2) {
             settle(leaving);
+            if (gesture) tell(upper, Native.TRANSITION_END, true);
+            else tellAtOnce(upper, true);
             syncBottomBar(false);
         } else {
-            animate(lower, upper, false, upper.animation == 1, progress, leaving);
+            animate(lower, upper, false, upper.animation == 1, progress, leaving, gesture);
             syncBottomBar(true);
         }
         mounter.event(upper.id, Native.DISMISS);

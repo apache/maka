@@ -4325,6 +4325,68 @@ async fn desktop_markdown_toc_tracks_multi_row_turns_and_long_outline() {
         })
         .await;
 
+    // Wide viewport with >= 4 turns shows both the left turn rail and the docked TOC.
+    // Jumping to Turn 3 displays Turn 3 in the docked TOC; hovering Turn 1 on the left rail
+    // must still expose Turn 1's chapters above the docked TOC and jump cleanly on click.
+    let turn3_mark = desktop
+        .control("Jump to turn: Second forty eight sections")
+        .await;
+    desktop.press_at(turn3_mark.center());
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop.wait_for_toc_landing("▸ Second 01 Start").await;
+    let docked_second01 = desktop.control("Jump to section: Second 01").await;
+    assert!(
+        docked_second01.origin.x < px(520.),
+        "docked TOC should remain visible in the left margin on wide viewports: {docked_second01:?}"
+    );
+    let turn1_mark = desktop
+        .control("Jump to turn: Multi-row seven chapters")
+        .await;
+    desktop.hover_at(turn1_mark.center());
+    let rail_chapter01 = desktop.control("Jump to section: Chapter 01").await;
+    desktop.control("Jump to section: Chapter 07").await;
+    assert!(
+        !desktop.controls("Jump to section: Second 01").is_empty(),
+        "docked TOC for the current turn should stay mounted while hovering a historical turn on the rail"
+    );
+    desktop.hover_at(rail_chapter01.center());
+    desktop.press_at(rail_chapter01.center());
+    desktop.wait_for_toc_landing("▸ Start 01").await;
+    desktop.hover_at(point(px(900.), px(260.)));
+    desktop
+        .until(
+            "docked TOC should switch to Turn 1 with Chapter 01 active after rail chapter jump",
+            || {
+                if !desktop.controls("Jump to section: Second 01").is_empty() {
+                    return None;
+                }
+                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
+                    return None;
+                };
+                let [ch2] = desktop.controls("Jump to section: Chapter 02")[..] else {
+                    return None;
+                };
+                (toc_bar_peak_luma(ch1) > toc_bar_peak_luma(ch2).saturating_add(40)).then_some(())
+            },
+        )
+        .await;
+    desktop.press("Jump to section: Chapter 02").await;
+    desktop.wait_for_toc_landing("▸ Start 02").await;
+    desktop
+        .until(
+            "docked TOC should still jump to Chapter 02 after wide turn-rail chapter navigation",
+            || {
+                let [ch1] = desktop.controls("Jump to section: Chapter 01")[..] else {
+                    return None;
+                };
+                let [ch2] = desktop.controls("Jump to section: Chapter 02")[..] else {
+                    return None;
+                };
+                (toc_bar_peak_luma(ch2) > toc_bar_peak_luma(ch1).saturating_add(40)).then_some(())
+            },
+        )
+        .await;
+
     desktop.close().await;
     fixture.finish().await;
 }

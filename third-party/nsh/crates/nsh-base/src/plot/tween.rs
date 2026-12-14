@@ -10,9 +10,12 @@
 //! two ends drive: a scale's map of one domain is an affine map of its map
 //! of another, along each axis. The marks' canvases record their paths
 //! through that transform while a move runs (their strokes unscaled, as a
-//! canvas transforms a path's points when it adds them), bars and bound
-//! views (the hover's parts, a line's dots) derive their places from the
-//! two nodes. No JS runs and nothing is recorded per frame.
+//! canvas transforms a path's points when it adds them; a dot's circle
+//! drawn about its center with the stretch undone, so it stays round),
+//! one transform for all of a mark's shapes rather than nodes per shape.
+//! Rounded bars (whose corners would stretch) and bound views (the hover's
+//! parts, a line's dots) derive their places from the two nodes. No JS
+//! runs and nothing is recorded per frame.
 
 use nsh_core::{
     element::{AnimationOperand, Timing},
@@ -47,6 +50,8 @@ struct Shown {
     /// 0 at rest).
     scale: AnimatedNode,
     offset: AnimatedNode,
+    /// The length of the domain shown (`to_span / span` is `scale`).
+    span: AnimatedNode,
     /// A move runs.
     running: Stored<bool>,
     /// The moves that ended by themselves: `moving` reads them.
@@ -86,6 +91,7 @@ impl Tween {
             length,
             scale,
             offset,
+            span,
             running: stored(false),
             ended: signal(0),
             basis: stored((0.0, 1.0)),
@@ -122,6 +128,13 @@ impl Tween {
     /// offset.
     pub(super) fn transform(&self) -> (AnimatedNode, AnimatedNode) {
         (self.shown.scale, self.shown.offset)
+    }
+
+    /// A node of `1 / scale`: what undoes the transform's stretch about a
+    /// place, so a shape drawn there (a dot's circle) keeps its size while
+    /// its place moves.
+    pub(super) fn unscale(&self) -> AnimatedNode {
+        self.shown.span.div(&self.shown.to_span)
     }
 }
 

@@ -132,6 +132,19 @@ mod tests {
     }
 
     #[test]
+    fn cache_directory_getter_is_null_without_an_engine_context() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import process from 'process'; import {text} from 'nsh:rt';
+            text(JSON.stringify([process.cacheDir, globalThis.process.cacheDir === process.cacheDir]));
+        "#,
+        )
+        .unwrap();
+        assert_eq!(result(&host), "[null,true]");
+    }
+
+    #[test]
     fn log_file_getter_reports_the_process_loggers_file() {
         // The process's one log file, as a release runner's logger records
         // it (no other test in this binary reads it).

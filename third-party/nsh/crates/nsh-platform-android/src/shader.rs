@@ -446,8 +446,9 @@ impl Shaders {
 /// An `ANativeWindow` acquired from a `Surface`, released when dropped.
 pub(crate) struct NativeWindow(std::ptr::NonNull<std::ffi::c_void>);
 
-// SAFETY: an `ANativeWindow` reference may be released on any thread; it is
-// only used on the UI thread.
+// SAFETY: an `ANativeWindow` is reference counted and may be used and
+// released on any thread; a shader view's is used on the UI thread, a GPU
+// view's on the render thread (`crate::gpu`), each by one thread at a time.
 unsafe impl Send for NativeWindow {}
 
 #[cfg(target_os = "android")]
@@ -467,6 +468,11 @@ impl NativeWindow {
         // SAFETY: a live env and a live `Surface` reference.
         let window = unsafe { ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
         std::ptr::NonNull::new(window).map(Self)
+    }
+
+    /// The `ANativeWindow`, valid while this lives.
+    pub(crate) fn as_ptr(&self) -> std::ptr::NonNull<std::ffi::c_void> {
+        self.0
     }
 }
 
@@ -509,8 +515,8 @@ fn pictured(view: &ShaderView) -> bool {
 }
 
 /// The views of `ids` that cannot be seen (`NshView.shadersInSight`): one
-/// call for all of them, each frame.
-fn out_of_sight(nsh_view: &JObject<'_>, ids: &[i32]) -> Vec<u32> {
+/// call for all of them, each frame (GPU views' too, `crate::gpu`).
+pub(crate) fn out_of_sight(nsh_view: &JObject<'_>, ids: &[i32]) -> Vec<u32> {
     if ids.is_empty() {
         return Vec::new();
     }

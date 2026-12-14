@@ -106,7 +106,7 @@ use windows::{
             DWRITE_MEASURING_MODE, DWRITE_RENDERING_MODE_ALIASED, DWRITE_STRIKETHROUGH,
             DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
             IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
-            IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+            IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
         },
     },
     core::{HSTRING, Interface},
@@ -983,6 +983,7 @@ pub(crate) fn clear_thread_cache() {
 
 /// Replays `ops` into a new command list; the ones before `from` only set
 /// the state (they are painted by another list).
+#[cfg(test)]
 fn record(
     gfx: &Gfx,
     ops: &[CanvasOp],
@@ -991,7 +992,8 @@ fn record(
     images: &FxHashMap<Arc<str>, Option<CanvasBitmap>>,
     text: &mut TextCache,
 ) -> windows::core::Result<ID2D1CommandList> {
-    let text_params = crate::text::rendering_params(windows::Win32::Foundation::HWND::default());
+    let text_params =
+        crate::text::rendering_params(windows::Win32::Foundation::HWND::default(), 1.0);
     record_with_params(gfx, ops, from, args, images, text, text_params.as_ref())
 }
 
@@ -2968,11 +2970,16 @@ struct TextEntry {
     height: f64,
 }
 
+/// A canvas font's family, weight and italic.
+type FamilyKey = (Option<Arc<str>>, u16, bool);
+
 /// DirectWrite layouts of a canvas' text, by text and font.
 #[derive(Default)]
 struct TextCache {
-    /// The system font's family (fonts without a family), once asked.
-    ui_family: Option<Arc<str>>,
+    /// Each `fontFamily` list resolved the way the text engine resolves
+    /// it (app-registered fonts, aliases, fallback list), by family,
+    /// weight and italic.
+    families: FxHashMap<FamilyKey, Rc<crate::text::ResolvedFamily>>,
     layouts: FxHashMap<(Arc<str>, FontKey), TextEntry>,
 }
 
@@ -3004,6 +3011,9 @@ impl TextCache {
         if self.layouts.len() > MAX_LAYOUTS {
             self.layouts.clear();
         }
+        if self.families.len() > 64 {
+            self.families.clear();
+        }
     }
 
     fn layout(&mut self, text: &Arc<str>, font: &CanvasFont) -> Option<TextEntry> {
@@ -3012,14 +3022,19 @@ impl TextCache {
             return Some(entry.clone());
         }
         // The family the text engine resolves (`measureText` measures
-        // there).
-        let family = match &font.text_style().font_family {
-            Some(f) => f.name(),
-            None => self
-                .ui_family
-                .get_or_insert_with(crate::text::ui_family)
-                .clone(),
-        };
+        // there): registered fonts come from their own collection, the
+        // rest of a list is the fallback.
+        let family = self
+            .families
+            .entry((font.family.clone(), font.weight, font.italic))
+            .or_insert_with(|| {
+                Rc::new(crate::text::resolve_family(
+                    font.family.as_deref(),
+                    font.weight,
+                    font.italic,
+                ))
+            })
+            .clone();
         let entry = match make_layout(text, font, &family) {
             Ok(entry) => entry,
             Err(e) => {
@@ -3033,15 +3048,19 @@ impl TextCache {
 }
 
 /// `text` on one line in `font` of `family`.
-fn make_layout(text: &str, font: &CanvasFont, family: &str) -> windows::core::Result<TextEntry> {
+fn make_layout(
+    text: &str,
+    font: &CanvasFont,
+    family: &crate::text::ResolvedFamily,
+) -> windows::core::Result<TextEntry> {
     let factory = gfx::dwrite();
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: COM calls on the shared factory with valid strings and
     // ranges; out values are locals.
     unsafe {
         let format = factory.CreateTextFormat(
-            &HSTRING::from(family),
-            None,
+            &family.name,
+            family.collection.as_ref(),
             DWRITE_FONT_WEIGHT(font.weight as i32),
             if font.italic {
                 DWRITE_FONT_STYLE_ITALIC
@@ -3052,6 +3071,11 @@ fn make_layout(text: &str, font: &CanvasFont, family: &str) -> windows::core::Re
             font.size.0.max(0.1),
             &HSTRING::new(),
         )?;
+        if let Some(fallback) = &family.fallback
+            && let Ok(format1) = format.cast::<IDWriteTextFormat1>()
+        {
+            let _ = format1.SetFontFallback(fallback);
+        }
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         let layout = factory.CreateTextLayout(&wide, &format, f32::MAX / 4.0, f32::MAX / 4.0)?;
         // `fontVariantNumeric` (tabular figures in charts...).

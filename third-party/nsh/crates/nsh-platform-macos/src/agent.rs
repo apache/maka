@@ -323,30 +323,40 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     ))
 }
 
-/// `rect` of `view` (its coordinates) in the window's content, where it is
-/// drawn: AppKit's conversion ([`in_window`]) places it as the frames and
-/// scroll offsets do but leaves the views' layer transforms out, which
-/// hit testing heeds, so each corner moves by what the transforms on the
-/// way shift it ([`crate::input::to_top`]) and the box around them is
-/// where it shows. A thumb centered with a `translate(-50%)` is pressed on
-/// its middle.
-fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
-    crate::scroll::commit_ancestors(view);
+/// The view-backed `NSView` and local rect representing `view`, or `None` when
+/// `view` or a leaf-box ancestor is hidden.
+fn host_rect(view: &crate::view::NshView, rect: NSRect) -> Option<(Retained<NSView>, NSRect)> {
     // A leaf (#2066) is in no window: walk up nested leaf boxes to the nearest
     // view-backed ancestor's container, accumulating each leaf's origin.
-    let plain = if view.is_leaf_layer() {
+    if view.is_leaf_layer() {
         let mut cur = view.clone();
         let mut at = rect;
         while cur.is_leaf_layer() {
+            if cur.ns().isHidden() {
+                return None;
+            }
             let o = cur.ns().frame().origin;
             at.origin.x += o.x;
             at.origin.y += o.y;
             cur = cur.parent_view()?;
         }
-        in_window(&cur.container(), at)?
+        Some((cur.container(), at))
     } else {
-        in_window(view.ns(), rect)?
-    };
+        Some((Retained::from(view.ns()), rect))
+    }
+}
+
+/// The layout box in the window, including native scroll offsets and zoom.
+fn layout_box(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
+    crate::scroll::commit_ancestors(view);
+    let (ns, at) = host_rect(view, rect)?;
+    in_window(&ns, at)
+}
+
+/// The visual bounds used for input. AppKit's window conversion leaves out
+/// layer transforms, so hit testing maps every corner through them.
+fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
+    let plain = layout_box(view, rect)?;
     let (x0, y0) = (rect.origin.x as f32, rect.origin.y as f32);
     let (w, h) = (rect.size.width as f32, rect.size.height as f32);
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -382,21 +392,33 @@ impl Native for MacNative {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&id)?;
-            if !view.is_shown_in_tree() {
-                return None;
-            }
             mapped(view, view.ns().bounds())
         })
         .flatten()
+    }
+
+    fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+        self.on_main(|surface, _| {
+            let mounter = surface.mounter.borrow();
+            let view = mounter.views.get(&id)?;
+            layout_box(view, view.ns().bounds())
+        })
+        .flatten()
+    }
+
+    fn scroll_room(&self, id: NodeId, horizontal: bool) -> Option<(Points, Points)> {
+        self.on_main(move |surface, _| {
+            let mounter = surface.mounter.borrow();
+            crate::scroll::room(mounter.views.get(&id)?, horizontal)
+        })
+        .flatten()
+        .map(|(back, on)| (Points(back), Points(on)))
     }
 
     fn text_bounds(&self, text: NodeId, start: u32, end: u32) -> Option<Bounds<Points>> {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&text)?;
-            if !view.is_shown_in_tree() {
-                return None;
-            }
             let rect = *crate::text::range_rects(&view.state(), start, end).first()?;
             mapped(view, rect)
         })
@@ -761,6 +783,7 @@ impl Native for MacNative {
             NSApplication::sharedApplication(MainThreadMarker::from(window))
                 .setAppearance(appearance.as_deref());
             crate::window::set_appearance(surface, appearance.as_deref());
+            crate::popup::set_appearance(surface, appearance.as_deref());
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
@@ -814,5 +837,131 @@ mod tests {
         // target, the window with the keyboard (the frontmost shown one).
         assert_eq!(shown(ROOT_ID), Which::Key);
         assert_eq!(shown(7), Which::Target(7));
+    }
+
+    #[test]
+    fn hidden_leaf_layers_report_no_host_rect() {
+        use nsh_core::{MountItem, ViewKind, ViewStyle};
+        use nsh_engine::Environment;
+        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let root_frame = Bounds::new(
+            point(Points(0.0), Points(0.0)),
+            Size::new(Points(200.0), Points(100.0)),
+        );
+        let box_frame = Bounds::new(
+            point(Points(10.0), Points(20.0)),
+            Size::new(Points(100.0), Points(40.0)),
+        );
+        let text_frame = Bounds::new(
+            point(Points(5.0), Points(6.0)),
+            Size::new(Points(50.0), Points(20.0)),
+        );
+        apply(&[
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 11,
+                kind: ViewKind::View,
+            },
+            MountItem::Create {
+                id: 12,
+                kind: ViewKind::Text,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            MountItem::Insert {
+                parent: 11,
+                child: 12,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 10,
+                frame: root_frame,
+            },
+            MountItem::Frame {
+                id: 11,
+                frame: box_frame,
+            },
+            MountItem::Frame {
+                id: 12,
+                frame: text_frame,
+            },
+        ]);
+        let leaf_box = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&11)
+            .cloned()
+            .expect("leaf box");
+        let leaf_text = surface
+            .mounter
+            .borrow()
+            .views
+            .get(&12)
+            .cloned()
+            .expect("leaf text");
+        assert!(leaf_box.is_leaf_layer(), "box is a leaf layer");
+        assert!(leaf_text.is_leaf_layer(), "text is a leaf layer");
+
+        let (host, rect) = host_rect(&leaf_text, leaf_text.ns().bounds()).expect("visible leaf");
+        assert_eq!(&*host, &*surface.root.container());
+        assert_eq!(rect.origin.x, 15.0);
+        assert_eq!(rect.origin.y, 26.0);
+
+        // Hiding the leaf text itself must suppress its bounds.
+        apply(&[MountItem::ViewStyle {
+            id: 12,
+            style: Box::new(ViewStyle {
+                hidden: true,
+                ..ViewStyle::default()
+            }),
+        }]);
+        assert!(
+            leaf_text.is_leaf_layer(),
+            "hidden text remains a leaf layer"
+        );
+        assert!(
+            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            "visibility: hidden leaf text must not report bounds"
+        );
+
+        // Unhiding the text while hiding its enclosing leaf box must also suppress bounds.
+        apply(&[
+            MountItem::ViewStyle {
+                id: 12,
+                style: Box::new(ViewStyle::default()),
+            },
+            MountItem::ViewStyle {
+                id: 11,
+                style: Box::new(ViewStyle {
+                    hidden: true,
+                    ..ViewStyle::default()
+                }),
+            },
+        ]);
+        assert!(leaf_box.is_leaf_layer(), "hidden box remains a leaf layer");
+        assert!(
+            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            "leaf inside visibility: hidden leaf box must not report bounds"
+        );
     }
 }

@@ -1439,6 +1439,47 @@ fn pill_box(mtm: MainThreadMarker) {
     println!("mount: pill box: ok");
 }
 
+static SHOW_ATTACHMENT: AtomicUsize = AtomicUsize::new(0);
+
+#[component]
+fn InlineAttachmentInBox() -> impl IntoElement {
+    let show = signal(false);
+    set_interval(Duration::from_millis(5), move || {
+        if SHOW_ATTACHMENT.load(Ordering::SeqCst) != 0 && !show.get_untracked() {
+            show.set(true);
+        }
+    });
+    view().child(
+        view().test_id("att-row").flex_row().child(
+            view()
+                .w(px(160.0))
+                .h(px(30.0))
+                .bg(nsh_core::Color::rgba(50, 100, 200, 255))
+                .child(text("hello ").child(when(show, || {
+                    view().test_id("inline-chip").w(px(24.0)).h(px(16.0))
+                }))),
+        ),
+    )
+}
+
+fn inline_attachment_in_cell_leaf_materializes_enclosing_box(mtm: MainThreadMarker) {
+    SHOW_ATTACHMENT.store(0, Ordering::SeqCst);
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<InlineAttachmentInBox>().into());
+    let root = shown.view();
+    until("layer-only boxed text", Duration::from_secs(5), || {
+        find(&root, "att-row").is_some_and(|row| {
+            !leaf_layer_list(&row).is_empty() && holder(&row).subviews().is_empty()
+        })
+    });
+    SHOW_ATTACHMENT.store(1, Ordering::SeqCst);
+    until(
+        "inline attachment in view hierarchy",
+        Duration::from_secs(2),
+        || find(&root, "inline-chip").is_some_and(|chip| chip.window().is_some()),
+    );
+    println!("mount: inline attachment in cell leaf: ok");
+}
 /// The benchmark alone, in a process nothing else ran in: as the former
 /// `tests/mount.rs` ran it with `NSH_MOUNT_BENCH_ONLY`.
 pub(super) fn bench_alone() {
@@ -1456,6 +1497,7 @@ pub(super) fn run() {
     leaf_order(mtm);
     leaf_keeps_picture(mtm);
     mixed_press(mtm);
+    inline_attachment_in_cell_leaf_materializes_enclosing_box(mtm);
     pill_box(mtm);
     if std::env::var_os("NSH_MOUNT_BENCH").is_some() {
         bench(mtm);

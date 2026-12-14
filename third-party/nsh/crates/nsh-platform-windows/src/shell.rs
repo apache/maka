@@ -962,8 +962,42 @@ pub(crate) fn set_color_scheme(surface: &Surface, hwnd: HWND, scheme: Appearance
         Appearance::Light => false,
         _ => crate::system::dark(surface),
     };
-    crate::window::set_dark_title_bar(hwnd, dark);
+    if crate::window::set_dark_title_bar(hwnd, dark) {
+        refresh_backdrop(hwnd);
+    }
     crate::window::invalidate(hwnd);
+}
+
+/// Sets the window's system backdrop again after its dark mode changed.
+/// DWM tints Mica and Acrylic for the dark mode the window had when the
+/// backdrop was set, and keeps that tint (until the material is set again,
+/// as on a maximize) while the frame already follows. Setting the same
+/// type again changes nothing, so the backdrop goes by way of none.
+fn refresh_backdrop(hwnd: HWND) {
+    let Some(shell) = crate::window::shell(hwnd) else {
+        return;
+    };
+    for kind in backdrop_refresh(system_backdrop(shell.attrs().backdrop)) {
+        // SAFETY: an i32-sized attribute value; fails quietly where the
+        // system lacks it.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &kind as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+    }
+}
+
+/// The `DWMWA_SYSTEMBACKDROP_TYPE` values that set system backdrop
+/// `backdrop` again: none, then its own; nothing when there is none.
+fn backdrop_refresh(backdrop: Backdrop) -> Vec<i32> {
+    match backdrop {
+        Backdrop::None => Vec::new(),
+        backdrop => vec![backdrop_type(Backdrop::None), backdrop_type(backdrop)],
+    }
 }
 
 /// Draws window `hwnd` (its caption buttons) dark: the app's scheme.
@@ -1259,6 +1293,17 @@ mod tests {
         assert!(!bare_when_zoomed(&attrs), "the system's, over a backdrop");
         attrs.frame = WindowFrameStyle::None;
         assert!(bare_when_zoomed(&attrs), "frameless");
+    }
+
+    #[test]
+    fn a_backdrop_is_set_again_by_way_of_none() {
+        assert!(backdrop_refresh(Backdrop::None).is_empty());
+        for backdrop in [Backdrop::Window, Backdrop::Sidebar, Backdrop::Popover] {
+            assert_eq!(
+                backdrop_refresh(backdrop),
+                [backdrop_type(Backdrop::None), backdrop_type(backdrop)]
+            );
+        }
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub(super) fn resolve(cwd: &Path, input: &Path) -> Result<PathBuf, ToolError> {
         };
         let mut absolute = base.as_os_str().to_owned();
         append_windows_components(&mut absolute, input);
-        return Ok(absolute.into());
+        Ok(absolute.into())
     }
     #[cfg(not(windows))]
     {

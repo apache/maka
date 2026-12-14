@@ -1,6 +1,7 @@
 //! Image loading: fetch (NSURLSession, reporting progress, or file) once
 //! per URI (a source that carries its bytes, a `data:` URI or a blob, is not
-//! fetched: they are wrapped in an `NSData` without a copy), downsample-decode with ImageIO on a background queue at each
+//! fetched: they are wrapped in an `NSData` without a copy; a pixel buffer's
+//! pixels become an image as they are, with no decode), downsample-decode with ImageIO on a background queue at each
 //! requested pixel size, cache decoded images in an `NSCache` (purged under
 //! memory pressure and when the surface goes to the background), coalesce concurrent requests and cancel downloads
 //! nobody waits for. `Image.prefetch` / `getSize` keep the bytes they
@@ -285,6 +286,7 @@ pub(crate) struct ImageLoader {
     notify: Notify,
     /// What the app may load, checked at every redirect.
     access: std::sync::Arc<nsh_engine::Access>,
+    files: std::sync::Arc<nsh_core::access::MediaFiles>,
     /// The disk cache remote images go through.
     disk: Option<DiskCache>,
 }
@@ -299,6 +301,8 @@ impl ImageLoader {
         asset_base: Option<AssetBase>,
         notify: Notify,
         access: std::sync::Arc<nsh_engine::Access>,
+        files: std::sync::Arc<nsh_core::access::MediaFiles>,
+        disk: Option<DiskCache>,
     ) -> Self {
         // SAFETY: fresh caches with NSString keys and the declared values;
         // plain setters.
@@ -318,13 +322,9 @@ impl ImageLoader {
             asset_base,
             notify,
             access,
-            disk: None,
+            files,
+            disk,
         }
-    }
-
-    /// The disk cache remote images go through.
-    pub(crate) fn set_disk_cache(&mut self, disk: Option<DiskCache>) {
-        self.disk = disk;
     }
 
     /// What it keeps only to show images faster ([`ImageCaches::trim`]).
@@ -406,10 +406,32 @@ impl ImageLoader {
             },
         );
         match data {
+            Some(data) if data.rgba().is_some() => self.serve_pixels(uri, data, id, key),
             Some(data) => self.serve(uri, &ns_data(data), Want::Decode { id, key }),
             None => self.fetch(uri, Want::Decode { id, key }),
         }
         Request::Pending
+    }
+
+    /// Makes the image of pixel buffer `data` for request `id` of `key` on
+    /// a background queue: over its pixels, with no `NSData` or decode
+    /// ([`decode_pixels`]).
+    fn serve_pixels(&self, uri: &str, data: &ImageData, id: u64, key: String) {
+        let Some(inflight) = self.inflight.get(&key).filter(|i| i.id == id) else {
+            return;
+        };
+        let decoding = inflight.decoding;
+        let data = data.clone();
+        let notify = self.notify.clone();
+        let what = uri.to_owned();
+        DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+            DispatchQueueGlobalPriority::Default,
+        ))
+        .exec_async(move || {
+            let result =
+                decode_pixels(&data, decoding).ok_or_else(|| format!("cannot show {what}"));
+            on_main(&notify, LoadEvent::Decoded { id, key, result });
+        });
     }
 
     /// `Image.getSize` (and `Image.prefetch`): the pixel size of `uri`,
@@ -486,13 +508,21 @@ impl ImageLoader {
                 self.access.clone(),
             )),
             Some(Source::File(path)) => {
+                // The engine checks asset: paths stay inside the app's bundle.
+                // Other local images must still be opened under their read root.
+                let files = if uri.starts_with("asset:/") && nsh_core::access::is_inside_assets(uri)
+                {
+                    Default::default()
+                } else {
+                    self.files.clone()
+                };
                 let uri = uri.to_owned();
                 DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
                     DispatchQueueGlobalPriority::Default,
                 ))
                 .exec_async(move || {
-                    let result = std::fs::read(&path)
-                        .map(|bytes| NSData::with_bytes(&bytes))
+                    let result = nsh_core::image::loader::read_file(&path, &files)
+                        .map(|bytes| ns_data(&bytes))
                         .map_err(|e| format!("{}: {e}", path.display()));
                     on_main(&notify, LoadEvent::Bytes { id, uri, result });
                 });
@@ -725,7 +755,9 @@ impl ImageLoader {
         if let Some(path) = uri.strip_prefix("asset:/") {
             return match self.asset_base.as_ref()? {
                 AssetBase::Http(base) => url(&format!("{base}{path}")).map(Source::Url),
-                AssetBase::Directory(dir) => Some(Source::File(dir.join(path))),
+                AssetBase::Directory(dir) => {
+                    Some(Source::File(dir.join(path.trim_start_matches('/'))))
+                }
             };
         }
         if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -1099,6 +1131,32 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
         image: UIImage::imageWithCGImage_scale_orientation(
             &image,
             scale as CGFloat,
+            UIImageOrientation::Up,
+        ),
+        width,
+        height,
+    })
+}
+
+/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba))
+/// as it is: at its own size, an opaque one over its own pixels and one with
+/// transparency premultiplied into a copy
+/// ([`nsh_platform_apple::rgba::image`]), then blurred and filtered as `d`
+/// asks. Thread-safe.
+fn decode_pixels(data: &ImageData, d: Decoding) -> Option<DecodedImage> {
+    let (width, height, _) = data.rgba()?;
+    let image = nsh_platform_apple::rgba::image(data)?;
+    let image = match d.blur > 0.0 || d.matrix.is_some() {
+        true => crate::blur::filtered(&image, d.blur, d.matrix).unwrap_or(image),
+        false => image,
+    };
+    Some(DecodedImage {
+        cost: frame_cost(&image),
+        // Already every pixel there is.
+        can_sharpen: false,
+        image: UIImage::imageWithCGImage_scale_orientation(
+            &image,
+            d.scale as CGFloat,
             UIImageOrientation::Up,
         ),
         width,
@@ -1878,11 +1936,43 @@ mod tests {
     }
 
     #[test]
+    fn pixel_buffers_become_images_without_a_decode() {
+        // Opaque: an image over the buffer's own pixels.
+        let pixels: std::sync::Arc<[u8]> = std::sync::Arc::from([255u8, 0, 0, 255, 0, 0, 255, 255]);
+        let src = mount_image_source(nsh_core::element::ImageSrc::rgba(2, 1, pixels));
+        let decoded = decode_pixels(src.data.as_ref().unwrap(), decoding(24, 2.0)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert!(!decoded.can_sharpen);
+        let image = cg(&decoded);
+        assert_eq!(
+            (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
+            (2, 1),
+            "at its own size, whatever the view asks for"
+        );
+        assert_eq!(pixel(&image, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&image, 1, 0), [0, 0, 255, 255]);
+        assert_eq!(
+            CGImage::alpha_info(Some(&image)),
+            objc2_core_graphics::CGImageAlphaInfo::NoneSkipLast
+        );
+        // With transparency: premultiplied into a copy.
+        let src = mount_image_source(nsh_core::element::ImageSrc::rgba(
+            1,
+            1,
+            vec![200u8, 100, 50, 128],
+        ));
+        let decoded = decode_pixels(src.data.as_ref().unwrap(), decoding(0, 1.0)).unwrap();
+        assert_eq!(pixel(&cg(&decoded), 0, 0), [100, 50, 25, 128]);
+    }
+
+    #[test]
     fn rgba_sources_skip_nscache_while_static_sources_cache() {
         let mut loader = ImageLoader::new(
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
 
@@ -1944,6 +2034,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let src = mount_image_source(nsh_core::element::ImageSrc::svg_markup(
             std::str::from_utf8(ICON).unwrap(),
@@ -2046,6 +2138,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let uri = "https://127.0.0.1:1/slow.png";
         let key1 = ImageLoader::key(uri, 64, None, Look::default());
@@ -2085,6 +2179,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         );
         let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
         let uri = "https://127.0.0.1:1/same-key.png";

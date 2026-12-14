@@ -24,7 +24,7 @@ use super::{
 use crate::rich_editor::{
     model::{Attrs, Fragment, MarkType, Node, NodeType, ResolvedPos},
     state::{EditorState, NodeSelection, Selection, TextSelection, Transaction},
-    transform::{MarkMatch, Transform, can_join, join_point, lift_target},
+    transform::{MarkMatch, Transform, can_join, escape_point, join_point, lift_target},
 };
 
 /// The meta key of transactions that ask the views showing the editor to
@@ -682,13 +682,25 @@ fn insert_content_in_raw(
     let only_text = nodes.iter().all(|n| n.is_text() && n.marks().is_empty());
     let only_block = !nodes.is_empty() && nodes.iter().all(Node::is_block);
     if from == to && only_block {
-        let Ok(at) = tr.doc().resolve(from) else {
-            return false;
-        };
-        let parent = at.parent();
-        if parent.is_textblock() && !parent.ty().spec().code && parent.child_count() == 0 {
-            from -= 1;
-            to += 1;
+        // Splitting an isolating node to fit a block in inline content
+        // leaves its halves short of the children they require, so one of
+        // them gets content that was never there. A details cut inside
+        // its summary comes out as two folds, one with an invented body.
+        let escaped = nodes
+            .first()
+            .and_then(|first| escape_point(tr.doc(), from, first.ty()));
+        if let Some(at) = escaped {
+            from = at;
+            to = at;
+        } else {
+            let Ok(at) = tr.doc().resolve(from) else {
+                return false;
+            };
+            let parent = at.parent();
+            if parent.is_textblock() && !parent.ty().spec().code && parent.child_count() == 0 {
+                from -= 1;
+                to += 1;
+            }
         }
     }
     if only_text {

@@ -394,18 +394,18 @@ impl Buffer {
         let text = normalize(text);
         let new = text.as_bytes();
         let old_len = self.len();
+        // In each direction, compare whole chunks as slices. Only the
+        // chunk at the edge of the edit needs a byte-by-byte scan.
         let mut prefix = 0;
         for chunk in self.rope.chunks() {
             let chunk = chunk.as_bytes();
-            let common = chunk
-                .iter()
-                .zip(&new[prefix..])
-                .take_while(|(a, b)| a == b)
-                .count();
-            prefix += common;
-            if common < chunk.len() {
-                break;
+            let rest = &new[prefix..];
+            if rest.starts_with(chunk) {
+                prefix += chunk.len();
+                continue;
             }
+            prefix += chunk.iter().zip(rest).take_while(|(a, b)| a == b).count();
+            break;
         }
         // Equal bytes before a position make it a boundary in both texts or
         // in neither (the lead byte decides the length).
@@ -413,10 +413,23 @@ impl Buffer {
             prefix -= 1;
         }
         let most = (old_len - prefix).min(new.len() - prefix);
-        let mut bytes = self.rope.bytes_at(old_len);
         let mut suffix = 0;
-        while suffix < most && bytes.prev() == Some(new[new.len() - 1 - suffix]) {
-            suffix += 1;
+        // Limit the comparison to what is left after the shared prefix.
+        let tail = &new[new.len() - most..];
+        for chunk in self.rope.chunks_at_byte(old_len).0.reversed() {
+            let chunk = chunk.as_bytes();
+            let rest = &tail[..most - suffix];
+            if rest.ends_with(chunk) {
+                suffix += chunk.len();
+                continue;
+            }
+            suffix += chunk
+                .iter()
+                .rev()
+                .zip(rest.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            break;
         }
         // Equal bytes from a position on make it a boundary in both or
         // neither.
@@ -1268,6 +1281,55 @@ mod tests {
         assert_eq!(buffer.text(), changed);
         let span = buffer.last_line_span().unwrap();
         assert_eq!(span.first, 10000);
+    }
+
+    #[test]
+    fn set_text_keeps_shared_chunks_and_stops_at_character_boundaries() {
+        let left = "ab界".repeat(1_000);
+        let right = "界cd".repeat(1_000);
+        for (before, after) in [("😀", "🙀"), ("", "x"), ("x", "")] {
+            let old = format!("{left}{before}{right}");
+            let new = format!("{left}{after}{right}");
+            let mut buffer = Buffer::new(&old);
+            let changes = buffer.set_text(&new, &caret(0), &caret(0));
+            assert_eq!(
+                changes,
+                [Change {
+                    range: left.len()..left.len() + before.len(),
+                    new_len: after.len(),
+                }]
+            );
+            assert_eq!(buffer.text(), new);
+            buffer.undo().unwrap();
+            assert_eq!(buffer.text(), old);
+            buffer.redo().unwrap();
+            assert_eq!(buffer.text(), new);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_set_text_shared_chunks() {
+        let text = "let value = compute(input);\n".repeat(100_000);
+        for at in [0, text.len() / 2, text.len() - 1] {
+            let mut changed = text.clone();
+            changed.replace_range(at..at + 1, "X");
+            let mut buffer = Buffer::new(&text);
+            let start = std::time::Instant::now();
+            let changes = buffer.set_text(&changed, &caret(0), &caret(0));
+            eprintln!(
+                "set_text at {at} of {} bytes: {:?}",
+                text.len(),
+                start.elapsed()
+            );
+            assert_eq!(
+                changes,
+                [Change {
+                    range: at..at + 1,
+                    new_len: 1
+                }]
+            );
+        }
     }
 
     #[test]

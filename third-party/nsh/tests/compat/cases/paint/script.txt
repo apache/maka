@@ -274,6 +274,17 @@ style id:changed objectPosition left 50% top 0%
 tap id:flip
 style id:changed objectPosition left 50% top 100%
 covers [styles] objectPosition
+# paint-image-rendering
+tap id:case-paint-image-rendering
+expect Image rendering
+frame id:smooth 0 98 48 48
+frame id:pixelated 0 146 48 48
+frame id:auto 0 194 48 48
+frame id:pixelated-wide 0 242 48 48
+tap id:widen
+frame id:pixelated-wide 0 242 96 48
+# nsh-compat does not report how an image scales yet, so `imageRendering` is
+# not claimed here; the core tests cover it.
 # paint-clip-path
 tap id:case-paint-clip-path
 expect Clip path
@@ -770,13 +781,18 @@ frame id:icon-top 7.7 0 4 12
 frame id:icon-bottom 7.7 4.8 4 12
 frame id:icon-middle 7.7 7.3 4 12
 frame id:icon-class 7.7 0 4 12
+# `sub` lowers the baseline it stands on a fifth of the 14 pt font and a
+# point (3 pt), a length by itself, and a view in a lowered span with it.
+frame id:icon-sub 7.7 7.8 4 12
+frame id:icon-lowered 7.7 6.8 4 12
+frame id:icon-in-shifted-span 7.7 8.8 4 12
 covers [styles] verticalAlign
 # A box 20 pt tall with no text stands on its bottom edge: it fills the
 # line from its top. A chip as tall whose label's baseline is 14 pt below
 # its top (2 of padding, a 12 pt line) stands on the line by that
-# baseline, 2.8 pt down.
+# baseline, 2.8 pt down. It follows the 7.7 pt letter and the 6 pt box.
 frame id:chip-edge 7.7 0 6 20
-frame id:chip-first 15.4 2.8 6 20
+frame id:chip-first 13.7 2.8 6 20
 
 # paint-tailwind
 tap id:case-paint-tailwind

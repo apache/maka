@@ -815,7 +815,11 @@ fn copy(surface: u64, area: Option<&NshView>) {
     put(current);
     // A selection of hidden characters only copies nothing.
     if let Some((text, html)) = copied.filter(|(t, _)| !t.is_empty()) {
-        crate::system::set_clipboard_item(&text, html.as_deref());
+        crate::system::set_clipboard_item(
+            Surface::by_key(surface).map_or_else(Default::default, |s| s.hwnd()),
+            &text,
+            html.as_deref(),
+        );
     }
 }
 
