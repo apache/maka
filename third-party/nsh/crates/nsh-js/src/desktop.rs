@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_int},
     ptr,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, mpsc},
 };
 
 use nsh_core::{
@@ -21,6 +21,7 @@ use nsh_core::{
         DesktopCommand, MenuAction, MenuBarMode, MenuItem, MenuRole, Shortcut, Tray,
         TrayTitlePlacement, TrayTitleRun,
     },
+    element::header::MenuLifetime,
     geometry::{Points, point},
     keymap::When,
     platform::Os,
@@ -52,8 +53,33 @@ pub(crate) enum Handlers {
     SelectionMenu,
 }
 
+pub(crate) struct MenuReleases {
+    notify: Arc<dyn Fn(NodeId) + Send + Sync>,
+    pub(crate) screens: mpsc::Receiver<NodeId>,
+}
+
+fn menu_lifetime(cx: *mut JsContext, screen: NodeId) -> Arc<MenuLifetime> {
+    let shared = dom::shared(cx);
+    let queue = shared.menu_releases.get_or_init(|| {
+        let (tx, screens) = mpsc::channel();
+        let wake = shared.system_wake.borrow().as_ref().map(Arc::downgrade);
+        let notify = Arc::new(move |screen| {
+            if tx.send(screen).is_ok()
+                && let Some(wake) = wake.as_ref().and_then(Weak::upgrade)
+            {
+                wake();
+            }
+        });
+        MenuReleases { notify, screens }
+    });
+    Arc::new(MenuLifetime {
+        screen,
+        release: Arc::downgrade(&queue.notify),
+    })
+}
+
 struct HeaderBinding {
-    lifetime: Option<Weak<()>>,
+    lifetime: Option<Weak<MenuLifetime>>,
     functions: Functions,
 }
 
@@ -780,7 +806,7 @@ pub(crate) fn decode_header_items(
 ) -> Result<Vec<HeaderItem>, JsValue> {
     listen(cx)?;
     if nullish(list) {
-        clear_header(cx, screen, side);
+        keep_header(cx, screen, side, Vec::new());
         return Ok(Vec::new());
     }
     // SAFETY: an inline tag check.
@@ -801,7 +827,7 @@ pub(crate) fn decode_header_items(
         match item {
             Ok(Some(mut item)) => {
                 if !functions.is_empty() {
-                    item.menu_lifetime = item.menu.as_ref().map(|_| Arc::new(()));
+                    item.menu_lifetime = item.menu.as_ref().map(|_| menu_lifetime(cx, screen));
                     bindings.push(HeaderBinding {
                         lifetime: item.menu_lifetime.as_ref().map(Arc::downgrade),
                         functions,
@@ -825,9 +851,30 @@ pub(crate) fn decode_header_items(
     Ok(items)
 }
 
-/// Drops the `side` handlers of node `id` (the prop was cleared).
-pub(crate) fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
-    if let Some(old) = menus(cx).header.borrow_mut().remove(&(id, side)) {
+pub(crate) fn release_menus(cx: *mut JsContext, id: NodeId) {
+    for side in [Handlers::HeaderLeft, Handlers::HeaderRight] {
+        let dead: Vec<_> = {
+            let mut header = menus(cx).header.borrow_mut();
+            let Some(bindings) = header.get_mut(&(id, side)) else {
+                continue;
+            };
+            bindings.extract_if(.., |b| !b.live()).collect()
+        };
+        // Freeing a function can re-enter the registry through a node finalizer.
+        for (_, f) in dead.into_iter().flat_map(|b| b.functions) {
+            free(cx, f);
+        }
+    }
+}
+
+pub(crate) fn clear_screen(cx: *mut JsContext, id: NodeId) {
+    clear_header(cx, id, Handlers::HeaderLeft);
+    clear_header(cx, id, Handlers::HeaderRight);
+}
+
+fn clear_header(cx: *mut JsContext, id: u32, side: Handlers) {
+    let removed = menus(cx).header.borrow_mut().remove(&(id, side));
+    if let Some(old) = removed {
         for (_, f) in old.into_iter().flat_map(|b| b.functions) {
             free(cx, f);
         }
@@ -1878,6 +1925,84 @@ mod tests {
         names.sort();
         roles.sort();
         assert_eq!(names, roles);
+    }
+
+    #[test]
+    fn cleared_header_menus_live_until_delivery_or_page_disposal() {
+        use nsh_core::{
+            EventKind, EventPayload, Op, PayloadValue, Prop, ROOT_ID, ScreenProp, desktop::MenuItem,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let host = crate::Host::new().unwrap();
+        let woken = Arc::new(AtomicBool::new(false));
+        let wake = woken.clone();
+        host.set_system_wake(Arc::new(move || wake.store(true, Ordering::Relaxed)));
+        host.eval_source(
+            r#"import { mount } from "nsh";
+            import { element, prop } from "nsh:rt";
+            globalThis.calls = "";
+            globalThis.refs = [];
+            globalThis.dispose = mount(() => {
+                const page = globalThis.kept = element("screen");
+                const bind = (label, clear) => {
+                    const onSelect = () => { calls += label };
+                    refs.push(new WeakRef(onSelect));
+                    prop(page, "headerLeftItems", [{ symbol: "folder", menu: [{ label, onSelect }] }]);
+                    prop(page, "headerLeftItems", clear);
+                };
+                bind("A", null);
+                bind("B", undefined);
+                return page;
+            });"#,
+        ).unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let mut actions = ops.into_iter().filter_map(|op| {
+            let Op::SetProp {
+                prop: Prop::Screen(ScreenProp::HeaderLeftItems(items)),
+                ..
+            } = op
+            else {
+                return None;
+            };
+            let item = items.first()?;
+            let MenuItem::Action(action) = &item.menu.as_ref().unwrap()[0] else {
+                panic!("expected action")
+            };
+            Some((action.id, item.menu_lifetime.clone().unwrap()))
+        });
+        let (a, first) = actions.next().unwrap();
+        let (b, second) = actions.next().unwrap();
+        let tap = |id: u32| {
+            host.dispatch_event(
+                ROOT_ID,
+                EventKind::Menu,
+                &EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            )
+        };
+        tap(a);
+        tap(b);
+        woken.store(false, Ordering::Relaxed);
+        drop(first);
+        assert!(woken.load(Ordering::Relaxed), "last reference wakes the VM");
+        host.run_system();
+        host.collect_garbage();
+        host.eval_source(
+            r#"
+            if (calls !== "AB") throw Error("lost a queued selection");
+            if (refs[0].deref() || !refs[1].deref()) throw Error("wrong menu retained");
+            dispose();
+        "#,
+        )
+        .unwrap();
+        tap(b);
+        host.eval_source(r#"if (calls !== "AB") throw Error("disposed page ran");"#)
+            .unwrap();
+        drop(second);
     }
 
     #[test]

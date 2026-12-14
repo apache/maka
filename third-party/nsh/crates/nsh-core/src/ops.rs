@@ -1931,7 +1931,7 @@ pub struct HeaderItem {
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
     /// Keeps JS menu handlers alive through presentation and event delivery.
     #[doc(hidden)]
-    pub menu_lifetime: Option<Arc<()>>,
+    pub menu_lifetime: Option<Arc<crate::element::header::MenuLifetime>>,
     /// Whether the button shares its background with the bar buttons next
     /// to it (default true). iOS 26 and later draw neighboring buttons in
     /// one glass capsule; false gives this one a capsule of its own

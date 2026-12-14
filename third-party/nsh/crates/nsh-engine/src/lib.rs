@@ -71,7 +71,10 @@ use crossbeam_channel::{Receiver, Sender};
 pub use local_storage::local_storage_prefix;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
-    PayloadValue, TextEngine, element::JsEvent, platform::content_type, time::Instant,
+    PayloadValue, TextEngine,
+    element::{JsEvent, header::MenuLifetime},
+    platform::content_type,
+    time::Instant,
 };
 pub use nsh_core::{
     JsonValue,
@@ -1916,7 +1919,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
-    Event(NodeId, EventKind, EventPayload, Option<Arc<()>>),
+    Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -2147,7 +2150,7 @@ impl EngineControl {
 
     /// Retain the originating menu until the script has handled its selection.
     #[doc(hidden)]
-    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<()>>) {
+    pub fn dispatch_header_action(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
         self.enqueue_event(
             nsh_core::ROOT_ID,
             EventKind::Menu,
@@ -2161,7 +2164,7 @@ impl EngineControl {
         id: NodeId,
         event: EventKind,
         payload: EventPayload,
-        lifetime: Option<Arc<()>>,
+        lifetime: Option<Arc<MenuLifetime>>,
     ) {
         // A download's stop acknowledgement is recorded with the cleanup
         // sink before it is queued: the engine may stop after the send but

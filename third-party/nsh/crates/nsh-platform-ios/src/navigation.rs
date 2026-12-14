@@ -25,7 +25,7 @@ use nsh_core::{
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
     ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, same_buttons},
+    element::header::{KeptContent, MenuLifetime, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -1669,7 +1669,12 @@ fn system_image(name: &str) -> Option<Retained<UIImage>> {
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(mounter: &SharedMounter, mtm: MainThreadMarker, id: u32, lifetime: Option<Arc<()>>) {
+fn menu_select(
+    mounter: &SharedMounter,
+    mtm: MainThreadMarker,
+    id: u32,
+    lifetime: Option<Arc<MenuLifetime>>,
+) {
     if id == 0 {
         return;
     }
@@ -1685,7 +1690,7 @@ fn make_menu_action(
     mtm: MainThreadMarker,
     action: &MenuAction,
     mounter: SharedMounter,
-    lifetime: Option<Arc<()>>,
+    lifetime: Option<Arc<MenuLifetime>>,
 ) -> Retained<UIAction> {
     let title = NSString::from_str(&action.label);
     // Prefer an SF Symbol; `icon` (an image source) is for desktop menus.
@@ -1728,7 +1733,7 @@ fn make_menu(
     mtm: MainThreadMarker,
     items: &[MenuItem],
     mounter: &SharedMounter,
-    lifetime: Option<&Arc<()>>,
+    lifetime: Option<&Arc<MenuLifetime>>,
 ) -> Retained<UIMenu> {
     let children = menu_children(mtm, items, mounter, lifetime, true);
     UIMenu::menuWithTitle_children(&NSString::from_str(""), &children, mtm)
@@ -1739,7 +1744,7 @@ fn menu_element(
     mtm: MainThreadMarker,
     entry: &MenuItem,
     mounter: &SharedMounter,
-    lifetime: Option<&Arc<()>>,
+    lifetime: Option<&Arc<MenuLifetime>>,
     enabled: bool,
 ) -> Option<Retained<UIMenuElement>> {
     match entry {
@@ -1793,7 +1798,7 @@ fn menu_children(
     mtm: MainThreadMarker,
     entries: &[MenuItem],
     mounter: &SharedMounter,
-    lifetime: Option<&Arc<()>>,
+    lifetime: Option<&Arc<MenuLifetime>>,
     enabled: bool,
 ) -> Retained<NSArray<UIMenuElement>> {
     let has_separator = entries.iter().any(|e| matches!(e, MenuItem::Separator));

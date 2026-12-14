@@ -15,6 +15,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PayloadValue, Points, ResizeMode, StickyCell, SubmitBehavior,
     ViewKind, ViewProps, ViewStyle,
     animation::{AnimationProp, AnimationValue},
+    element::header::MenuLifetime,
     geometry::{DevicePixels, Size, point, size},
     id_table::IdTable,
     shader::ShaderRole,
@@ -6240,7 +6241,7 @@ impl Mounter {
     /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
     /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
-    pub(crate) fn menu_id_event(&self, id: u32, lifetime: Option<Arc<()>>) {
+    pub(crate) fn menu_id_event(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
         self.control.dispatch_header_action(id, lifetime);
     }
 
