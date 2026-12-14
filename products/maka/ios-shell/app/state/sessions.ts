@@ -861,16 +861,64 @@ export async function listHostDirectoryRoots(
   return page.roots;
 }
 
-export async function roomMembers(rootId: string, sessionId: string) {
-  const result = await hostQuery<ServiceMethods['agent']['history']['output']>(
+export type RoomState = ServiceMethods['agent']['roomState']['output'];
+export type RoomMember = RoomState['members'][number];
+export type RoomAction = ServiceMethods['agent']['roomManage']['input']['action'];
+
+export function readRoom(rootId: string, sessionId: string) {
+  return hostQuery<RoomState>('agent', 'roomState', { sessionId }, rootId);
+}
+
+export function manageRoom(
+  rootId: string,
+  generation: number,
+  sessionId: string,
+  action: RoomAction,
+) {
+  return hostMutate<ServiceMethods['agent']['roomManage']['output']>(
     'agent',
-    'history',
-    { sessionId, position: { kind: 'tail' }, view: 'chat', includeThinking: false },
-    rootId,
+    'roomManage',
+    { sessionId, action },
+    { rootId, generation },
   );
-  if (result.kind !== 'room')
-    throw new Error(tr('Could not load conversation history.'), { cause: result.kind });
-  return result.page.participants ?? [];
+}
+
+export type RoomMemberAttempt = {
+  role: ServiceMethods['agent']['roles']['output']['roles'][number];
+  operationId: string;
+  sessionId?: string;
+};
+
+export async function spawnRoomMember(
+  room: ScopedSession,
+  generation: number,
+  attempt: RoomMemberAttempt,
+) {
+  if (attempt.sessionId) return attempt.sessionId;
+  const { role, operationId } = attempt;
+  const path = room.session.workspace?.path;
+  try {
+    const created = await createHostSession({
+      rootId: room.rootId,
+      generation,
+      operationId,
+      kind: 'agent',
+      title: role.name,
+      automaticTitle: false,
+      role: role.slug,
+      roleLocation: role.location,
+      workspace:
+        role.workspace === 'worktree' && path
+          ? { kind: 'isolated_git', path }
+          : { kind: 'session', sessionId: room.session.id },
+    });
+    attempt.sessionId = created.session.id;
+    return attempt.sessionId;
+  } catch (cause) {
+    // A rejection is journaled. Only an uncertain outcome must replay the same operation.
+    if (cause instanceof MutationRejected) attempt.operationId = crypto.randomUUID();
+    throw cause;
+  }
 }
 
 export function listHostFiles(

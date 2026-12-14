@@ -105,7 +105,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   leave fires at release. Failed or timed-out batches deliver empty files.
   A later drop supersedes a stalled contents batch; mixed file/non-file drags
   are consistently rejected. Legacy URL callbacks are fenced by view and
-  drop identity; hover leave is scoped to the originating UIKit session.
+  binding identity; hover ends on release and is scoped to the originating
+  UIKit session.
   Other views still receive URLs.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
@@ -194,6 +195,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS header transitions:** Header items can opt into UIKit 26 transition matching with `transitionId`, independent of the page-local key, menu and handler.
 - **iOS header menus:** UIKit actions and queued selections keep their original
   JS menu binding alive across header updates and prop removal. The last native
   reference wakes the VM to release callbacks; disposing the page cancels them.

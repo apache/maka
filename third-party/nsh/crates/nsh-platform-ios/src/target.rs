@@ -135,10 +135,6 @@ define_class!(
         #[unsafe(method(dropInteraction:sessionDidEnter:))]
         fn drop_entered(&self, interaction: &AnyObject, session: &AnyObject) {
             let Some(view) = drop_listener(interaction) else { return };
-            if view.cancel_url_drop() {
-                let id = view.id();
-                self.with_mounter(move |m| m.file_drag(id, None));
-            }
             match view.drop_offer(session) {
                 Some(crate::file_drop::Offer::Files) => self.file_drag_entered(view.id(), session, 0),
                 Some(crate::file_drop::Offer::Contents { count, .. }) => self.file_drag_entered(view.id(), session, count),
@@ -194,15 +190,8 @@ define_class!(
                 self.file_drag_left(id, session);
                 return;
             };
-            // Contents listeners stop highlighting immediately, even when
-            // iCloud takes time to materialize a representation.
-            if matches!(offer, crate::file_drop::Offer::Contents { .. }) {
-                self.file_drag_left(id, session);
-            } else {
-                self.ivars().file_drags.borrow_mut().retain(|(d, drag, _)| {
-                    *d != id || !drag.load().is_some_and(|s| std::ptr::eq(&*s, session))
-                });
-            }
+            // Hover belongs to the session, not the asynchronous file read.
+            self.file_drag_left(id, session);
             let shared = self.ivars().mounter.clone();
             let on_main = move |f: Box<dyn FnOnce(&mut crate::mount::Mounter) + Send>| {
                 let shared = shared.clone();

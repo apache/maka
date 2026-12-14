@@ -3704,9 +3704,7 @@ impl Mounter {
         );
     }
 
-    /// Files `uris` were dropped on listener `id` at `in_window` (the
-    /// window's coordinates), then the drag is over: `onFileDrop`, then
-    /// `onFileDragLeave`, as the desktop backends report them.
+    /// Deliver the files copied for a drop on the original listener binding.
     pub(crate) fn files_dropped(
         &mut self,
         id: NodeId,
@@ -3720,7 +3718,7 @@ impl Mounter {
             .native
             .nsh()
             .is_some_and(|view| std::ptr::eq(view, origin))
-            || !origin.finish_url_drop(token)
+            || !origin.valid_url_drop(token)
         {
             return;
         }
@@ -3737,7 +3735,6 @@ impl Mounter {
                 },
             );
         }
-        self.file_drag(id, None);
     }
 
     /// Text (`text`, and `html` when the drag had some) was dropped on view

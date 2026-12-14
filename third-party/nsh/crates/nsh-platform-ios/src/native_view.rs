@@ -666,21 +666,21 @@ impl NshView {
         crate::file_drop::offer(session, self.events(), limit)
     }
 
-    pub(crate) fn cancel_url_drop(&self) -> bool {
-        self.ivars().url_drop.borrow_mut().take().is_some()
+    pub(crate) fn cancel_url_drop(&self) {
+        self.ivars().url_drop.borrow_mut().take();
     }
 
     pub(crate) fn begin_url_drop(&self) -> SyncWeak<()> {
         let mut current = self.ivars().url_drop.borrow_mut();
-        Arc::downgrade(current.insert(Arc::new(())))
+        Arc::downgrade(current.get_or_insert_with(|| Arc::new(())))
     }
 
-    pub(crate) fn finish_url_drop(&self, token: &SyncWeak<()>) -> bool {
+    pub(crate) fn valid_url_drop(&self, token: &SyncWeak<()>) -> bool {
         self.ivars()
             .url_drop
-            .borrow_mut()
-            .take_if(|current| token.ptr_eq(&Arc::downgrade(current)))
-            .is_some()
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| token.ptr_eq(&Arc::downgrade(current)))
     }
 
     pub(crate) fn begin_drop(
@@ -1126,20 +1126,20 @@ mod tests {
 
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
-    fn old_url_drop_cannot_finish_after_rebinding_or_a_new_drop() {
+    fn committed_url_drops_survive_each_other_but_not_rebinding() {
         let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
         let view = NshView::new(mtm);
         let first = view.begin_url_drop();
         let second = view.begin_url_drop();
-        assert!(!view.finish_url_drop(&first));
-        assert!(view.finish_url_drop(&second));
+        assert!(view.valid_url_drop(&second));
+        assert!(view.valid_url_drop(&first));
         let before_rebind = view.begin_url_drop();
         view.set_drop_request(Some(Arc::new(nsh_core::picker::FilePickRequest::default())));
         view.set_drop_request(None);
-        assert!(!view.finish_url_drop(&before_rebind));
+        assert!(!view.valid_url_drop(&before_rebind));
         let before_listener_removed = view.begin_url_drop();
         view.set_events(EventMask::default());
-        assert!(!view.finish_url_drop(&before_listener_removed));
+        assert!(!view.valid_url_drop(&before_listener_removed));
     }
 
     fn props(role: AccessibilityRole, actions: &[&str]) -> ViewProps {
