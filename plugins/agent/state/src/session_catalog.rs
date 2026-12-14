@@ -46,8 +46,8 @@ mod index;
 mod planned;
 mod query;
 pub(crate) use index::{
-    fact_message, has_unknown_effects, index_batch, index_fact, index_run, run_status,
-    sets_message_backend,
+    fact_message, has_unknown_effects, index_batch, index_fact, index_run, refresh_activity_at,
+    refresh_snapshot_activity, run_status, sets_message_backend,
 };
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
@@ -171,7 +171,8 @@ pub struct IdPage {
 )]
 pub enum ControlEdit {
     MarkRead {
-        message_id: String,
+        #[serde(default)]
+        message_id: Option<String>,
     },
     EstablishLineage {
         lineage: Lineage,
@@ -233,6 +234,19 @@ impl SessionCatalog {
     ) -> Result<String, StoreError> {
         self.data
             .query(ReadRevision {
+                catalog: self.clone(),
+                scope,
+                filter,
+            })
+            .await
+    }
+    pub async fn structure_revision(
+        &self,
+        scope: CatalogScope,
+        filter: Filter,
+    ) -> Result<String, StoreError> {
+        self.data
+            .query(ReadStructureRevision {
                 catalog: self.clone(),
                 scope,
                 filter,
@@ -313,6 +327,19 @@ impl SessionCatalog {
     }
     /// Preparing neither writes the marker nor replays a handler. Host may
     /// atomically commit this decision with its original provider receipt.
+    pub fn record_in_tx(
+        &self,
+        c: &Connection,
+        session: &str,
+    ) -> Result<Option<Record>, StoreError> {
+        self.check_session(session)?;
+        Ok(query::records_in_snapshot(c, self, &[session.to_owned()])
+            .map_err(|error| {
+                error.into_store("snapshot catalog index is unavailable; cold rebuild required")
+            })?
+            .into_iter()
+            .next())
+    }
     pub fn control_statement(&self, session: String, command: ControlCommand) -> ControlStatement {
         ControlStatement(self.clone(), session, command)
     }
@@ -386,6 +413,17 @@ impl Query for ReadRevision {
     type Output = String;
     fn execute(self, c: &Connection) -> Result<String, StoreError> {
         query::revision(c, &self.catalog, &self.scope, &self.filter)
+    }
+}
+struct ReadStructureRevision {
+    catalog: SessionCatalog,
+    scope: CatalogScope,
+    filter: Filter,
+}
+impl Query for ReadStructureRevision {
+    type Output = String;
+    fn execute(self, c: &Connection) -> Result<String, StoreError> {
+        query::structure_revision(c, &self.catalog, &self.scope, &self.filter)
     }
 }
 struct ReadPage {

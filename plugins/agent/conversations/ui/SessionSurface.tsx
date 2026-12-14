@@ -3248,11 +3248,9 @@ export function createConversationUi(
   };
   const markingRead = signal(false);
   const markOneSessionRead = async (session: Pick<AgentSession, 'id' | 'tailMessageId'>) => {
-    const messageId = session.tailMessageId;
-    if (!messageId) return;
+    if (!session.tailMessageId) return;
     const reply = await host.control('markRead', {
       sessionId: session.id,
-      messageId,
     });
     const result = returned('markRead', reply.reply) as AgentMarkReadResult;
     if (result.kind === 'rejected') {

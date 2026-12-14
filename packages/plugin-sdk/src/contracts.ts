@@ -35551,12 +35551,12 @@ export const contracts: {
                 minLength: 1,
               },
               messageId: {
-                type: 'string',
+                type: ['string', 'null'],
                 minLength: 1,
               },
             },
             additionalProperties: false,
-            required: ['sessionId', 'messageId'],
+            required: ['sessionId'],
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',

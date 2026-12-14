@@ -75,10 +75,13 @@ pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
     }
 }
 
-pub(super) async fn catalog_revision(owner: &Owner, input: &List) -> Result<String, String> {
+pub(super) async fn catalog_structure_revision(
+    owner: &Owner,
+    input: &List,
+) -> Result<String, String> {
     owner
         .canonical_catalog()?
-        .revision(
+        .structure_revision(
             catalog_scope(owner, input).await?,
             catalog_filter(input, false),
         )
