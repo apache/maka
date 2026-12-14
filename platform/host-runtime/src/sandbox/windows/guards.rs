@@ -720,7 +720,7 @@ fn collect(root: &Path) -> io::Result<()> {
     for (name, pending, target) in entries {
         if active_paths
             .iter()
-            .any(|path| path.starts_with(&pending.destination))
+            .any(|path| maka_sandbox::path_within(path, &pending.destination))
         {
             continue;
         }

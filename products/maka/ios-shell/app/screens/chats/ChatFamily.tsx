@@ -17,69 +17,159 @@
  * under the License.
  */
 
-import { computed, View } from 'nsh';
+import { computed, List, Text, token, View } from 'nsh';
+import { Sheet } from 'nsh/base';
 import type { AgentSession } from '../../bridge';
-import { tr, formatCount } from '../../locale';
+import { formatCount, tr } from '../../locale';
 import { watchRelatedSessions } from '../../state/sessions';
-import { BannerNotice, GroupFooter, GroupHeader, GroupRow, InsetGroup } from '../../ui';
-import { ChatSheet } from './ChatSheet';
+import { spacing, type } from '../../theme/tokens';
+import { BannerNotice, Button, GroupDivider, GroupRow, Icon, StatusDot } from '../../ui';
+import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 export type FamilyTarget =
   | { kind: 'parent'; id: string }
   | { kind: 'session'; session: AgentSession };
 type Catalog = ReturnType<typeof watchRelatedSessions>;
 
-function FamilyRows(props: {
+type Section = {
+  kind: 'section';
+  key: 'siblings' | 'children';
   title: string;
-  catalog: Catalog;
-  omit?: string;
-  onSelect: (s: AgentSession) => void;
+};
+type Destination = {
+  kind: 'destination';
+  session: AgentSession;
+  title: string;
+  relation: string;
+};
+type FamilyItem = Section | Destination;
+
+function familyList(children: Catalog, siblings: Catalog | undefined, currentId: string) {
+  const rows: FamilyItem[] = [];
+  const headers: number[] = [];
+
+  function append(key: Section['key'], title: string, catalog: Catalog) {
+    const sessions = catalog.sessions();
+    const error = catalog.error();
+    const groups: Record<AgentSession['activity'], AgentSession[]> = {
+      waiting: [],
+      working: [],
+      idle: [],
+    };
+    // Number equal titles in catalog order, before filtering self or ranking by activity.
+    const counts = new Map<string, number>();
+    const ordinals = new Map<string, number>();
+    for (const session of sessions ?? []) {
+      const ordinal = (counts.get(session.title) ?? 0) + 1;
+      counts.set(session.title, ordinal);
+      if (ordinal > 1) ordinals.set(session.id, ordinal);
+      if (session.id !== currentId) groups[session.activity].push(session);
+    }
+    const { waiting, working, idle } = groups;
+    const total = waiting.length + working.length + idle.length;
+    if (!total && (error || (sessions && siblings))) return;
+    const summary = total
+      ? [
+          title + ' (' + formatCount(total) + ')',
+          waiting.length && tr('{count} waiting', { count: waiting.length }),
+          working.length && tr('{count} running', { count: working.length }),
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : sessions
+        ? tr('No subagents')
+        : title + ' · ' + tr('Loading…');
+    headers.push(rows.length);
+    rows.push({ kind: 'section', key, title: summary });
+    for (const band of [waiting, working, idle]) {
+      for (const session of band) {
+        const name =
+          counts.get(session.title)! > 1
+            ? '#' + formatCount(ordinals.get(session.id) ?? 1) + ' · ' + session.title
+            : session.title;
+        rows.push({
+          kind: 'destination',
+          relation: title,
+          session,
+          title: name,
+        });
+      }
+    }
+  }
+
+  if (siblings) append('siblings', tr('Sibling conversations'), siblings);
+  append('children', tr('Subagents'), children);
+  return { rows, headers };
+}
+
+function FamilyDestination(props: {
+  item: Destination;
+  onSelect: (session: AgentSession) => void;
 }) {
-  const rows = computed(() => props.catalog.sessions()?.filter((s) => s.id !== props.omit));
-  const status = (s: AgentSession) =>
-    s.activity === 'working'
+  const session = () => props.item.session;
+  const activity = () => session().activity;
+  const status = () =>
+    activity() === 'working'
       ? tr('Running')
-      : s.activity === 'waiting'
+      : activity() === 'waiting'
         ? tr('Waiting for your response')
         : tr('Idle');
-  const heading = () => {
-    const items = rows();
-    if (!items) return props.title;
-    const waiting = items.filter((s) => s.activity === 'waiting').length;
-    const working = items.filter((s) => s.activity === 'working').length;
-    return [
-      props.title + ' (' + formatCount(items.length) + ')',
-      waiting && tr('{count} waiting', { count: waiting }),
-      working && tr('{count} running', { count: working }),
-    ]
-      .filter(Boolean)
-      .join(' · ');
-  };
   return (
-    <View>
-      <If when={props.catalog.error()}>
-        {(error) => <BannerNotice title={error()} tone="destructive" />}
-      </If>
-      <If when={rows()?.length}>
-        <GroupHeader title={heading()} />
-        <InsetGroup>
-          <Each of={rows() ?? []} key={(s) => s.id}>
-            {(s, index) => (
-              <GroupRow
-                title={s().title}
-                subtitle={status(s())}
-                accessibilityLabel={s().title + ' · ' + status(s())}
-                chevron
-                divider={index() + 1 < (rows()?.length ?? 0)}
-                onPress={() => props.onSelect(s())}
-              />
+    <View style={{ backgroundColor: token('surface') }}>
+      <Button
+        accessibilityLabel={[
+          props.item.relation,
+          status(),
+          session().appliedRole?.name,
+          props.item.title,
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+        onPress={() => props.onSelect(session())}
+        style={{
+          minHeight: spacing.rowMinHeight,
+          paddingHorizontal: spacing.pageX,
+          paddingVertical: 11,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 10,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            style={{
+              ...type.body,
+              color: token('foreground'),
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {props.item.title}
+          </Text>
+          <If when={session().appliedRole?.name}>
+            {(role) => (
+              <Text
+                style={{
+                  ...type.footnote,
+                  color: token('muted-foreground'),
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {role()}
+              </Text>
             )}
-          </Each>
-        </InsetGroup>
-      </If>
-      <If when={!rows() && !props.catalog.error()}>
-        <GroupFooter text={tr('Loading…')} />
-      </If>
+          </If>
+        </View>
+        <If when={activity() === 'waiting'}>
+          <Icon name="warning" size={16} color={token('warning-ink')} />
+        </If>
+        <If when={activity() === 'working'}>
+          <StatusDot kind="working" />
+        </If>
+        <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
+      </Button>
+      <GroupDivider />
     </View>
   );
 }
@@ -91,57 +181,124 @@ export function ChatFamily(props: {
   onOpen: (target: FamilyTarget) => void;
   onClose: () => void;
 }) {
+  const layout = sheetInsets();
   const parent = props.session.parentSessionId;
   const siblings = parent
     ? watchRelatedSessions(props.rootId, parent, () => true, 'children')
     : undefined;
-  const select = (s: AgentSession) => {
+  const list = computed(() => familyList(props.childrenCatalog, siblings, props.session.id));
+  const select = (session: AgentSession) => {
     props.onClose();
-    props.onOpen({ kind: 'session', session: s });
+    props.onOpen({ kind: 'session', session });
   };
   return (
-    <ChatSheet
-      title={tr('Related conversations')}
-      scrollId="family-picker"
-      detent={{ fraction: 0.55 }}
-      onClose={props.onClose}
+    <Sheet
+      open
+      accessibilityLabel={tr('Related conversations')}
+      detents={['large']}
+      closeOnSwipe
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      backdropStyle={{ backgroundColor: token('scrim') }}
+      popupStyle={{
+        backgroundColor: token('grouped-bg'),
+        ...layout.extraGutters(),
+        borderTopLeftRadius: spacing.panelRadius,
+        borderTopRightRadius: spacing.panelRadius,
+        borderCurve: 'continuous',
+      }}
     >
-      <GroupHeader title={tr('Related conversations')} />
-      <If when={parent}>
-        {(id) => (
-          <InsetGroup>
-            <GroupRow
-              title={tr('Open parent conversation')}
-              subtitle={props.session.parentTitle ?? undefined}
-              chevron
-              onPress={() => {
-                props.onClose();
-                props.onOpen({ kind: 'parent', id: id() });
-              }}
-            />
-          </InsetGroup>
-        )}
-      </If>
-      <If when={siblings}>
-        {(catalog) => (
-          <FamilyRows
-            title={tr('Switch sibling')}
-            catalog={catalog()}
-            omit={props.session.id}
-            onSelect={select}
-          />
-        )}
-      </If>
-      <FamilyRows title={tr('Subagents')} catalog={props.childrenCatalog} onSelect={select} />
-      <If
-        when={
-          !parent &&
-          props.childrenCatalog.sessions()?.length === 0 &&
-          !props.childrenCatalog.error()
+      <SheetHeader
+        title={tr('Related conversations')}
+        action={tr('Done')}
+        onPress={props.onClose}
+      />
+      <Text
+        style={{
+          ...type.subheadline,
+          color: token('muted-foreground'),
+          paddingHorizontal: spacing.pageX,
+          paddingBottom: 8,
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {tr('Current conversation: {title}', { title: props.session.title })}
+      </Text>
+      <List
+        testID="family-picker"
+        each={list().rows}
+        keyExtractor={(row) => (row.kind === 'section' ? row.key : 'chat:' + row.session.id)}
+        stickyHeaderIndices={list().headers}
+        estimatedItemSize={spacing.rowMinHeight}
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
+        header={
+          <View style={{ gap: 8 }}>
+            <If when={parent}>
+              {(id) => (
+                <View style={{ backgroundColor: token('surface') }}>
+                  <GroupRow
+                    title={tr('Open parent conversation')}
+                    subtitle={props.session.parentTitle ?? undefined}
+                    chevron
+                    onPress={() => {
+                      props.onClose();
+                      props.onOpen({ kind: 'parent', id: id() });
+                    }}
+                  />
+                </View>
+              )}
+            </If>
+            <If when={siblings?.error()}>
+              {(error) => (
+                <BannerNotice
+                  source={tr('Sibling conversations')}
+                  title={error()}
+                  tone="destructive"
+                />
+              )}
+            </If>
+            <If when={props.childrenCatalog.error()}>
+              {(error) => (
+                <BannerNotice source={tr('Subagents')} title={error()} tone="destructive" />
+              )}
+            </If>
+          </View>
         }
       >
-        <GroupFooter text={tr('No subagents')} />
-      </If>
-    </ChatSheet>
+        {(row) => {
+          const destination = () => {
+            const item = row();
+            return item.kind === 'destination' ? item : null;
+          };
+          return (
+            <If
+              when={destination()}
+              else={
+                <Text
+                  role="header"
+                  style={{
+                    ...type.footnote,
+                    fontWeight: '500',
+                    color: token('muted-foreground'),
+                    backgroundColor: token('grouped-bg'),
+                    paddingHorizontal: spacing.pageX,
+                    paddingVertical: 8,
+                  }}
+                >
+                  {row().title}
+                </Text>
+              }
+            >
+              {(item) => <FamilyDestination item={item()} onSelect={select} />}
+            </If>
+          );
+        }}
+      </List>
+    </Sheet>
   );
 }
