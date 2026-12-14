@@ -2012,6 +2012,7 @@ export function ChatScreen(
             : []),
           {
             key: 'more',
+            transitionId: 'chats-overflow',
             symbol: 'ellipsis.circle',
             label: tr('More'),
             menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({

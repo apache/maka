@@ -104,7 +104,8 @@ export async function locateRoomVisit<Page extends BoundaryPage>(
       const plan = roomVisitPlan(boundary, page.items, !cursor, true);
       if (plan.kind === 'place') target = plan.target;
     }
-    if (target) return { kind: 'place', target, window: { anchor: target, page, position } } as const;
+    if (target)
+      return { kind: 'place', target, window: { anchor: target, page, position } } as const;
     if (page.after == null || last.sequence === through) break;
     // Only a shared message proves that the captured tail continues this page.
     const overlap = rows.findIndex((row) => row.id === last.id);
