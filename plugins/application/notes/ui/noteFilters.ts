@@ -41,13 +41,8 @@ export interface FilterableNote {
   readonly id: string;
   readonly title: string;
   readonly uri?: string;
+  /** Normalized explicit status from NoteSummary / frontmatter; empty or absent means no status. */
   readonly status?: string | null;
-  /**
-   * When `true`, status was explicitly authored in frontmatter (or is non-default).
-   * When `false`, content was inspected and confirmed to have no `status:` field.
-   * When `undefined`, status came from NoteSummary where absent frontmatter defaults to `todo`.
-   */
-  readonly hasExplicitStatus?: boolean;
   readonly tags: readonly string[];
   readonly priority?: string | null;
   readonly updatedAt: number;
@@ -184,48 +179,19 @@ export function normalizeNoteTag(raw: string | null | undefined): string | null 
 }
 
 /**
- * Determine whether a note carries an explicit status value.
- * Backend `NoteSummary` defaults notes without frontmatter to `status: "todo"`.
- * When `hasExplicitStatus` is `false`, the note definitely has no `status:` field.
- * When `hasExplicitStatus` is `undefined`, any non-`todo` status is treated as explicit.
- */
-export function effectiveNoteStatus(note: Pick<FilterableNote, 'status' | 'hasExplicitStatus'>): {
-  readonly status: string | null;
-  readonly explicit: boolean;
-} {
-  if (note.hasExplicitStatus === false) {
-    return { status: null, explicit: false };
-  }
-  const norm = normalizeNoteStatus(note.status);
-  if (!norm) return { status: null, explicit: false };
-  if (note.hasExplicitStatus === true) {
-    return { status: norm, explicit: true };
-  }
-  // Unhydrated NoteSummary maps absent frontmatter and unknown statuses to "todo";
-  // keep unhydrated implicit "todo" isolated from explicit "To Do" filtering until hydrated.
-  if (norm === 'todo') {
-    return { status: null, explicit: false };
-  }
-  return { status: norm, explicit: true };
-}
-
-/**
  * Dynamically extract normalized status / priority / tag filter options from the active notes.
- * When notes have no meaningful metadata (e.g. all plain notes with implicit default `todo`),
- * returns empty arrays and `hasAnyMetadata: false` so the sidebar stays visually quiet.
+ * When no note carries explicit metadata, returns empty arrays and `hasAnyMetadata: false`
+ * so the sidebar stays visually quiet.
  */
 export function extractNoteFilterFacets(notes: readonly FilterableNote[]): NoteFilterFacets {
   const statusCounts = new Map<string, number>();
-  let anyExplicitStatus = false;
-
   const priorityCounts = new Map<string, number>();
   const tagCounts = new Map<string, { label: string; count: number }>();
 
   for (const note of notes) {
-    const eff = effectiveNoteStatus(note);
-    if (eff.status) {
-      statusCounts.set(eff.status, (statusCounts.get(eff.status) ?? 0) + 1);
-      if (eff.explicit) anyExplicitStatus = true;
+    const status = normalizeNoteStatus(note.status);
+    if (status) {
+      statusCounts.set(status, (statusCounts.get(status) ?? 0) + 1);
     }
 
     const pri = normalizeNotePriority(note.priority);
@@ -246,18 +212,16 @@ export function extractNoteFilterFacets(notes: readonly FilterableNote[]): NoteF
     }
   }
 
-  const statuses: NoteFilterFacetOption[] = anyExplicitStatus
-    ? [...statusCounts.entries()]
-        .map(([value, count]) => ({ value, count }))
-        .sort((a, b) => {
-          const ia = WORKFLOW_STATUS_INDEX.get(a.value);
-          const ib = WORKFLOW_STATUS_INDEX.get(b.value);
-          if (ia !== undefined && ib !== undefined) return ia - ib;
-          if (ia !== undefined) return -1;
-          if (ib !== undefined) return 1;
-          return a.value.localeCompare(b.value);
-        })
-    : [];
+  const statuses: NoteFilterFacetOption[] = [...statusCounts.entries()]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => {
+      const ia = WORKFLOW_STATUS_INDEX.get(a.value);
+      const ib = WORKFLOW_STATUS_INDEX.get(b.value);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return a.value.localeCompare(b.value);
+    });
 
   const priorities: NoteFilterFacetOption[] = [...priorityCounts.entries()]
     .map(([value, count]) => ({ value, count }))
@@ -293,33 +257,27 @@ export function countActiveNoteFilters(state: NoteFilterState): number {
   return count;
 }
 
-export function hasActiveNoteFilter(state: NoteFilterState): boolean {
-  return Boolean(
-    state.query.trim() || state.status || state.priority || state.tag || state.sortBy !== 'updated',
-  );
-}
-
 export function clearNoteFilters(
   state: NoteFilterState,
-  options?: { readonly keepQuery?: boolean; readonly keepSort?: boolean },
+  options?: { readonly keepQuery?: boolean },
 ): NoteFilterState {
   return {
     query: options?.keepQuery ? state.query : '',
     status: null,
     priority: null,
     tag: null,
-    sortBy: options?.keepSort ? state.sortBy : 'updated',
+    sortBy: 'updated',
   };
 }
 
 export function matchesNoteMetadataFilters(
-  note: Pick<FilterableNote, 'status' | 'hasExplicitStatus' | 'priority' | 'tags'>,
+  note: Pick<FilterableNote, 'status' | 'priority' | 'tags'>,
   state: Pick<NoteFilterState, 'status' | 'priority' | 'tag'>,
 ): boolean {
   if (state.status) {
     const target = normalizeNoteStatus(state.status);
-    const eff = effectiveNoteStatus(note);
-    if (!target || eff.status !== target) return false;
+    const current = normalizeNoteStatus(note.status);
+    if (!target || current !== target) return false;
   }
   if (state.priority) {
     const target = normalizeNotePriority(state.priority);
@@ -373,7 +331,7 @@ export function filterAndSortNotes<T extends FilterableNote>(
   const filtered = notes.filter((note) => {
     if (!matchesNoteMetadataFilters(note, state)) return false;
     if (!q) return true;
-    const effStatus = effectiveNoteStatus(note).status ?? '';
+    const effStatus = normalizeNoteStatus(note.status) ?? '';
     const pri = normalizeNotePriority(note.priority) ?? '';
     return (
       note.title.toLowerCase().includes(q) ||
@@ -406,10 +364,19 @@ export interface NoteSessionPromptPayload {
  * Build a clean, structured `stage.prompt` payload bringing the note title, URI, and
  * concise excerpt into the active conversation without dumping the entire document.
  */
+/** Truncate text safely by Unicode code points so surrogate pairs (emoji / CJK ext) are never split. */
+export function truncateCodePoints(text: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0 || !text) return '';
+  if (text.length <= maxCodePoints) return text;
+  const chars = Array.from(text);
+  if (chars.length <= maxCodePoints) return text;
+  return chars.slice(0, maxCodePoints).join('');
+}
+
 export function buildNoteSessionPrompt(input: NoteSessionPromptInput): NoteSessionPromptPayload {
   const cleanTitle = input.title.trim() || 'Untitled';
   const cleanUri = input.uri?.trim() || undefined;
-  const excerpt = (input.excerpt ?? '').trim().slice(0, 400).trim();
+  const excerpt = truncateCodePoints((input.excerpt ?? '').trim(), 400).trim();
   const label = buildStructuredQuoteLabel({
     title: input.quoteTitle?.trim() || cleanTitle,
     uri: cleanUri,

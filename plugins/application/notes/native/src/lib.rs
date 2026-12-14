@@ -2427,7 +2427,7 @@ fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
     let mut offset = 0usize;
     for line in rest.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "---" {
+        if trimmed == "---" || trimmed == "..." {
             let fm = &rest[..offset];
             let body = &rest[offset + line.len()..];
             return (Some(fm), body);
@@ -2437,52 +2437,235 @@ fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
     (None, normalized)
 }
 
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i == 0 && b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if i == 0 && b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return raw[..i].trim_end();
+        }
+        i += 1;
+    }
+    raw.trim_end()
+}
+
+fn unquote_yaml_scalar(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return (out, true);
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return (inner.replace("''", "'"), true);
+    }
+    (trimmed.to_owned(), false)
+}
+
+fn is_yaml_block_header(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(style) = chars.next() else {
+        return false;
+    };
+    if style != '|' && style != '>' {
+        return false;
+    }
+    let rest: String = chars.collect();
+    match rest.as_bytes() {
+        [] => true,
+        [b'+' | b'-'] => true,
+        [b'1'..=b'9'] => true,
+        [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-'] => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn normalize_frontmatter_status(raw: &str, was_quoted: bool) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let lower = collapsed.to_lowercase();
+    if !was_quoted && matches!(lower.as_str(), "null" | "~") {
+        return String::new();
+    }
+    match lower.as_str() {
+        "idea" | "ideas" => "idea".into(),
+        "draft" => "draft".into(),
+        "todo" | "to-do" | "to do" | "to_do" => "todo".into(),
+        "active" => "active".into(),
+        "in-progress" | "in_progress" | "in progress" | "doing" => "in-progress".into(),
+        "done" | "completed" | "complete" => "done".into(),
+        "archive" | "archived" => "archived".into(),
+        _ => lower,
+    }
+}
+
 fn parse_frontmatter(raw: &str) -> ParsedMeta {
     let (fm, _) = split_frontmatter(raw);
-    let mut status = "todo".to_owned();
+    let mut status = String::new();
     let mut tags = Vec::new();
     let mut priority = None;
     let mut title = None;
 
     if let Some(fm) = fm {
+        let lines: Vec<&str> = fm.lines().collect();
         let mut in_tags = false;
-        for line in fm.lines() {
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i];
             let trimmed = line.trim();
             if in_tags {
                 if let Some(item) = trimmed.strip_prefix("- ") {
-                    let clean = item.trim().trim_matches(['"', '\'']);
-                    if !clean.is_empty() {
-                        tags.push(clean.to_owned());
+                    let (clean, _) = unquote_yaml_scalar(strip_yaml_inline_comment(item));
+                    if !clean.trim().is_empty() {
+                        tags.push(clean.trim().to_owned());
                     }
+                    i += 1;
                     continue;
                 } else if !trimmed.is_empty() {
                     in_tags = false;
                 }
             }
-            if let Some((key, val)) = trimmed.split_once(':') {
+            // Skip comments, blank lines, and indented nested mapping entries.
+            if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t']) {
+                i += 1;
+                continue;
+            }
+            if let Some((key, val)) = line.split_once(':') {
                 let k = key.trim().to_ascii_lowercase();
-                let v = val.trim();
+                let v = strip_yaml_inline_comment(val.trim());
                 match k.as_str() {
                     "title" => {
-                        let clean = v.trim_matches(['"', '\'']);
-                        if !clean.is_empty() {
+                        let (clean, was_quoted) = unquote_yaml_scalar(v);
+                        let clean = clean.trim();
+                        if !clean.is_empty()
+                            && (was_quoted
+                                || !matches!(clean.to_ascii_lowercase().as_str(), "null" | "~"))
+                        {
                             title = Some(clean.to_owned());
                         }
                     }
                     "status" => {
-                        let lower = v.trim_matches(['"', '\'']).to_ascii_lowercase();
-                        status = match lower.as_str() {
-                            "done" | "completed" | "complete" => "done".into(),
-                            "in-progress" | "in_progress" | "in progress" | "doing" | "active" => {
-                                "in-progress".into()
+                        if is_yaml_block_header(v) {
+                            let mut parts = Vec::new();
+                            let mut j = i + 1;
+                            while j < lines.len() {
+                                let next = lines[j];
+                                if next.starts_with([' ', '\t']) {
+                                    let piece = next.trim();
+                                    if !piece.is_empty() {
+                                        parts.push(piece);
+                                    }
+                                    j += 1;
+                                } else if next.trim().is_empty() {
+                                    let mut look = j + 1;
+                                    while look < lines.len() && lines[look].trim().is_empty() {
+                                        look += 1;
+                                    }
+                                    if look < lines.len() && lines[look].starts_with([' ', '\t']) {
+                                        j += 1;
+                                    } else {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
                             }
-                            _ => "todo".into(),
-                        };
+                            status = normalize_frontmatter_status(&parts.join(" "), true);
+                            i = j;
+                            continue;
+                        } else if v.is_empty() {
+                            let mut probe = i + 1;
+                            while probe < lines.len() {
+                                let t = lines[probe].trim();
+                                if t.is_empty()
+                                    || (lines[probe].starts_with([' ', '\t']) && t.starts_with('#'))
+                                {
+                                    probe += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if probe < lines.len()
+                                && lines[probe].starts_with([' ', '\t'])
+                                && !lines[probe].trim().starts_with('#')
+                            {
+                                let (clean, was_quoted) = unquote_yaml_scalar(
+                                    strip_yaml_inline_comment(lines[probe].trim()),
+                                );
+                                status = normalize_frontmatter_status(&clean, was_quoted);
+                                i = probe + 1;
+                                continue;
+                            } else {
+                                status.clear();
+                            }
+                        } else {
+                            let (clean, was_quoted) = unquote_yaml_scalar(v);
+                            status = normalize_frontmatter_status(&clean, was_quoted);
+                        }
                     }
                     "priority" => {
-                        let clean = v.trim_matches(['"', '\'']).trim();
-                        if !clean.is_empty() {
+                        let (clean, was_quoted) = unquote_yaml_scalar(v);
+                        let clean = clean.trim();
+                        if !clean.is_empty()
+                            && (was_quoted
+                                || !matches!(clean.to_ascii_lowercase().as_str(), "null" | "~"))
+                        {
                             priority = Some(clean.to_owned());
+                        } else {
+                            priority = None;
                         }
                     }
                     "tags" => {
@@ -2492,13 +2675,15 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                             v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                         {
                             for part in inner.split(',') {
-                                let clean = part.trim().trim_matches(['"', '\'']);
+                                let (clean, _) = unquote_yaml_scalar(part);
+                                let clean = clean.trim();
                                 if !clean.is_empty() {
                                     tags.push(clean.to_owned());
                                 }
                             }
                         } else {
-                            let clean = v.trim_matches(['"', '\'']);
+                            let (clean, _) = unquote_yaml_scalar(v);
+                            let clean = clean.trim();
                             if !clean.is_empty() {
                                 tags.push(clean.to_owned());
                             }
@@ -2507,6 +2692,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                     _ => {}
                 }
             }
+            i += 1;
         }
     }
 
@@ -2901,6 +3087,46 @@ mod tests {
         {
             let verbatim = PathBuf::from(format!(r"\\?\{}", sample.display()));
             assert_eq!(file_url_for_path(&verbatim).as_deref(), Some(url.as_str()));
+        }
+    }
+
+    #[test]
+    fn parse_frontmatter_exposes_explicit_statuses_handles_dots_delimiter_and_ignores_nested_keys()
+    {
+        // Plain note without frontmatter returns empty status (not implicit "todo").
+        let plain = parse_frontmatter("# Plain Heading\n\nBody text");
+        assert_eq!(plain.status, "");
+        assert_eq!(plain.priority, None);
+        assert!(plain.tags.is_empty());
+
+        // YAML `...` closing delimiter stops before body `---` horizontal rule.
+        let with_dots = "---\ntitle: Roadmap\nstatus: idea # spark\npriority: P0\ntags: [ux, pool]\n...\n\n# Body\n\n---\n\nAfter HR\n";
+        let (fm, body) = split_frontmatter(with_dots);
+        assert!(fm.is_some());
+        assert_eq!(body, "\n# Body\n\n---\n\nAfter HR\n");
+        let parsed = parse_frontmatter(with_dots);
+        assert_eq!(parsed.title.as_deref(), Some("Roadmap"));
+        assert_eq!(parsed.status, "idea");
+        assert_eq!(parsed.priority.as_deref(), Some("P0"));
+        assert_eq!(parsed.tags, vec!["ux", "pool"]);
+
+        // Workflow statuses and custom values stay distinct; null/~ map to empty; nested keys ignored.
+        for (raw, expected) in [
+            ("---\nstatus: draft\n---\n", "draft"),
+            ("---\nstatus: todo\n---\n", "todo"),
+            ("---\nstatus: active\n---\n", "active"),
+            ("---\nstatus: In Progress\n---\n", "in-progress"),
+            ("---\nstatus: completed\n---\n", "done"),
+            ("---\nstatus: archived\n---\n", "archived"),
+            ("---\nstatus: needs-review\n---\n", "needs-review"),
+            ("---\nstatus: |2-\n  idea\n---\n", "idea"),
+            ("---\nstatus: null\n---\n", ""),
+            ("---\nstatus: ~\n---\n", ""),
+            ("---\nstatus: \"null\"\n---\n", "null"),
+            ("---\nmeta:\n  status: nested-only\n---\n", ""),
+            ("---\nstatus: draft\nstatus: active\n---\n", "active"),
+        ] {
+            assert_eq!(parse_frontmatter(raw).status, expected, "raw={raw:?}");
         }
     }
 }

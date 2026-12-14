@@ -1087,3 +1087,120 @@ test('applyFrontmatterMarkdown preserves UTF-8 BOM and newly inserted frontmatte
   assert.equal(h.personal.get('a')?.content, secondMd);
   h.session.dispose();
 });
+
+test('watch echo for in-flight save does not resurrect undone body via diskText fast path', async () => {
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '# Body A', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  // Edit Body A -> Body B and start saving Body B.
+  h.editor.setBody('# Body B');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // User undoes back to Body A while Body B is still in flight.
+  h.editor.setBody('# Body A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  // Watch echo arrives early for Body B, advancing doc.diskText to Body B.
+  h.personal.set('a', { id: 'a', content: '# Body B', revision: 'r2' });
+  h.session.handlePersonalWatchChanged('a', 'r2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Serialize must read editor body (Body A), never resurrecting undone Body B from diskText!
+  assert.equal(h.session.serializeCurrentMarkdown(), '# Body A');
+
+  save1Gate.resolve();
+  await save1;
+  assert.equal(await h.session.flushSave(), true);
+  assert.equal(h.personal.get('a')?.content, '# Body A');
+  h.session.dispose();
+});
+
+test('completing older in-flight save does not clear newer frontmatterGap, and resolveConflict(true) syncs BOM/gap', async () => {
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '# Plain', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Plain edited');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const save1 = h.session.flushSave();
+  await new Promise((r) => setTimeout(r, 0));
+
+  // While save 1 (without frontmatter) is in flight, user sets status -> adds frontmatter + blank line.
+  const statusSave = h.session.applyFrontmatterMarkdown('---\nstatus: idea\n---\n\n# Plain edited');
+  save1Gate.resolve();
+  await save1;
+  assert.equal(await statusSave, 'saved');
+  assert.equal(h.personal.get('a')?.content, '---\nstatus: idea\n---\n\n# Plain edited');
+
+  // External BOM update enters conflict; accepting it via resolveConflict(true) syncs hasBom.
+  h.editor.setBody('# Local edit');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const bomExternal = '\uFEFF---\nstatus: active\n---\n\n# External BOM';
+  h.personal.set('a', { id: 'a', content: bomExternal, revision: 'rExtBom' });
+  h.session.handlePersonalWatchChanged('a', 'rExtBom');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  h.session.resolveConflict(true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.hasBom, true);
+  assert.equal(h.session.current?.frontmatterGap, '');
+  const nextBom = '\uFEFF---\nstatus: done\n---\n\n# External BOM';
+  assert.equal(await h.session.applyFrontmatterMarkdown(nextBom), 'saved');
+  assert.equal(h.personal.get('a')?.content, nextBom);
+  h.session.dispose();
+});
+
+test('applyFrontmatterMarkdown returns aborted (never saved) if document switches while save fails', async () => {
+  const saveGate = deferred();
+  const h = makeHarness({
+    personal: [
+      ['a', { id: 'a', content: '---\nstatus: idea\n---\n# A', revision: 'rA1' }],
+      ['b', { id: 'b', content: '# B', revision: 'rB1' }],
+    ],
+    savePersonal: async () => {
+      await saveGate.promise;
+      return { kind: 'not_found' };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  const statusPromise = h.session.applyFrontmatterMarkdown('---\nstatus: done\n---\n# A');
+  await new Promise((r) => setTimeout(r, 0));
+  h.session.dispose();
+  saveGate.resolve();
+  assert.equal(await statusPromise, 'aborted');
+});

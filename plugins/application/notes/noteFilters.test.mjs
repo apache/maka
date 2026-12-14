@@ -22,8 +22,11 @@ import assert from 'node:assert/strict';
 
 import {
   extractFrontmatterStatus,
+  parseFrontmatterMeta,
   splitFrontmatter,
+  updateFrontmatterPriority,
   updateFrontmatterStatus,
+  updateFrontmatterTags,
 } from './ui/markdownCodec.ts';
 import {
   buildNoteSessionPrompt,
@@ -34,11 +37,11 @@ import {
   filterAndSortNotes,
   formatPriorityBadge,
   hasActiveMetadataFilter,
-  hasActiveNoteFilter,
   normalizeNotePriority,
   normalizeNoteStatus,
   normalizeNoteTag,
   prioritySortRank,
+  truncateCodePoints,
 } from './ui/noteFilters.ts';
 
 test('normalization helpers canonicalize statuses, priorities, and tags cleanly', () => {
@@ -70,18 +73,11 @@ test('normalization helpers canonicalize statuses, priorities, and tags cleanly'
   assert.equal(normalizeNoteTag('###'), null);
 });
 
-test('extractNoteFilterFacets hides filter bars when notes only carry implicit default status', () => {
+test('extractNoteFilterFacets hides filter bars when notes have no explicit metadata', () => {
   const plainNotes = [
-    { id: 'n1', title: 'Plain A', status: 'todo', tags: [], updatedAt: 100 },
-    { id: 'n2', title: 'Plain B', status: 'todo', tags: [], priority: null, updatedAt: 200 },
-    {
-      id: 'n3',
-      title: 'Plain C',
-      status: undefined,
-      hasExplicitStatus: false,
-      tags: [],
-      updatedAt: 300,
-    },
+    { id: 'n1', title: 'Plain A', status: '', tags: [], updatedAt: 100 },
+    { id: 'n2', title: 'Plain B', status: null, tags: [], priority: null, updatedAt: 200 },
+    { id: 'n3', title: 'Plain C', status: undefined, tags: [], updatedAt: 300 },
   ];
   const facets = extractNoteFilterFacets(plainNotes);
   assert.equal(facets.hasAnyMetadata, false);
@@ -105,8 +101,8 @@ test('extractNoteFilterFacets dynamically extracts and orders workflow statuses,
     { id: '4', title: 'D', status: 'draft', priority: 'medium', tags: [], updatedAt: 40 },
     { id: '5', title: 'E', status: 'done', priority: undefined, tags: ['ux'], updatedAt: 50 },
     { id: '6', title: 'F', status: 'blocked', priority: 'p2', tags: [], updatedAt: 60 },
-    { id: '7', title: 'G', status: 'todo', hasExplicitStatus: true, tags: [], updatedAt: 70 },
-    { id: '8', title: 'H (unhydrated plain)', status: 'todo', tags: [], updatedAt: 80 },
+    { id: '7', title: 'G', status: 'todo', tags: [], updatedAt: 70 },
+    { id: '8', title: 'H (plain)', status: '', tags: [], updatedAt: 80 },
   ];
 
   const facets = extractNoteFilterFacets(notes);
@@ -203,7 +199,6 @@ test('filterAndSortNotes composes query, status, priority, tag, sorting, and cle
     sortBy: 'updated',
   };
   assert.equal(hasActiveMetadataFilter(combined), true);
-  assert.equal(hasActiveNoteFilter(combined), true);
   assert.equal(countActiveNoteFilters(combined), 3);
   assert.deepEqual(
     filterAndSortNotes(notes, combined).map((n) => n.id),
@@ -221,7 +216,7 @@ test('filterAndSortNotes composes query, status, priority, tag, sorting, and cle
   });
   const clearedAll = clearNoteFilters(combined);
   assert.deepEqual(clearedAll, DEFAULT_NOTE_FILTER_STATE);
-  assert.equal(hasActiveNoteFilter(clearedAll), false);
+  assert.equal(hasActiveMetadataFilter(clearedAll), false);
 
   // Original input untouched
   assert.deepEqual(
@@ -381,39 +376,15 @@ test('buildNoteSessionPrompt produces structured quote and prompt payload with U
   assert.equal(emptyBodyPayload.quotes[0].text, 'Empty Idea (note://empty)');
 });
 
-test('unhydrated implicit todo never matches To Do filter so plain notes never vanish on open', () => {
+test('empty status notes never match explicit To Do filter', () => {
   const notes = [
-    {
-      id: 'done-1',
-      title: 'Done Note',
-      status: 'done',
-      hasExplicitStatus: true,
-      tags: [],
-      updatedAt: 10,
-    },
-    {
-      id: 'todo-explicit',
-      title: 'Real To Do',
-      status: 'todo',
-      hasExplicitStatus: true,
-      tags: [],
-      updatedAt: 20,
-    },
-    { id: 'plain-unhydrated', title: 'Plain Note', status: 'todo', tags: [], updatedAt: 30 },
+    { id: 'done-1', title: 'Done Note', status: 'done', tags: [], updatedAt: 10 },
+    { id: 'todo-explicit', title: 'Real To Do', status: 'todo', tags: [], updatedAt: 20 },
+    { id: 'plain-note', title: 'Plain Note', status: '', tags: [], updatedAt: 30 },
   ];
   const todoMatches = filterAndSortNotes(notes, { ...DEFAULT_NOTE_FILTER_STATE, status: 'todo' });
   assert.deepEqual(
     todoMatches.map((n) => n.id),
-    ['todo-explicit'],
-  );
-  // After hydration sets hasExplicitStatus: false, filtering result is identical (no vanish).
-  const hydratedNotes = notes.map((n) =>
-    n.id === 'plain-unhydrated' ? { ...n, status: undefined, hasExplicitStatus: false } : n,
-  );
-  assert.deepEqual(
-    filterAndSortNotes(hydratedNotes, { ...DEFAULT_NOTE_FILTER_STATE, status: 'todo' }).map(
-      (n) => n.id,
-    ),
     ['todo-explicit'],
   );
 });
@@ -513,4 +484,64 @@ test('extractFrontmatterStatus and updateFrontmatterStatus handle YAML null, ind
     updateFrontmatterStatus(spacedColon, 'active'),
     '---\nstatus: active\ntitle: Foo\n---\n# Body',
   );
+});
+
+test('unclosed quotes never swallow later fields, empty-value inline comments keep space, and priority/tags share top-level logic', () => {
+  // Malformed unclosed quote degrades to single-line span and preserves all later fields
+  const unclosedDouble = '---\nstatus: "unclosed\ntitle: KeepMe\ntags: [a]\n---\n# Body';
+  assert.equal(
+    updateFrontmatterStatus(unclosedDouble, 'done'),
+    '---\nstatus: done\ntitle: KeepMe\ntags: [a]\n---\n# Body',
+  );
+
+  const unclosedSingle = "---\nstatus: 'unclosed\npriority: high\n---\n# Body";
+  assert.equal(
+    updateFrontmatterStatus(unclosedSingle, 'idea'),
+    '---\nstatus: idea\npriority: high\n---\n# Body',
+  );
+
+  // Empty value with inline comment preserves a separating space
+  const emptyInlineComment = '---\nstatus: # pending\npriority: # soon\n---\n# Body';
+  assert.equal(
+    updateFrontmatterStatus(emptyInlineComment, 'done'),
+    '---\nstatus: done # pending\npriority: # soon\n---\n# Body',
+  );
+  assert.equal(
+    updateFrontmatterPriority(emptyInlineComment, 'high'),
+    '---\nstatus: # pending\npriority: high # soon\n---\n# Body',
+  );
+
+  // Unified top-level parsing ignores nested keys and preserves BOM + ... closing delimiter
+  const nestedBomDots = '\uFEFF---\nmeta:\n  priority: nested\n  tags: [nested]\n...\n# Body';
+  const meta = parseFrontmatterMeta(nestedBomDots);
+  assert.equal(meta.priority, undefined);
+  assert.deepEqual(meta.tags, []);
+  assert.equal(
+    updateFrontmatterPriority(nestedBomDots, 'P0'),
+    '\uFEFF---\nmeta:\n  priority: nested\n  tags: [nested]\npriority: P0\n...\n# Body',
+  );
+  assert.equal(
+    updateFrontmatterTags(nestedBomDots, ['ux', 'pool']),
+    '\uFEFF---\nmeta:\n  priority: nested\n  tags: [nested]\ntags: [ux, pool]\n...\n# Body',
+  );
+});
+
+test('truncateCodePoints and buildNoteSessionPrompt never split UTF-16 surrogate pairs', () => {
+  const emoji = '🚀';
+  assert.equal(emoji.length, 2);
+  const boundary = 'a'.repeat(399) + emoji + 'z';
+  const cut = truncateCodePoints(boundary, 400);
+  assert.equal(cut, 'a'.repeat(399) + emoji);
+  // Verify no lone surrogate exists in output
+  assert.equal(cut.isWellFormed(), true);
+
+  const payload = buildNoteSessionPrompt({
+    title: 'Emoji Note',
+    uri: 'note://emoji',
+    excerpt: boundary,
+    mode: 'insert',
+    promptText: 'Refer to note',
+  });
+  assert.equal(payload.quotes[0].text, 'a'.repeat(399) + emoji);
+  assert.equal(payload.quotes[0].text.isWellFormed(), true);
 });

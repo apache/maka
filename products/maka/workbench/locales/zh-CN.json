@@ -4665,12 +4665,13 @@
   "Start working on note \"{title}\". Please review the note and proceed with the next steps.": "请基于笔记「{title}」开始任务：先查看笔记内容，再推进下一步工作。",
   "Refer to note \"{title}\" ({uri})": "参考笔记「{title}」（{uri}）",
   "Refer to note \"{title}\"": "参考笔记「{title}」",
-  "Sent note to conversation": "已发送笔记到会话",
+  "Handed off note to conversation": "已将笔记交接给会话",
   "Added note to conversation": "已将笔记插入会话",
   "Open a conversation to send this note": "请先打开一个会话再发送此笔记",
   "Send to conversation": "发送到会话",
   "Insert into conversation": "插入到会话",
   "Start task from note": "基于此笔记开始任务",
   "Change note status": "修改笔记状态",
-  "Clear status": "清除状态"
+  "Clear status": "清除状态",
+  "Current conversation cannot accept input right now": "当前会话暂时无法接收输入"
 }

@@ -103,11 +103,16 @@ import {
   type RichDocNode,
   type TextMatchRange,
 } from './markdownCodec';
-import { buildNoteSessionPrompt, normalizeNoteStatus, WORKFLOW_STATUSES } from './noteFilters.ts';
+import {
+  buildNoteSessionPrompt,
+  normalizeNoteStatus,
+  truncateCodePoints,
+  WORKFLOW_STATUSES,
+} from './noteFilters.ts';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { loadDiagramSvg } from '../../../../products/maka/workbench/app/MermaidView';
 import { buildNoteExportHtml, extractExportImageAssetUris } from './noteExport';
-import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
+import { formatNoteStatusLabel, NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
   createNotesDocSession,
   type LoadedDoc,
@@ -192,6 +197,7 @@ export function NotesStageView(props: {
   const linksPopoverOpen = signal(false);
   const exportMenuOpen = signal(false);
   const sendMenuOpen = signal(false);
+  const sendingToSession = signal(false);
   const statusMenuOpen = signal(false);
   const statusSaving = signal(false);
   const exporting = signal(false);
@@ -246,27 +252,6 @@ export function NotesStageView(props: {
     if (cur && !options.includes(cur)) options.push(cur);
     return options;
   });
-
-  const formatNoteStatusLabel = (status: string): string => {
-    switch (status) {
-      case 'idea':
-        return tr('Idea');
-      case 'draft':
-        return tr('Draft');
-      case 'todo':
-        return tr('To Do');
-      case 'active':
-        return tr('Active');
-      case 'in-progress':
-        return tr('In Progress');
-      case 'done':
-        return tr('Done');
-      case 'archived':
-        return tr('Archived');
-      default:
-        return status;
-    }
-  };
 
   // Maps runtime display/playback URLs (data:image/..., blob:..., or local file://...)
   // back to canonical note-asset://<sha256>.<ext> URIs on save and quote.
@@ -786,6 +771,11 @@ export function NotesStageView(props: {
         const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
         if (result.kind === 'saved') {
           invalidateWorkspaceMarkdownCache(target.sessionId);
+          void listWorkspaceMarkdownFiles(host, target.sessionId)
+            .then((files) => {
+              if (alive && sessionId === target.sessionId) workspaceDocs.set(files);
+            })
+            .catch(() => undefined);
           return { kind: 'saved', version: result.version, diskText: content };
         }
         if (result.kind === 'conflict') {
@@ -1476,78 +1466,91 @@ export function NotesStageView(props: {
 
   const sendCurrentNoteToSession = async (mode: 'insert' | 'send') => {
     sendMenuOpen.set(false);
-    if (!sessionState().doc) return;
-    if (mode === 'send') {
-      if (incomingReview() !== null) {
-        toast.show({
-          tone: 'warning',
-          message: tr('Note changed externally — review conflict before saving'),
-        });
-        return;
-      }
-      if (dirty()) {
-        const saved = await docSession.flushSave();
-        if (!alive) return;
-        if (!saved) {
-          if (incomingReview() !== null) {
-            toast.show({
-              tone: 'warning',
-              message: tr('Note changed externally — review conflict before saving'),
-            });
-          } else {
-            toast.show({
-              tone: 'danger',
-              message: saveError() ?? tr('Unable to save note.'),
-            });
-          }
+    const targetDoc = docSession.current;
+    if (!targetDoc || sendingToSession()) return;
+    sendingToSession.set(true);
+    try {
+      if (mode === 'send') {
+        if (incomingReview() !== null) {
+          toast.show({
+            tone: 'warning',
+            message: tr('Note changed externally — review conflict before saving'),
+          });
           return;
         }
+        if (dirty()) {
+          const saved = await docSession.flushSave();
+          if (!alive || !docSession.isCurrent(targetDoc)) return;
+          if (!saved) {
+            if (incomingReview() !== null) {
+              toast.show({
+                tone: 'warning',
+                message: tr('Note changed externally — review conflict before saving'),
+              });
+            } else {
+              toast.show({
+                tone: 'danger',
+                message: saveError() ?? tr('Unable to save note.'),
+              });
+            }
+            return;
+          }
+        }
       }
-    }
-    const title = currentTitle();
-    const uri = currentDocUri();
-    const quoteTitle =
-      docMode() === 'workspace'
-        ? (workspaceTarget()?.title ?? title)
-        : tr('Note: {title}', { title });
-    const excerpt = sourceMode()
-      ? splitFrontmatter(sourceDraft()).body.trim().slice(0, 400)
-      : editor.getText().trim().slice(0, 400);
-    const promptText =
-      mode === 'send'
-        ? uri
-          ? tr(
-              'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
-              { title, uri },
-            )
-          : tr(
-              'Start working on note "{title}". Please review the note and proceed with the next steps.',
-              { title },
-            )
-        : uri
-          ? tr('Refer to note "{title}" ({uri})', { title, uri })
-          : tr('Refer to note "{title}"', { title });
-    const payload = buildNoteSessionPrompt({
-      title,
-      uri,
-      revision: activeVersion() ?? undefined,
-      excerpt,
-      mode,
-      quoteTitle,
-      promptText,
-    });
-    const delivered = stageProps.stage.prompt(payload);
-    if (delivered) {
-      toast.show({
-        tone: 'info',
-        message:
-          mode === 'send' ? tr('Sent note to conversation') : tr('Added note to conversation'),
+      if (!alive || !docSession.isCurrent(targetDoc)) return;
+      const title = currentTitle();
+      const uri = currentDocUri();
+      const quoteTitle =
+        docMode() === 'workspace'
+          ? (workspaceTarget()?.title ?? title)
+          : tr('Note: {title}', { title });
+      const rawExcerpt = sourceMode()
+        ? splitFrontmatter(sourceDraft()).body.trim()
+        : editor.getText().trim();
+      const excerpt = truncateCodePoints(rawExcerpt, 400);
+      const promptText =
+        mode === 'send'
+          ? uri
+            ? tr(
+                'Start working on note "{title}" ({uri}). Please read the full note and proceed with the next steps.',
+                { title, uri },
+              )
+            : tr(
+                'Start working on note "{title}". Please review the note and proceed with the next steps.',
+                { title },
+              )
+          : uri
+            ? tr('Refer to note "{title}" ({uri})', { title, uri })
+            : tr('Refer to note "{title}"', { title });
+      const payload = buildNoteSessionPrompt({
+        title,
+        uri,
+        revision: activeVersion() ?? undefined,
+        excerpt,
+        mode,
+        quoteTitle,
+        promptText,
       });
-    } else {
-      toast.show({
-        tone: 'warning',
-        message: tr('Open a conversation to send this note'),
-      });
+      const delivered = stageProps.stage.prompt(payload);
+      if (delivered) {
+        toast.show({
+          tone: 'info',
+          message:
+            mode === 'send'
+              ? tr('Handed off note to conversation')
+              : tr('Added note to conversation'),
+        });
+      } else {
+        toast.show({
+          tone: 'warning',
+          message:
+            stageProps.sessionId === null
+              ? tr('Open a conversation to send this note')
+              : tr('Current conversation cannot accept input right now'),
+        });
+      }
+    } finally {
+      if (alive) sendingToSession.set(false);
     }
   };
 
@@ -2372,6 +2375,7 @@ export function NotesStageView(props: {
           >
             <Button
               accessibilityLabel={tr('Insert into conversation')}
+              disabled={sendingToSession()}
               onPress={() => void sendCurrentNoteToSession('insert')}
               style={{
                 minHeight: 30,
@@ -2389,6 +2393,7 @@ export function NotesStageView(props: {
             </Button>
             <Button
               accessibilityLabel={tr('Start task from note')}
+              disabled={sendingToSession()}
               onPress={() => void sendCurrentNoteToSession('send')}
               style={{
                 minHeight: 30,

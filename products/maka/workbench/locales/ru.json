@@ -4665,12 +4665,13 @@
   "Start working on note \"{title}\". Please review the note and proceed with the next steps.": "Начните работу над заметкой «{title}». Изучите заметку и перейдите к следующим шагам.",
   "Refer to note \"{title}\" ({uri})": "См. заметку «{title}» ({uri})",
   "Refer to note \"{title}\"": "См. заметку «{title}»",
-  "Sent note to conversation": "Заметка отправлена в диалог",
+  "Handed off note to conversation": "Заметка передана в диалог",
   "Added note to conversation": "Заметка добавлена в диалог",
   "Open a conversation to send this note": "Откройте диалог, чтобы отправить эту заметку",
   "Send to conversation": "Отправить в диалог",
   "Insert into conversation": "Вставить в диалог",
   "Start task from note": "Начать задачу по заметке",
   "Change note status": "Изменить статус заметки",
-  "Clear status": "Очистить статус"
+  "Clear status": "Очистить статус",
+  "Current conversation cannot accept input right now": "Текущий диалог сейчас не может принять ввод"
 }

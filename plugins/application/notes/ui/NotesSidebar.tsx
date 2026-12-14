@@ -43,12 +43,12 @@ import {
   clearNoteFilters,
   countActiveNoteFilters,
   DEFAULT_NOTE_FILTER_STATE,
-  effectiveNoteStatus,
   extractNoteFilterFacets,
   filterAndSortNotes,
   formatPriorityBadge,
   hasActiveMetadataFilter,
   matchesNoteMetadataFilters,
+  normalizeNoteStatus,
   normalizeNoteTag,
   prioritySortRank,
   type FilterableNote,
@@ -122,7 +122,7 @@ function addAncestors(set: Set<string>, folder: string) {
   }
 }
 
-function formatStatusLabel(status: string): string {
+export function formatNoteStatusLabel(status: string): string {
   switch (status) {
     case 'idea':
       return tr('Idea');
@@ -256,7 +256,6 @@ function buildWorkspaceRows(
       !matchesNoteMetadataFilters(
         {
           status: f.rawStatus ?? null,
-          hasExplicitStatus: Boolean(f.rawStatus),
           priority: f.meta.priority ?? null,
           tags: f.meta.tags,
         },
@@ -378,7 +377,6 @@ export function NotesDocList(props: NotesDocListProps) {
       id: f.label,
       title: f.title,
       status: f.rawStatus ?? null,
-      hasExplicitStatus: Boolean(f.rawStatus),
       priority: f.meta.priority ?? null,
       tags: f.meta.tags,
       updatedAt: 0,
@@ -398,7 +396,7 @@ export function NotesDocList(props: NotesDocListProps) {
     filterState.set({ ...cur, sortBy: next });
   };
   const resetMetadataFilters = () => {
-    filterState.set(clearNoteFilters(filterState(), { keepQuery: true, keepSort: false }));
+    filterState.set(clearNoteFilters(filterState(), { keepQuery: true }));
   };
   const visibleTags = computed(() => {
     const all = facets().tags;
@@ -513,6 +511,9 @@ export function NotesDocList(props: NotesDocListProps) {
       wsDefaultCollapsed(),
       filterState(),
     ),
+  );
+  const filteredWorkspaceCount = computed(
+    () => workspaceRows().filter((r) => r.kind === 'file').length,
   );
 
   return (
@@ -681,7 +682,7 @@ export function NotesDocList(props: NotesDocListProps) {
                         const active = () => filterState().status === opt().value;
                         return (
                           <Button
-                            accessibilityLabel={formatStatusLabel(opt().value)}
+                            accessibilityLabel={formatNoteStatusLabel(opt().value)}
                             onPress={() => toggleStatusFilter(opt().value)}
                             style={{
                               height: 22,
@@ -701,7 +702,7 @@ export function NotesDocList(props: NotesDocListProps) {
                                 color: active() ? C.accentText : C.secondary,
                               }}
                             >
-                              {formatStatusLabel(opt().value)}
+                              {formatNoteStatusLabel(opt().value)}
                             </Text>
                             <Text style={{ ...captionTextStyle, fontSize: 10, color: C.muted }}>
                               {opt().count}
@@ -1127,9 +1128,8 @@ export function NotesDocList(props: NotesDocListProps) {
                 {(() => {
                   const rowMeta = computed(() => {
                     const note = noteRow().note;
-                    const eff = effectiveNoteStatus(note);
-                    const statusLabel =
-                      eff.explicit && eff.status ? formatStatusLabel(eff.status) : null;
+                    const status = normalizeNoteStatus(note.status);
+                    const statusLabel = status ? formatNoteStatusLabel(status) : null;
                     const priorityLabel = note.priority ? formatPriorityLabel(note.priority) : null;
                     const isHighPriority = prioritySortRank(note.priority) <= 2;
                     const normalizedTags: string[] = [];
@@ -1293,7 +1293,9 @@ export function NotesDocList(props: NotesDocListProps) {
           }}
         </Each>
 
-        <If when={personalRows().length === 0 && anyFilterActive()}>
+        <If
+          when={personalRows().length === 0 && filteredWorkspaceCount() === 0 && anyFilterActive()}
+        >
           <View
             style={{
               flexDirection: 'row',
@@ -1325,7 +1327,11 @@ export function NotesDocList(props: NotesDocListProps) {
         </If>
       </View>
 
-      <If when={props.workspaceDocs().length > 0}>
+      <If
+        when={
+          props.workspaceDocs().length > 0 && (!anyFilterActive() || filteredWorkspaceCount() > 0)
+        }
+      >
         <View style={{ gap: 2 }}>
           <View
             style={{
@@ -1340,7 +1346,7 @@ export function NotesDocList(props: NotesDocListProps) {
               {tr('Workspace Markdown')}
             </Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
-              {props.workspaceDocs().length}
+              {anyFilterActive() ? filteredWorkspaceCount() : props.workspaceDocs().length}
             </Text>
           </View>
           <Each of={workspaceRows()} key={(r) => r.key}>

@@ -180,12 +180,14 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
 }
 
 fn frontmatter_block(content: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
+    let normalized = content.strip_prefix('﻿').unwrap_or(content);
+    let lines: Vec<&str> = normalized.lines().collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
         return String::new();
     }
     for (i, line) in lines.iter().enumerate().skip(1) {
-        if line.trim() == "---" {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
             return lines[..=i].join("\n");
         }
     }
@@ -320,9 +322,8 @@ pub(crate) fn search_notes_sync(
     let status = input
         .status
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+        .map(|s| crate::normalize_frontmatter_status(s, false))
+        .filter(|s| !s.is_empty());
     let limit = input
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
@@ -1047,6 +1048,43 @@ mod tests {
         assert_eq!(page2.notes.len(), 1);
         assert!(!page2.truncated);
         assert_ne!(page1.notes[0].summary.id, page2.notes[0].summary.id);
+
+        // IdeaPool workflow statuses (idea / active) and ... delimiter are searchable directly.
+        write_note_sync(
+            dir.path(),
+            "ideas/spark",
+            "---\nstatus: idea\ntags: [pool]\n...\n# Spark\n",
+        )
+        .unwrap();
+        write_note_sync(
+            dir.path(),
+            "ideas/plain",
+            "# Plain note with no frontmatter\n",
+        )
+        .unwrap();
+        let idea_hits = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                status: Some("IDEA".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(idea_hits.total_matches, 1);
+        assert_eq!(idea_hits.notes[0].summary.id, "ideas/spark");
+        assert_eq!(idea_hits.notes[0].summary.status, "idea");
+
+        let plain_hits = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                query: Some("Plain note".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plain_hits.notes[0].summary.status, "");
     }
 
     #[test]

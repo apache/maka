@@ -4665,12 +4665,13 @@
   "Start working on note \"{title}\". Please review the note and proceed with the next steps.": "請根據筆記「{title}」開始任務：先檢視筆記內容，再推進後續步驟。",
   "Refer to note \"{title}\" ({uri})": "參考筆記「{title}」（{uri}）",
   "Refer to note \"{title}\"": "參考筆記「{title}」",
-  "Sent note to conversation": "已傳送筆記到對話",
+  "Handed off note to conversation": "已將筆記交接給對話",
   "Added note to conversation": "已將筆記插入對話",
   "Open a conversation to send this note": "請先開啟對話再傳送此筆記",
   "Send to conversation": "傳送到對話",
   "Insert into conversation": "插入到對話",
   "Start task from note": "根據此筆記開始任務",
   "Change note status": "變更筆記狀態",
-  "Clear status": "清除狀態"
+  "Clear status": "清除狀態",
+  "Current conversation cannot accept input right now": "目前對話暫時無法接收輸入"
 }

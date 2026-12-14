@@ -4665,12 +4665,13 @@
   "Start working on note \"{title}\". Please review the note and proceed with the next steps.": "Arbeit an der Notiz „{title}“ beginnen. Bitte prüfe die Notiz und fahre mit den nächsten Schritten fort.",
   "Refer to note \"{title}\" ({uri})": "Siehe Notiz „{title}“ ({uri})",
   "Refer to note \"{title}\"": "Siehe Notiz „{title}“",
-  "Sent note to conversation": "Notiz an Unterhaltung gesendet",
+  "Handed off note to conversation": "Notiz an Unterhaltung übergeben",
   "Added note to conversation": "Notiz zur Unterhaltung hinzugefügt",
   "Open a conversation to send this note": "Öffne eine Unterhaltung, um diese Notiz zu senden",
   "Send to conversation": "An Unterhaltung senden",
   "Insert into conversation": "In Unterhaltung einfügen",
   "Start task from note": "Aufgabe aus Notiz starten",
   "Change note status": "Notizstatus ändern",
-  "Clear status": "Status entfernen"
+  "Clear status": "Status entfernen",
+  "Current conversation cannot accept input right now": "Die aktuelle Unterhaltung kann derzeit keine Eingaben annehmen"
 }
