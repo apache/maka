@@ -74,6 +74,9 @@ two-face = { workspace = true, optional = true }
 # web runtime keeps fancy-regex.
 syntect = { workspace = true, optional = true, features = ["regex-onig"] }
 
+[build-dependencies]
+zstd = { workspace = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }
 # The declarations tests read the specs' text (nsh-core `declarations`), and
