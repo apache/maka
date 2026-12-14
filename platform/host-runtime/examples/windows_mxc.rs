@@ -317,8 +317,8 @@ mod native {
 
     async fn run() -> Result<()> {
         assert!(
-            maka_sandbox::windows::mxc::is_available(),
-            "native MXC capability probe failed"
+            maka_sandbox::windows::mxc::is_ready(),
+            "native MXC capability probe failed or deny paths are unsupported"
         );
         let fixture = Fixture::new()?;
         assert_eq!(

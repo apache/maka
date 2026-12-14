@@ -52,15 +52,19 @@ pub enum Status {
 /// Preferred Windows isolation needs no installation on MXC-capable systems
 /// whose OS build also supports native deny-path enforcement.
 pub fn status(state_root: &Path) -> io::Result<Status> {
-    status_with_native(
+    status_for_capabilities(
         state_root,
-        maka_sandbox::windows::mxc::is_available()
-            && maka_sandbox::windows::mxc::supports_deny_paths(),
+        maka_sandbox::windows::mxc::is_available(),
+        maka_sandbox::windows::mxc::supports_deny_paths(),
     )
 }
 
-fn status_with_native(state_root: &Path, native_ready: bool) -> io::Result<Status> {
-    if native_ready {
+fn status_for_capabilities(
+    state_root: &Path,
+    mxc_available: bool,
+    deny_paths_supported: bool,
+) -> io::Result<Status> {
+    if mxc_available && deny_paths_supported {
         Ok(Status::NotRequired)
     } else {
         Installation::new(state_root).status()
@@ -633,11 +637,15 @@ mod tests {
     fn status_falls_back_to_installation_when_native_isolation_is_unready() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(
-            status_with_native(root.path(), true).unwrap(),
+            status_for_capabilities(root.path(), true, true).unwrap(),
             Status::NotRequired
         );
         assert_eq!(
-            status_with_native(root.path(), false).unwrap(),
+            status_for_capabilities(root.path(), true, false).unwrap(),
+            Status::NotConfigured
+        );
+        assert_eq!(
+            status_for_capabilities(root.path(), false, false).unwrap(),
             Status::NotConfigured
         );
     }
