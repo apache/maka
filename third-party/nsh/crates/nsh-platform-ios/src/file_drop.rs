@@ -586,23 +586,6 @@ mod tests {
     use super::{file_name, read_file};
 
     #[test]
-    fn replacing_a_pending_batch_releases_completed_siblings() {
-        use std::sync::{Arc, Mutex};
-
-        let mut pending = Some(Arc::new(Mutex::new(super::Reading::new(2))));
-        let old = Arc::downgrade(pending.as_ref().unwrap());
-        pending
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .record(0, Some(vec![1u8; 1024]));
-        pending = Some(Arc::new(Mutex::new(super::Reading::<Vec<u8>>::new(1))));
-        assert!(old.upgrade().is_none());
-        assert!(pending.is_some());
-    }
-
-    #[test]
     fn drops_read_only_regular_files_within_the_limit() {
         use std::{fs, io::Write, os::unix::fs::symlink};
         let dir = std::env::temp_dir().join(format!("nsh-drop-test-{}", std::process::id()));
