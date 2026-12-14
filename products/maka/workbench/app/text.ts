@@ -70,17 +70,53 @@ export function createTransientText() {
   return text;
 }
 
+const UI_ERROR_BRAND = Symbol.for('maka.ui.UiError');
+const ACTION_PENDING_BRAND = Symbol.for('maka.ui.ActionPending');
+
+function hasBrand(value: unknown, brand: symbol): value is Record<PropertyKey, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[brand] === true
+  );
+}
+
 export class UiError extends Error {
+  readonly [UI_ERROR_BRAND] = true as const;
   readonly text: UiText;
   constructor(key: MessageKey, values?: UiTextValues) {
     const text = message(key, values);
     super(renderText(text));
     this.text = text;
   }
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== UiError) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      (hasBrand(value, UI_ERROR_BRAND) &&
+        (typeof value.text === 'string' ||
+          (typeof value.text === 'object' &&
+            value.text !== null &&
+            typeof (value.text as { key?: unknown }).key === 'string')))
+    );
+  }
 }
 
 /** The original action is still being checked by its owner. */
-export class ActionPending extends Error {}
+export class ActionPending extends Error {
+  readonly [ACTION_PENDING_BRAND] = true as const;
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== ActionPending) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      hasBrand(value, ACTION_PENDING_BRAND)
+    );
+  }
+}
 
 export function errorText(reason: unknown, fallback: MessageKey, values?: UiTextValues): UiText {
   if (reason instanceof ActionPending) return '';
