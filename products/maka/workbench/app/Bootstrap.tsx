@@ -41,6 +41,7 @@ import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
+import { initializeTrayMenuPreferences } from './trayMenuPreferences';
 import { Button, C, controlStyle, lineWidth, quietFocusStyle, fontSizes } from './ui';
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
 import { openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
@@ -105,6 +106,7 @@ function Bootstrap() {
     appearanceInit,
     initializeComposerToolbar(),
     initializeSidebarPreferences(),
+    initializeTrayMenuPreferences(),
   ]).then(() => preferencesReady.set(true));
   const plugins = createPlugins(undefined, undefined, { preloadStartup: true });
   const bootstrapUpdateError = () => {

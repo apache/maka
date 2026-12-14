@@ -17,22 +17,68 @@
  * under the License.
  */
 
-import { computed, Scroll, Text, token, View, windowSize } from 'nsh';
+import { computed, Scroll, Text, token, View } from 'nsh';
+import type { MenuItem } from 'nsh/desktop';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
+import { selectedScopeRootId } from '../../state/hostPool';
 import {
   canLoadMoreSessions,
   hasMoreSessions,
   loadMoreSessions,
   loadingMoreSessions,
   scopedCatalogPartial,
+  showingArchivedSessions,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Button, GroupRow, Icon, InsetGroup } from '../../ui';
+import { ActionButton, Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 type Projects = ReturnType<typeof createChatProjects>;
+
+export function projectMenu(projects: Projects): MenuItem[] {
+  const { selected, shortcuts, scope, archived } = projects.menu();
+  const inScope = () => selectedScopeRootId() === scope && showingArchivedSessions() === archived;
+  const showCurrent = selected && !shortcuts.some((group) => group.key === selected.key);
+  return [
+    {
+      label: tr('All projects'),
+      symbol: 'tray.full',
+      checked: !projects.selectionKey(),
+      onSelect: () => {
+        if (inScope()) projects.choose(null);
+      },
+    },
+    {
+      label: tr('Group by project'),
+      symbol: 'rectangle.3.group',
+      checked: projects.grouped(),
+      onSelect: () => {
+        if (inScope()) projects.choose('grouped');
+      },
+    },
+    ...(showCurrent
+      ? [{ label: selected.name, checked: true, disabled: true, symbol: 'folder' }]
+      : []),
+    ...shortcuts.map(({ key, checkout, label }) => ({
+      label,
+      symbol: 'folder',
+      checked: selected?.key === key,
+      onSelect: () => {
+        if (inScope()) projects.chooseShortcut(key, checkout);
+      },
+    })),
+    { type: 'separator' },
+    {
+      label: tr('Browse projects…'),
+      symbol: 'magnifyingglass',
+      onSelect: () => {
+        if (inScope()) projects.open.set(true);
+      },
+    },
+  ];
+}
 
 export function ProjectFilter(props: { projects: Projects }) {
   const projects = props.projects;
@@ -50,8 +96,7 @@ export function ProjectFilter(props: { projects: Projects }) {
               alignItems: 'center',
               marginHorizontal: spacing.pageX,
               marginBottom: 12,
-              backgroundColor: token('primary-tint'),
-              borderRadius: spacing.controlRadius,
+              ...glassSurfaceStyle(spacing.pillRadius),
               overflow: 'hidden',
             }}
           >
@@ -59,6 +104,7 @@ export function ProjectFilter(props: { projects: Projects }) {
               accessibilityLabel={tr('Projects')}
               accessibilityValue={{ text: name() }}
               onPress={() => projects.open.set(true)}
+              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
               style={{
                 flex: 1,
                 minHeight: spacing.rowMinHeight,
@@ -68,23 +114,24 @@ export function ProjectFilter(props: { projects: Projects }) {
                 alignItems: 'center',
               }}
             >
-              <Icon name="folder" color={token('primary')} size={18} />
+              <Icon name="folder" color={token('glass-accent')} size={18} />
               <Text
                 style={{
                   ...type.bodyMedium,
                   flexShrink: 1,
-                  color: token('foreground'),
+                  color: token('glass-foreground'),
                   numberOfLines: 1,
                   textOverflow: 'ellipsis',
                 }}
               >
                 {name()}
               </Text>
-              <Icon name="chevronDown" color={token('muted-foreground')} size={14} />
+              <Icon name="chevronDown" color={token('glass-muted')} size={14} />
             </Button>
             <Button
               accessibilityLabel={tr('Clear project filter')}
               onPress={() => projects.choose(null)}
+              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
               style={{
                 width: spacing.rowMinHeight,
                 height: spacing.rowMinHeight,
@@ -92,7 +139,7 @@ export function ProjectFilter(props: { projects: Projects }) {
                 justifyContent: 'center',
               }}
             >
-              <Icon name="close" color={token('muted-foreground')} size={16} />
+              <Icon name="close" color={token('glass-muted')} size={16} />
             </Button>
           </View>
         )}
@@ -100,7 +147,7 @@ export function ProjectFilter(props: { projects: Projects }) {
       <Sheet
         open={projects.open()}
         accessibilityLabel={tr('Projects')}
-        detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+        detents={['large']}
         onOpenChange={({ open }) => projects.open.set(open)}
         backdropStyle={{ backgroundColor: token('scrim') }}
         popupStyle={{

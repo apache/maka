@@ -99,6 +99,27 @@ pub fn Collapsible(props: CollapsibleProps, _cx: Scope<NoEvent>) -> impl IntoEle
     )
 }
 
+/// How long to wait before unmounting closed reveal content.
+///
+/// `Spring::settle_ms` can return `f32::INFINITY` / `NaN` (e.g. heavily
+/// overdamped springs where `f32` precision collapses `zeta - root` to `0`)
+/// or a huge finite value that saturates `as u64` to `u64::MAX`, which would
+/// overflow `Instant + Duration` inside `set_timeout`. Non-finite durations
+/// fall back to 1 s and finite durations are clamped to `[0, 10 s]`, matching
+/// `nsh-core`'s layout-transition cap while preserving `0.0`.
+fn close_delay(motion: LayoutTransition) -> Duration {
+    const FALLBACK_MS: f32 = 1000.0;
+    const MAX_MS: f32 = 10_000.0;
+
+    let run = motion.run_ms();
+    let ms = if run.is_finite() {
+        run.clamp(0.0, MAX_MS)
+    } else {
+        FALLBACK_MS
+    };
+    Duration::from_millis(ms as u64)
+}
+
 /// Follows `open` for a region whose content comes and goes, revealed while
 /// `reveal` holds and motion is not reduced: each change of `open` animates
 /// the frames `region` moves in the commit that makes it on `spring`
@@ -138,7 +159,7 @@ pub(crate) fn follow_open(
             }
             // Out once the region has closed. The platform runs the reveal
             // and reports no end, so its time is the end.
-            set_timeout(Duration::from_millis(motion.run_ms() as u64), move || {
+            set_timeout(close_delay(motion), move || {
                 if generation.get() == current {
                     mounted.set(false);
                 }

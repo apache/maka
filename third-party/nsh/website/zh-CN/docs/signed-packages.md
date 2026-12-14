@@ -326,13 +326,14 @@ Error: boom
 
 ## 在开发中试用包
 
-`nsh run` 安装的开发宿主可以像嵌入式应用那样运行包。
+`nsh run` 安装的开发宿主可以像嵌入式应用那样运行包。宿主以应用 `nsh.json` 的 `id` 安装（这里是 `com.example.counter`；
+没有 `id` 的应用是 `com.longbridge.nsh.host`）。
 
 在 iOS 上，宿主可执行文件接受 `--package <file>` 以及一个或多个 `--root <root.pub>`。在 `nsh run` 将宿主安装到模拟器
 （`--target ios`）之后：
 
 ```sh
-xcrun simctl launch booted com.longbridge.nsh.host \
+xcrun simctl launch booted com.example.counter \
   --package "$PWD/.nsh/out/com.example.counter-2.nshpkg" --root "$PWD/keys/root.pub"
 ```
 
@@ -340,9 +341,9 @@ xcrun simctl launch booted com.longbridge.nsh.host \
 `root`（base64 公钥，以逗号分隔）：
 
 ```sh
-adb push .nsh/out/com.example.counter-2.nshpkg /sdcard/Android/data/com.longbridge.nsh.host/files/app.nshpkg
-adb shell am start -S -n com.longbridge.nsh.host/com.longbridge.nsh.DevActivity \
-  --es package /sdcard/Android/data/com.longbridge.nsh.host/files/app.nshpkg \
+adb push .nsh/out/com.example.counter-2.nshpkg /sdcard/Android/data/com.example.counter/files/app.nshpkg
+adb shell am start -S -n com.example.counter/com.longbridge.nsh.DevActivity \
+  --es package /sdcard/Android/data/com.example.counter/files/app.nshpkg \
   --es root "$(cat keys/root.pub)"
 ```
 

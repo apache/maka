@@ -7,13 +7,16 @@
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
-    EventKind, EventPayload, MountBatch, MountItem, ViewKind,
-    platform::{Os, SPLIT_VIEW_COMPONENT},
+    ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, Size, ViewKind,
+    geometry::px,
+    platform::{Idiom, Os, SPLIT_VIEW_COMPONENT},
 };
 use nsh_engine::{Engine, Environment};
 
-use crate::components::{shows, start_with, until};
-
+use crate::{
+    ChannelSink,
+    components::{app_config, shows, start_with, until},
+};
 const MAIL: &str = r#"import { mount, signal, Text } from "nsh";
 import { type ColumnVisibility, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
 import { Window } from "nsh/desktop";
@@ -139,6 +142,14 @@ fn ios_gets_a_split_view_controller_of_the_columns_stacks() {
         Some("all".into())
     );
     assert_eq!(prop(&initial, split, "revision"), Some(0.into()));
+    assert_eq!(
+        prop(&initial, split, "sidebarWidth"),
+        Some(serde_json::Value::Null)
+    );
+    assert_eq!(
+        prop(&initial, split, "contentWidth"),
+        Some(serde_json::Value::Null)
+    );
     let made = stacks(&initial);
     assert_eq!(made.len(), 3, "a stack per column");
     // The split laid its columns out: the sidebar's stack takes its size.
@@ -229,4 +240,163 @@ fn elsewhere_the_columns_are_a_dock_areas() {
             }
         }
     }
+}
+
+/// On iOS, `sidebarWidth` and `contentWidth` accept either a number (`ideal`)
+/// or `{ min?, ideal?, max? }`, normalized before reaching the native split
+/// view controller (including `min > max`, out-of-range `ideal`, and
+/// non-positive bounds).
+#[test]
+fn ios_receives_normalized_column_width_props_from_tsx() {
+    let app = r#"import { mount, signal, Text } from "nsh";
+import { type SplitColumnWidth, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
+import { Window } from "nsh/desktop";
+const sidebarW = signal<SplitColumnWidth | undefined>(240);
+const contentW = signal<SplitColumnWidth | undefined>({ min: 220, ideal: 300, max: 420 });
+const phase = signal("initial");
+const mailboxes = createNavStack(["mailboxes"]);
+const inbox = createNavStack(["inbox"]);
+const message = createNavStack(["message"]);
+setTimeout(() => {
+  // Out-of-range: min > max shrinks min to max and clamps ideal; negative ignored.
+  sidebarW.set({ min: 320, ideal: 260, max: 200 });
+  contentW.set({ min: -10, ideal: 500, max: 350 });
+  phase.set("clamped");
+}, 50);
+setTimeout(() => {
+  // Unset resets to null (UIKit automatic defaults).
+  sidebarW.set(undefined);
+  contentW.set(undefined);
+  phase.set("reset");
+}, 120);
+mount(() => (
+  <Window id="main">
+    <SplitView
+      style={{ flex: 1 }}
+      sidebarWidth={sidebarW()}
+      contentWidth={contentW()}
+      sidebar={<NavStack state={mailboxes}>{() => <NavPage title="Mailboxes"><Text>Mailboxes</Text></NavPage>}</NavStack>}
+      content={<NavStack state={inbox}>{() => <NavPage title="Inbox"><Text>Inbox</Text></NavPage>}</NavStack>}
+      detail={<NavStack state={message}>{() => <NavPage title="Message"><Text>{`Phase: ${phase()}`}</Text></NavPage>}</NavStack>}
+    />
+  </Window>
+));
+"#;
+    let (_engine, rx) = start(Os::Ios, app);
+    let initial = until(&rx, |batch| shows(batch, "Phase: initial"));
+    let split = split_id(&initial).expect("the native split");
+    assert_eq!(
+        prop(&initial, split, "sidebarWidth"),
+        Some(serde_json::json!({ "ideal": 240.0 }))
+    );
+    assert_eq!(
+        prop(&initial, split, "contentWidth"),
+        Some(serde_json::json!({ "min": 220.0, "ideal": 300.0, "max": 420.0 }))
+    );
+
+    let clamped = until(&rx, |batch| shows(batch, "Phase: clamped"));
+    assert_eq!(
+        prop(&clamped, split, "sidebarWidth"),
+        Some(serde_json::json!({ "min": 200.0, "ideal": 200.0, "max": 200.0 }))
+    );
+    assert_eq!(
+        prop(&clamped, split, "contentWidth"),
+        Some(serde_json::json!({ "ideal": 350.0, "max": 350.0 }))
+    );
+
+    let reset = until(&rx, |batch| shows(batch, "Phase: reset"));
+    assert_eq!(
+        prop(&reset, split, "sidebarWidth"),
+        Some(serde_json::Value::Null)
+    );
+    assert_eq!(
+        prop(&reset, split, "contentWidth"),
+        Some(serde_json::Value::Null)
+    );
+}
+
+/// Outside iOS, TSX `sidebarWidth` and `contentWidth` (both number and object
+/// forms) set the initial column widths and clamp out-of-range values.
+#[test]
+fn desktop_applies_tsx_column_widths() {
+    let app = r#"import { mount, signal, Text } from "nsh";
+import { type SplitColumnWidth, createNavStack, NavPage, NavStack, SplitView } from "nsh/base";
+const sidebarW = signal<SplitColumnWidth | undefined>(260);
+const contentW = signal<SplitColumnWidth | undefined>({ min: 200, ideal: 450, max: 360 });
+const phase = signal("initial");
+const mailboxes = createNavStack(["mailboxes"]);
+const inbox = createNavStack(["inbox"]);
+const message = createNavStack(["message"]);
+setTimeout(() => {
+  // Inverted min > max: max wins (200); narrow rail below 100pt allowed for content.
+  sidebarW.set({ min: 300, ideal: 250, max: 200 });
+  contentW.set({ min: 70, ideal: 80, max: 140 });
+  phase.set("clamped");
+}, 50);
+setTimeout(() => {
+  // Unset restores default 200 / 320 widths.
+  sidebarW.set(undefined);
+  contentW.set(undefined);
+  phase.set("default");
+}, 120);
+mount(() => (
+  <SplitView
+    style={{ width: 1200, height: 800 }}
+    sidebarWidth={sidebarW()}
+    contentWidth={contentW()}
+    sidebar={<NavStack state={mailboxes}>{() => <NavPage title="Mailboxes" testID="col-sidebar"><Text>Mailboxes</Text></NavPage>}</NavStack>}
+    content={<NavStack state={inbox}>{() => <NavPage title="Inbox" testID="col-content"><Text>Inbox</Text></NavPage>}</NavStack>}
+    detail={<NavStack state={message}>{() => <NavPage title="Message" testID="col-detail"><Text>{`Phase: ${phase()}`}</Text></NavPage>}</NavStack>}
+  />
+));
+"#;
+    let view_id = |batches: &[MountBatch], test_id: &str| -> Option<u32> {
+        batches
+            .iter()
+            .flat_map(|b| &b.items)
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+    };
+    let mut config = app_config(
+        app,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            window: Size::new(px(1200.0), px(800.0)),
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    config.viewport = Size::new(px(1200.0), px(800.0));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let _engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    let mut batches = until(&rx, |batch| shows(batch, "Phase: initial"));
+    let sidebar = view_id(&batches, "col-sidebar").expect("sidebar column");
+    let content = view_id(&batches, "col-content").expect("content column");
+    if frame(&batches, sidebar).map(|(w, _)| w) != Some(260.0)
+        || frame(&batches, content).map(|(w, _)| w) != Some(360.0)
+    {
+        batches.extend(until(&rx, |batch| {
+            frame([batch], content).map(|(w, _)| w) == Some(360.0)
+        }));
+    }
+    assert_eq!(frame(&batches, sidebar).map(|(w, _)| w), Some(260.0));
+    assert_eq!(frame(&batches, content).map(|(w, _)| w), Some(360.0));
+
+    let clamped = until(&rx, |batch| {
+        frame([batch], sidebar).map(|(w, _)| w) == Some(200.0)
+            && frame([batch], content).map(|(w, _)| w) == Some(80.0)
+    });
+    assert_eq!(frame(&clamped, sidebar).map(|(w, _)| w), Some(200.0));
+    assert_eq!(frame(&clamped, content).map(|(w, _)| w), Some(80.0));
+
+    let default = until(&rx, |batch| {
+        frame([batch], content).map(|(w, _)| w) == Some(320.0)
+    });
+    assert_eq!(frame(&default, content).map(|(w, _)| w), Some(320.0));
 }

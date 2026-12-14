@@ -115,7 +115,7 @@ function Corners() {
 
 /**
  * Liquid Glass (`glassEffect`) side by side: default static glass vs interactive
- * glass (`glassEffect: "regular interactive"`, macOS 27+) in matching pill and round controls,
+ * glass (`glassEffect: "regular interactive"`, iOS 26+ and macOS 27+) in matching pill and round controls,
  * showing pressed, dragged-off and released states in the same card.
  */
 function LiquidGlass() {

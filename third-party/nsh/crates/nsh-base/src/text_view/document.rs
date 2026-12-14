@@ -333,6 +333,18 @@ pub enum Inline {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
     },
+    /// A match of a `TextView`'s `searchMatches`: made by the view to show
+    /// it ([`super::search`]), never read from or written to a document.
+    #[doc(hidden)]
+    #[serde(skip)]
+    SearchMatch {
+        /// Its place among the view's `searchMatches`.
+        index: u32,
+        /// It is the `currentSearchMatch`.
+        current: bool,
+        /// Its content.
+        content: Vec<Inline>,
+    },
     /// Text in styles the document gives it (`<span style="color: …">`,
     /// `<font color="…">`; the `textStyle` of `RichEditor` and Tiptap).
     TextStyle {
@@ -440,6 +452,7 @@ pub(crate) fn inline_text(inlines: &[Inline], out: &mut String) {
             | Inline::Strikethrough { content }
             | Inline::Underline { content }
             | Inline::Highlight { content, .. }
+            | Inline::SearchMatch { content, .. }
             | Inline::TextStyle { content, .. }
             | Inline::Superscript { content }
             | Inline::Subscript { content }

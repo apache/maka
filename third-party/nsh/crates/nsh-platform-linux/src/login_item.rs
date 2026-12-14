@@ -31,7 +31,7 @@ use std::{
 use gtk4::glib;
 use nsh_core::desktop::{LoginItemBackend, LoginItemStatus};
 
-use crate::desktop_file::{escape, exec_arg, program, read, value, write_atomically};
+use crate::desktop_file::{boolean, escape, exec_arg, program, read, value, write_atomically};
 
 /// The login item of the app `app_id`, named `name` in the desktop's
 /// settings.
@@ -132,8 +132,8 @@ fn in_snap(snap: Option<&std::ffi::OsStr>, exe: &Path) -> bool {
 
 /// The status of entry `text` for this executable `exe`.
 fn status_of(text: &str, exe: &Path) -> LoginItemStatus {
-    let off = value(text, "Hidden").is_some_and(|v| v == "true")
-        || value(text, "X-GNOME-Autostart-enabled").is_some_and(|v| v == "false");
+    let off = boolean(text, "Hidden") == Some(true)
+        || boolean(text, "X-GNOME-Autostart-enabled") == Some(false);
     if this_copys(text, exe) && !off {
         LoginItemStatus::Enabled
     } else {
@@ -229,7 +229,13 @@ mod tests {
             status_of(&ours, Path::new("/elsewhere/app")),
             LoginItemStatus::Disabled
         );
-        for off in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+        // GLib reads `1` and `0` as booleans too.
+        for off in [
+            "Hidden=true",
+            "Hidden=1",
+            "X-GNOME-Autostart-enabled=false",
+            "X-GNOME-Autostart-enabled=0",
+        ] {
             let text = format!(
                 "{}{off}\n",
                 ours.replace("X-GNOME-Autostart-enabled=true\n", "")

@@ -126,6 +126,9 @@ These are not accepted in NSH. Most of them make a good nshm:
   multi-line input does what a native text field does there; NSH does not give it a meaning of its own.
 - **A second, system-styled version of a shared control**, or a React Native compatibility wrapper or alias. See
   [Component design standards](#component-design-standards) and [NSH and React Native](#nsh-and-react-native).
+- **Compatibility layers for the React or Node.js ecosystems.** NSH uses TSX syntax only. APIs or semantics added
+  so that React components, React libraries or Node.js packages run unchanged are declined. See
+  [NSH and the JavaScript ecosystem](#nsh-and-the-javascript-ecosystem).
 
 App features and third-party frameworks stay out of NSH, whatever the design. For the platform API wrappers and
 partial-platform features, only a complete design that meets all four points of the new-feature list above changes
@@ -220,6 +223,30 @@ accepted.
 The runtime (`nsh`, `nsh/<module>`) provides primitives and capabilities, and `nsh/base` the unstyled foundation of
 an app's UI (navigation, safe areas, system dialogs, the keyboard, the status bar); the look of an app is the app's
 own, drawn from those primitives or with Rust components in the app's crate. See "Where new things go" in [docs/dev/js-modules.md](docs/dev/js-modules.md).
+
+## NSH and the JavaScript ecosystem
+
+NSH uses TSX as a syntax for describing UI. It is not React, and it does not aim to be compatible with React or
+Node.js. This was a deliberate choice from the first design: NSH has its own reactive model, its own runtime
+and its own layout and event semantics, and it stays independent of the JavaScript ecosystem's conventions.
+
+So NSH does not add an API, a global or a behavior whose purpose is to let existing React components, React
+libraries or Node.js packages run unchanged. Examples are synchronous DOM-style layout reads (such as
+`getBoundingClientRect` or `offsetWidth` called in the middle of an event), React-specific hooks or lifecycle
+semantics, Node.js built-in modules, and browser or DOM globals added only for library compatibility. Each one
+looks small, but every one of them invites the next, and the framework would slowly turn into a compatibility
+layer for another ecosystem. Pull requests of this kind are declined, even when they are well implemented.
+
+Write the feature with NSH's own APIs (for layout, `onLayout`, `await ref.measure()` and Overlay anchors), or
+port the library to them. A capability NSH genuinely lacks is judged on its own merits under
+[API design](#api-design), not by whether a JavaScript library expects it.
+
+NSH's standard library (`buffer`, `fs/promises`, `path`, `process` and the other
+[standard modules](https://nsh.dev/modules/standard-modules)) gives the TSX layer basic capabilities on top of
+JavaScript. Some of its names and shapes follow Node.js because they are familiar, but it is not Node.js
+compatibility: it covers what apps need, not what Node packages expect, and a gap between it and Node.js is not a
+reason to add an API. Plain JavaScript packages from npm can still be bundled when they only use what NSH
+provides; NSH adds nothing to make the others work.
 
 ## AI-Assisted Contributions
 

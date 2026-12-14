@@ -204,6 +204,35 @@ pub fn configuration_with_media_roots(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ui_bundles_exclude_authoring_contracts_catalog() {
+        for (name, bytes) in [
+            (
+                "bootstrap",
+                include_bytes!(concat!(env!("OUT_DIR"), "/bootstrap.js.zst")).as_slice(),
+            ),
+            (
+                "computer-permission-setup",
+                include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/computer-permission-setup.js.zst"
+                ))
+                .as_slice(),
+            ),
+            (
+                "startup-progress",
+                include_bytes!(concat!(env!("OUT_DIR"), "/startup-progress.js.zst")).as_slice(),
+            ),
+        ] {
+            let source = bundle_source(bytes);
+            assert!(
+                !source.contains("maka.agent.ToolProvider"),
+                "{name} UI bundle unexpectedly pulled in the authoring-only plugin-sdk contracts catalog ({} bytes)",
+                source.len()
+            );
+        }
+    }
+
     use super::*;
     use nsh_core::access::{MediaFiles, TrustedPaths};
 
@@ -294,20 +323,21 @@ mod tests {
         }
     }
 
-    fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
-        use nsh_core::{
-            Size,
-            element::Instance,
-            platform::{Environment, Os},
-            prelude::px,
-        };
+    fn start_export_fixture(
+        fixture: &str,
+        viewport: (f32, f32),
+        clock: Option<nsh_engine::Clock>,
+        environment: nsh_core::platform::Environment,
+    ) -> nsh_testing::Headless {
+        use nsh_core::{Size, element::Instance, prelude::px};
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut registry = crate::bindings::ui_registry();
         registry.value("host", || Instance::new(ExportTestHost));
         let sets = vec![nsh_base::registry(), registry];
         let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
             entry: manifest_dir
-                .join("tests/fixtures/selection-context-copy.tsx")
+                .join("tests/fixtures")
+                .join(fixture)
                 .canonicalize()
                 .unwrap(),
             minify: false,
@@ -321,17 +351,32 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        nsh_testing::Headless::start(nsh_engine::EngineConfig {
-            viewport: Size::new(px(800.0), px(900.0)),
-            environment: Environment {
+        let mut config = nsh_engine::EngineConfig {
+            viewport: Size::new(px(viewport.0), px(viewport.1)),
+            environment,
+            ui_sets: sets,
+            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+        };
+        if let Some(clock) = clock {
+            config.clock = clock;
+        }
+        nsh_testing::Headless::start(config).unwrap()
+    }
+
+    fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
+        use nsh_core::platform::{Environment, Os};
+        use std::time::{Duration, SystemTime};
+        let dec_12_1200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_076_800);
+        start_export_fixture(
+            "selection-context-copy.tsx",
+            (800.0, 900.0),
+            Some(nsh_engine::Clock::manual(dec_12_1200z)),
+            Environment {
                 os: Os::MacOs,
                 idiom,
                 ..Environment::default()
             },
-            ui_sets: sets,
-            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-        })
-        .unwrap()
+        )
     }
 
     #[test]
@@ -457,7 +502,7 @@ mod tests {
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
         app.wait_for(
-            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|history=none|prompt=none",
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|reloads=0|system=none|lang=none|history=none|prompt=none",
         )
         .unwrap();
 
@@ -470,7 +515,7 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        // Drag-selecting text in MessageRow exposes Quick Q&A and opens QuickQuestionPanel with quoted context.
+        // Drag-selecting text in MessageRow exposes Quick Q&A and auto-submits the selection directly.
         app.drag(
             "text:/Alpha beta gamma/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -482,16 +527,31 @@ mod tests {
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
 
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Ask about the selected text…").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:Ask a follow-up").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|reloads=0\\|system=selection\\|lang=en/")
+            .unwrap();
+
+        // Hot-reloading the plugin (fresh activate() instance remounting with preserved panel.params)
+        // must never re-submit the already-consumed selection request.
+        app.press("role:button[Hot reload Quick Q&A]").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=1/").unwrap();
         assert!(
             app.screen()
-                .matches("text:/quick-qa:enabled=true\\|open=true\\|closes=0/")
+                .matches("text:/samples=1\\|reloads=1/")
                 .unwrap(),
-            "Quick Q&A panel must open through QuickQaTool.openFromSelection"
+            "hot-reloading with preserved panel.params must not trigger a duplicate sample"
+        );
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "selection Quick Q&A must auto-submit instead of staging a pending quote banner"
+        );
+        assert!(
+            !app.screen().matches("text:/prompt=> /").unwrap(),
+            "selection auto-submit must send the selected text cleanly without blockquote/template prefix"
         );
 
-        // From-selection panel menu must offer Close (not Back), and clearing the quote removes the banner.
+        // From-selection panel menu must offer Close (not Back).
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         assert!(
@@ -500,15 +560,13 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        app.press("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Quick question").unwrap();
-        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
-        // Escape in fromSelection mode invokes input.close() directly.
+        // Escape in fromSelection mode invokes input.close() directly once streaming finishes.
         app.press_key("escape").unwrap();
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=1/")
             .unwrap();
 
-        // Selecting text in RoomMessageRow opens Quick Q&A, submits with quoted context, clears quote, and streams answer.
+        // Selecting text in RoomMessageRow auto-submits with the selection system prompt,
+        // and the follow-up input remains usable with the default system prompt.
         app.drag(
             "text:/Room one two three/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -518,28 +576,23 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("text:/samples=2\\|reloads=1\\|system=selection/")
+            .unwrap();
 
-        app.type_text("text:Ask about the selected text…", "What is this?")
+        app.type_text("text:Ask a follow-up", "What is this?")
             .unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("text:/Quick answer:/").unwrap();
         app.wait_for("text:What is this?").unwrap();
-        assert!(
-            !app.screen().matches("role:button[Remove quote]").unwrap(),
-            "pending quote must clear after submitting the quick question"
-        );
-        assert!(
-            app.screen()
-                .matches("text:/prompt=> .+\\|\\|What is this\\?/")
-                .unwrap(),
-            "submitted prompt must use language-neutral Markdown blockquote + question"
-        );
-        // Switching to QuickQaTool's history scope must surface the saved turn with a compact quote detail.
-        app.press("role:button[Show QA history]").unwrap();
-        app.wait_for("text:/history=What is this\\?::.+/").unwrap();
+        app.wait_for("text:/samples=3\\|reloads=1\\|system=default.*\\|prompt=What is this\\?/")
+            .unwrap();
 
-        // Selecting text in BotReply also triggers Quick Q&A cleanly and closes via Close menu item.
+        // Switching to QuickQaTool's history scope must surface the saved selection turn.
+        app.press("role:button[Show QA history]").unwrap();
+        app.wait_for("text:/history=[^|]+::/").unwrap();
+
+        // Switching runtime UI locale via currentLocale.set('zh-CN') updates the emitted
+        // selection system prompt language instruction dynamically.
+        app.press("role:button[Switch locale zh-CN]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -547,9 +600,11 @@ mod tests {
         )
         .unwrap();
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("role:menuitem[快问快答]").unwrap();
+        app.press("role:menuitem[快问快答]").unwrap();
+        app.wait_for("text:/samples=4\\|reloads=1\\|system=selection\\|lang=zh-CN/")
+            .unwrap();
+        app.press("role:button[Switch locale en]").unwrap();
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         app.press("role:menuitem[Close]").unwrap();
@@ -583,23 +638,9 @@ mod tests {
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=0/")
             .unwrap();
 
-        // 1. Consecutive selection replacement before submit must remount the panel, clear unsent draft,
-        // and replace pendingQuote cleanly without stale cleanup wiping the newer quote.
-        app.hover("text:/Alpha beta gamma/").unwrap();
-        app.drag(
-            "text:/Alpha beta gamma/",
-            nsh_core::Point::new(px(120.0), px(0.0)),
-            nsh_testing::DragOptions::default(),
-        )
-        .unwrap();
-        app.right_click("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.type_text("text:Ask about the selected text…", "unsent draft")
-            .unwrap();
-        app.wait_for("text:unsent draft").unwrap();
-
+        // 1. Start a slow selection auto-submit stream and type an unsent follow-up draft.
+        app.press("role:button[Arm slow stream]").unwrap();
+        app.hover("text:/Room one two three/").unwrap();
         app.drag(
             "text:/Room one two three/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -609,21 +650,13 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Ask about the selected text…").unwrap();
-        assert!(
-            !app.screen().matches("text:unsent draft").unwrap(),
-            "re-opening Quick Q&A with a new selection must reset unsent draft"
-        );
+        app.wait_for("text:/Stale streaming partial/").unwrap();
+        app.type_text("text:Ask a follow-up", "unsent draft")
+            .unwrap();
+        app.wait_for("text:unsent draft").unwrap();
+
         // 2. Retriggering Quick Q&A mid-stream:
         //    a) If openPanel is rejected (e.g. launcher conversation refuses to close), active stream is NOT reset.
-        //    b) Once openPanel commits, mounting QuickQaPanelView resets the stale run, blocks late chunks,
-        //       and lets the fresh selection submit immediately in a new thread.
-        app.type_text("text:Ask about the selected text…", "Slow question")
-            .unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:/Stale streaming partial/").unwrap();
-
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
@@ -645,6 +678,8 @@ mod tests {
             "active quick-qa transcript must remain intact when openPanel is rejected"
         );
 
+        //    b) Once openPanel commits, mounting QuickQaPanelView aborts the stale run, clears unsent draft,
+        //       auto-submits the fresh selection cleanly, and drops any late chunks from the superseded stream.
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
@@ -655,16 +690,17 @@ mod tests {
         app.right_click("text:/Bot apple banana/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
         app.wait_for("text:/staleCancelled=true/").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=0\\|system=selection/")
+            .unwrap();
+        assert!(
+            !app.screen().matches("text:unsent draft").unwrap(),
+            "re-opening Quick Q&A with a new selection must reset unsent follow-up draft"
+        );
 
         // Force the superseded stream to emit late progress + finished events: it must not resurrect.
         app.press("role:button[Release stale stream]").unwrap();
-        app.type_text("text:Ask about the selected text…", "Fresh question?")
-            .unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:/Quick answer:/").unwrap();
-        app.wait_for("text:Fresh question?").unwrap();
         assert!(
             !app.screen().matches("text:/STALE_RESURRECTED/").unwrap(),
             "late events from a cancelled quick-qa run must never overwrite the new thread"
@@ -677,7 +713,7 @@ mod tests {
         );
         assert!(
             app.screen().matches("text:/samples=1/").unwrap(),
-            "fresh question must complete cleanly as a single new sample"
+            "fresh selection must complete cleanly as a single new sample"
         );
     }
 
@@ -953,41 +989,19 @@ mod tests {
     #[test]
     fn link_context_menu_copies_and_opens_links_across_chat_room_bot_and_sources() {
         use nsh_core::{
-            Size,
-            platform::{Environment, Os},
+            platform::{Environment, Idiom, Os},
             prelude::px,
         };
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut registry = crate::bindings::ui_registry();
-        registry.value("host", || nsh_core::element::Instance::new(ExportTestHost));
-        let sets = vec![nsh_base::registry(), registry];
-        let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-            entry: manifest_dir
-                .join("tests/fixtures/link-context-copy.tsx")
-                .canonicalize()
-                .unwrap(),
-            minify: false,
-            split: false,
-            ui_sets: sets
-                .iter()
-                .flat_map(nsh_core::element::Registry::sets)
-                .map(Into::into)
-                .collect(),
-            asset_root_from: Some(manifest_dir.join("../../..")),
-            ..Default::default()
-        })
-        .unwrap();
-        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig {
-            viewport: Size::new(px(800.0), px(900.0)),
-            environment: Environment {
+        let mut app = start_export_fixture(
+            "link-context-copy.tsx",
+            (800.0, 900.0),
+            None,
+            Environment {
                 os: Os::Windows,
-                idiom: nsh_core::platform::Idiom::Desktop,
+                idiom: Idiom::Desktop,
                 ..Environment::default()
             },
-            ui_sets: sets,
-            ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-        })
-        .unwrap();
+        );
 
         let menu_labels = |app: &nsh_testing::Headless| -> Vec<String> {
             app.menu()
@@ -1426,5 +1440,64 @@ mod tests {
         quit_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("closing the startup window must emit desktop.quit");
+    }
+
+    #[test]
+    fn local_day_clock_tracks_locale_midnight_wake_and_background() {
+        use nsh_core::platform::{
+            Environment, HourCycle, Idiom, Lifecycle, LocaleSettings, Os, TimeZone,
+        };
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_0200z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_040_800);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::parse("-05:00").unwrap();
+        locale_settings.hour_cycle = HourCycle::H23;
+        let mut app = start_export_fixture(
+            "local-day-clock.tsx",
+            (400.0, 200.0),
+            Some(nsh_engine::Clock::manual(dec_12_0200z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        app.wait_for("text:19:30").unwrap();
+        app.set_environment("utc h12", |e| {
+            e.locale_settings.time_zone = TimeZone::UTC;
+            e.locale_settings.hour_cycle = HourCycle::H12;
+        })
+        .unwrap();
+        app.wait_for("text:12:30 AM").unwrap();
+
+        app.set_environment("inactive h23", |e| {
+            e.locale_settings.hour_cycle = HourCycle::H23;
+            e.lifecycle = Lifecycle::Inactive;
+        })
+        .unwrap();
+        app.fast_forward(Duration::from_secs(22 * 3600 - 1))
+            .unwrap();
+        app.wait_for("text:00:30").unwrap();
+        app.fast_forward(Duration::from_secs(2)).unwrap();
+        app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
+
+        app.set_system_time(dec_12_0200z).unwrap();
+        app.set_environment("wake same day", |e| {
+            e.wake_count = e.wake_count.wrapping_add(1);
+        })
+        .unwrap();
+        app.wait_for("text:00:30").unwrap();
+
+        app.set_environment("background", |e| e.lifecycle = Lifecycle::Background)
+            .unwrap();
+        app.fast_forward(Duration::from_secs(22 * 3600 + 5))
+            .unwrap();
+        app.wait_for("text:00:30").unwrap();
+        app.set_environment("resume active", |e| e.lifecycle = Lifecycle::Active)
+            .unwrap();
+        app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
     }
 }

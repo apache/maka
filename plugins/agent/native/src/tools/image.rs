@@ -24,7 +24,7 @@ use maka_agent_facts::tool_output::{ImageDetail, ToolSuccess};
 use maka_agent_facts::tools::ToolError;
 use maka_capabilities::call::Attachments;
 use maka_host_runtime::application::{Context, ServiceTarget};
-use maka_workspace_api::files::ReadFrame;
+use maka_workspace_api::files::{AudioFrame, MAX_CROSS_SESSION_AUDIO_READ_BYTES, ReadFrame};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -42,7 +42,7 @@ pub(super) async fn read(
         .map_err(failed)?
         .await
         .map_err(failed)?;
-    let mut image = Image::default();
+    let mut media = StreamedMedia::default();
     loop {
         let value = tokio::select! {
             biased;
@@ -52,7 +52,7 @@ pub(super) async fn read(
         let Some(value) = value else {
             break;
         };
-        image.push(value)?;
+        media.push(value)?;
     }
     let completion = subscription.completion().await;
     completion.cleanup.map_err(ToolError::CleanupUnconfirmed)?;
@@ -62,7 +62,7 @@ pub(super) async fn read(
             mime_type,
             reference,
             detail,
-        }) if image.descriptor.is_none() => {
+        }) if media.is_empty() => {
             let normalized = maka_agent_facts::attachment::normalize_media_mime(&mime_type);
             if normalized.starts_with("image/") {
                 Ok(ToolSuccess::from(
@@ -96,8 +96,9 @@ pub(super) async fn read(
                 Err(failed(format!("Unsupported Read media MIME: {mime_type}")))
             }
         }
-        ReadFrame::Image(ImageFrame::Complete { detail }) => image.finish(detail),
-        ReadFrame::File(result) if image.descriptor.is_none() => {
+        ReadFrame::Image(ImageFrame::Complete { detail }) => media.finish_image(detail),
+        ReadFrame::Audio(AudioFrame::AudioComplete {}) => media.finish_audio(),
+        ReadFrame::File(result) if media.is_empty() => {
             let is_error = result.is_error();
             serde_json::to_value(result)
                 .map(|value| ToolSuccess::from(value).reporting_error(is_error))
@@ -107,21 +108,74 @@ pub(super) async fn read(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    Audio,
+}
+
 #[derive(Default)]
-struct Image {
-    descriptor: Option<(String, usize)>,
+struct StreamedMedia {
+    descriptor: Option<(MediaKind, String, usize)>,
     bytes: Vec<u8>,
 }
-impl Image {
+impl StreamedMedia {
+    fn is_empty(&self) -> bool {
+        self.descriptor.is_none()
+    }
     fn push(&mut self, value: Value) -> Result<(), ToolError> {
+        if let Ok(AudioFrame::AudioChunk {
+            mime_type,
+            total_bytes,
+            offset,
+            data,
+        }) = serde_json::from_value::<AudioFrame>(value.clone())
+        {
+            if total_bytes == 0
+                || total_bytes > MAX_CROSS_SESSION_AUDIO_READ_BYTES
+                || offset != self.bytes.len()
+                || offset >= total_bytes
+                || data.is_empty()
+                || data.len() > 43692
+            {
+                return Err(failed("Audio chunk exceeds bounds or is out of order"));
+            }
+            let chunk = STANDARD
+                .decode(data)
+                .map_err(|_| failed("Invalid audio Base64"))?;
+            if chunk.len() != CHUNK_BYTES.min(total_bytes - offset) {
+                return Err(failed("Audio chunk exceeds its declared bounds"));
+            }
+            let normalized = maka_agent_facts::attachment::normalize_media_mime(&mime_type);
+            match &self.descriptor {
+                Some((kind, mime, total))
+                    if *kind != MediaKind::Audio
+                        || mime != &normalized
+                        || *total != total_bytes =>
+                {
+                    return Err(failed("Audio descriptor changed during transfer"));
+                }
+                Some(_) => {}
+                None => {
+                    if !maka_agent_facts::tool_output::audio::valid_mime(&normalized) {
+                        return Err(failed("Unsupported audio MIME"));
+                    }
+                    self.descriptor = Some((MediaKind::Audio, normalized, total_bytes));
+                }
+            }
+            self.bytes.try_reserve(chunk.len()).map_err(failed)?;
+            self.bytes.extend_from_slice(&chunk);
+            return Ok(());
+        }
+
         let ImageFrame::Chunk {
             mime_type,
             total_bytes,
             offset,
             data,
-        } = serde_json::from_value(value).map_err(|_| failed("Invalid image chunk"))?
+        } = serde_json::from_value(value).map_err(|_| failed("Invalid media chunk"))?
         else {
-            return Err(failed("Image completion cannot be emitted as a chunk"));
+            return Err(failed("Media completion cannot be emitted as a chunk"));
         };
         if total_bytes == 0
             || offset != self.bytes.len()
@@ -138,7 +192,9 @@ impl Image {
             return Err(failed("Image chunk exceeds its declared bounds"));
         }
         match &self.descriptor {
-            Some((mime, total)) if mime != &mime_type || *total != total_bytes => {
+            Some((kind, mime, total))
+                if *kind != MediaKind::Image || mime != &mime_type || *total != total_bytes =>
+            {
                 return Err(failed("Image descriptor changed during transfer"));
             }
             Some(_) => {}
@@ -149,15 +205,15 @@ impl Image {
                 ) {
                     return Err(failed("Unsupported image MIME"));
                 }
-                self.descriptor = Some((mime_type, total_bytes));
+                self.descriptor = Some((MediaKind::Image, mime_type, total_bytes));
             }
         }
         self.bytes.try_reserve(chunk.len()).map_err(failed)?;
         self.bytes.extend_from_slice(&chunk);
         Ok(())
     }
-    fn finish(self, detail: Option<ImageDetail>) -> Result<ToolSuccess, ToolError> {
-        let Some((mime, total)) = self.descriptor else {
+    fn finish_image(self, detail: Option<ImageDetail>) -> Result<ToolSuccess, ToolError> {
+        let Some((MediaKind::Image, mime, total)) = self.descriptor else {
             return Err(failed("Image producer returned no image"));
         };
         if self.bytes.len() != total {
@@ -167,6 +223,15 @@ impl Image {
             return Err(failed("Image MIME does not match its content"));
         }
         ToolSuccess::image(self.bytes, mime, detail).map_err(failed)
+    }
+    fn finish_audio(self) -> Result<ToolSuccess, ToolError> {
+        let Some((MediaKind::Audio, mime, total)) = self.descriptor else {
+            return Err(failed("Audio producer returned no audio"));
+        };
+        if self.bytes.len() != total {
+            return Err(failed("Audio transfer ended before all bytes arrived"));
+        }
+        ToolSuccess::audio(self.bytes, mime).map_err(failed)
     }
 }
 fn failed(error: impl std::fmt::Display) -> ToolError {

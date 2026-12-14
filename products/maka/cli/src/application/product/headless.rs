@@ -21,7 +21,6 @@ mod decisions;
 mod publication;
 pub(super) mod update;
 use super::{HostError, Input, launch, load_product};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use maka_event_log::{
     EventLog,
     applications::{LoadedDeployment, PreparedApplication, launch::Launch},
@@ -381,12 +380,12 @@ pub(crate) async fn open_activation_host(
 
 async fn prepare(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
     // A fresh Host is already authored from the current bundle.
-    if store.application_launch().await?.is_none() {
-        return prepare_saved(store).await;
-    }
+    let Some(record) = store.application_launch().await? else {
+        return initialize(store).await;
+    };
     // Recover a frozen operation before considering the executing bundle. The
     // updater uses prepare_saved too, so applying a replacement cannot recurse.
-    let (loaded, _) = prepare_saved(store).await?;
+    let (loaded, _) = resume(store, record).await?;
     let root = store.owned_root()?.canonical_path().to_owned();
     let outcome = update::synchronize_loaded_deployment(store, true, Some(&loaded))
         .await
@@ -413,20 +412,16 @@ async fn prepare(store: &RootStore) -> Result<(LoadedDeployment, Selection), Hos
 pub(crate) async fn prepare_saved(
     store: &RootStore,
 ) -> Result<(LoadedDeployment, Selection), HostError> {
-    if store.application_launch().await?.is_none() {
-        let (deployment, selection, prepared) = begin(store).await?;
-        let loaded = store
-            .commit_prepared_application(deployment, 0, prepared)
-            .await?;
-        store
-            .complete_application_launch(deployment, serde_json::to_value(&selection)?)
-            .await?;
-        return Ok((loaded, selection));
+    match store.application_launch().await? {
+        Some(record) => resume(store, record).await,
+        None => initialize(store).await,
     }
-    let record = store
-        .application_launch()
-        .await?
-        .ok_or("public Host selection missing")?;
+}
+
+async fn resume(
+    store: &RootStore,
+    record: Launch,
+) -> Result<(LoadedDeployment, Selection), HostError> {
     // A terminal launcher cannot accidentally reinterpret this Root as its Host.
     let mut selection: Selection = serde_json::from_value(record.configuration.clone())?;
     if let Some(pending) = record.pending {
@@ -466,7 +461,7 @@ pub(crate) async fn prepare_saved(
         .ok_or("public Host source missing")?;
     Ok((loaded, selection))
 }
-async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplication), HostError> {
+async fn initialize(store: &RootStore) -> Result<(LoadedDeployment, Selection), HostError> {
     let (packages, source) = tokio::task::spawn_blocking(load_product).await??;
     let release = super::bundle_fingerprint()?;
     let home = crate::serve::home_directory()?;
@@ -496,29 +491,10 @@ async fn begin(store: &RootStore) -> Result<(Uuid, Selection, PreparedApplicatio
     )?;
     let deployment = sources.deployment;
     let selection = initial_selection(sources.endpoints, prepared.plan())?;
-    let preparation = Preparation {
-        expected_revision: 0,
-        input: prepared.input().clone(),
-        packages: prepared
-            .packages()
-            .iter()
-            .map(|package| {
-                package
-                    .files()
-                    .iter()
-                    .map(|(path, bytes)| (path.clone(), STANDARD.encode(bytes)))
-                    .collect()
-            })
-            .collect(),
-    };
-    store
-        .begin_application_launch(Launch {
-            deployment,
-            configuration: serde_json::to_value(&selection)?,
-            pending: Some(serde_json::to_vec(&preparation)?),
-        })
+    let loaded = store
+        .initialize_application_launch(deployment, prepared, serde_json::to_value(&selection)?)
         .await?;
-    Ok((deployment, selection, prepared))
+    Ok((loaded, selection))
 }
 
 pub(super) fn initial_selection(

@@ -30,6 +30,7 @@ For people working on NSH itself (`AGENTS.md` at the root is the short version a
 | [images.md](images.md) | Loading, decoding, caching, animated images |
 | [sandbox.md](sandbox.md) | VM limits, hardening, capabilities |
 | [signed-packages.md](signed-packages.md) | Keys, packages, verification, revocation |
+| [extensions.md](extensions.md) | Extension packages (proposal): add-ons run on top of their host app |
 | [embedding.md](embedding.md) | `nsh package`, the iOS / Android SDKs, native components |
 | [tooling.md](tooling.md) | `.nsh/types`, the dev server, hot reload, symbolication |
 | [macos.md](macos.md) | The macOS backend (AppKit): building, how each area maps to AppKit, `nsh test --target macos`, what differs |

@@ -1827,6 +1827,7 @@ mount(() => (
               {
                 key: "more",
                 symbol: "ellipsis.circle",
+                badge: "",
                 menu: [
                   {
                     label: suspended() ? "Reinstate" : "Suspend",
@@ -1845,7 +1846,12 @@ mount(() => (
                   },
                 ],
               },
-              { key: "add", systemItem: "add", onPress: () => log.update((l) => [...l, "press add"]) },
+              {
+                key: "add",
+                systemItem: "add",
+                badge: "99+",
+                onPress: () => log.update((l) => [...l, "press add"]),
+              },
             ],
           }}
         >
@@ -1888,6 +1894,10 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
     );
+    // No badge; `""`, a dot; a text, shown as given.
+    assert_eq!(config.right_items[0].badge, None);
+    assert_eq!(config.right_items[1].badge.as_deref(), Some(""));
+    assert_eq!(config.right_items[2].badge.as_deref(), Some("99+"));
     let menu = config.right_items[1].menu.as_ref().expect("more menu");
     assert_eq!(menu.len(), 2);
     let suspend_id = match &menu[0] {
@@ -1980,6 +1990,59 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         "{:?}",
         texts(&batch)
     );
+}
+
+#[test]
+fn presented_header_menu_survives_rebindings_only_through_delivery() {
+    let (engine, rx) = start_app(
+        r##"import { mount, signal, Text, View } from "nsh";
+import { NavPage, NavStack, createNavStack } from "nsh/base";
+const nav = createNavStack(["home"]);
+const log = signal("log ");
+const revision = signal(0);
+const items = (n: number) => [
+  { symbol: "plus", onPress: () => revision.set(n + 1) },
+  { symbol: "folder", menu: [{ label: String(n), onSelect: () => log.update(s => s + n) }] },
+];
+mount(() => <View style={{ flex: 1 }}>
+  <Text>{log()}</Text>
+  <NavStack state={nav} style={{ flex: 1 }}>
+    {() => <NavPage title="page" ios={{ headerLeftItems: items(revision()) }}><Text>page</Text></NavPage>}
+  </NavStack>
+</View>);
+"##,
+    );
+    let control = engine.control();
+    let header = || {
+        let batch = next(&rx, |b| {
+            b.items.iter().any(|i| matches!(i, MountItem::ScreenConfig { config, .. } if !config.left_items.is_empty()))
+        });
+        let items = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } if !config.left_items.is_empty() => {
+                    Some(&config.left_items)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let nsh_core::desktop::MenuItem::Action(action) = &items[1].menu.as_ref().unwrap()[0]
+        else {
+            panic!("expected action")
+        };
+        (items[0].press_id, action.id, items[1].menu_lifetime.clone())
+    };
+    let (press, original, presented) = header();
+    control.dispatch_header_action(press, None);
+    control.dispatch_header_action(header().0, None);
+    let (_, current, live) = header();
+    control.dispatch_header_action(original, presented);
+    next(&rx, |b| log_of(b).as_deref() == Some("log 0"));
+    control.dispatch_header_action(original, None);
+    control.dispatch_header_action(current, live);
+    next(&rx, |b| log_of(b).as_deref() == Some("log 02"));
 }
 
 const SELECTION_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -2331,6 +2394,49 @@ fn set_routes_keeps_the_pages_of_routes_of_every_kind() {
         last.map(String::as_str),
         Some("made a a 1 page NaN b 1 NaN"),
         "{all:?}"
+    );
+}
+
+const HEADER_ITEM_BADGES: &str = r#"
+import { mount, Text } from "nsh";
+import { NavPage } from "nsh/base";
+
+function attempt(badge: unknown) {
+  try {
+    <NavPage title="page" ios={{ headerRightItems: [{ symbol: "bell", badge: badge as never }] }} />;
+    return "rendered";
+  } catch (e) {
+    const error = e as Error;
+    return `${error.name}(${error.message})`;
+  }
+}
+const results = [
+  `text:${attempt("3")}`,
+  `dot:${attempt("")}`,
+  `none:${attempt(undefined)}`,
+  `number:${attempt(3)}`,
+  `object:${attempt({ count: 3 })}`,
+];
+mount(() => <Text>{results.join(" ")}</Text>);
+"#;
+
+/// A header item's `badge` is a string; any other value (a number, an
+/// object) throws a `TypeError` naming the prop.
+#[test]
+fn header_item_badges_other_than_strings_throw() {
+    let (_engine, rx) = start_app(HEADER_ITEM_BADGES);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let wrong = "TypeError(nsh: ios.headerRightItems: a header item's badge is a string \
+                 (`\"\"`: a dot))";
+    assert_eq!(
+        texts(&first),
+        [format!(
+            "text:rendered dot:rendered none:rendered number:{wrong} object:{wrong}"
+        )],
+        "{:?}",
+        texts(&first)
     );
 }
 

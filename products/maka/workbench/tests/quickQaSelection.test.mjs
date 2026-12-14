@@ -41,14 +41,36 @@ test('normalizeQuickQaQuote rejects empty or whitespace-only text and normalizes
   });
 });
 
-test('normalizeQuickQaQuote enforces UTF-8 byte budget without splitting CJK or 4-byte emoji code points', () => {
+test('normalizeQuickQaQuote enforces plain-text 8,000-byte UTF-8 budget without blockquote overhead or split code points', () => {
+  // 1,200 short lines = 5,999 plain bytes (would exceed 8,000 if "> " were deducted per line).
+  const manyShortLines = Array.from({ length: 1200 }, () => 'abcd').join('\n');
+  assert.equal(utf8ByteLength(manyShortLines), 5999);
+  assert.deepEqual(normalizeQuickQaQuote(manyShortLines), {
+    text: manyShortLines,
+    truncated: false,
+  });
+
+  // Exactly 8,000 plain ASCII bytes must be preserved intact without premature truncation.
+  const exactAscii = 'a'.repeat(MAX_QUICK_QA_QUOTE_BYTES);
+  assert.deepEqual(normalizeQuickQaQuote(exactAscii), {
+    text: exactAscii,
+    truncated: false,
+  });
+
+  // 8,001 plain ASCII bytes truncates to 7,997 + 3-byte ellipsis = 8,000 bytes.
+  const overAscii = 'a'.repeat(MAX_QUICK_QA_QUOTE_BYTES + 1);
+  const clippedAscii = normalizeQuickQaQuote(overAscii);
+  assert.ok(clippedAscii);
+  assert.equal(clippedAscii.truncated, true);
+  assert.equal(utf8ByteLength(`${clippedAscii.text}…`), MAX_QUICK_QA_QUOTE_BYTES);
+
   const emojis = '🚀'.repeat(3000);
   const clippedEmoji = normalizeQuickQaQuote(emojis);
   assert.ok(clippedEmoji);
   assert.equal(clippedEmoji.truncated, true);
   assert.ok(
-    utf8ByteLength(formatQuickQaPrompt('', clippedEmoji)) <= MAX_QUICK_QA_QUOTE_BYTES,
-    'formatted 4-byte emoji quote must fit within quote byte budget',
+    utf8ByteLength(`${clippedEmoji.text}…`) <= MAX_QUICK_QA_QUOTE_BYTES,
+    'truncated 4-byte emoji text plus ellipsis must fit within 8,000 UTF-8 bytes',
   );
   // Ensure no unpaired UTF-16 surrogates remain after truncation.
   assert.equal(clippedEmoji.text, Array.from(clippedEmoji.text).join(''));
@@ -59,8 +81,8 @@ test('normalizeQuickQaQuote enforces UTF-8 byte budget without splitting CJK or 
   assert.ok(clippedCjk);
   assert.equal(clippedCjk.truncated, true);
   assert.ok(
-    utf8ByteLength(formatQuickQaPrompt('', clippedCjk)) <= MAX_QUICK_QA_QUOTE_BYTES,
-    'formatted multi-line CJK quote must fit within quote byte budget',
+    utf8ByteLength(`${clippedCjk.text}…`) <= MAX_QUICK_QA_QUOTE_BYTES,
+    'truncated multi-line CJK text plus ellipsis must fit within 8,000 UTF-8 bytes',
   );
 });
 

@@ -18,6 +18,7 @@
  */
 
 import {
+  batch,
   cleanup,
   computed,
   effect,
@@ -66,6 +67,7 @@ import {
   appendDraftQuote,
   appendSideLink,
   assembleHistoryRows,
+  isCompleteHistoryRow,
   backendKey,
   displayModelKey,
   clearDraftQuotes,
@@ -142,20 +144,29 @@ import { PredictionRow } from './PredictionRow';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
 import {
-  completionToken,
-  referenceEdit,
   validSelection,
   type Selection,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
-import { CommandSheet } from './CommandSheet';
-import { DraftQuoteStrip, HistoryQuotes, MessageBody, ReplyActions } from './ChatQuotes';
+import { createSuggestions, SuggestionList } from './ComposerSuggestions';
+import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
+import {
+  DraftQuoteStrip,
+  HistoryQuotes,
+  QuoteReturnButton,
+  MessageBody,
+  ReplyActions,
+} from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
-import { ChatContextLabel, GoalContinuation, GoalSheet } from './GoalSheet';
+import { goalStatus } from '../../state/goal';
+import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
+import { createReadingDrag } from './readingDrag';
+import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
+import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -333,7 +344,8 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
         kind: 'agent',
         key: row.key,
         role: 'assistant',
-        activityKey: turn ?? row.key,
+        // A steer can split one Host turn into independently expandable segments.
+        activityKey: row.key,
         activity: [],
         bodies: [],
         groups: [],
@@ -362,7 +374,7 @@ type ActivityRead = {
 
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
-  live?: boolean;
+  live?: { waiting: boolean; runningTools: number };
   history?: {
     summary?: ActivitySummary;
     expanded: boolean;
@@ -373,14 +385,22 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
-  const expanded = () => props.history?.expanded ?? localExpanded();
+  const canExpand = () => !!props.history || props.activity.length > 0;
+  const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
+  const toggle = () => {
+    hapticSelection();
+    if (props.history) props.history.onToggle();
+    else localExpanded.update((value) => !value);
+  };
   const summary = computed(() =>
     props.history ? props.history.summary : summarizeActivity(props.activity),
   );
 
   const summaryText = () => {
     const counts = summary();
-    const toolCount = counts?.tools ?? 0;
+    if (props.live?.waiting) return tr('Waiting for your response');
+    const toolCount = props.live?.runningTools ?? counts?.tools ?? 0;
+    if (!toolCount && counts?.tools) return tr('Preparing…');
     const hasThink = (counts?.thoughts ?? 0) > 0;
     if (toolCount > 0 && hasThink) {
       return props.live
@@ -403,14 +423,11 @@ function CollapsibleActivity(props: {
     <If when={props.live || summary()}>
       <View style={{ marginBottom: 8 }}>
         <View
-          role="button"
+          role={canExpand() ? 'button' : undefined}
           accessibilityLabel={summaryText()}
-          onPress={() => {
-            hapticSelection();
-            if (props.history) props.history.onToggle();
-            else localExpanded.update((value) => !value);
-          }}
-          class="active:opacity-70"
+          accessibilityState={canExpand() ? { expanded: expanded() } : undefined}
+          onPress={canExpand() ? toggle : undefined}
+          class={canExpand() ? 'active:opacity-70' : ''}
           style={{
             alignSelf: 'flex-start',
             minHeight: 32,
@@ -435,11 +452,13 @@ function CollapsibleActivity(props: {
             <ThinkingMark size={14} />
             <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
           </If>
-          <Icon
-            name={expanded() ? 'chevronDown' : 'chevronRight'}
-            color={token('tertiary-foreground')}
-            size={13}
-          />
+          <If when={canExpand()}>
+            <Icon
+              name={expanded() ? 'chevronDown' : 'chevronRight'}
+              color={token('tertiary-foreground')}
+              size={13}
+            />
+          </If>
         </View>
 
         <If when={expanded()}>
@@ -528,9 +547,12 @@ function CollapsibleActivity(props: {
   );
 }
 
-function UserBubble(props: { children?: JSX.Element }) {
+function UserBubble(props: { children?: JSX.Element; onHeight?: (height: number) => void }) {
   return (
-    <View style={{ alignItems: 'flex-end' }}>
+    <View
+      onLayout={({ bounds }) => props.onHeight?.(bounds.size.height)}
+      style={{ alignItems: 'flex-end' }}
+    >
       <View
         style={{
           maxWidth: '84%',
@@ -749,7 +771,8 @@ export function ChatScreen(
   effect(() => {
     if (!props.active()) goalOpen.set(false);
   });
-  const atBottom = signal(true);
+  // Capture the durable tail once per excursion. Preview deltas are not messages.
+  const awaySince = signal<number | null>(null);
   const queueExpanded = signal(false);
   const composerSheet = signal<'quotes' | 'pending' | 'attachments' | null>(null);
   const openQueue = () => {
@@ -759,7 +782,7 @@ export function ChatScreen(
   const followLatest = signal(true);
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
-  let transcriptCanScroll = false;
+  const reading = createReadingDrag();
   let inputRef: InputRef | undefined;
   let openedTranscript = false;
 
@@ -798,7 +821,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () => !hostOnline() && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -809,6 +832,13 @@ export function ChatScreen(
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const moving = signal<number | null>(null);
+  const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
+  effect(() => {
+    const target = moving();
+    if (target !== null && (!props.active() || target !== generation() || !canMove()))
+      moving.set(null);
+  });
   const dictation = createDictation(
     rootId,
     () =>
@@ -821,39 +851,25 @@ export function ChatScreen(
   );
   const hasChatSettings = () =>
     !sideDraft && !ctrl.isRoom() && activeHostInfo(rootId)?.endpoints.includes('settings');
-  type PickerKind = 'commands' | 'templates';
-  const pickerBlocked = (kind: PickerKind) =>
-    composing() || (kind === 'templates' && (!hasChatSettings() || dictation.active()));
-  const picker = signal<{
-    kind: PickerKind;
-    source: string;
-    range: Selection;
-    query: string;
-    generation: number;
-  } | null>(null);
+  const pickerBlocked = () => composing() || !hasChatSettings() || dictation.active();
+  const picker = signal<{ source: string; range: Selection; generation: number } | null>(null);
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
   const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
-  let caret: Selection | undefined;
+
   effect(() => {
     const target = picker();
     if (target && (!props.active() || target.generation !== generation())) picker.set(null);
   });
-  const openPicker = (kind: PickerKind) => {
+  const openPicker = () => {
     const connection = generation();
-    if (!props.active() || connection === undefined || pickerBlocked(kind)) return;
+    if (!composerAvailable() || connection === undefined || pickerBlocked()) return;
     const source = composerText();
     const end = source.length;
-    const range = caret && validSelection(source, caret) ? caret : { start: end, end };
-    const token = kind === 'commands' ? completionToken(source, range) : null;
-    picker.set({
-      kind,
-      source,
-      range,
-      query: token && token.kind !== 'file' ? token.query : '',
-      generation: connection,
-    });
+    const caret = suggestions.selection();
+    const range = validSelection(source, caret) ? caret : { start: end, end };
+    picker.set({ source, range, generation: connection });
     inputRef?.blur();
   };
   const composerCommands = () => [
@@ -870,28 +886,23 @@ export function ChatScreen(
       !target ||
       target.generation !== generation() ||
       !props.active() ||
-      pickerBlocked(target.kind) ||
+      pickerBlocked() ||
       !inputRef
     )
       return;
     const source = composerText();
     const end = source.length;
     const range = target.source === source ? target.range : { start: end, end };
-    const token = target.kind === 'commands' ? completionToken(source, range) : null;
-    const edit =
-      target.kind === 'templates'
-        ? templateInsertion(source, range, content)
-        : referenceEdit(source, range, token?.kind === 'file' ? null : token, content);
+    const edit = templateInsertion(source, range, content);
     picker.set(null);
     inputRef.focus();
     inputRef.setSelection(edit.start, edit.end);
     inputRef.insertText(edit.text);
   };
-  const canSendTemplate = () => !pickerBlocked('templates') && ctrl.canSendTemplate();
+  const canSendTemplate = () => !pickerBlocked() && ctrl.canSendTemplate();
   const sendTemplate = (text: string) => {
     const target = picker();
-    if (target?.kind !== 'templates' || target.generation !== generation() || !canSendTemplate())
-      return;
+    if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
     void ctrl.sendTemplate(text).then((sent) => {
       if (sent && props.active()) scrollToBottom(false);
@@ -1251,19 +1262,21 @@ export function ChatScreen(
   const composerInputHeight = () => Math.max(30, type.body.lineHeight * fontScale() + 8);
   // Three lines on a short screen leave the attachment strip and the last reply visible.
   const inputLimit = () => Math.max(composerInputHeight(), availableHeight() < 320 ? 72 : 116);
-  // Leave room for the input at full height, context and at least two lines of transcript.
-  // On short pages the secondary controls move into a menu, not on top of the reader.
+  const transcriptReserve = () => 112 + (hasLivePreview() ? 44 : 0);
+  const dockReserve = () =>
+    sideDraft
+      ? 0
+      : (hasQueueDock() ? pendingDockLimits.queue : 0) +
+        (hasDeliveryDock() ? pendingDockLimits.delivery : 0);
+  // Decide which controls fit independently of the draft and the dock's expanded state.
   const compact = computed(
     () =>
       availableHeight() <
       inputLimit() +
-        112 +
+        transcriptReserve() +
+        dockReserve() +
         (attachmentCount() ? attachmentStripReserve() : 0) +
-        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0) +
-        // Reserve the expanded dock too, so opening it cannot change the mode.
-        (hasQueueDock() && !sideDraft ? pendingDockLimits.queue : 0) +
-        (hasDeliveryDock() && !sideDraft ? pendingDockLimits.delivery : 0) +
-        (hasLivePreview() ? 44 : 0),
+        (hasReferences() ? (canAskFromTray() ? 148 : 104) : 0),
   );
 
   const backend = ctrl.selectedBackend;
@@ -1413,10 +1426,16 @@ export function ChatScreen(
     if (!props.active()) detailsOpen.set(false);
   });
 
+  type QuoteJump =
+    | { kind: 'seeking'; anchor: SideAnchor; generation: number | undefined }
+    | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
+  const quoteJump = signal<QuoteJump | null>(null);
+  const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
+    cancelJump();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
-    atBottom.set(true);
+    awaySince.set(null);
   };
 
   const startEarlier = (retry = false) => {
@@ -1429,7 +1448,7 @@ export function ChatScreen(
     )
       return;
     pagingDrag = undefined;
-    const restoreShortTail = !transcriptCanScroll && followLatest();
+    const restoreShortTail = !reading.canScroll() && followLatest();
     const connection = generation();
     followLatest.set(false);
     void ctrl.loadEarlier(retry).then(async () => {
@@ -1439,7 +1458,7 @@ export function ChatScreen(
         props.active() &&
         generation() === connection &&
         !ctrl.loadingEarlier() &&
-        !transcriptCanScroll &&
+        !reading.canScroll() &&
         (!position || (position.index === 0 && position.offset <= 1))
       ) {
         followLatest.set(true);
@@ -1605,14 +1624,52 @@ export function ChatScreen(
     });
   };
 
+  const history = computed(() => {
+    const entries: string[] = [];
+    for (const turn of turns()) {
+      const row = turn.bodies[0];
+      if (
+        turn.role === 'user' &&
+        row &&
+        !row.first.origin &&
+        row.first.field === 'body' &&
+        row.first.position.kind === 'live' &&
+        isCompleteHistoryRow(row)
+      )
+        entries.push(row.text.replace(/\r\n?/g, '\n'));
+    }
+    return dedupePromptHistory(entries);
+  });
+  const mainDraft = () => !sideDraft && !ctrl.isRoom();
+  const suggestions = createSuggestions({
+    rootId,
+    sessionId,
+    composing,
+    enabled: () =>
+      mainDraft() &&
+      composerAvailable() &&
+      !dictation.active() &&
+      !ctrl.sending() &&
+      !ctrl.selectingModel() &&
+      !thinkingOpen() &&
+      !composerSheet() &&
+      !detailsOpen() &&
+      !familyOpen() &&
+      !goalOpen(),
+    input: () => inputRef,
+    text: composerText,
+    backend: ctrl.selectedBackend,
+    commands: composerCommands,
+    history,
+    empty: () => !ctrl.hasDraftEdits(),
+  });
   const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
         row={props.row}
-        onPreviewImage={(id) =>
-          openPreview({ location: { kind: 'remote', source: { kind: 'artifact', id } } })
-        }
+        inlineImage={attachmentPreview.inlineImage}
+        onPreviewImage={openPreview}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1676,7 +1733,11 @@ export function ChatScreen(
     </View>
   );
 
+  let headSize: { key: string; height: number } | undefined;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const measureHead = (height: number) => {
+      if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
+    };
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1691,7 +1752,10 @@ export function ChatScreen(
       <If
         when={props.turn.role === 'user'}
         else={
-          <View style={{ width: '100%', gap: 4 }}>
+          <View
+            onLayout={({ bounds }) => measureHead(bounds.size.height)}
+            style={{ width: '100%', gap: 4 }}
+          >
             <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
             <CollapsibleActivity
               activity={activity()}
@@ -1730,7 +1794,7 @@ export function ChatScreen(
           </View>
         }
       >
-        <UserBubble>
+        <UserBubble onHeight={measureHead}>
           <HistoryQuotes quotes={props.turn.quotes ?? []} />
           <Each of={props.turn.bodies} key={(row) => row.key}>
             {(row) => (
@@ -1795,6 +1859,7 @@ export function ChatScreen(
               },
             ]
           : []),
+        ...(canMove() ? [{ id: 'move-group', label: tr('Move to group'), icon: 'folder' }] : []),
         ...(ctrl.goal.showEntry()
           ? [
               {
@@ -1858,6 +1923,12 @@ export function ChatScreen(
         return openThinking();
       case 'usage':
         return openDetails();
+      case 'move-group':
+        if (canMove()) {
+          inputRef?.blur();
+          moving.set(generation() ?? null);
+        }
+        return;
       case 'goal':
         if (ctrl.goal.showEntry()) {
           hapticSelection();
@@ -1872,6 +1943,18 @@ export function ChatScreen(
         selectRunAction(id);
     }
   };
+  const titleStatus = computed(() => {
+    if (!hostOnline()) return hostStatusText(rootId);
+    const run = ctrl.runTarget();
+    if (!run) return null;
+    return ctrl.pendingInteractions().some(({ execution }) => execution.runId === run.runId)
+      ? tr('Waiting for your response')
+      : tr('Running');
+  });
+  const fitsTitleStatus = () =>
+    windowSize().height >= windowSize().width &&
+    (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
+
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
     headerRightItems: sideDraft
@@ -1953,11 +2036,42 @@ export function ChatScreen(
     <NavPage
       style={{ flex: 1 }}
       title={sessionTitle()}
+      headerTitle={
+        fitsTitleStatus() && titleStatus() ? (
+          <View
+            accessible
+            role="header"
+            accessibilityLabel={sessionTitle() + ' · ' + titleStatus()}
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            <Text
+              style={{
+                ...type.headline,
+                color: token('glass-foreground'),
+                textAlign: 'center',
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {sessionTitle()}
+            </Text>
+            <Text
+              style={{
+                ...type.caption,
+                color: token('glass-muted'),
+                textAlign: 'center',
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {titleStatus()}
+            </Text>
+          </View>
+        ) : undefined
+      }
       headerBackVisible={!sideDraft?.busy()}
       popOnBack={!sideDraft?.busy()}
       hidesBottomBarWhenPushed
-      headerTransparent
-      headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={nativeHeader()}
       header={
@@ -1978,7 +2092,48 @@ export function ChatScreen(
     // The page scope includes a transparent UIKit bar, but not the in-flow fallback header.
     const insets = safeAreaInsets();
     const composerLayout = signal<{ compact: boolean; height: number } | undefined>(undefined);
-    const contextHeight = signal(26);
+    const selectedPin = signal<ContextPin['id']>();
+    const pins = computed(() => {
+      const items: ContextPin[] = [];
+      if (pending || ctrl.forking()) return items;
+      const goal = ctrl.goal.current();
+      if (goal && !goal.dismissed) {
+        items.push({ id: 'goal', title: goalStatus(goal.status), detail: goal.objective });
+      }
+      const children = familyAvailable() && !childrenCatalog.error() && childrenCatalog.sessions();
+      if (children && children.length) {
+        let waiting = 0;
+        let working = 0;
+        for (const child of children) {
+          if (child.activity === 'waiting') waiting++;
+          if (child.activity === 'working') working++;
+        }
+        items.push({
+          id: 'family',
+          title: tr('Subagents') + ' (' + formatCount(children.length) + ')',
+          detail:
+            [
+              waiting && tr('{count} waiting', { count: waiting }),
+              working && tr('{count} running', { count: working }),
+            ]
+              .filter(Boolean)
+              .join(' · ') || children[0].title,
+        });
+      }
+      const sides = canBranch() && !sideCatalog.error() && sideCatalog.sessions();
+      if (sides && sides.length) {
+        items.push({
+          id: 'sides',
+          title: tr('Side questions ({count})', { count: sides.length }),
+          detail: sides[0].title,
+        });
+      }
+      return items;
+    });
+    const folded = signal(false);
+    const pillHeight = signal(26);
+    const contextHeight = () =>
+      pins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const contextGap = 6;
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
@@ -1986,6 +2141,11 @@ export function ChatScreen(
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
     const showContext = () => !compact() && !keyboardHeight();
+    effect(() => {
+      if (!props.active() || !showContext()) reading.end();
+    });
+    const foldedStatus = () =>
+      folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
     const left = () => Math.max(spacing.pageX, insets().left);
@@ -1994,11 +2154,175 @@ export function ChatScreen(
     const hasPendingDock = () => !sideDraft && (hasQueueDock() || hasDeliveryDock());
     const pendingDockLabel = () =>
       queueCount() ? tr('Queued Messages ({count})', { count: queueCount() }) : tr('Pending');
-    const showLatest = () => !atBottom() && hasLivePreview();
+    const showLatest = () => awaySince() !== null;
+    const newMessages = computed(() => {
+      const through = awaySince();
+      if (through === null) return 0;
+      let count = 0;
+      const rows = transcript();
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        if (row.kind === 'room') {
+          if (row.message.sequence <= through) break;
+          if (row.message.author.kind !== 'human' && row.message.deletedAt == null) count++;
+        } else {
+          const position = row.bodies.at(-1)?.first.position;
+          if (!position) continue;
+          if (position.kind !== 'live' || position.sequence <= through) break;
+          if (row.role === 'assistant') count++;
+        }
+      }
+      return count;
+    });
+    const latestLabel = () =>
+      newMessages()
+        ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
+        : tr('Scroll to latest');
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
 
-    const iconOnlyAccessory = () => fontScale() >= 2 || windowSize().width - left() - right() < 320;
+    const transcriptTop = () => insets().top + contextHeight() + contextGap * 2;
+    cleanup(cancelJump);
+    effect(() => {
+      const jump = quoteJump();
+      if (!jump) return;
+      if (
+        !props.active() ||
+        (jump.kind === 'seeking' &&
+          (generation() !== jump.generation ||
+            !quotes().some(({ anchor }) => anchor === jump.anchor)))
+      )
+        cancelJump();
+    });
+    const locateQuote = async (anchor: SideAnchor) => {
+      const list = transcriptRef();
+      if (!props.active() || !list || quoteJump()?.kind === 'seeking') return;
+      const pending = { kind: 'seeking', anchor, generation: generation() } as const;
+      const current = () =>
+        quoteJump() === pending &&
+        generation() === pending.generation &&
+        props.active() &&
+        transcriptRef() === list;
+      const unavailable = () => showToast(tr('Source unavailable'));
+      const latest = !showLatest();
+      pagingDrag = undefined;
+      composerSheet.set(null);
+      quoteJump.set(pending);
+      try {
+        const rows = turns();
+        const position = latest ? null : await list.measureScrollPosition();
+        if (!current()) return;
+        const origin = position && rows[position.index];
+        if (!latest && (!position || !origin || origin.key !== turns()[position.index]?.key))
+          return unavailable();
+
+        // Older pages can extend the first turn above its existing text.
+        const headHeight =
+          origin && position?.index === 0 && hasMoreBefore() && headSize?.key === origin.key
+            ? headSize.height
+            : undefined;
+        const reached = (row: AgentHistoryChunk) => {
+          const order = compareHistoryRows(row, anchor);
+          return order < 0 || (order === 0 && row.offset === 0);
+        };
+        const head = ctrl.chunks()[0];
+        if (head && hasMoreBefore() && !reached(head)) {
+          const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), { reached, current });
+          if (!loaded || !current()) return;
+          const ready = await list.measureScrollPosition();
+          if (!current()) return;
+          if (!ready) return unavailable();
+        }
+        const address = historyAddressKey(anchor.position);
+        const index = turns().findIndex((turn) =>
+          turn.bodies.some(
+            ({ first }) =>
+              first.offset === 0 &&
+              compareHistoryRows(first, anchor) === 0 &&
+              historyAddressKey(first.position) === address,
+          ),
+        );
+        if (index < 0) return unavailable();
+        list.scrollToIndex({ index, viewOffset: transcriptTop(), animated: !reduceMotion() });
+        // Let onScroll detach when the jump actually moves away from the tail.
+        if (!origin || !position) return;
+        const fromEnd = headHeight !== undefined;
+        // Completing an assistant turn also reveals its action row below the text.
+        const footer =
+          origin.role === 'assistant' &&
+          origin.bodies.length &&
+          (!hasMoreBefore() || turns()[0]?.key !== origin.key)
+            ? spacing.rowMinHeight + 4
+            : 0;
+        quoteJump.set({
+          kind: 'position',
+          key: origin.key,
+          fromEnd,
+          offset: fromEnd ? position.offset - headHeight - footer : position.offset,
+        });
+      } catch (cause) {
+        if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+      } finally {
+        if (quoteJump() === pending) cancelJump();
+      }
+    };
+    const returnFromQuote = () => {
+      const jump = quoteJump();
+      cancelJump();
+      if (!jump || jump.kind === 'seeking') return;
+      const index = turns().findIndex((turn) => turn.key === jump.key);
+      const list = transcriptRef();
+      if (index < 0 || !list) return showToast(tr('Source unavailable'));
+      followLatest.set(false);
+      list.scrollToIndex({
+        index,
+        viewPosition: jump.fromEnd ? 1 : 0,
+        viewOffset: -jump.offset - (jump.fromEnd ? pageHeight() : 0),
+        animated: !reduceMotion(),
+      });
+    };
+
+    const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
+    const accessoryPadding = (inset: number) => Math.max(4, inset);
+    const showCommandShortcut = () => {
+      const width =
+        windowSize().width - accessoryPadding(insets().left) - accessoryPadding(insets().right);
+      const buttons = canPickThinking() ? 8 : 7;
+      return width >= buttons * 44 + 4;
+    };
+    const iconOnlyAccessory = () =>
+      narrow() || fontScale() >= 2 || windowSize().width - left() - right() < 320;
+    const suggestionHeight = () =>
+      Math.max(
+        44,
+        Math.min(
+          144,
+          availableHeight() -
+            inputLimit() -
+            Math.max(100, 48 + type.body.lineHeight * fontScale() * 2),
+        ),
+      );
+    const shortcut = (label: string, marker?: '@' | '$' | '/') => (
+      <Button
+        accessibilityLabel={label}
+        testID={'chat-keyboard-' + (marker ?? 'history')}
+        disabled={
+          marker ? !suggestions.canTrigger() : !suggestions.canRecall() || !history().length
+        }
+        onPress={() => (marker ? suggestions.trigger(marker) : suggestions.history())}
+        style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+      >
+        <If when={marker} else={<Icon name="clock" size={19} color={token('glass-foreground')} />}>
+          <Text style={{ ...type.headline, color: token('glass-foreground') }}>{marker}</Text>
+        </If>
+      </Button>
+    );
     const inlineDock = () => composerSheet() !== 'pending' && (!compact() || !!queueEditor());
+    const inputMaxHeight = () => {
+      if (!compact()) return inputLimit();
+      const remaining =
+        availableHeight() - transcriptReserve() - (inlineDock() ? dockReserve() : 0);
+      return Math.max(composerInputHeight(), Math.min(inputLimit(), remaining));
+    };
     effect(() => {
       // A keyboard-only resize must not reparent the focused editor.
       // An actual rotation to a short page may move it to the sheet.
@@ -2033,7 +2357,7 @@ export function ChatScreen(
           id: 'templates',
           label: tr('Prompt templates'),
           icon: 'text.badge.plus',
-          disabled: !composerAvailable() || pickerBlocked('templates'),
+          disabled: !composerAvailable() || pickerBlocked(),
         });
       if (!sideDraft && !ctrl.isRoom()) {
         if (primaryAction().kind !== 'dictate')
@@ -2047,7 +2371,7 @@ export function ChatScreen(
           id: 'commands',
           label: tr('Commands'),
           icon: 'command',
-          disabled: !hostOnline() || pickerBlocked('commands'),
+          disabled: !suggestions.canTrigger(),
         });
       }
       if (!compact()) return items;
@@ -2066,14 +2390,13 @@ export function ChatScreen(
         ...(hasPendingDock() && !inlineDock()
           ? [{ id: 'pending', label: pendingDockLabel(), icon: 'tray' }]
           : []),
-        ...(showLatest()
-          ? [{ id: 'latest', label: tr('Scroll to latest'), icon: 'arrow.down' }]
-          : []),
+        ...(showLatest() ? [{ id: 'latest', label: latestLabel(), icon: 'arrow.down' }] : []),
       ];
     };
     const quoteStrip = () => (
       <DraftQuoteStrip
         quotes={quotes()}
+        onLocate={mainDraft() && !side() ? locateQuote : undefined}
         links={links()}
         disabled={sideDraft?.busy()}
         onClearQuotes={() =>
@@ -2097,7 +2420,7 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
+      if (canReconnect() && manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -2406,19 +2729,36 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
+          onLayout={({ bounds }) =>
+            folded.set(reading.viewportHeight(folded(), bounds.size.height))
+          }
+          onContentSizeChange={({ size }) =>
+            folded.set(reading.contentHeight(folded(), size.height))
+          }
           onScrollDragStart={({ offset }) => {
+            if (props.active() && showContext()) reading.start();
+            if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
               ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
                 : generation();
             // UIKit reports a drag even when a short transcript only bounces.
-            if (offset.y <= 1 && !transcriptCanScroll) loadEarlierFromDrag();
+            if (offset.y <= 1 && !reading.canScroll()) loadEarlierFromDrag();
           }}
+          onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
-            transcriptCanScroll = contentSize.height - size.height > 1;
-            const nearEnd = contentSize.height - offset.y - size.height <= 64;
-            atBottom.set(nearEnd);
-            if (!transcriptCanScroll && !ctrl.loadingEarlier()) followLatest.set(true);
+            const end = contentSize.height - size.height;
+            folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
+            const nearEnd = end - offset.y <= 64;
+            if (nearEnd) awaySince.set(null);
+            else if (!showLatest() && ctrl.historyLoaded()) {
+              awaySince.set(
+                ctrl.isRoom()
+                  ? (ctrl.roomMessages().at(-1)?.sequence ?? 0)
+                  : (ctrl.historyFence()?.through ?? 0),
+              );
+            }
+            if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
             if (delta.y > 0 && nearEnd) followLatest.set(true);
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
@@ -2430,7 +2770,7 @@ export function ChatScreen(
             paddingLeft: left(),
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
-            paddingTop: insets().top + contextHeight() + contextGap * 2,
+            paddingTop: transcriptTop(),
             paddingBottom: composerHeight() + bottomInset() + tailGap(),
             gap: transcriptGap,
           }}
@@ -2526,7 +2866,15 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity activity={liveActivity()} live />
+                  <CollapsibleActivity
+                    activity={liveActivity()}
+                    live={{
+                      waiting:
+                        ctrl.observation()?.run?.state === 'waiting_for_user' ||
+                        ctrl.pendingInteractions().length > 0,
+                      runningTools: ctrl.livePreview().tools.filter((tool) => tool.running).length,
+                    }}
+                  />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}
@@ -2603,28 +2951,115 @@ export function ChatScreen(
               left: left(),
               right: right(),
               alignItems: 'center',
-              pointerEvents: 'none',
+              pointerEvents: 'box-none',
             }}
           >
             <View
               testID="chat-context"
-              onLayout={({ bounds }) => contextHeight.set(Math.ceil(bounds.size.height))}
               style={{
-                ...glassSurfaceStyle(spacing.pillRadius),
                 maxWidth: '100%',
-                paddingHorizontal: 10,
-                paddingVertical: 3,
-                flexDirection: 'row',
+                width: pins().length ? '100%' : 'auto',
                 alignItems: 'center',
-                gap: 6,
-                pointerEvents: 'none',
+                pointerEvents: 'box-none',
               }}
             >
-              <View accessible accessibilityLabel={hostStatusText(rootId)}>
-                <StatusDot kind={hostStatusKind(rootId)} size={7} />
-              </View>
-              <ChatContextLabel subtitle={subtitleLine()} goal={ctrl.goal.current()} />
+              <If
+                when={pins().length}
+                else={
+                  <View
+                    class="transition-opacity duration-150 motion-reduce:transition-none"
+                    onLayout={({ bounds }) => pillHeight.set(Math.ceil(bounds.size.height))}
+                    style={{
+                      opacity:
+                        folded() && !foldedStatus() && hostOnline() && !ctrl.forking() ? 0 : 1,
+                      ...glassSurfaceStyle(spacing.pillRadius),
+                      maxWidth: '100%',
+                      paddingHorizontal: 10,
+                      paddingVertical: 3,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 6,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <View accessible accessibilityLabel={hostStatusText(rootId)}>
+                      <StatusDot kind={hostStatusKind(rootId)} size={7} />
+                    </View>
+                    <Text
+                      testID="chat-context-label"
+                      style={{
+                        ...type.footnote,
+                        color: token('glass-muted'),
+                        minWidth: 0,
+                        flexShrink: 1,
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {foldedStatus() ?? subtitleLine()}
+                    </Text>
+                  </View>
+                }
+              >
+                <ChatContext
+                  pins={pins()}
+                  folded={folded()}
+                  subtitle={subtitleLine()}
+                  status={foldedStatus()}
+                  rootId={rootId}
+                  selected={selectedPin()}
+                  onSelect={(id) => selectedPin.set(id)}
+                  onOpen={selectNavigationAction}
+                />
+              </If>
             </View>
+          </View>
+        </If>
+
+        <If when={(quoteJump() || (!compact() && showLatest())) && !suggestions.visible()}>
+          <View
+            style={{
+              position: 'absolute',
+              right: right(),
+              bottom: composerHeight() + 8,
+              marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+              flexDirection: 'row',
+              gap: 8,
+              alignItems: 'center',
+              pointerEvents: 'box-none',
+            }}
+          >
+            <If when={quoteJump()?.kind === 'seeking'}>
+              <QuoteReturnButton seeking onPress={cancelJump} />
+            </If>
+            <If when={quoteJump()?.kind === 'position'}>
+              <QuoteReturnButton seeking={false} onPress={returnFromQuote} />
+            </If>
+            <If when={!compact() && showLatest()}>
+              <Button
+                testID="chat-latest"
+                accessibilityLabel={latestLabel()}
+                onPress={jumpToLatest}
+                activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+                style={{
+                  ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                  minWidth: spacing.rowMinHeight,
+                  minHeight: spacing.rowMinHeight,
+                  paddingHorizontal: 10,
+                  flexDirection: 'row',
+                  gap: 6,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <If when={newMessages() > 0}>
+                  <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+                    {formatCount(newMessages())}
+                  </Text>
+                </If>
+                <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
+              </Button>
+            </If>
           </View>
         </If>
 
@@ -2633,7 +3068,7 @@ export function ChatScreen(
           ios={{
             scrollEdgeElement: transcriptRef()
               ? { scrollView: transcriptRef()!, edge: 'bottom' }
-              : null,
+              : undefined,
           }}
           onLayout={({ bounds }) =>
             composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
@@ -2656,35 +3091,19 @@ export function ChatScreen(
               sessionId={sessionId}
               ctrl={ctrl}
               active={props.active()}
-              occupied={hasContent() || dictation.active()}
+              occupied={hasContent() || dictation.active() || suggestions.visible()}
               insert={editComposer}
             />
           </If>
-          <If when={!compact() && showLatest()}>
-            <View
-              role="button"
-              accessibilityLabel={tr('Scroll to latest')}
-              hitSlop={2}
-              onPress={jumpToLatest}
-              activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
-              style={{
-                ...glassSurfaceStyle(20, { interactive: true }),
-                alignSelf: 'center',
-                marginBottom: 8,
-                width: 40,
-                height: 40,
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Icon name="arrowDown" color={token('glass-foreground')} size={18} />
-            </View>
+          <If when={inlineDock() && hasPendingDock() && !suggestions.visible()}>
+            {pendingDock(false)}
           </If>
-
-          <If when={inlineDock() && hasPendingDock()}>{pendingDock(false)}</If>
-          <If when={!compact() && hasReferences()}>{quoteStrip()}</If>
-          <If when={attachments && !compact() && attachmentCount()}>
+          <If when={!compact() && hasReferences() && !suggestions.visible()}>{quoteStrip()}</If>
+          <If when={attachments && !compact() && attachmentCount() && !suggestions.visible()}>
             <AttachmentStrip composer={attachments!} onPreview={openDraftPreview} />
+          </If>
+          <If when={suggestions.visible()}>
+            <SuggestionList state={suggestions} maxHeight={suggestionHeight()} />
           </If>
           <View
             style={{
@@ -2717,7 +3136,8 @@ export function ChatScreen(
                   if (!composerAvailable() || dictation.active()) return;
                   if (id === 'reconnect' && canReconnect()) void connectSavedHost(rootId);
                   else if (id === 'dictate') dictation.start();
-                  else if (id === 'commands' || id === 'templates') openPicker(id);
+                  else if (id === 'commands') suggestions.trigger('/');
+                  else if (id === 'templates') openPicker();
                   else if (id === 'latest') jumpToLatest();
                   else if (id === 'quotes') composerSheet.set('quotes');
                   else if (id === 'attachments') composerSheet.set('attachments');
@@ -2769,7 +3189,7 @@ export function ChatScreen(
                   accessibilityLabel={tr('Message composer')}
                   value={composerText()}
                   onSelectionChange={({ start, end }) => {
-                    caret = { start, end };
+                    suggestions.select({ start, end });
                   }}
                   placeholder={
                     sideDraft
@@ -2780,12 +3200,21 @@ export function ChatScreen(
                   }
                   disabled={sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
-                  onFocus={bindComposerSend}
+                  onFocus={() => {
+                    suggestions.focused.set(true);
+                    bindComposerSend();
+                  }}
                   onBlur={() => {
+                    suggestions.focused.set(false);
                     unbindComposerSend();
                     closeThinking();
                   }}
-                  onChange={({ value }) => editComposer(value)}
+                  onChange={({ value }) =>
+                    batch(() => {
+                      editComposer(value);
+                      suggestions.changed(value);
+                    })
+                  }
                   onCompositionChange={({ composing: active }) => composing.set(active)}
                   style={{
                     ...type.body,
@@ -2795,7 +3224,7 @@ export function ChatScreen(
                     flex: 1,
                     minWidth: 0,
                     alignSelf: 'center',
-                    maxHeight: compact() ? composerInputHeight() : inputLimit(),
+                    maxHeight: inputMaxHeight(),
                   }}
                 />
                 <If when={composerMenu().length > 0}>
@@ -2835,9 +3264,9 @@ export function ChatScreen(
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 minHeight: 48,
-                paddingLeft: left(),
-                paddingRight: right(),
-                gap: 8,
+                paddingLeft: narrow() ? accessoryPadding(insets().left) : left(),
+                paddingRight: narrow() ? accessoryPadding(insets().right) : right(),
+                gap: narrow() ? 0 : 8,
               }}
             >
               <If
@@ -2846,13 +3275,13 @@ export function ChatScreen(
               >
                 <MenuButton
                   testID="chat-keyboard-model"
-                  accessibilityLabel={tr('Select model')}
+                  accessibilityLabel={tr('Select model') + ', ' + currentModelLabel()}
                   disabled={modelLocked()}
                   title={tr('Model')}
                   items={modelMenuItems()}
                   onSelect={({ id }) => handleSelectModel(id)}
                   // The native menu button covers its host, not the inset glass.
-                  style={{ minWidth: 72, flexShrink: 1, paddingVertical: 4 }}
+                  style={{ minWidth: narrow() ? 44 : 72, flexShrink: 1, paddingVertical: 4 }}
                 >
                   <View
                     testID="chat-keyboard-model-glass"
@@ -2863,24 +3292,27 @@ export function ChatScreen(
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 5,
-                      maxWidth: 210,
+                      maxWidth: narrow() ? 44 : 150,
+                      justifyContent: 'center',
                     }}
                   >
                     <Icon name="sparkles" color={token('glass-foreground')} size={14} />
-                    <Text
-                      style={{
-                        ...type.caption,
-                        fontWeight: '600',
-                        color: token('glass-foreground'),
-                        minWidth: 0,
-                        flexShrink: 1,
-                        numberOfLines: 1,
-                        textOverflow: 'ellipsis',
-                      }}
-                    >
-                      {currentModelLabel()}
-                    </Text>
-                    <Icon name="chevronDown" color={token('glass-foreground')} size={12} />
+                    <If when={!narrow()}>
+                      <Text
+                        style={{
+                          ...type.caption,
+                          fontWeight: '600',
+                          color: token('glass-foreground'),
+                          minWidth: 0,
+                          flexShrink: 1,
+                          numberOfLines: 1,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {currentModelLabel()}
+                      </Text>
+                      <Icon name="chevronDown" color={token('glass-foreground')} size={12} />
+                    </If>
                   </View>
                 </MenuButton>
               </If>
@@ -2926,6 +3358,20 @@ export function ChatScreen(
                 </View>
               </If>
 
+              <If when={mainDraft()}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    ...glassSurfaceStyle(22),
+                  }}
+                >
+                  {shortcut(tr('Add a reference'), '@')}
+                  {shortcut(tr('Skills'), '$')}
+                  <If when={showCommandShortcut()}>{shortcut(tr('Commands'), '/')}</If>
+                  {shortcut(tr('Recent messages'))}
+                </View>
+              </If>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <View
                   role="button"
@@ -2985,6 +3431,16 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
+        <If when={moving() !== null}>
+          <MoveToGroupSheet
+            rootId={rootId}
+            hostName={hostName()}
+            sessionId={sessionId}
+            generation={moving()!}
+            eligible={canMove}
+            onClose={() => moving.set(null)}
+          />
+        </If>
         <If when={familyOpen() && familyEnabled()}>
           <ChatFamily
             rootId={rootId}
@@ -3072,7 +3528,7 @@ export function ChatScreen(
           </ComposerSheet>
         </If>
 
-        <If when={picker()?.kind === 'templates'}>
+        <If when={picker() !== null}>
           <PromptTemplateSheet
             rootId={rootId}
             generation={picker()!.generation}
@@ -3080,18 +3536,6 @@ export function ChatScreen(
             onInsert={insertFromPicker}
             onSend={sendTemplate}
             onClose={() => picker.set(null)}
-          />
-        </If>
-
-        <If when={picker()?.kind === 'commands'}>
-          <CommandSheet
-            rootId={rootId}
-            sessionId={sessionId}
-            initialQuery={picker()!.query}
-            backend={ctrl.selectedBackend()}
-            commands={composerCommands()}
-            close={() => picker.set(null)}
-            chooseSkill={insertFromPicker}
           />
         </If>
 

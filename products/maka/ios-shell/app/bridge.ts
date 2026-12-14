@@ -80,7 +80,11 @@ export type HostConnectionState =
 export interface HostStateSnapshot {
   revision: number;
   devicePeerId: string;
-  serverConfigured?: boolean;
+  server: {
+    origin: string;
+    generation: number;
+    sync: 'loading' | 'ready' | 'unavailable' | 'accessDenied';
+  } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
   pendingPairUri?: string;
@@ -529,6 +533,7 @@ export function watchHost<T>(
   onError: (cause: unknown) => void,
   onOpen?: () => void,
   endpoint: 'agent' | 'computer' = 'agent',
+  onEnd?: () => void,
 ): HostWatch {
   let state: 'opening' | 'interrupted' | 'ended' | 'stopped' | SubscriptionHandle = 'opening';
   // A wake and the old stream's EOF can arrive in either order. Spend at
@@ -562,7 +567,8 @@ export function watchHost<T>(
     if ('item' in event) onItem(event.item as T);
     else {
       detach(event.interrupted ? 'interrupted' : 'ended');
-      onError(event.error ?? 'Host subscription ended');
+      if (!event.interrupted && event.error === null && onEnd) onEnd();
+      else onError(event.error ?? 'Host subscription ended');
     }
   };
   const cancel = (opened: SubscriptionHandle) =>
@@ -658,10 +664,13 @@ export const goalHost = {
 
 export const enrollServer = (
   input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
-) => host.call('ios.enrollServer', input);
-export const refreshServer = () =>
-  host.call('ios.refreshServer', {}, { timeout: 0 }) as Promise<HostStateSnapshot>;
-export const readMirror = (input: import('../../../../plugins/shared/makaServer').MirrorRequest) =>
-  host.call('ios.readMirror', input, { timeout: 0 }) as Promise<
+) => host.call('ios.enrollServer', input, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const refreshServer = (generation: number) =>
+  host.call('ios.refreshServer', { generation }, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const readMirror = (
+  generation: number,
+  request: import('../../../../plugins/shared/makaServer').MirrorRequest,
+) =>
+  host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;

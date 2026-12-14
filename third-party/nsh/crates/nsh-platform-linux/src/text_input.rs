@@ -2020,6 +2020,14 @@ pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
     String::new()
 }
 
+/// Whether `view`'s input is multiline (false for a view with none).
+pub(crate) fn multiline(view: &NshView) -> bool {
+    view.state()
+        .input
+        .as_ref()
+        .is_some_and(|input| input.config.borrow().multiline)
+}
+
 /// Whether an input method is composing in `view`.
 pub(crate) fn is_composing(view: &NshView) -> bool {
     view.state()
@@ -2294,12 +2302,6 @@ enum Held {
         target: Option<glib::WeakRef<NshView>>,
         paste: nsh_core::PasteEvent,
     },
-    #[cfg(all(test, feature = "js"))]
-    Keystroke(nsh_core::keymap::Keystroke),
-    #[cfg(all(test, feature = "js"))]
-    Text(String),
-    #[cfg(all(test, feature = "js"))]
-    SelectAll,
 }
 
 thread_local! {
@@ -2628,10 +2630,6 @@ fn flush_held(surface: &Rc<Surface>) {
         let needs_editable = match &next {
             Held::PasteEvent { .. } => true,
             Held::GdkKey { .. } => false,
-            #[cfg(all(test, feature = "js"))]
-            Held::Text(_) | Held::SelectAll => true,
-            #[cfg(all(test, feature = "js"))]
-            Held::Keystroke(_) => false,
         };
         if needs_editable && !wants_text(surface) {
             if is_armed(surface) {
@@ -2660,12 +2658,6 @@ fn flush_held(surface: &Rc<Surface>) {
                     apply_paste_to_view(surface, &view, paste);
                 }
             }
-            #[cfg(all(test, feature = "js"))]
-            Held::Keystroke(stroke) => press_keystroke_now(surface, stroke),
-            #[cfg(all(test, feature = "js"))]
-            Held::Text(text) => type_text_now(surface, &text),
-            #[cfg(all(test, feature = "js"))]
-            Held::SelectAll => select_all_now(surface),
         }
     }
     FOCUS.with(|f| {
@@ -2899,256 +2891,6 @@ fn delete_forward_in(input: &InputState) {
             view.emit_by_name::<()>("delete-from-cursor", &[&gtk::DeleteType::Chars, &1i32]);
         }
     }
-}
-
-#[cfg(all(test, feature = "js"))]
-pub(crate) fn type_text_on(surface: &Rc<Surface>, text: &str) {
-    let owned = text.to_owned();
-    if queue_if_unsettled(surface, || Held::Text(owned)) {
-        return;
-    }
-    type_text_now(surface, text);
-}
-
-#[cfg(all(test, feature = "js"))]
-fn key_from_char(ch: char) -> gtk::gdk::Key {
-    if ch == '\n' {
-        return gtk::gdk::Key::Return;
-    }
-    let keyval = gtk::gdk::unicode_to_keyval(u32::from(ch));
-    // SAFETY: `gdk::Key` is a transparent `u32` keyval wrapper (`Key(u32)`),
-    // and `gdk_unicode_to_keyval` returns the GDK keyval for `ch`.
-    unsafe { glib::translate::from_glib(keyval) }
-}
-
-#[cfg(all(test, feature = "js"))]
-fn type_text_now(surface: &Surface, text: &str) {
-    let Some(view) = focused_input_view(surface) else {
-        log::warn!("test: no focused text field to type into");
-        return;
-    };
-    let Some(input) = view.state().input.clone() else {
-        return;
-    };
-    if !input.config.borrow().editable {
-        return;
-    }
-    if let Some(ch) = text.chars().next() {
-        input
-            .key
-            .set(Some((key_from_char(ch), gtk::gdk::ModifierType::empty())));
-    }
-    insert_typed_in(&input, text);
-    input.key.set(None);
-}
-
-#[cfg(all(test, feature = "js"))]
-fn enter_now(surface: &Surface) {
-    let Some(view) = focused_input_view(surface) else {
-        log::warn!("test: no focused text field to press Return in");
-        return;
-    };
-    let Some(input) = view.state().input.clone() else {
-        return;
-    };
-    let (editable, submit) = {
-        let config = input.config.borrow();
-        (config.editable, config.submit())
-    };
-    if !editable {
-        return;
-    }
-    if let Some(cx) = input.cx.get() {
-        enter_in(&input, cx, submit, gtk::gdk::ModifierType::empty());
-    }
-}
-
-#[cfg(all(test, feature = "js"))]
-fn backspace_now(surface: &Surface) {
-    let Some(view) = focused_input_view(surface) else {
-        log::warn!("test: no focused text field to press Backspace in");
-        return;
-    };
-    let Some(input) = view.state().input.clone() else {
-        return;
-    };
-    if !input.config.borrow().editable {
-        return;
-    }
-    if let Some(cx) = input.cx.get() {
-        backspace_in(&input, cx);
-    }
-}
-
-#[cfg(all(test, feature = "js"))]
-pub(crate) fn select_all_on(surface: &Rc<Surface>) {
-    if queue_if_unsettled(surface, || Held::SelectAll) {
-        return;
-    }
-    select_all_now(surface);
-}
-
-#[cfg(all(test, feature = "js"))]
-fn select_all_now(surface: &Surface) {
-    let Some(view) = focused_input_view(surface) else {
-        log::warn!("test: no focused text field to select in");
-        return;
-    };
-    if let Some(input) = view.state().input.clone() {
-        select_all_in(&input);
-    }
-}
-
-#[cfg(all(test, feature = "js"))]
-pub(crate) fn paste_into_focused(
-    surface: &Rc<Surface>,
-    content: nsh_core::PasteEvent,
-) -> Result<(), String> {
-    if queue_if_unsettled(surface, || Held::PasteEvent {
-        target: None,
-        paste: content.clone(),
-    }) {
-        return Ok(());
-    }
-    let view = focused_input_view(surface).ok_or("no focused input to paste into")?;
-    apply_paste_to_view(surface, &view, content);
-    Ok(())
-}
-
-#[cfg(all(test, feature = "js"))]
-pub(crate) fn press_keystroke(surface: &Rc<Surface>, stroke: nsh_core::keymap::Keystroke) {
-    let m = stroke.modifiers;
-    if stroke.key == nsh_core::keymap::Key::Escape && !(m.ctrl || m.alt || m.shift || m.cmd) {
-        if !composing_focused(surface) {
-            disarm(surface);
-        }
-        press_keystroke_now(surface, stroke);
-        return;
-    }
-    if queue_if_unsettled(surface, || Held::Keystroke(stroke)) {
-        return;
-    }
-    press_keystroke_now(surface, stroke);
-}
-
-#[cfg(all(test, feature = "js"))]
-fn press_keystroke_now(surface: &Rc<Surface>, stroke: nsh_core::keymap::Keystroke) {
-    use gtk::gdk;
-    use nsh_core::keymap::Key as K;
-    if crate::keymap::press(surface, stroke) {
-        return;
-    }
-    let m = stroke.modifiers;
-    let plain = !(m.ctrl || m.alt || m.cmd);
-    let mut modifiers = gdk::ModifierType::empty();
-    for (on, mask) in [
-        (m.ctrl, gdk::ModifierType::CONTROL_MASK),
-        (m.alt, gdk::ModifierType::ALT_MASK),
-        (m.shift, gdk::ModifierType::SHIFT_MASK),
-        (m.cmd, gdk::ModifierType::SUPER_MASK),
-    ] {
-        if on {
-            modifiers |= mask;
-        }
-    }
-    match stroke.key {
-        K::Enter if plain && wants_text(surface) => {
-            enter_now(surface);
-            return;
-        }
-        K::Backspace if plain && wants_text(surface) => {
-            backspace_now(surface);
-            return;
-        }
-        K::Delete if plain && wants_text(surface) => {
-            if let Some(view) = focused_input_view(surface)
-                && let Some(input) = view.state().input.clone()
-            {
-                delete_forward_in(&input);
-            }
-            return;
-        }
-        K::Char('a') if m.ctrl && !m.alt && !m.cmd && focused_input_view(surface).is_some() => {
-            select_all_now(surface);
-            return;
-        }
-        K::Char(c) if plain && wants_text(surface) => {
-            let c = if m.shift { shifted_us(c) } else { c };
-            type_text_now(surface, &c.to_string());
-            return;
-        }
-        K::Escape => {
-            if let Some(view) = focused_input_view(surface)
-                && let Some(input) = view.state().input.clone()
-            {
-                if input.composition.borrow().is_some() {
-                    if let Some(cx) = input.cx.get() {
-                        cx.cancel_composition();
-                    }
-                    return;
-                }
-                disarm(surface);
-                if let Some(cx) = input.cx.get() {
-                    cx.key_press("Escape");
-                }
-            }
-            if crate::navigation::key_pressed(surface, gdk::Key::Escape, modifiers) {
-                return;
-            }
-        }
-        _ => {
-            let gdk_key = match stroke.key {
-                K::Up => Some(gdk::Key::Up),
-                K::Down => Some(gdk::Key::Down),
-                K::Left => Some(gdk::Key::Left),
-                K::Right => Some(gdk::Key::Right),
-                K::PageUp => Some(gdk::Key::Page_Up),
-                K::PageDown => Some(gdk::Key::Page_Down),
-                K::Home => Some(gdk::Key::Home),
-                K::End => Some(gdk::Key::End),
-                K::Char(' ') => Some(gdk::Key::space),
-                _ => None,
-            };
-            let root = crate::window::key_root(surface);
-            if let Some(key) = gdk_key
-                && (crate::scroll::key_pressed(surface, &root, key, modifiers)
-                    || crate::navigation::key_pressed_in(surface, root.id(), key, modifiers))
-            {
-                return;
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "js"))]
-fn shifted_us(c: char) -> char {
-    const PAIRS: [(char, char); 21] = [
-        ('1', '!'),
-        ('2', '@'),
-        ('3', '#'),
-        ('4', '$'),
-        ('5', '%'),
-        ('6', '^'),
-        ('7', '&'),
-        ('8', '*'),
-        ('9', '('),
-        ('0', ')'),
-        ('-', '_'),
-        ('=', '+'),
-        ('[', '{'),
-        (']', '}'),
-        ('\\', '|'),
-        (';', ':'),
-        ('\'', '"'),
-        (',', '<'),
-        ('.', '>'),
-        ('/', '?'),
-        ('`', '~'),
-    ];
-    PAIRS
-        .iter()
-        .find(|(plain, _)| *plain == c)
-        .map_or(c.to_ascii_uppercase(), |(_, up)| *up)
 }
 
 #[cfg(test)]

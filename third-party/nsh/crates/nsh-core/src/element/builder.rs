@@ -516,8 +516,13 @@ pub(crate) struct ComponentEl {
     pub(crate) on_event: Vec<Listener<dyn Any>>,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
-    /// what registers it (a web runtime's side module).
-    pub(crate) by_name: Option<std::any::TypeId>,
+    /// what registers it (a web runtime's side module). Its type
+    /// (`component_type_id`).
+    pub(crate) by_name: Option<fn() -> std::any::TypeId>,
+    /// Where it was built: the component reads the context of where it is
+    /// placed, then, for the types that one does not provide, this one's
+    /// (whichever component places it and whenever it is made).
+    pub(crate) caller: super::Owner,
 }
 
 impl Clone for ComponentEl {
@@ -529,6 +534,7 @@ impl Clone for ComponentEl {
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
             by_name: self.by_name,
+            caller: self.caller,
         }
     }
 }
@@ -545,7 +551,6 @@ pub(crate) type PlaceFn = Rc<dyn Fn(Child, Position) -> AnyElement>;
 pub struct Position {
     index: super::reactive::Node,
     count: super::reactive::Node,
-    bound: Option<super::reactive::Node>,
     /// The memo that writes the index and the count as the rows change (a
     /// keyed or bound list's): run before they are read, so a computation
     /// reading the rows' data and the position in the same change reads
@@ -560,31 +565,17 @@ impl Position {
         Self {
             index,
             count,
-            bound: None,
             rows: None,
         }
     }
 
-    pub(crate) fn bound(
+    /// [`Self::of`], synchronized with the list's row memo `rows`.
+    pub(crate) fn of_rows(
         index: super::reactive::Node,
         count: super::reactive::Node,
-        bound: super::reactive::Node,
         rows: Option<super::reactive::Node>,
     ) -> Self {
-        Self {
-            index,
-            count,
-            bound: Some(bound),
-            rows,
-        }
-    }
-
-    /// Whether the list currently assigns a row to this cell (tracked).
-    /// A recycled cell can retain its contents while awaiting another row.
-    #[track_caller]
-    pub fn is_bound(&self) -> bool {
-        self.bound
-            .is_none_or(|bound| bound.with("a position's binding", |bound: &bool| *bound))
+        Self { index, count, rows }
     }
 
     /// A position that does not change (signals of the current owner).
@@ -2091,8 +2082,10 @@ pub trait Interactive: Element {
     /// enabled listening ancestors within the native window; named
     /// shortcuts keep their priority.
     ///
-    /// A focused native input reports none, to itself or around it: it
-    /// keeps the keys that edit it, as its input method composes from them.
+    /// A focused native input reports only the keys it does not use (a
+    /// function key, or Tab on a single-line input), to itself and around
+    /// it, so a capture rule around it can take them: it keeps the keys
+    /// that edit it, as its input method composes from them.
     /// A component that types into a hidden input binds the keys it reacts
     /// to while that input has the focus ([`on_key_with`](crate::element::on_key_with)
     /// with `for_focus`), as `nsh-base`'s `Terminal` does, and an input's
@@ -2113,8 +2106,8 @@ pub trait Interactive: Element {
     /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
     /// loses the focus, or the app opens a menu or an alert while a key is
     /// held, treat the keys held as released (a hold's timer ends there
-    /// too). A focused native input reports none, as with
-    /// [`Self::on_key_down`].
+    /// too). A focused native input reports only the keys it lets
+    /// through, as with [`Self::on_key_down`].
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -3408,6 +3401,7 @@ impl<C: Component> ComponentElement<C> {
             props: Box::new(props),
             on_event: Vec::new(),
             by_name: None,
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,
@@ -3439,7 +3433,8 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
-            by_name: Some(std::any::TypeId::of::<C>()),
+            by_name: Some(super::component::component_type_id::<C>),
+            caller: super::Owner::current_or_detached(),
         });
         Self {
             node,

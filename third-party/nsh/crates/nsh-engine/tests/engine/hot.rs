@@ -675,3 +675,108 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
     assert!(errors.try_recv().is_err(), "no errors");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A cycle through a module that waits for a top-level `await`: `a` waits
+/// for `store` (which awaits) and `b`, and `b` imports `a` back.
+const CYCLE_FILES: [(&str, &str); 4] = [
+    (
+        "App.tsx",
+        r#"
+import { mount, Text, View } from "nsh";
+import { A } from "./a";
+function App() {
+  return <View><A /></View>;
+}
+mount(App);
+"#,
+    ),
+    (
+        "a.tsx",
+        r#"
+import { Text } from "nsh";
+import { value } from "./store";
+import { B } from "./b";
+export const label = "A";
+export function A() {
+  return <Text>{`${label} ${value} `}<B /></Text>;
+}
+"#,
+    ),
+    (
+        "b.tsx",
+        r#"
+import { Text } from "nsh";
+import { label } from "./a";
+export function B() {
+  return <Text>{`B after ${label}`}</Text>;
+}
+"#,
+    ),
+    (
+        "store.ts",
+        r#"export const value: string = await Promise.resolve("ready");"#,
+    ),
+];
+
+/// The engine running a hot bundle of `files`, as `nsh dev` compiles and
+/// starts it, with what it mounted and the errors it reported.
+fn start_hot(
+    name: &str,
+    files: &[(&str, &str)],
+) -> (Engine, Screen, crossbeam_channel::Receiver<String>) {
+    let dir = std::env::temp_dir().join(format!("nsh-hot-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, source) in files {
+        std::fs::write(dir.join(file), source).unwrap();
+    }
+    let bundle =
+        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+    let (code, map) = bundle.script();
+    let bytecode =
+        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
+            .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (failed_tx, _failed) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        // SAFETY: compiled just now by this runtime.
+        ..EngineConfig::new(nsh_engine::App::Js(
+            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+        ))
+    };
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        ChannelSink(tx, failed_tx, errors_tx),
+    )
+    .unwrap();
+    let mut screen = Screen::default();
+    drain(&rx, &mut screen);
+    let _ = std::fs::remove_dir_all(&dir);
+    (engine, screen, errors)
+}
+
+/// An import cycle through a module that awaits at its top level starts,
+/// as an ES module graph does: the member still evaluating its imports
+/// counts as evaluated for the one importing it back, which waits for
+/// nothing more.
+#[test]
+fn an_import_cycle_through_a_module_that_awaits_starts() {
+    let (_engine, screen, errors) = start_hot("await-cycle", &CYCLE_FILES);
+    assert_eq!(screen.texts(), ["A ready B after A"]);
+    assert!(errors.try_recv().is_err(), "no errors");
+}
+
+/// An import that fails after its `await` fails the cycle's run: the
+/// failure is reported, and nothing waits for it forever.
+#[test]
+fn a_failing_import_in_a_cycle_reports_its_failure() {
+    let mut files = CYCLE_FILES;
+    files[3].1 = "await Promise.resolve();\nthrow new Error(\"store failed\");\nexport const value = \"never\";";
+    let (_engine, screen, errors) = start_hot("await-cycle-failed", &files);
+    assert!(screen.texts().is_empty(), "{:?}", screen.texts());
+    let error = errors.try_recv().expect("the failure is reported");
+    assert!(error.contains("store failed"), "{error}");
+}

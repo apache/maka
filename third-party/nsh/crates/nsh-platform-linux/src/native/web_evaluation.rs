@@ -17,11 +17,12 @@ use std::{
     time::Duration,
 };
 
-use gtk4::{gio, glib, prelude::*};
+use gtk4::{glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, element::codes, platform::web_evaluation as script,
 };
-use webkit6::{WebView, prelude::*};
+
+use super::webkit::WebView;
 
 /// How often a pending Promise is polled.
 const POLL: Duration = Duration::from_millis(25);
@@ -138,13 +139,7 @@ impl Evaluations {
 
     fn cleanup(&self, entry: Pending) {
         if let Some(web) = self.web() {
-            web.evaluate_javascript(
-                &entry.cleanup,
-                None,
-                None,
-                None::<&gio::Cancellable>,
-                |_| {},
-            );
+            web.evaluate_javascript(&entry.cleanup, |_| {});
         }
     }
 
@@ -177,52 +172,43 @@ impl Evaluations {
             return;
         };
         let state = Rc::downgrade(self);
-        web.evaluate_javascript(
-            source,
-            None,
-            None,
-            None::<&gio::Cancellable>,
-            move |result| {
-                let Some(state) = state.upgrade() else { return };
-                if !state.active(request, serial) {
+        web.evaluate_javascript(source, move |result| {
+            let Some(state) = state.upgrade() else { return };
+            if !state.active(request, serial) {
+                return;
+            }
+            let text = match result {
+                Ok(text) => text,
+                Err(err) => {
+                    log::debug!("web view: evaluate: {err}");
+                    state.finish(
+                        request,
+                        serial,
+                        envelope(codes::WEBVIEW_SCRIPT, "the page could not run the script"),
+                    );
                     return;
                 }
-                let text = match result {
-                    Ok(value) if value.is_string() => Some(value.to_str().to_string()),
-                    Ok(_) => None,
-                    Err(err) => {
-                        log::debug!("web view: evaluate: {err}");
-                        state.finish(
-                            request,
-                            serial,
-                            envelope(codes::WEBVIEW_SCRIPT, "the page could not run the script"),
-                        );
-                        return;
-                    }
-                };
-                match classify(text.as_deref()) {
-                    Step::Poll => {
-                        let state = Rc::downgrade(&state);
-                        glib::timeout_add_local_once(POLL, move || {
-                            let Some(state) = state.upgrade() else { return };
-                            let poll = state
-                                .pending
-                                .borrow()
-                                .get(&request)
-                                .filter(|entry| entry.serial == serial)
-                                .map(|entry| entry.poll.clone());
-                            if let Some(poll) = poll {
-                                state.run(request, serial, &poll);
-                            }
-                        });
-                    }
-                    Step::Done => state.finish(request, serial, text.unwrap_or_default()),
-                    Step::Fail(code, message) => {
-                        state.finish(request, serial, envelope(code, message))
-                    }
+            };
+            match classify(text.as_deref()) {
+                Step::Poll => {
+                    let state = Rc::downgrade(&state);
+                    glib::timeout_add_local_once(POLL, move || {
+                        let Some(state) = state.upgrade() else { return };
+                        let poll = state
+                            .pending
+                            .borrow()
+                            .get(&request)
+                            .filter(|entry| entry.serial == serial)
+                            .map(|entry| entry.poll.clone());
+                        if let Some(poll) = poll {
+                            state.run(request, serial, &poll);
+                        }
+                    });
                 }
-            },
-        );
+                Step::Done => state.finish(request, serial, text.unwrap_or_default()),
+                Step::Fail(code, message) => state.finish(request, serial, envelope(code, message)),
+            }
+        });
     }
 }
 

@@ -371,6 +371,7 @@ export interface ComposerViewInput<Element = unknown> {
   session(): ComposerSession<Element> | null;
   pending?(): {
     readonly id: string;
+    readonly prediction?: ComposerPrediction;
     readonly completion: ComposerCompletionSource;
     draft(): string;
     workspace(): string;

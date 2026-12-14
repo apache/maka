@@ -593,3 +593,175 @@ fn shrinking_and_reexpanding_native_cells_releases_static_child_bindings() {
         assert!(c.components.released_hosts.is_empty());
     }
 }
+
+// A slot or fill moved between two sibling regions in one commit: the
+// placeholder leaving second must not take its node away.
+mod slot_moves {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct SwapControls {
+        left: Signal<bool>,
+    }
+
+    thread_local! {
+        static SWAP: Cell<Option<SwapControls>> = const { Cell::new(None) };
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct SwapProps {
+        caret: crate::element::Prop<Option<Slot>>,
+    }
+
+    /// Two sibling regions: the caret slot is placed in the first while
+    /// `left` is on, in the second otherwise.
+    #[component]
+    fn CaretSwap(props: SwapProps) -> impl IntoElement {
+        let left = signal(true);
+        SWAP.with(|saved| saved.set(Some(SwapControls { left })));
+        let half = move |mine: bool| {
+            let caret = props.caret;
+            dynamic(move || {
+                let row = view().test_id(if mine { "left" } else { "right" });
+                if left.get() == mine {
+                    row.slot(caret.get(), |s| s.p_2()).into_element()
+                } else {
+                    row.into_element()
+                }
+            })
+        };
+        view().child(half(true)).child(half(false))
+    }
+
+    /// The Rust fill: `CaretSwap`'s caret passed from a Rust parent.
+    #[component]
+    fn FilledSwapTop() -> impl IntoElement {
+        caret_swap().caret(view().test_id("caret").child(text("CARET")))
+    }
+
+    fn flip(c: &mut Core<FakeEngine>, left: bool) {
+        let controls = SWAP.with(Cell::get).unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            controls.left.set(left);
+        }
+        c.commit();
+    }
+
+    /// `id`'s parent in the native tree, `None` when it is not in it.
+    fn parent_of(c: &Core<FakeEngine>, id: NodeId) -> Option<NodeId> {
+        let key = c.key(id).ok()?;
+        let parent = c.nodes[key as usize].parent;
+        (parent != NO_KEY).then(|| c.nodes[parent as usize].id)
+    }
+
+    /// `id` is in the tree under `ancestor` (a test id's node).
+    fn within(c: &Core<FakeEngine>, id: NodeId, ancestor: NodeId) -> bool {
+        let mut at = parent_of(c, id);
+        while let Some(p) = at {
+            if p == ancestor {
+                return true;
+            }
+            at = parent_of(c, p);
+        }
+        false
+    }
+
+    fn assert_caret(c: &Core<FakeEngine>, caret: NodeId, side: &str, round: usize) {
+        let side = named(c, side);
+        assert!(
+            parent_of(c, caret).is_some(),
+            "round {round}: the caret is in the tree"
+        );
+        assert!(
+            within(c, caret, side),
+            "round {round}: the caret is in its region"
+        );
+    }
+
+    #[test]
+    fn a_fill_moved_between_sibling_regions_survives_either_release_order() {
+        let mut c = core();
+        c.mount_root(&Root::of::<FilledSwapTop>());
+        c.commit().unwrap();
+        let caret = named(&c, "caret");
+        assert_caret(&c, caret, "left", 0);
+        // Either direction is one order of the two regions' runs: the
+        // placeholder that leaves must not unplace the fill the other
+        // just placed.
+        for round in 1..8 {
+            let left = round % 2 == 1;
+            flip(&mut c, left);
+            assert_caret(&c, caret, if left { "left" } else { "right" }, round);
+        }
+    }
+
+    #[test]
+    fn a_js_slot_moved_between_sibling_regions_survives_either_release_order() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<CaretSwap>();
+        c.set_components(registry);
+        for op in [
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: crate::ops::Prop::Component(std::any::type_name::<CaretSwap>().into()),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // The caret JS passes, as `<CaretSwap caret={<View/>} />` does.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: crate::ops::Prop::ComponentSlot("caret".into()),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            // A slot reads as passed while it holds something.
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 6,
+                before: None,
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+        c.commit().unwrap();
+        assert_caret(&c, 4, "left", 0);
+        for round in 1..8 {
+            let left = round % 2 == 1;
+            flip(&mut c, left);
+            assert_caret(&c, 4, if left { "left" } else { "right" }, round);
+        }
+        // The caret leaves: its placement versions leave with it, and the
+        // styled wrapper its place made never entered them.
+        c.apply(Op::Remove {
+            parent: 2,
+            child: 4,
+        })
+        .unwrap();
+        c.commit().unwrap();
+        assert!(
+            c.components.slot_placements.is_empty(),
+            "no slot placement entries outlive their nodes: {:?}",
+            c.components.slot_placements
+        );
+    }
+}

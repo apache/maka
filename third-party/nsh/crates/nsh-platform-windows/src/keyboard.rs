@@ -583,6 +583,14 @@ fn logical_char(event: &KeyEvent) -> Option<char> {
     })
 }
 
+/// Whether `event` is a shortcut, which does not show the focus
+/// ([`nsh_core::keymap::Modifiers::holds_shortcut`]): Ctrl, Alt or the
+/// Windows key is held and the key does not type AltGr's character.
+pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    (m.ctrl || m.alt || m.meta) && !(m.ctrl && m.alt && !m.meta && alt_graph(event))
+}
+
 /// Whether `event` types its character from the layout's AltGr level, as
 /// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
 /// as Left Control plus Right Alt, so Control and Alt are held, Right Alt

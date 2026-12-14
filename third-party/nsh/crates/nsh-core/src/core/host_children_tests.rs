@@ -1018,3 +1018,227 @@ fn bench_host_children_and_regions() {
         println!("unkeyed_component_swap  n={n:>5}                | {ms:>9.3} ms | items={items}");
     }
 }
+
+/// A JS child moved into a new view of JS's (`<If>` switching from the
+/// bare child to the child in a wrapper) leaves its host, in any order of
+/// JS's ops: JS's own move inserts it into the wrapper with no `Remove`
+/// from the host, and a row the host releases afterwards leaves it in the
+/// wrapper (#5306). Moving it back puts it in the host again.
+#[test]
+fn a_js_child_moved_into_a_view_of_js_leaves_its_host() {
+    fn host_with_leaf<C: Component>() -> Core<FakeEngine> {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<C>();
+        c.set_components(registry);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: crate::Prop::Component(std::any::type_name::<C>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        c
+    }
+    let (leaf, wrapper) = (4, 6);
+    let orders = || -> [(&str, Vec<Op>); 4] {
+        [
+            // What `<If>` sends: the wrapper is built, then inserted.
+            (
+                "moved, then wrapper inserted",
+                vec![
+                    Op::Create {
+                        id: wrapper,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: wrapper,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: wrapper,
+                        before: None,
+                    },
+                ],
+            ),
+            (
+                "wrapper inserted, then moved",
+                vec![
+                    Op::Create {
+                        id: wrapper,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: wrapper,
+                        before: Some(leaf),
+                    },
+                    Op::Insert {
+                        parent: wrapper,
+                        child: leaf,
+                        before: None,
+                    },
+                ],
+            ),
+            (
+                "removed first",
+                vec![
+                    Op::Remove {
+                        parent: 2,
+                        child: leaf,
+                    },
+                    Op::Create {
+                        id: wrapper,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: wrapper,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: wrapper,
+                        before: None,
+                    },
+                ],
+            ),
+            (
+                "wrapper inserted, removed, moved",
+                vec![
+                    Op::Create {
+                        id: wrapper,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: wrapper,
+                        before: Some(leaf),
+                    },
+                    Op::Remove {
+                        parent: 2,
+                        child: leaf,
+                    },
+                    Op::Insert {
+                        parent: wrapper,
+                        child: leaf,
+                        before: None,
+                    },
+                ],
+            ),
+        ]
+    };
+    for wrapped in [false, true] {
+        for (name, ops) in orders() {
+            let mut c = if wrapped {
+                host_with_leaf::<EachHost>()
+            } else {
+                host_with_leaf::<UnwrappedEachHost>()
+            };
+            apply(&mut c, ops);
+            c.commit().unwrap();
+            let what = format!("{name} (wrapped rows: {wrapped})");
+            assert_eq!(
+                c.components.instances[&2].js_children.to_vec(),
+                [wrapper],
+                "{what}"
+            );
+            assert_eq!(
+                logical_children_ids(&c, wrapper),
+                [leaf],
+                "{what}: the leaf is in the wrapper"
+            );
+            let placed = logical_children_ids(&c, 2);
+            let rows: Vec<NodeId> = if wrapped {
+                placed
+                    .iter()
+                    .flat_map(|&row| logical_children_ids(&c, row))
+                    .collect()
+            } else {
+                placed
+            };
+            assert_eq!(rows, [wrapper], "{what}: the host places the wrapper alone");
+
+            // And back: the leaf bare in the host again.
+            apply(
+                &mut c,
+                vec![
+                    Op::Remove {
+                        parent: 2,
+                        child: wrapper,
+                    },
+                    Op::Insert {
+                        parent: 2,
+                        child: leaf,
+                        before: None,
+                    },
+                    Op::Release { id: wrapper },
+                ],
+            );
+            c.commit().unwrap();
+            assert_eq!(
+                c.components.instances[&2].js_children.to_vec(),
+                [leaf],
+                "{what}"
+            );
+            let placed = logical_children_ids(&c, 2);
+            let rows: Vec<NodeId> = if wrapped {
+                placed
+                    .iter()
+                    .flat_map(|&row| logical_children_ids(&c, row))
+                    .collect()
+            } else {
+                placed
+            };
+            assert_eq!(rows, [leaf], "{what}: back in the host");
+            assert!(c.components.left_each.is_empty(), "{what}");
+        }
+    }
+
+    // A child that comes and goes before its host renders leaves no entry
+    // that would spare it a detach later.
+    let mut c = host_with_leaf::<EachHost>();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 8,
+                before: None,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 8,
+            },
+        ],
+    );
+    let _ = c.commit();
+    assert!(c.components.left_each.is_empty());
+}

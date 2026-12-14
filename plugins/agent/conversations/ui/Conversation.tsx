@@ -87,6 +87,7 @@ import {
   createAnimatedValue,
   effect,
   inputAction,
+  lifecycle,
   List,
   signal,
   Text,
@@ -100,7 +101,7 @@ import {
   recentLinks,
   type SessionLink,
 } from '../../../../products/maka/workbench/app/sessionLinks';
-import { keymap, platform, reduceMotion } from 'nsh';
+import { keymap, platform, reduceMotion, Storage } from 'nsh';
 import { AnimatedValue } from 'nsh';
 import {
   useHost,
@@ -162,6 +163,7 @@ import {
   isReplyWithActions,
   stableRowId,
   replaceHistoryMetadata,
+  pruneConversationWindowStates,
 } from '../../../../products/maka/workbench/app/history';
 import type { Row, Subscription } from '../../../../products/maka/workbench/app/history';
 import { sessionIdFromLink } from '../../../../products/maka/workbench/app/skillTokenText';
@@ -219,12 +221,16 @@ import type {
 } from '../../../../products/maka/workbench/app/modelSelection';
 import { CompactionDivider } from '../../../../products/maka/workbench/app/CompactionDivider';
 import {
+  currentTimeZone,
+  useLocalDayClock,
+} from '../../../../products/maka/workbench/app/localDayClock';
+import {
   DayDivider,
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
+import { dayKey } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
-  dayKey,
   dayMarks,
   turnHeads,
   unreadAfter,
@@ -247,7 +253,6 @@ import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
   botOutlineSources,
-  botTurnReply,
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
@@ -308,17 +313,27 @@ import {
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
 import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
-import type {
-  SessionAction,
-  SessionActionTarget,
+import {
+  forkRejectionError,
+  type SessionAction,
+  type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createProjectMcp } from '../../../../products/maka/workbench/app/projectMcp';
 import { createSessionPermissions } from '../../../../products/maka/workbench/app/sessionPermissions';
 import { createSessionGoal } from '../../../../products/maka/workbench/app/sessionGoal';
 import {
+  capabilityHintsAllowed,
+  isCapabilityHintSource,
+  sharedCapabilityHintStore,
+  type ComposerHintContext,
+} from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
   createMessagePrediction,
+  ensurePredictionPreferences,
+  predictionPreferences,
   predictionTrigger,
+  subscribePredictionPreferences,
 } from '../../../../products/maka/workbench/app/messagePrediction';
 import {
   groupWork,
@@ -359,7 +374,19 @@ import {
   ReturnToLatest,
   TurnNavigation,
 } from '../../../../products/maka/workbench/app/TurnNavigation';
-import type { TurnNavigationItem } from '../../../../products/maka/workbench/app/TurnNavigation';
+import {
+  applyLandmarkResponse,
+  beginLandmarkRequest,
+  botNavigationCardReply,
+  buildTurnNavigationItems,
+  createLandmarkRefreshState,
+  failLandmarkRequest,
+  navigationHistoryPosition,
+  resolveLoadedNavigationAnchorKey,
+  resolveNavigationPreviewSync,
+  type LandmarkEligibility,
+  type TurnNavigationItem,
+} from '../../../../products/maka/workbench/app/turnNavigationCore';
 import type { ConversationStatus } from '../../../../products/maka/workbench/app/sessionStatus';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
@@ -1307,10 +1334,7 @@ export function Conversation(props: ConversationProps) {
           labels: [],
           side: true,
         });
-        if (forked.kind !== 'forked')
-          throw new UiError('Conversation creation rejected: {reason}', {
-            reason: forked.reason ?? forked.kind,
-          });
+        if (forked.kind !== 'forked') throw forkRejectionError(forked);
         sideQuotes.set(
           new Map(sideQuotes()).set(
             forked.session.id,
@@ -2029,8 +2053,10 @@ export function Conversation(props: ConversationProps) {
   }
   const expandedByTurn = new Map<string, boolean>();
   effect(() => {
+    const activeTurns = new Set<string>();
     for (const section of projectionSections()) {
       for (const turn of section.turns.values()) {
+        activeTurns.add(turn.turnKey);
         const expanded = turnExpanded(turn);
         if (!expanded && expandedByTurn.get(turn.turnKey)) {
           for (const entry of section.entries)
@@ -2039,6 +2065,9 @@ export function Conversation(props: ConversationProps) {
         }
         expandedByTurn.set(turn.turnKey, expanded);
       }
+    }
+    for (const key of expandedByTurn.keys()) {
+      if (!activeTurns.has(key)) expandedByTurn.delete(key);
     }
   });
   // A side question's card shows what was asked in it. What its conversation
@@ -2160,51 +2189,19 @@ export function Conversation(props: ConversationProps) {
   };
   const displayKeys = () => keySections().flat();
   const navigationItems = computed<TurnNavigationItem[]>(() => {
-    const items = new Map<string, TurnNavigationItem>();
-    for (const item of landmarks().items) {
-      const turnKey = historyTurnKey(item);
-      if (turnKey === undefined)
+    const view = botView();
+    const history = historyRows();
+    const botTurns = view === 'bot' ? bot.turns() : undefined;
+    return buildTurnNavigationItems({
+      landmarks: landmarks(),
+      userRows: history.userRows.values(),
+      rowsByTurn: history.byTurn,
+      botView: view,
+      botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
+      onInvalidLandmark: () => {
         throw new UiError('A history landmark has no source turn identity.');
-      items.set(turnKey, {
-        turnKey,
-        order: item.order,
-        label: item.label,
-        anchor: {
-          kind: 'landmark',
-          through: landmarks().through,
-          position: item.position,
-          lastPosition: item.lastPosition,
-        },
-      });
-    }
-    for (const row of historyRows().userRows.values()) {
-      const turnKey = historyTurnKey(row);
-      if (
-        turnKey === undefined ||
-        !row.position ||
-        !row.order ||
-        row.role !== 'user' ||
-        row.origin ||
-        row.field !== 'body' ||
-        (row.fragments && row.fragments[0]?.offset !== 0)
-      )
-        continue;
-      const previous = items.get(turnKey);
-      const label = (/\S[\s\S]{0,239}/u.exec(row.text)?.[0] ?? '').replace(/\s+/g, ' ').trim();
-      if (
-        !previous ||
-        (previous.anchor.kind === 'loaded' && compareHistoryOrder(row.order, previous.order) < 0)
-      )
-        items.set(turnKey, {
-          turnKey,
-          order: row.order,
-          label,
-          anchor: { kind: 'loaded', position: row.position },
-        });
-      else if (sameHistoryRow(previous.anchor.position, row.position) && label)
-        items.set(turnKey, { ...previous, label });
-    }
-    return [...items.values()].sort((left, right) => compareHistoryOrder(left.order, right.order));
+      },
+    });
   });
   const turnOf = (entry: DisplayEntry) => {
     if (entry.kind === 'process') return entry.group.turnKey;
@@ -2219,7 +2216,7 @@ export function Conversation(props: ConversationProps) {
   // Chat shows day dividers and a New line above what was unread when this visit began. The
   // line is a snapshot: the read acknowledgements wait until it is taken and placed.
   const timelineMarks = platform.idiom !== 'terminal';
-  const todayKey = signal(dayKey(Date.now()));
+  useLocalDayClock(() => props.visible() && lifecycle() !== 'background');
   const chatVisit = signal<ChatVisit>({ phase: 'away' });
   let chatVisits = 0;
   const entryRowIds = (entry: DisplayEntry) =>
@@ -2243,24 +2240,35 @@ export function Conversation(props: ConversationProps) {
     rows: entryRowIds,
     skip: (entry: DisplayEntry) => entry.kind === 'botWorking' || ownEntry(entry),
   };
-  // Streaming replaces only the section it writes to; finished sections keep their heads.
-  const sectionHeads = new WeakMap<DisplayEntry[], TurnHead[]>();
-  const headsOf = (entries: DisplayEntry[]) => {
+  // Streaming replaces only the section it writes to; finished sections keep their heads and day keys.
+  const sectionHeads = new WeakMap<
+    DisplayEntry[],
+    { zone: string | undefined; heads: TurnHead[] }
+  >();
+  const headsOf = (entries: DisplayEntry[], timeZone: string | undefined) => {
     const cached = sectionHeads.get(entries);
-    if (cached) return cached;
+    if (cached && cached.zone === timeZone) return cached.heads;
     const { heads, complete } = turnHeads(entries, entryAccess);
+    for (const head of heads) {
+      if (head.at !== undefined) head.day = dayKey(head.at, timeZone);
+    }
     // Bot reply times load after the section is built.
     if (complete && !entries.some((entry) => entry.kind === 'bot'))
-      sectionHeads.set(entries, heads);
+      sectionHeads.set(entries, { zone: timeZone, heads });
     return heads;
   };
   const sameDays = (previous: Map<string, number>, next: Map<string, number>) =>
     previous.size === next.size && [...next].every(([key, at]) => previous.get(key) === at);
   const dayDividers = computed(
-    () =>
-      timelineMarks && reading() === 'chat'
-        ? dayMarks(displaySections().map(headsOf), historyWindow()?.before == null)
-        : new Map<string, number>(),
+    () => {
+      if (!timelineMarks || reading() !== 'chat') return new Map<string, number>();
+      const timeZone = currentTimeZone();
+      return dayMarks(
+        displaySections().map((section) => headsOf(section, timeZone)),
+        historyWindow()?.before == null,
+        timeZone,
+      );
+    },
     { equals: sameDays },
   );
   const unreadKey = computed(() => {
@@ -2281,7 +2289,6 @@ export function Conversation(props: ConversationProps) {
   });
   const beginReadVisit = async () => {
     const ticket = ++chatVisits;
-    todayKey.set(dayKey(Date.now()));
     if (!timelineMarks) {
       chatVisit.set({ phase: 'reading', boundary: null });
       return;
@@ -2582,7 +2589,8 @@ export function Conversation(props: ConversationProps) {
     messageId: string;
     exposure: object;
   } | null = null;
-  let landmarksReadingThrough = -1;
+  const landmarkEligibility = (): LandmarkEligibility => (botView() === 'bot' ? 'bot' : 'ordinary');
+  const landmarkRefresh = createLandmarkRefreshState(landmarkEligibility());
   let draftRevision = 0;
   let pendingDraft: ComposerDraftEdit | null = null;
   let saveTask: Promise<void> | null = null;
@@ -2767,6 +2775,24 @@ export function Conversation(props: ConversationProps) {
           position.kind !== 'tail' || (pendingRestore !== null && !jumpToTail),
         );
         innerReader.set(null);
+      });
+      untracked(() => {
+        indexedSections();
+        const projectedTurns = new Set<string>();
+        for (const section of projectionSections()) {
+          for (const key of section.turns.keys()) projectedTurns.add(key);
+        }
+        pruneConversationWindowStates({
+          rowStates,
+          turnStates,
+          groupStates,
+          history: historyRows(),
+          liveById: liveRows().byId,
+          liveRows: live(),
+          pendingIds: new Set(shownPending().map((row) => stableRowId(row))),
+          entriesByKey,
+          projectedTurns,
+        });
       });
       for (const [key, state] of turnStates) {
         if (
@@ -3053,23 +3079,28 @@ export function Conversation(props: ConversationProps) {
     error.set('');
     hydrateAttachmentMetadata();
   };
-  const readLandmarks = (through: number) => {
-    if (through <= landmarksReadingThrough) return;
-    landmarksReadingThrough = through;
+  const readLandmarks = (through: number, eligibility = landmarkEligibility()) => {
+    const ticket = beginLandmarkRequest(landmarkRefresh, through, eligibility);
+    if (!ticket) return;
     void host
       .query('agent', 'historyLandmarks', { sessionId, through })
       .then((page) => {
         if (page.through !== through)
           throw new UiError('Turn landmarks changed their requested fence.');
-        if (alive && page.through >= landmarks().through)
+        if (alive && applyLandmarkResponse(landmarkRefresh, ticket))
           landmarks.set({ through: page.through, items: page.landmarks });
       })
       .catch((reason) => {
-        if (!alive || through < landmarks().through) return;
-        if (landmarksReadingThrough === through) landmarksReadingThrough = -1;
+        if (!alive || !failLandmarkRequest(landmarkRefresh, ticket)) return;
         report(reason);
       });
   };
+  effect(() => {
+    const eligibility = landmarkEligibility();
+    if (eligibility !== landmarkRefresh.eligibility && latestKnown > 0) {
+      readLandmarks(latestKnown, eligibility);
+    }
+  });
   const acceptReadState = (session: AgentSession, through = readState().through) => {
     if (session.id !== sessionId) throw new UiError('The Host observed a different conversation.');
     if (session.revision >= readState().revision)
@@ -3086,7 +3117,6 @@ export function Conversation(props: ConversationProps) {
     if (observed.session.id !== sessionId) throw new UiError('Host observed a different session.');
     acceptReadState(observed.session, observed.through);
     latestKnown = Math.max(latestKnown, observed.through);
-    readLandmarks(observed.through);
     if (observed.session.revision >= sessionRevision()) {
       batch(() => {
         sessionRevision.set(observed.session.revision);
@@ -3098,6 +3128,7 @@ export function Conversation(props: ConversationProps) {
         backend.set(observed.session.backend ?? observed.rememberedBackend ?? null);
       });
     }
+    readLandmarks(observed.through);
     if (observed.through >= runThrough) {
       if (subscription === null) {
         overlay.observe(observed);
@@ -4152,17 +4183,21 @@ export function Conversation(props: ConversationProps) {
       if (navigation() === target) navigation.set(null);
     }
   };
-  const loadedAnchorKey = (item: TurnNavigationItem) => {
-    if (reading() === 'trajectory')
-      return trajectoryByKey().has(trajectoryTurnKey(item.turnKey))
-        ? trajectoryTurnKey(item.turnKey)
-        : null;
-    const row = historyRows().userRows.get(historyRowKey(item.anchor.position));
-    if (!row) return null;
-    const id = stableRowId(row);
-    const entry = displayEntry(id);
-    return entry?.kind === 'row' ? entry.key : null;
-  };
+  const loadedAnchorKey = (item: TurnNavigationItem) =>
+    resolveLoadedNavigationAnchorKey({
+      item,
+      reading: reading(),
+      botView: botView(),
+      resolveTrajectoryKey: (turnKey) => {
+        const key = trajectoryTurnKey(turnKey);
+        return trajectoryByKey().has(key) ? key : null;
+      },
+      lookupDisplayEntry: displayEntry,
+      lookupUserRowKey: (position) => {
+        const row = historyRows().userRows.get(historyRowKey(position));
+        return row ? stableRowId(row) : null;
+      },
+    });
   const navigateTurn = async (
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
@@ -4180,7 +4215,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const target: HistoryNavigation = { kind: 'turn', item };
-    const position = { kind: 'row', position: item.anchor.position, field: 'body' } as const;
+    const position = navigationHistoryPosition(item);
     historyDestination = {
       position,
       explicit: true,
@@ -5520,30 +5555,90 @@ export function Conversation(props: ConversationProps) {
     if (check) void refreshWorkspace().catch(report);
     else workspaceCheck++;
   });
+  const isSessionEmpty = () =>
+    ready() &&
+    runId() === null &&
+    rows().length === 0 &&
+    live().length === 0 &&
+    unresolved().length === 0 &&
+    opening() === null &&
+    activeSends().size === 0 &&
+    freezeState().kind === 'idle' &&
+    pendingMessages().length === 0 &&
+    (queued()?.entries.length ?? 0) === 0 &&
+    toolActivity().length === 0;
   const predictedMessage = signal<ReturnType<ComposerPrediction['current']>>(null);
+  const predictionPending = signal(false);
+  const predictionPrefsVersion = signal(0);
+  const hintStore = sharedCapabilityHintStore(Storage);
+  const hintStoreVersion = signal(0);
+  const emptyHintDismissed = signal(false);
+  const unsubscribePredictionPrefs = subscribePredictionPreferences(
+    () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+    host.rootId,
+  );
+  const unsubscribeHintStore = hintStore.subscribe(() =>
+    hintStoreVersion.set(hintStoreVersion() + 1),
+  );
   const messagePrediction = createMessagePrediction({
     rootId: host.rootId,
     sessionId,
     preferences: () => host.query('settings', 'assistantPreferences', {}),
     begin: (input) => host.beginControl('predictNextMessage', input),
     changed: (value) => predictedMessage.set(value),
+    statusChanged: (pending) => predictionPending.set(pending),
     report: (reason) => console.warn('Message prediction failed:', reason),
   });
+  const predictionEligible = () =>
+    ready() &&
+    props.visible() &&
+    connected() &&
+    !archived() &&
+    runId() === null &&
+    !runnableQueued() &&
+    !sending() &&
+    !recovering() &&
+    !confirmingContinuation();
+  const capabilityHintContext = (): ComposerHintContext | null => {
+    if (parentSessionId() !== null || !isSessionEmpty()) return null;
+    const identity = botView();
+    if (identity === 'bot') return 'makabot';
+    if (identity === 'ordinary') return 'workspace';
+    return null;
+  };
   const prediction: ComposerPrediction = {
-    current: predictedMessage,
-    dismiss: messagePrediction.presentation.dismiss,
+    current: () => {
+      const real = predictedMessage();
+      if (real !== null) return real;
+      predictionPrefsVersion();
+      hintStoreVersion();
+      if (emptyHintDismissed() || predictionPending()) return null;
+      const context = capabilityHintContext();
+      if (!capabilityHintsAllowed(predictionPreferences(host.rootId), context)) return null;
+      if (
+        !predictionEligible() ||
+        interactions().entries.length > 0 ||
+        sendBlock() !== null ||
+        !draftReady() ||
+        attachments.restoring() ||
+        hasComposerContent(draft(), attachments.files(), quotes()) ||
+        attachments.blocked() !== null
+      )
+        return null;
+      return hintStore.pick(context!, sessionId, tr);
+    },
+    dismiss: (sourceTurnId) => {
+      if (isCapabilityHintSource(sourceTurnId)) {
+        emptyHintDismissed.set(true);
+        hintStore.retire(sourceTurnId);
+        return;
+      }
+      messagePrediction.presentation.dismiss(sourceTurnId);
+    },
   };
   effect(() => {
-    const eligible =
-      ready() &&
-      props.visible() &&
-      connected() &&
-      !archived() &&
-      runId() === null &&
-      !runnableQueued() &&
-      !sending() &&
-      !recovering() &&
-      !confirmingContinuation();
+    predictionPrefsVersion();
+    const eligible = predictionEligible();
     const composer =
       !draftReady() || attachments.restoring()
         ? 'restoring'
@@ -5551,7 +5646,20 @@ export function Conversation(props: ConversationProps) {
             attachments.blocked() !== null
           ? 'occupied'
           : 'empty';
-    untracked(() => messagePrediction.eligible(eligible, composer));
+    untracked(() => {
+      messagePrediction.eligible(eligible, composer);
+      if (
+        eligible &&
+        composer === 'empty' &&
+        isSessionEmpty() &&
+        predictionPreferences(host.rootId) === null
+      ) {
+        void ensurePredictionPreferences(
+          () => host.query('settings', 'assistantPreferences', {}),
+          host.rootId,
+        ).catch((reason) => console.warn('Prediction preferences failed:', reason));
+      }
+    });
   });
   effect(() => {
     const current = pendingMessages();
@@ -5936,18 +6044,7 @@ export function Conversation(props: ConversationProps) {
     sessionRevision,
     workspaceUnavailable,
     refreshWorkspace,
-    empty: () =>
-      ready() &&
-      runId() === null &&
-      rows().length === 0 &&
-      live().length === 0 &&
-      unresolved().length === 0 &&
-      opening() === null &&
-      activeSends().size === 0 &&
-      freezeState().kind === 'idle' &&
-      pendingMessages().length === 0 &&
-      (queued()?.entries.length ?? 0) === 0 &&
-      toolActivity().length === 0,
+    empty: isSessionEmpty,
     connected,
     error: () => (connected() ? error() : ''),
     dismissError: () => {
@@ -6315,6 +6412,8 @@ export function Conversation(props: ConversationProps) {
   });
   cleanup(() => {
     cancelScrollSave();
+    unsubscribePredictionPrefs();
+    unsubscribeHintStore();
     messagePrediction.dispose();
     alive = false;
     bot.close();
@@ -6429,13 +6528,13 @@ export function Conversation(props: ConversationProps) {
   const promptPreviews = new Map<string, Promise<string>>();
   const rail = () => (
     <TurnNavigation
-      sections={leftTurnRail() && turnToc.mode().kind !== 'docked' ? sections : undefined}
+      sections={leftTurnRail() ? sections : undefined}
       items={navigationItems}
       active={visibleTurn}
       visible={visibleTurns}
       busy={navigatingTurn}
       reply={(item) => {
-        if (botView() === 'bot') return botTurnReply(bot.forTurn(item.turnKey));
+        if (botView() === 'bot') return botNavigationCardReply(item, bot.forTurn(item.turnKey));
         if (botView() !== 'ordinary') return undefined;
         const turn = projectedTurn(item.turnKey);
         const id = turn?.finalOutputIds.at(-1) ?? turn?.answerOutputIds.at(-1);
@@ -6444,7 +6543,8 @@ export function Conversation(props: ConversationProps) {
       preview={async (item) => {
         const position = item.anchor.position;
         const row = historyRows().userRows.get(historyRowKey(position));
-        if (row) return row.text;
+        const immediate = resolveNavigationPreviewSync(item, row);
+        if (immediate !== null) return immediate;
         if (item.anchor.kind !== 'landmark') return item.label;
         const cacheKey = JSON.stringify([item.anchor.through, position]);
         let preview = promptPreviews.get(cacheKey);
@@ -6982,6 +7082,8 @@ export function Conversation(props: ConversationProps) {
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
+                previewImage={props.previewImage}
+                openAttachment={props.openAttachment}
                 openLink={openLink}
                 userScroll={() => cancelNavigation()}
               />
@@ -7211,7 +7313,7 @@ export function Conversation(props: ConversationProps) {
           >
             <If when={dayDividers().has(rowId)}>
               <DayDivider
-                label={() => dayLabel(dayDividers().get(rowId) ?? 0, todayKey())}
+                label={() => dayLabel(dayDividers().get(rowId) ?? 0)}
                 tight={unreadKey() === rowId}
               />
             </If>

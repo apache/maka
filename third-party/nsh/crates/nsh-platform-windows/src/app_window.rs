@@ -782,11 +782,7 @@ fn request_paint(window: &AppWindow) {
     if !crate::window::is_paintable(window.hwnd) {
         return;
     }
-    // New damage: a window not waiting on a retry gets the whole budget again
-    // (device loss elsewhere takes `device_lost`, which keeps it).
-    if !window.retry_armed.get() {
-        window.retry_count.set(0);
-    }
+    crate::surface::refill_retry_budget(&window.retry_count, &window.retry_armed);
     request_paint_keep_budget(window);
 }
 
@@ -1439,7 +1435,7 @@ pub(crate) fn handle(
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
-            if !crate::window::is_full_screen(hwnd) {
+            if !crate::window::is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
                 // SAFETY: plain call on this window.
@@ -1812,6 +1808,8 @@ mod tests {
         assert!(!has_ime(hwnd_b));
         assert!(!has_ime(host));
 
+        // A newly created window detaches IME on its first WM_SETFOCUS when no
+        // field is focused.
         let (hwnd_c, _root_c) = make_test_window(surface, 9);
         crate::text_input::window_focus(surface, true);
         assert!(!has_ime(hwnd_c), "new unfocused window C must detach IME");
@@ -1992,17 +1990,20 @@ mod tests {
         crate::text_input::focus(&mounted_input);
         crate::text_input::start_ime_composition_for_test(surface, &mounted_input);
         let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
-            let mut m = surface.mounter.borrow_mut();
-            m.apply(
-                surface,
-                &MountItem::ViewStyle {
-                    id: 33,
-                    style: Box::new(ViewStyle {
-                        hidden: true,
-                        ..Default::default()
-                    }),
-                },
-            );
+            {
+                let mut m = surface.mounter.borrow_mut();
+                m.apply(
+                    surface,
+                    &MountItem::ViewStyle {
+                        id: 33,
+                        style: Box::new(ViewStyle {
+                            hidden: true,
+                            ..Default::default()
+                        }),
+                    },
+                );
+            }
+            crate::keyboard::release_hidden_focus(surface);
         });
         assert_eq!(
             log,
@@ -2550,6 +2551,31 @@ mod tests {
         assert!(!visible, "Hide processed during drain must not show window");
     }
 
+    /// A settings change reads the system again: `pixelRatio()` stays the
+    /// scale of the window the app shows, not the hidden host window's
+    /// (#5849).
+    #[test]
+    fn a_settings_change_keeps_the_app_windows_pixel_ratio() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _ = open_test_window(surface, 7, None);
+        let window = get(surface, 7).unwrap();
+        let host = crate::window::dpi(app.hwnd()) as f32 / 96.0;
+        let scale = host * 1.5;
+        window
+            .reported
+            .set(Some(Size::new(Points(800.0), Points(600.0))));
+        window.scale.set(scale);
+        surface.window_environment();
+        assert_eq!(surface.environment.get().pixel_ratio, scale);
+        crate::system::host_environment_changed(surface);
+        let after = surface.environment.get().pixel_ratio;
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert_eq!(after, scale, "the host window's scale is {host}");
+    }
+
     fn open_test_panel(surface: &Rc<Surface>, id: NodeId) -> HWND {
         use nsh_core::{
             Command, MountItem,
@@ -2868,6 +2894,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         });
         let menu = MenuItem::Submenu {
             label: label.into(),
@@ -3401,44 +3428,31 @@ mod tests {
         assert!(surface.swap.borrow().is_some());
         assert!(sec.swap.borrow().is_some());
 
+        // A window recovered once it shows a frame of a swap chain made on a
+        // device newer than `since`. Not by the swap chain's address: the new
+        // one can get the address of the one the device loss released.
+        let recovered = |swap: &RefCell<Option<crate::gfx::SwapChain>>, since: u64| {
+            swap.borrow()
+                .as_ref()
+                .is_some_and(|s| s.generation() != since && s.shows_a_frame())
+        };
+
         // 1. Device loss during `ResizeBuffers` on the main window resets `gfx`
         // and recovers both main and secondary windows.
         let gen_before = crate::gfx::generation();
-        let main_ptr_before = surface.swap.borrow().as_ref().unwrap().raw_ptr();
-        let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
         surface.invalidate();
         crate::gfx::fail_next_resize(DXGI_ERROR_DEVICE_REMOVED);
         surface.paint();
         assert_ne!(crate::gfx::generation(), gen_before);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while (surface
-            .swap
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.raw_ptr() == main_ptr_before || !s.shows_a_frame())
-            || sec
-                .swap
-                .borrow()
-                .as_ref()
-                .is_none_or(|s| s.raw_ptr() == sec_ptr_before || !s.shows_a_frame()))
+        while (!recovered(&surface.swap, gen_before) || !recovered(&sec.swap, gen_before))
             && std::time::Instant::now() < deadline
         {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(
-            surface
-                .swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != main_ptr_before && s.shows_a_frame())
-        );
-        assert!(
-            sec.swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != sec_ptr_before && s.shows_a_frame())
-        );
+        assert!(recovered(&surface.swap, gen_before));
+        assert!(recovered(&sec.swap, gen_before));
 
         // 2. Device loss during `GetBuffer` (`target()`) on secondary AppWindow
         // also resets `gfx` and recovers both windows.
@@ -3454,27 +3468,15 @@ mod tests {
         };
         wait_ready();
         let gen_before = crate::gfx::generation();
-        let sec_ptr_before = sec.swap.borrow().as_ref().unwrap().raw_ptr();
         crate::gfx::fail_next_target(DXGI_ERROR_DEVICE_REMOVED);
         paint(surface, &sec);
         assert_ne!(crate::gfx::generation(), gen_before);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while sec
-            .swap
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.raw_ptr() == sec_ptr_before || !s.shows_a_frame())
-            && std::time::Instant::now() < deadline
-        {
+        while !recovered(&sec.swap, gen_before) && std::time::Instant::now() < deadline {
             pump();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(
-            sec.swap
-                .borrow()
-                .as_ref()
-                .is_some_and(|s| s.raw_ptr() != sec_ptr_before && s.shows_a_frame())
-        );
+        assert!(recovered(&sec.swap, gen_before));
 
         close_all(surface);
         // SAFETY: destroying the test app host window.
@@ -3535,22 +3537,45 @@ mod tests {
         // others, which must not refill their retry budgets.
         crate::gfx::fail_every_target(Some(DXGI_ERROR_DEVICE_REMOVED));
         let gen_start = crate::gfx::generation();
+        let (refilled_start, by_loss_start) = crate::surface::budgets_refilled();
         surface.invalidate();
-        pump_for(6_000);
-        let gen_settled = crate::gfx::generation();
-        pump_for(1_500);
-        let gen_after = crate::gfx::generation();
+        // Retries have stopped once no device is lost for well over the
+        // longest retry delay.
+        let longest = crate::surface::RETRY_DELAYS_MS.iter().max().copied();
+        let quiet = std::time::Duration::from_millis(2 * u64::from(longest.unwrap_or(0)) + 1_000);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut last_gen = gen_start;
+        let mut last_loss = std::time::Instant::now();
+        while last_loss.elapsed() < quiet {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retries must stop once budgets are spent"
+            );
+            pump_for(10);
+            if crate::gfx::generation() != last_gen {
+                last_gen = crate::gfx::generation();
+                last_loss = std::time::Instant::now();
+            }
+        }
+        let losses = last_gen.wrapping_sub(gen_start);
+        let (refilled, by_loss) = crate::surface::budgets_refilled();
+        let refilled = u64::from(refilled - refilled_start);
         let budget = crate::surface::RETRY_DELAYS_MS.len() as u64;
         eprintln!(
-            "device losses: {} while failing, {} after settling (budget {budget} per window)",
-            gen_settled.wrapping_sub(gen_start),
-            gen_after.wrapping_sub(gen_settled)
+            "device losses: {losses}, spent budgets refilled by new damage: {refilled} \
+             (budget {budget} per window)"
         );
         assert_eq!(
-            gen_after, gen_settled,
-            "retries must stop once budgets are spent"
+            by_loss, by_loss_start,
+            "a device loss must not refill another window's retry budget"
         );
-        assert!(gen_settled.wrapping_sub(gen_start) <= 3 * (budget + 1) + 3);
+        // A budget is spent by `budget + 1` failed draws: `budget` retries
+        // after the first. Only new damage gives a spent budget back, and
+        // the test cannot keep it all away: the tests on other threads open,
+        // activate and close windows, which can activate or deactivate these
+        // (`WM_ACTIVATEAPP`), and the app's lifecycle changing draws every
+        // window again.
+        assert!(losses <= (budget + 1) * (3 + refilled));
         for w in [&sec, &third] {
             assert!(!w.retry_armed.get());
             assert!(crate::surface::retry_exhausted(&w.retry_count));
@@ -3660,5 +3685,115 @@ mod tests {
         close_all(surface);
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn focus_respects_per_window_modal_scope_and_visibility() {
+        use nsh_core::InputConfig;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+
+        // Main window: one input behind a modal, one inside the modal.
+        let behind = NshView::new(100, ViewKind::Input);
+        behind.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &behind);
+        crate::text_input::config(surface, &behind, &InputConfig::default());
+
+        let modal = NshView::new(101, ViewKind::Modal);
+        let inside_modal = NshView::new(102, ViewKind::Input);
+        inside_modal.insert_before(&modal, None);
+        crate::text_input::create(surface, &inside_modal);
+        crate::text_input::config(surface, &inside_modal, &InputConfig::default());
+        crate::navigation::present(surface, &modal);
+
+        // Programmatic focus on a field behind the main window modal must be rejected.
+        crate::text_input::focus(&behind);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            None,
+            "field behind active modal must not take focus"
+        );
+
+        // Focus inside the modal succeeds.
+        crate::text_input::focus(&inside_modal);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(inside_modal.clone())
+        );
+
+        // A hidden field must not steal focus.
+        let hidden = NshView::new(103, ViewKind::Input);
+        hidden.insert_before(&modal, None);
+        crate::text_input::create(surface, &hidden);
+        crate::text_input::config(surface, &hidden, &InputConfig::default());
+        hidden.state_mut().style.hidden = true;
+        crate::text_input::focus(&hidden);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(inside_modal.clone()),
+            "hidden field must not steal focus"
+        );
+
+        // An input in a separate AppWindow with no modal of its own CAN take focus even
+        // while the main window has an active modal and remains the input root.
+        let win_root = NshView::new(104, ViewKind::Modal);
+        win_root.set_invalidate(Rc::new(|_| {}));
+        let hwnd = crate::window::create_app_window(
+            surface,
+            104,
+            WindowKind::Normal,
+            &WindowAttributes::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        surface.windows.borrow_mut().push(Rc::new(AppWindow {
+            id: 104,
+            name: String::new(),
+            hwnd,
+            view: win_root.clone(),
+            owner: None,
+            modal: false,
+            composition: None,
+            web: RefCell::default(),
+            placed: RefCell::default(),
+            composed: RefCell::default(),
+            swap: RefCell::new(None),
+            target_scale: Cell::new(0.0),
+            pixels: Cell::new((0, 0)),
+            scale: Cell::new(1.0),
+            prepared_size: Cell::new(None),
+            invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
+            retry_count: Cell::new(0),
+            retry_armed: Cell::new(false),
+            damage: crate::surface::Damage::new_full(104),
+            positioned: Cell::new(true),
+            reported: Cell::new(None),
+            show_state: Cell::new(ShowState::Waiting { focus: false }),
+            closed: Cell::new(false),
+            hidden: Cell::new(false),
+            state: Cell::new(None),
+        }));
+        let other_input = NshView::new(105, ViewKind::Input);
+        other_input.insert_before(&win_root, None);
+        crate::text_input::create(surface, &other_input);
+        crate::text_input::config(surface, &other_input, &InputConfig::default());
+        crate::text_input::focus(&other_input);
+        assert_eq!(
+            crate::text_input::focused(surface),
+            Some(other_input),
+            "field in an unblocked AppWindow must take focus despite main-window modal"
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        surface.windows.borrow_mut().clear();
     }
 }

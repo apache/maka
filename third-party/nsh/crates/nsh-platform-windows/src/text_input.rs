@@ -324,6 +324,10 @@ pub(crate) struct InputState {
     drawn: RefCell<Option<CachedDrawn>>,
     /// Bounded retry count when `record()` fails outside an IME composition.
     record_retries: Cell<u8>,
+    /// A composition the test agent opened (`app.compose`), with no IME
+    /// behind it: what would ask the IME to finish or drop it ends it here.
+    #[cfg(feature = "dev")]
+    test_composing: Cell<bool>,
     /// Number of times `record()` re-recorded RichEdit into a command list.
     #[cfg(test)]
     record_count: Cell<u32>,
@@ -444,6 +448,8 @@ impl InputState {
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
                 record_retries: Cell::new(0),
+                #[cfg(feature = "dev")]
+                test_composing: Cell::new(false),
                 #[cfg(test)]
                 record_count: Cell::new(0),
             }
@@ -1924,6 +1930,7 @@ pub(crate) fn accessible_value(view: &NshView) -> Option<crate::access::FieldVal
         },
         read_only: !config.editable,
         password: config.secure,
+        selection: input.selection(),
     })
 }
 
@@ -2094,7 +2101,6 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         && crate::input::holds(view, &field)
     {
         drop_quietly(surface, &field);
-        crate::input::set_state(surface, &field, state::FOCUSED, false);
     }
 }
 
@@ -2630,6 +2636,10 @@ fn composition_hwnd(surface: &Surface, view: &NshView) -> HWND {
 /// Tells the IME to finish (`CPS_COMPLETE`) or drop (`CPS_CANCEL`) what it
 /// composes on the window showing `view`.
 fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDEX) {
+    #[cfg(feature = "dev")]
+    if end_test_composition(surface, action == CPS_CANCEL) {
+        return;
+    }
     let hwnd = composition_hwnd(surface, view);
     if hwnd.is_invalid() {
         return;
@@ -2663,6 +2673,80 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
             LPARAM(0),
         );
     }
+}
+
+/// Ends the composition the test agent opened in the focused field, as the
+/// IME would: committing what it composed, or (`cancel`) dropping it.
+/// `false` when the field has none.
+#[cfg(feature = "dev")]
+fn end_test_composition(surface: &Surface, cancel: bool) -> bool {
+    let Some(view) = focused(surface) else {
+        return false;
+    };
+    let Some(input) = input_of(&view) else {
+        return false;
+    };
+    if !input.test_composing.replace(false) {
+        return false;
+    }
+    if cancel {
+        let (start, end) = test_marked(&input);
+        input.send(EM_SETSEL, start as usize, end as isize);
+        replace_selection(&input, "");
+    }
+    input.with_editor(Editor::end_composition);
+    // What the IME's `WM_IME_ENDCOMPOSITION` would report.
+    process(surface, &view, &input);
+    view.changed();
+    true
+}
+
+/// The UTF-16 range of the composition in progress (the selection when
+/// none).
+#[cfg(feature = "dev")]
+fn test_marked(input: &InputState) -> (u32, u32) {
+    match input.composing.get() {
+        Some((start, from_end)) => {
+            let len = input.units().len() as u32;
+            (start, len.saturating_sub(from_end).max(start))
+        }
+        None => input.selection(),
+    }
+}
+
+/// The test agent's input method: composes `text` in the focused field, in
+/// place of what it composed, as marked text RichEdit holds (the app hears
+/// `onCompositionChange`, not `onChangeText`); empty, the composition ends
+/// with nothing committed. A return, an Escape or `commitComposition`
+/// ends it as they end an IME's.
+#[cfg(feature = "dev")]
+pub(crate) fn compose_focused(surface: &Surface, text: &str) -> Result<(), String> {
+    let view = focused(surface).ok_or("no input has the focus")?;
+    let input = input_of(&view).ok_or("the focused view is no input")?;
+    if !input.config.borrow().editable {
+        return Err("the focused input is read-only".into());
+    }
+    if input.is_composing() && !input.test_composing.get() {
+        return Err("an input method composes in the field already".into());
+    }
+    if !input.test_composing.get() && text.is_empty() {
+        // No composition to end.
+        return Ok(());
+    }
+    if !input.test_composing.replace(true) {
+        input.with_editor(Editor::start_composition);
+    } else {
+        let (start, end) = test_marked(&input);
+        input.send(EM_SETSEL, start as usize, end as isize);
+    }
+    replace_selection(&input, text);
+    if text.is_empty() {
+        input.test_composing.set(false);
+        input.with_editor(Editor::end_composition);
+    }
+    process(surface, &view, &input);
+    view.changed();
+    Ok(())
 }
 
 /// Keeps the focused field's RichEdit / IME geometry aligned when an ancestor
@@ -2898,9 +2982,23 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         input.invalidate_native_line();
         input.with_editor(|e| input.update_client_on(e));
     }
+    if (notes.changed || notes.composition_end)
+        && !input.is_composing()
+        && let Some(surface) = surface_of(view)
+    {
+        let value = if input.config.borrow().secure {
+            String::new()
+        } else {
+            input.text()
+        };
+        crate::access::field_text_changed(&surface, view, &value);
+    }
     if notes.changed || notes.selection {
         input.wake_caret();
         report_selection(surface, view, input);
+        if let Some(surface) = surface_of(view) {
+            crate::access::field_selection_changed(&surface, view);
+        }
     } else {
         report_caret(surface, view, input);
     }
@@ -2947,9 +3045,10 @@ fn edit_command(surface: &Surface, input: &InputState, msg: u32, wparam: usize, 
             let (start, end) = input.selection();
             if start != end {
                 let text = input.units();
-                crate::system::set_clipboard_text(&String::from_utf16_lossy(
-                    &text[start as usize..end as usize],
-                ));
+                crate::system::set_clipboard_text(
+                    surface.hwnd(),
+                    &String::from_utf16_lossy(&text[start as usize..end as usize]),
+                );
                 if msg == WM_CUT {
                     input.send(WM_CLEAR, 0, 0);
                 }
@@ -3321,14 +3420,35 @@ fn char_input_now(surface: &Rc<Surface>, text: &str) {
     }
     input.follow(&view);
     let fit = input.fit(&text);
-    uncut(&input, || {
-        for unit in fit.encode_utf16() {
-            input.send(WM_CHAR, unit as usize, 1);
-        }
-    });
+    uncut(&input, || type_text(&input, fit));
     let changed = process(surface, &view, &input);
     if changed {
         key_press(surface, &view, key_of(fit));
+    }
+}
+
+/// Sends typed `text` to RichEdit: what the field's ANSI run covers (up to
+/// U+00FF) as character messages, as the keyboard types it, and the rest
+/// as a replacement of the selection.
+/// RichEdit binds a font only to text it inserts as a whole: a character
+/// message stays in the run at the caret, the field's ANSI run in its
+/// Latin face, and Chinese there draws as boxes (#5631), while the same
+/// text pasted (or committed by an IME) gets a face with its glyphs.
+fn type_text(input: &InputState, text: &str) {
+    let ansi = |c: char| (c as u32) <= 0xFF;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let latin = rest.find(|c: char| !ansi(c)).unwrap_or(rest.len());
+        for c in rest[..latin].chars() {
+            input.send(WM_CHAR, c as usize, 1);
+        }
+        rest = &rest[latin..];
+        let other = rest.find(ansi).unwrap_or(rest.len());
+        if other > 0 {
+            let wide: Vec<u16> = rest[..other].encode_utf16().chain(Some(0)).collect();
+            input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        }
+        rest = &rest[other..];
     }
 }
 
@@ -5833,6 +5953,70 @@ mod tests {
         assert_ne!(b & TXTBIT_D2DDWRITE, 0);
     }
 
+    /// Chinese typed as character messages (`WM_CHAR`, no IME) is bound to
+    /// a font that has its glyphs, as pasted text is, not left in the
+    /// field's ANSI Latin run where it draws as boxes (#5631).
+    #[test]
+    fn typed_chinese_gets_a_font_with_its_glyphs() {
+        use nsh_core::MountItem;
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        let surface = Surface::new(Default::default());
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 31,
+                kind: nsh_core::ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 31,
+                before: None,
+            },
+            MountItem::Input {
+                id: 31,
+                config: Box::default(),
+            },
+            MountItem::InputContent {
+                id: 31,
+                content: Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(31).unwrap();
+        let input = input_of(&view).unwrap();
+        focus(&view);
+        let format_at = |pos: usize| -> (u8, String) {
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            let face = &cf.Base.szFaceName;
+            let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
+            (cf.Base.bCharSet.0, String::from_utf16_lossy(&face[..len]))
+        };
+        char_input(&surface, "a诊断");
+        let latin = format_at(0);
+        let typed = format_at(1);
+        input.send(EM_SETSEL, 3, 3);
+        replace_selection(&input, "信");
+        let pasted = format_at(3);
+        eprintln!("#5631 latin={latin:?} typed={typed:?} pasted={pasted:?}");
+        assert_eq!(input.text(), "a诊断信");
+        assert_eq!(typed, pasted, "typed Chinese has the pasted text's font");
+        assert_ne!(typed, latin, "typed Chinese leaves the Latin run's font");
+    }
+
     /// A selection JS sets with a value the field drops as stale (the user
     /// typed since JS saw the text) is dropped with it: its offsets are for
     /// JS's text, and the caret stays where the typing left it.
@@ -7036,5 +7220,73 @@ mod tests {
                 EventPayload::Value(PayloadValue::Number(2.0)),
             )]
         );
+    }
+
+    #[test]
+    fn keymap_yields_shortcuts_while_composing_and_fires_after_end() {
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use std::sync::Arc;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(40, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus(&view);
+        let input = input_of(&view).unwrap();
+
+        let esc = Keystroke::parse("escape", Os::Windows).unwrap();
+        crate::keymap::set(
+            &surface,
+            Arc::new(Keymap::new(vec![KeyBinding::new(
+                2,
+                esc,
+                When::Always,
+                false,
+            )])),
+        );
+
+        let esc_event = crate::input::KeyEvent {
+            vk: VK_ESCAPE.0,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+
+        // While composing, keymap yields Escape so text_input cancels composition first.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(composing_focused(&surface));
+        surface.take_events();
+        assert!(!crate::keymap::key(&surface, &esc_event));
+        assert!(surface.take_events().is_empty());
+
+        // After composition ends, the next Escape fires the app shortcut.
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!composing_focused(&surface));
+        surface.take_events();
+        assert!(crate::keymap::key(&surface, &esc_event));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(2.0)),
+            )]
+        );
+        stopped(&surface);
     }
 }

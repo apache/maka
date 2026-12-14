@@ -24,7 +24,7 @@ function App() {
   return (
     <ResizablePanelGroup
       axis="horizontal"
-      handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+      handleClass="bg-border group-hover:bg-ring group-focus-visible:bg-ring group-active:bg-primary"
       handleAccessibilityLabel="Resize the sidebar"
     >
       <ResizablePanel size={sidebar()} minSize={160} maxSize={480} onResize={({ size }) => sidebar.set(size)} class="p-4">
@@ -86,10 +86,12 @@ While the user drags a handle, the group moves the room between the panels in th
 - No panel grows beyond its `maxSize`, and the panels never add up to more than the group.
 
 When a drag ends having changed the sizes, the group reports every visible panel's size, in the order they are laid
-out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). The panels
-a drag moved keep the user's sizes until the app passes a new `size`; the app keeps them beyond the group's life by
-passing the reported sizes back as `size`, so a layout it restores from [storage](../modules/nsh.md#storage) opens at
-the sizes the user left. Only drags and screen readers' steps report: a window resized or a panel shown or hidden
+out (`onResize` on the group), and each panel whose size changed reports its own (`onResize` on the panel). Double-click
+a handle to return the two panels beside it to their current `size` props. A panel without a `size` shares the remaining
+space again. If the app passes a reported size back as `size`, that becomes the new default. The app can save those
+sizes in [storage](../modules/nsh.md#storage) to restore the layout when it opens again.
+
+Drags, keyboard steps and screen reader steps report. A window resized or a panel shown or hidden
 reports nothing on its own (if a main-axis resize interrupts an active drag, the drag ends and reports its last
 applied sizes).
 
@@ -175,8 +177,8 @@ the whole drag, wherever the pointer goes.
 
 | Event | Rust | Description |
 |---|---|---|
-| `onResize` (`ResizablePanelGroup`) | `.on_resize(\|sizes: &Vec<Points>\| ..)` | A drag ended and moved a handle, or a screen reader adjusted one: `sizes`, every visible panel's size, in the order they are laid out (left to right, top to bottom). |
-| `onResize` (`ResizablePanel`) | `.on_resize(\|size: &Points\| ..)` | A drag ended and changed this panel's size: `size`, the new one, to pass back as its `size`. |
+| `onResize` (`ResizablePanelGroup`) | `.on_resize(\|sizes: &Vec<Points>\| ..)` | A drag, key or screen reader action moved a handle. `sizes` gives every visible panel's size in layout order (left to right, top to bottom). |
+| `onResize` (`ResizablePanel`) | `.on_resize(\|size: &Points\| ..)` | A drag, key or screen reader action changed the panel's size. Pass `size` back as its `size` to keep it. |
 
 ## Parts
 
@@ -193,6 +195,13 @@ the whole drag, wherever the pointer goes.
   is the size of the panel before it, within that panel's `minSize` and `maxSize`.
 - Swiping up or down on a handle with VoiceOver, or TalkBack's volume keys, moves it 10 points, as a drag would; the
   group reports it with `onResize`. A `disabled` group's handles stay where they are.
+- On Windows, Linux and in desktop browsers, Tab reaches enabled handles. Dragging a handle can also give it
+  keyboard focus. Left and Right move a vertical divider.
+  Up and Down move a horizontal divider. Each key moves the boundary up to 10 points in that direction within
+  the panels' limits. Holding a key repeats the step and reports each size change through `onResize`.
+  Use `group-focus-visible:` in `handleClass` to show keyboard focus on the indicator.
+- On native macOS, Tab moves between controls on either side of the divider. Drag the divider or use VoiceOver
+  to resize the panels.
 - The panels' content is the app's and is read as it is anywhere else.
 
 See [Accessibility](../docs/accessibility.md) for labels, roles and announcements in general.

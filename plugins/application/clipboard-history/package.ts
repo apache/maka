@@ -25,7 +25,7 @@ export default localizePackage({
   displayName: 'Clipboard History',
   icon: 'clipboard',
   description:
-    'Type "cb" in the quick launcher on macOS or Windows to copy recent text, images, PDFs and files again. History stays in memory and skips copies marked private.',
+    'Type "cb" in the quick launcher on macOS or Windows to copy recent text, images, PDFs and files again. Unpinned history stays in memory, pinned items are saved locally, and copies marked private are skipped.',
   application: {
     ui: {
       module: 'ui.js',

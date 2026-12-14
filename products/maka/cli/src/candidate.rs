@@ -141,8 +141,17 @@ impl Candidate {
                 }
                 idle_cancel.cancel();
             });
-            let serving =
-                super::serve::listen(endpoint, websocket, &product, cancel, routing, router);
+            let log_source =
+                maka_host_runtime::logs::Source::from_owner(product.store.owned_root()?.as_ref())?;
+            let serving = super::serve::listen(
+                endpoint,
+                websocket,
+                &product,
+                cancel,
+                routing,
+                router,
+                Some(log_source),
+            );
             tokio::pin!(serving);
             let result = tokio::select! {
                 biased;

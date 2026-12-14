@@ -91,11 +91,11 @@ fn skill_input_height_tracks_font_scale_resize_and_external_value_updates() {
     let initial_fixed = box_height(&app, "id:fixed-shell");
     let initial_fluid = box_height(&app, "id:fluid-shell");
     assert!(
-        initial_fixed >= 20.0 && initial_fixed <= 28.0,
+        (20.0..=28.0).contains(&initial_fixed),
         "expected single-line fixed-shell height, got {initial_fixed}"
     );
     assert!(
-        initial_fluid >= 20.0 && initial_fluid <= 28.0,
+        (20.0..=28.0).contains(&initial_fluid),
         "expected single-line fluid-shell height, got {initial_fluid}"
     );
 

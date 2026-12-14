@@ -589,20 +589,91 @@ fn fires<'a>(surface: &'a Surface, root: &NshView) -> impl Fn(&KeyBinding) -> bo
     }
 }
 
+/// How a shifted non-letter key resolves for a GTK shortcut trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShiftedKey {
+    key: gtk::gdk::Key,
+    /// Whether the GTK trigger keeps `<Shift>` (false when the US fallback
+    /// keyval is already typed without Shift at level 0 on the active layout,
+    /// such as `+` on German QWERTZ for `mod+shift+=`).
+    keep_shift: bool,
+}
+
+/// The keyval that `key` types with Shift on the US layout, for when the
+/// active layout does not place `key` at level 0 (for example `/` is
+/// `Shift+7` on German QWERTZ, so `shift+/` resolves to `question` instead
+/// of `<Shift>slash`, which would collide with `/` and miss `?`).
+///
+/// Digits are excluded: on layouts like French AZERTY digits live at level 1,
+/// where `mod+shift+1` still means Shift with the `1` key rather than `!`.
+fn us_shifted(key: gtk::gdk::Key) -> Option<gtk::gdk::Key> {
+    use gtk::gdk::Key as K;
+    Some(match key {
+        K::slash => K::question,
+        K::equal => K::plus,
+        K::minus => K::underscore,
+        K::bracketleft => K::braceleft,
+        K::bracketright => K::braceright,
+        K::backslash => K::bar,
+        K::semicolon => K::colon,
+        K::apostrophe => K::quotedbl,
+        K::comma => K::less,
+        K::period => K::greater,
+        K::grave => K::asciitilde,
+        K::Tab => K::ISO_Left_Tab,
+        _ => return None,
+    })
+}
+
+/// Resolves the shifted keyval for `key` given what the active layout types
+/// with Shift on `key`'s level-0 key (`layout_shifted`) and whether a keyval
+/// exists at level 0 on that layout (`has_level0`).
+fn resolve_shifted(
+    key: gtk::gdk::Key,
+    layout_shifted: impl Fn(gtk::gdk::Key) -> Option<gtk::gdk::Key>,
+    has_level0: impl Fn(gtk::gdk::Key) -> bool,
+) -> Option<ShiftedKey> {
+    if has_level0(key) {
+        return layout_shifted(key).map(|key| ShiftedKey {
+            key,
+            keep_shift: true,
+        });
+    }
+    let fallback = us_shifted(key)?;
+    Some(ShiftedKey {
+        key: fallback,
+        keep_shift: !has_level0(fallback),
+    })
+}
+
+/// Whether `key` has a level-0 (unshifted) mapping on `display`.
+fn has_level0(display: &gtk::gdk::Display, key: gtk::gdk::Key) -> bool {
+    display
+        .map_keyval(key)
+        .is_some_and(|keys| keys.iter().any(|k| k.level() == 0))
+}
+
 /// The keyval that `key` types with Shift on the display's layout (`slash`
-/// → `question`, `Tab` → `ISO_Left_Tab`), if it differs.
-fn shifted(display: &gtk::gdk::Display, key: gtk::gdk::Key) -> Option<gtk::gdk::Key> {
-    let keys = display.map_keyval(key)?;
-    let base = keys
-        .iter()
-        .filter(|k| k.level() == 0)
-        .min_by_key(|k| k.group())?;
-    let (shifted, ..) = display.translate_key(
-        base.keycode(),
-        gtk::gdk::ModifierType::SHIFT_MASK,
-        base.group(),
-    )?;
-    (shifted != key && shifted != gtk::gdk::Key::VoidSymbol).then_some(shifted)
+/// → `question`, `Tab` → `ISO_Left_Tab`), if it differs, falling back to
+/// [`us_shifted`] when the layout does not place `key` at level 0.
+fn shifted(display: &gtk::gdk::Display, key: gtk::gdk::Key) -> Option<ShiftedKey> {
+    resolve_shifted(
+        key,
+        |key| {
+            let keys = display.map_keyval(key)?;
+            let base = keys
+                .iter()
+                .filter(|k| k.level() == 0)
+                .min_by_key(|k| k.group())?;
+            let (shifted, ..) = display.translate_key(
+                base.keycode(),
+                gtk::gdk::ModifierType::SHIFT_MASK,
+                base.group(),
+            )?;
+            (shifted != key && shifted != gtk::gdk::Key::VoidSymbol).then_some(shifted)
+        },
+        |key| has_level0(display, key),
+    )
 }
 
 /// The GTK trigger of `keystroke` (`<Control><Shift>p`). A key event
@@ -612,20 +683,9 @@ fn shifted(display: &gtk::gdk::Display, key: gtk::gdk::Key) -> Option<gtk::gdk::
 /// `ISO_Left_Tab`), as GTK's own bindings name it.
 fn trigger(
     keystroke: &Keystroke,
-    shifted: impl Fn(gtk::gdk::Key) -> Option<gtk::gdk::Key>,
+    shifted: impl Fn(gtk::gdk::Key) -> Option<ShiftedKey>,
 ) -> Option<String> {
     let m = keystroke.modifiers;
-    let mut out = String::new();
-    for (on, name) in [
-        (m.ctrl, "<Control>"),
-        (m.alt, "<Alt>"),
-        (m.shift, "<Shift>"),
-        (m.cmd, "<Super>"),
-    ] {
-        if on {
-            out.push_str(name);
-        }
-    }
     let name = match keystroke.key {
         Key::Char(c) if c.is_ascii_alphanumeric() => c.to_string(),
         Key::Char(c) => match c {
@@ -661,12 +721,27 @@ fn trigger(
         Key::F(n) => format!("F{n}"),
     };
     let letter = matches!(keystroke.key, Key::Char(c) if c.is_ascii_alphabetic());
-    let name = match gtk::gdk::Key::from_name(&name) {
-        Some(key) if m.shift && !letter => shifted(key)
-            .and_then(|k| k.name())
-            .map_or(name, |n| n.to_string()),
-        _ => name,
+    let (name, shift) = match gtk::gdk::Key::from_name(&name) {
+        Some(key) if m.shift && !letter => match shifted(key) {
+            Some(resolved) => match resolved.key.name() {
+                Some(n) => (n.to_string(), resolved.keep_shift),
+                None => (name, m.shift),
+            },
+            None => (name, m.shift),
+        },
+        _ => (name, m.shift),
     };
+    let mut out = String::new();
+    for (on, modifier) in [
+        (m.ctrl, "<Control>"),
+        (m.alt, "<Alt>"),
+        (shift, "<Shift>"),
+        (m.cmd, "<Super>"),
+    ] {
+        if on {
+            out.push_str(modifier);
+        }
+    }
     out.push_str(&name);
     Some(out)
 }
@@ -1015,12 +1090,18 @@ mod tests {
     fn triggers() {
         use gtk4::gdk::Key;
         // The US layout's shifted keys.
-        let us = |key| match key {
-            Key::slash => Some(Key::question),
-            Key::equal => Some(Key::plus),
-            Key::_1 => Some(Key::exclam),
-            Key::Tab => Some(Key::ISO_Left_Tab),
-            _ => None,
+        let us = |key| {
+            super::resolve_shifted(
+                key,
+                |k| match k {
+                    Key::slash => Some(Key::question),
+                    Key::equal => Some(Key::plus),
+                    Key::_1 => Some(Key::exclam),
+                    Key::Tab => Some(Key::ISO_Left_Tab),
+                    _ => None,
+                },
+                |k| matches!(k, Key::slash | Key::equal | Key::_1 | Key::Tab),
+            )
         };
         let t = |s| super::trigger(&Keystroke::parse(s, Os::Linux).unwrap(), us).unwrap();
         assert_eq!(t("mod+shift+p"), "<Control><Shift>p");
@@ -1032,5 +1113,41 @@ mod tests {
         assert_eq!(t("mod+shift+1"), "<Control><Shift>exclam");
         assert_eq!(t("shift+tab"), "<Shift>ISO_Left_Tab");
         assert_eq!(t("mod+="), "<Control>equal");
+    }
+
+    #[test]
+    fn triggers_fall_back_when_base_punctuation_is_not_level_0() {
+        use gtk4::gdk::Key;
+        // German QWERTZ: `/` (Shift+7) and `=` (Shift+0) are at level 1, `?`
+        // (Shift+ß) is at level 1, `+` is unshifted at level 0, `.` shifts to `:`.
+        let de = |key| {
+            super::resolve_shifted(
+                key,
+                |k| match k {
+                    Key::period => Some(Key::colon),
+                    Key::_1 => Some(Key::exclam),
+                    Key::Tab => Some(Key::ISO_Left_Tab),
+                    _ => None,
+                },
+                |k| matches!(k, Key::plus | Key::period | Key::_1 | Key::Tab),
+            )
+        };
+        let t_de = |s| super::trigger(&Keystroke::parse(s, Os::Linux).unwrap(), de).unwrap();
+        // `shift+/` (`?`) must become `<Shift>question`, not `<Shift>slash`
+        // (which would steal Shift+7 `/` from the `/` binding and miss `?`).
+        assert_eq!(t_de("/"), "slash");
+        assert_eq!(t_de("shift+/"), "<Shift>question");
+        // `mod+shift+=` (`+`): `+` is unshifted at level 0 on German QWERTZ.
+        assert_eq!(t_de("mod+shift+="), "<Control>plus");
+        // A level-0 key still follows the active layout's shifted keyval.
+        assert_eq!(t_de("mod+shift+."), "<Control><Shift>colon");
+
+        // French AZERTY: digits are at level 1, so `mod+shift+1` keeps `1`
+        // rather than falling back to `exclam`.
+        let fr = |key| super::resolve_shifted(key, |_| None, |_| false);
+        let t_fr = |s| super::trigger(&Keystroke::parse(s, Os::Linux).unwrap(), fr).unwrap();
+        assert_eq!(t_fr("mod+shift+1"), "<Control><Shift>1");
+        assert_eq!(t_fr("shift+/"), "<Shift>question");
+        assert_eq!(t_fr("shift+tab"), "<Shift>ISO_Left_Tab");
     }
 }
