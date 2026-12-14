@@ -129,9 +129,11 @@ function ChatTabs(props: {
   onSelect: (category: Category) => void;
 }) {
   const insets = safeAreaInsets();
-  const origin = signal(0);
+  const origin = signal<number | null>(null);
   const glassOpacity = computed(() => {
-    const edge = origin() - insets().top;
+    const y = origin();
+    if (y === null) return 0;
+    const edge = y - insets().top;
     return props.scroll.interpolate({
       inputRange: [edge, edge + (reduceMotion() ? 1 : 12)],
       outputRange: [0, 1],
@@ -537,7 +539,9 @@ export function ChatListScreen(props: {
   const renamingBusy = signal(false);
 
   const category = signal<Category>('all');
-  const catalogOffset = createAnimatedValue();
+  // NavPage can report its header inset before UIKit sends the first offset.
+  // Start below every sticky threshold with a value that stays finite in f32.
+  const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let catalog: ScrollRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
