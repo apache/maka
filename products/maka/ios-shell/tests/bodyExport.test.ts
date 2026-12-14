@@ -59,3 +59,21 @@ test('generated Markdown survives while literal paragraph starts across spans ar
     '**A** - B  \n1\\. example\n\n---\n\n1. one',
   );
 });
+
+test('table cells preserve columns across inline code, text and breaks', () => {
+  const blocks = [{
+    type: 'table',
+    head: [
+      { content: [{ type: 'code', code: 'a | b || c' }] },
+      { content: [{ type: 'text', text: 'plain | text' }] },
+    ],
+    rows: [[
+      { content: [{ type: 'text', text: 'first' }, { type: 'break' }, { type: 'text', text: 'second' }] },
+      { content: [{ type: 'text', text: 'last' }] },
+    ]],
+  }] as Parameters<typeof projectBody>[0];
+  assert.equal(projectBody(blocks, 'md'), '| `a \\| b \\|\\| c` | plain \\| text |\n| --- | --- |\n| first second | last |');
+  assert.equal(projectBody(blocks, 'txt'), 'a | b || c\tplain | text\nfirst second\tlast');
+  assert.equal(literalText('$x$', 'md'), '\\$x\\$');
+  assert.equal(literalText('$x$', 'txt'), '$x$');
+});

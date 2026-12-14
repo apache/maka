@@ -27,7 +27,7 @@ export function literalText(text: string, format: BodyFormat) {
 }
 
 function escapeInline(text: string) {
-  return text.replace(/[\\`*_[\]<>~|&#]/g, '\\$&');
+  return text.replace(/[\\`*_[\]<>~|&#$]/g, '\\$&');
 }
 
 // Check assembled lines, not individual spans: punctuation after emphasis is still mid-line.
@@ -131,7 +131,12 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
       case 'table': {
         const rows = [block.head, ...(block.rows ?? [])]
           .filter((row) => row.length)
-          .map((row) => row.map((cell) => projectInlines(cell.content, format)));
+          .map((row) =>
+            row.map((cell) => {
+              const text = projectInlines(cell.content, format).replace(/\s*\n\s*/g, ' ');
+              return md ? text.replace(/\\*\|/g, (part) => (part.length % 2 ? '\\' + part : part)) : text;
+            }),
+          );
         if (!rows.some((row) => row.some(Boolean))) return '';
         if (!md) return rows.map((row) => row.join('\t')).join('\n');
         rows.splice(
