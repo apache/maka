@@ -4560,9 +4560,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn registered_fonts_lay_out() {
         let engine = PangoTextEngine::new("sans-serif".into());
-        let data = include_bytes!("../../../examples/gallery/fonts/Pacifico-Regular.ttf");
+        let data = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+        )
+        .expect("OFL font fixture");
+        let data = data.as_slice();
         engine.register_font(data).expect("registered");
         let other = PangoTextEngine::new("sans-serif".into());
         let config = |engine: &PangoTextEngine| {

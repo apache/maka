@@ -69,14 +69,17 @@ fn dev_server_loads_and_replaces_the_app_without_reconnecting() {
 }
 
 #[test]
+#[ignore = "requires excluded OFL-1.1 font fixture"]
 fn apps_read_bundled_fonts_from_the_dev_server() {
     let root = std::env::temp_dir().join(format!("nsh-tui-dev-assets-{}", std::process::id()));
     let fonts = root.join("fonts");
     std::fs::create_dir_all(&fonts).unwrap();
-    std::fs::write(
-        fonts.join("Pacifico-Regular.ttf"),
-        include_bytes!("../../../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+    let font_bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
     )
+    .expect("OFL font fixture");
+    std::fs::write(fonts.join("Pacifico-Regular.ttf"), font_bytes)
     .unwrap();
     let server = DevServer::start(
         "127.0.0.1:0".parse().unwrap(),
