@@ -14489,10 +14489,10 @@ impl<M: TextEngine> Core<M> {
     fn modal_config(&self, key: Key, root: &RootState) -> ModalConfig {
         let mut config = root.modal.clone();
         config.window = self.window_of(key);
-        config.zoom_source = root
-            .zoom_transition
-            .as_deref()
-            .and_then(|name| self.shared_source(name, key));
+        if let Some(name) = root.zoom_transition.as_deref() {
+            config.zoom_source = self.shared_source(name, key);
+            config.zoom_target = self.dialog_zoom_target(name, self.nodes[key as usize].id);
+        }
         config
     }
 

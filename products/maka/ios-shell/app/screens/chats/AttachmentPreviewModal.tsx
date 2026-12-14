@@ -229,6 +229,7 @@ function PreviewBody(props: PreviewProps & { zoomed: Signal<boolean> }) {
               >
                 <Image
                   testID="chat-image-preview"
+                  sharedElement={zoomSource(props.preview)}
                   src={file()}
                   accessibilityLabel={info()?.name}
                   style={{ width: size().width, height: size().height, objectFit: 'contain' }}

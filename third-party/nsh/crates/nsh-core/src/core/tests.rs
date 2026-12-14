@@ -77411,23 +77411,33 @@ fn a_dialog_returns_to_the_current_item_and_not_a_recycled_cell() {
             Prop::Screen(ScreenProp::ZoomTransition(Some(name.into()))),
         )
     };
-    let source = |c: &mut Core<FakeEngine>| {
+    let pair = |c: &mut Core<FakeEngine>| {
         c.commit().unwrap().items.into_iter().find_map(|m| match m {
-            MountItem::ModalConfig { id: 4, config } => Some(config.zoom_source),
+            MountItem::ModalConfig { id: 4, config } => {
+                Some((config.zoom_source, config.zoom_target))
+            }
             _ => None,
         })
     };
     apply_parts(&mut c, [tagged(4, 1, Tag::Modal, &[]), vec![show("one")]]);
-    assert_eq!(source(&mut c), Some(Some(2)));
-    apply(&mut c, vec![show("two")]);
-    assert_eq!(source(&mut c), Some(Some(3)));
+    assert_eq!(pair(&mut c), Some((Some(2), None)));
+    apply(&mut c, shared_view(6, 4, &frame, "one", false));
+    assert_eq!(pair(&mut c), Some((Some(2), Some(6))));
+    apply(
+        &mut c,
+        vec![
+            show("two"),
+            prop_op(6, Prop::SharedElement(Some("two".into()))),
+        ],
+    );
+    assert_eq!(pair(&mut c), Some((Some(3), Some(6))));
     apply(
         &mut c,
         vec![prop_op(3, Prop::SharedElement(Some("three".into())))],
     );
-    assert_eq!(source(&mut c), Some(None));
+    assert_eq!(pair(&mut c), Some((None, Some(6))));
     apply(&mut c, shared_view(5, 1, &frame, "two", false));
-    assert_eq!(source(&mut c), Some(Some(5)));
+    assert_eq!(pair(&mut c), Some((Some(5), Some(6))));
 }
 
 /// `ios={{ zoomTransition }}`: a pushed page zooms from the view with that

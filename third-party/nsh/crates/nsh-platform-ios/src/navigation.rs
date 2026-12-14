@@ -36,7 +36,7 @@ use objc2::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
-use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
+use objc2_quartz_core::{CALayer, CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
@@ -414,6 +414,8 @@ fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
 
 pub(crate) struct ModalIvars {
     zoom_source: RefCell<Weak<UIView>>,
+    zoom_layers: RefCell<Option<(Weak<CALayer>, Weak<CALayer>)>>,
+    closing_alignment: Cell<Option<CGRect>>,
     id: NodeId,
     control: EngineControl,
     reported: Cell<Option<(CGSize, EdgeInsets)>>,
@@ -626,6 +628,8 @@ impl ModalController {
     fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ModalIvars {
             zoom_source: RefCell::new(Weak::default()),
+            zoom_layers: RefCell::new(None),
+            closing_alignment: Cell::new(None),
             id,
             control,
             reported: Cell::new(None),
@@ -671,6 +675,35 @@ impl ModalController {
         Some(source)
     }
 
+    fn zoom_alignment(&self) -> Option<CGRect> {
+        let ivars = self.ivars();
+        let source = ivars.zoom_source.borrow().load()?;
+        let layers = ivars.zoom_layers.borrow();
+        let (from, to) = layers.as_ref()?;
+        let from = from.load()?;
+        let to = to.load()?;
+        let src = from.bounds();
+        let dst = to.bounds();
+        if src.is_empty() || dst.is_empty() {
+            return None;
+        }
+        // Map the thumbnail viewport through both fitted pictures. A cover
+        // thumbnail can represent just a crop of the contained destination.
+        let crop = source
+            .layer()
+            .convertRect_toLayer(source.bounds(), Some(&from));
+        let sx = dst.size.width / src.size.width;
+        let sy = dst.size.height / src.size.height;
+        let rect = CGRect::new(
+            CGPoint::new(
+                dst.origin.x + (crop.origin.x - src.origin.x) * sx,
+                dst.origin.y + (crop.origin.y - src.origin.y) * sy,
+            ),
+            CGSize::new(crop.size.width * sx, crop.size.height * sy),
+        );
+        Some(to.convertRect_toLayer(rect, Some(&self.view()?.layer())))
+    }
+
     fn allow_zoom_dismiss(
         &self,
         context: &objc2_ui_kit::UIZoomTransitionInteractionContext,
@@ -707,7 +740,23 @@ impl ModalController {
             }
             return;
         }
+        self.ivars().closing_alignment.set(None);
         let options = objc2_ui_kit::UIZoomTransitionOptions::new();
+        let weak = Weak::from(self);
+        let alignment = RcBlock::new(
+            move |_: NonNull<objc2_ui_kit::UIZoomTransitionAlignmentRectContext>| {
+                weak.load()
+                    .and_then(|c| {
+                        c.ivars()
+                            .closing_alignment
+                            .get()
+                            .or_else(|| c.zoom_alignment())
+                    })
+                    // SAFETY: immutable Core Graphics constant for no preferred alignment.
+                    .unwrap_or_else(|| unsafe { objc2_core_graphics::CGRectNull })
+            },
+        );
+        options.setAlignmentRectProvider(Some(&alignment));
         let weak = Weak::from(self);
         let should_begin = RcBlock::new(
             move |context: NonNull<objc2_ui_kit::UIZoomTransitionInteractionContext>| {
@@ -3408,7 +3457,16 @@ impl ModalHost {
 
     /// Applies `config` (the close flags and the sheet's detents also
     /// while presented).
-    pub(crate) fn configure(&mut self, config: ModalConfig, source: Option<&UIView>) {
+    pub(crate) fn configure(
+        &mut self,
+        config: ModalConfig,
+        source: Option<&UIView>,
+        alignment: Option<(Retained<CALayer>, Retained<CALayer>)>,
+    ) {
+        self.controller
+            .ivars()
+            .zoom_layers
+            .replace(alignment.map(|(a, b)| (Weak::from(a), Weak::from(b))));
         self.controller
             .ivars()
             .zoom_source
@@ -3418,6 +3476,13 @@ impl ModalHost {
             self.controller.apply_sheet(&config, Some(&self.config));
         }
         self.config = config;
+    }
+
+    pub(crate) fn freeze_zoom_alignment(&self) {
+        self.controller
+            .ivars()
+            .closing_alignment
+            .set(self.controller.zoom_alignment());
     }
 
     // JS can release the entire subtree in the removal batch, before UIKit starts dismissing.

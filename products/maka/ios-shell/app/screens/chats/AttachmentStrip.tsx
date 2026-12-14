@@ -196,7 +196,7 @@ function AttachmentRow(props: {
             <Image
               sharedElement={zoomSource()}
               src={url()}
-              style={{ width: 48, height: 44, objectFit: 'cover' }}
+              style={{ width: 48, height: 44, objectFit: item().video ? 'cover' : 'contain' }}
             />
             <If when={item().video}>
               {(video) => (
