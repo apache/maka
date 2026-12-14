@@ -1654,7 +1654,15 @@ export function ChatScreen(
     empty: () => !ctrl.hasDraftEdits(),
   });
   const mention = computed(() => {
-    if (!ctrl.isRoom() || composing()) return null;
+    if (
+      !ctrl.isRoom() ||
+      composing() ||
+      !suggestions.focused() ||
+      !composerAvailable() ||
+      ctrl.sending() ||
+      detailsOpen() ||
+      composerSheet()
+    ) return null;
     const text = composerText();
     const range = suggestions.caret();
     return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
