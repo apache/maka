@@ -1907,6 +1907,8 @@ pub enum HeaderItemContent {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct HeaderItem {
+    /// Optional UIKit transition identity, independent of the page-local key.
+    pub transition_id: Option<Arc<str>>,
     /// Optional key for keeping a `UIBarButtonItem` across updates: a kept
     /// button takes the new title, symbol, label, menu and state in place.
     /// Without a key, a button is kept only while its position and its
@@ -1965,6 +1967,7 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            transition_id: None,
             shares_background: true,
             badge: None,
         }

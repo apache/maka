@@ -748,6 +748,7 @@ export function ChatListScreen(props: {
           },
           {
             key: 'filter-menu',
+            transitionId: 'chats-overflow',
             symbol: 'ellipsis.circle',
             label: tr('More'),
             menu: [

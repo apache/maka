@@ -181,6 +181,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS header transitions:** Header items can opt into UIKit 26 transition matching with `transitionId`, independent of the page-local key, menu and handler.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not

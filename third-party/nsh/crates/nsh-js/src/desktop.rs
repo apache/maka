@@ -902,18 +902,18 @@ fn decode_header_item(
         free(cx, on_press);
         0
     };
-    Ok(Some(
-        HeaderItem::from_parts(
-            string(cx, v, c"key").map(Into::into),
-            content,
-            label,
-            flag(cx, v, c"disabled").unwrap_or(false),
-            press_id,
-            menu,
-        )
-        .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true))
-        .with_badge(badge),
-    ))
+    let mut item = HeaderItem::from_parts(
+        string(cx, v, c"key").map(Into::into),
+        content,
+        label,
+        flag(cx, v, c"disabled").unwrap_or(false),
+        press_id,
+        menu,
+    )
+    .with_shares_background(flag(cx, v, c"sharesBackground").unwrap_or(true))
+    .with_badge(badge);
+    item.transition_id = string(cx, v, c"transitionId").map(Into::into);
+    Ok(Some(item))
 }
 
 /// Item `v`'s `badge`: a text (`""`: a dot), `null` / `undefined` none;

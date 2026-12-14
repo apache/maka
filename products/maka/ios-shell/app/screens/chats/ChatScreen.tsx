@@ -820,8 +820,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -1972,6 +1971,7 @@ export function ChatScreen(
             : []),
           {
             key: 'more',
+            transitionId: 'chats-overflow',
             symbol: 'ellipsis.circle',
             label: tr('More'),
             menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({

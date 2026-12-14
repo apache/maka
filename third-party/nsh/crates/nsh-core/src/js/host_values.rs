@@ -723,6 +723,7 @@ impl HostValue for HeaderItem {
         };
         Some(HeaderItem {
             key: field(input, "key", cx),
+            transition_id: field(input, "transitionId", cx),
             content,
             label,
             disabled: flag("disabled"),
@@ -747,11 +748,12 @@ impl HostValue for HeaderItem {
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
                  * `onPress` runs when the button has no menu. `sharesBackground:\n\
                  * false` gives the button its own glass capsule on iOS 26+.\n\
+                 * `transitionId` matches buttons across iOS 26+ transitions, independently of `key`.\n\
                  * `badge` is its badge: a text (`\"3\"`, `\"New\"`), or `\"\"` for a badge\n\
                  * with no text, a dot (iOS 26+; earlier versions show a symbol's\n\
                  * badge variant, such as `bell.badge`, where SF Symbols has one). */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
-                 sharesBackground?: boolean;\n  badge?: string;\n  \
+                 transitionId?: string;\n  sharesBackground?: boolean;\n  badge?: string;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
                  {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
                  | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \
