@@ -460,7 +460,7 @@ async fn encode_message(
                         if plaintext.is_some_and(|contract| {
                             contract.reasoning_replay == PlaintextReasoningReplay::PlaintextContent
                         }) {
-                            if source::escaped_equals(&value, b"", budget.clone())
+                            if source::is_empty_text(&value, budget.clone())
                                 .await
                                 .map_err(failure)?
                             {
@@ -1189,7 +1189,7 @@ async fn replay_text(
         ));
     }
     let Some(text_field) = text_field else {
-        if !source::escaped_equals(&value, b"", budget.clone())
+        if !source::is_empty_text(&value, budget.clone())
             .await
             .map_err(failure)?
         {

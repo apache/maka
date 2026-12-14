@@ -395,6 +395,24 @@ fn require_consumed(consumed: usize, expected: usize) -> io::Result<()> {
     }
 }
 
+pub(in crate::adapters) async fn is_empty_text(
+    text: &TextSource,
+    budget: Arc<dyn SourceBudget>,
+) -> io::Result<bool> {
+    if let Some(measure) = text.measure() {
+        return Ok(measure.bytes == 0);
+    }
+    match (text.encoding(), text.bytes().len()) {
+        (TextEncoding::Utf8, Some(len)) => Ok(len == 0),
+        (TextEncoding::JsonString, Some(len)) if len > 2 => Ok(false),
+        (TextEncoding::JsonString, Some(2)) => match text.bytes() {
+            SourceBytes::Inline(bytes) if bytes.as_ref() == b"\"\"" => Ok(true),
+            _ => escaped_equals(text, b"", budget).await,
+        },
+        _ => escaped_equals(text, b"", budget).await,
+    }
+}
+
 pub(in crate::adapters) async fn escaped_equals(
     text: &TextSource,
     expected: &[u8],
@@ -639,4 +657,182 @@ fn copy_bytes(bytes: &[u8], offset: &mut usize, out: &mut [u8]) -> usize {
     out[..count].copy_from_slice(&bytes[*offset..*offset + count]);
     *offset += count;
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::responses::files::FixedBudget;
+    use maka_agent_facts::model::prompt_source::source::{
+        ByteSource, ChargedBuffer, DecodedTextMeasure, ReadSource, SourceRead,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSource {
+        bytes: Bytes,
+        known_len: bool,
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl CountingSource {
+        fn new(bytes: &'static [u8], known_len: bool) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let opens = Arc::new(AtomicUsize::new(0));
+            (
+                Arc::new(Self {
+                    bytes: Bytes::from_static(bytes),
+                    known_len,
+                    opens: opens.clone(),
+                }),
+                opens,
+            )
+        }
+    }
+
+    struct SliceCursor {
+        bytes: Bytes,
+        pos: usize,
+    }
+
+    impl ByteSource for CountingSource {
+        fn len(&self) -> Option<u64> {
+            self.known_len.then_some(self.bytes.len() as u64)
+        }
+
+        fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Box::new(SliceCursor {
+                bytes: self.bytes.clone(),
+                pos: 0,
+            })
+        }
+    }
+
+    impl ByteCursor for SliceCursor {
+        fn read_chunk(&mut self, mut buffer: ChargedBuffer) -> ReadSource<'_> {
+            Box::pin(async move {
+                let remaining = self.bytes.len() - self.pos;
+                let n = remaining.min(buffer.as_mut().len());
+                buffer.as_mut()[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(SourceRead {
+                    buffer,
+                    bytes_read: n,
+                    eof: self.pos == self.bytes.len(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn is_empty_text_uses_fast_paths_and_preserves_fallback_and_errors() {
+        let budget: Arc<dyn SourceBudget> = Arc::new(FixedBudget);
+
+        for (decoded_bytes, expected) in [(0, true), (5, false)] {
+            let (src, opens) = CountingSource::new(br#""ignored""#, false);
+            let text = TextSource::measured(
+                SourceBytes::Source(src),
+                TextEncoding::JsonString,
+                DecodedTextMeasure {
+                    bytes: decoded_bytes,
+                    sha256: [0; 32],
+                },
+            );
+            assert_eq!(
+                is_empty_text(&text, budget.clone()).await.unwrap(),
+                expected
+            );
+            assert_eq!(opens.load(Ordering::Relaxed), 0);
+        }
+
+        for (raw, expected) in [(b"".as_slice(), true), (b"hello".as_slice(), false)] {
+            let (src, opens) = CountingSource::new(raw, true);
+            let text = TextSource::new(SourceBytes::Source(src), TextEncoding::Utf8);
+            assert_eq!(
+                is_empty_text(&text, budget.clone()).await.unwrap(),
+                expected
+            );
+            assert_eq!(opens.load(Ordering::Relaxed), 0);
+        }
+
+        let inline_empty = TextSource::new(
+            SourceBytes::Inline(Bytes::from_static(br#""""#)),
+            TextEncoding::JsonString,
+        );
+        assert!(is_empty_text(&inline_empty, budget.clone()).await.unwrap());
+
+        let (backed_empty, empty_opens) = CountingSource::new(br#""""#, true);
+        let text_empty =
+            TextSource::new(SourceBytes::Source(backed_empty), TextEncoding::JsonString);
+        assert!(is_empty_text(&text_empty, budget.clone()).await.unwrap());
+        assert_eq!(empty_opens.load(Ordering::Relaxed), 1);
+
+        let (backed_nonempty, nonempty_opens) = CountingSource::new(br#""hello""#, true);
+        let text_nonempty = TextSource::new(
+            SourceBytes::Source(backed_nonempty),
+            TextEncoding::JsonString,
+        );
+        assert!(!is_empty_text(&text_nonempty, budget.clone()).await.unwrap());
+        assert_eq!(nonempty_opens.load(Ordering::Relaxed), 0);
+
+        for invalid in [
+            b"".as_slice(),
+            br#"""#.as_slice(),
+            b"ab".as_slice(),
+            br#""a"#.as_slice(),
+        ] {
+            let inline = TextSource::new(
+                SourceBytes::Inline(Bytes::from_static(invalid)),
+                TextEncoding::JsonString,
+            );
+            let expected_kind = escaped_equals(&inline, b"", budget.clone())
+                .await
+                .unwrap_err()
+                .kind();
+            assert_eq!(
+                is_empty_text(&inline, budget.clone())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                expected_kind
+            );
+
+            let (backed, opens) = CountingSource::new(invalid, true);
+            let backed_text =
+                TextSource::new(SourceBytes::Source(backed), TextEncoding::JsonString);
+            assert_eq!(
+                is_empty_text(&backed_text, budget.clone())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                expected_kind
+            );
+            assert_eq!(opens.load(Ordering::Relaxed), 1);
+        }
+
+        for (raw, encoding, expected) in [
+            (b"".as_slice(), TextEncoding::Utf8, Ok(true)),
+            (b"x".as_slice(), TextEncoding::Utf8, Ok(false)),
+            (b"\"\"".as_slice(), TextEncoding::JsonString, Ok(true)),
+            (b"\"hi\"".as_slice(), TextEncoding::JsonString, Ok(false)),
+            (
+                b"ab".as_slice(),
+                TextEncoding::JsonString,
+                Err(io::ErrorKind::InvalidData),
+            ),
+            (
+                b"abc".as_slice(),
+                TextEncoding::JsonString,
+                Err(io::ErrorKind::InvalidData),
+            ),
+        ] {
+            let (src, opens) = CountingSource::new(raw, false);
+            let text = TextSource::new(SourceBytes::Source(src), encoding);
+            let actual = is_empty_text(&text, budget.clone()).await;
+            match expected {
+                Ok(flag) => assert_eq!(actual.unwrap(), flag),
+                Err(kind) => assert_eq!(actual.unwrap_err().kind(), kind),
+            }
+            assert_eq!(opens.load(Ordering::Relaxed), 1);
+        }
+    }
 }
