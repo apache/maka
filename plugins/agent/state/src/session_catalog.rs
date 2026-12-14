@@ -269,27 +269,14 @@ impl SessionCatalog {
             .await
     }
     pub async fn record(&self, session: &str) -> Result<Option<Record>, StoreError> {
-        let page = self
-            .page(
-                CatalogScope::Session(session.to_owned()),
-                None,
-                Position::Start,
-                Filter {
-                    base: CatalogFilter {
-                        roots_only: false,
-                        archived_only: false,
-                        include_archived: true,
-                    },
-                    needs_you_only: false,
-                    room: None,
-                    side: SideQuestions::Any,
-                    exclude_incognito: false,
-                    grouped_only: false,
-                },
-                1,
-            )
-            .await?;
-        Ok(page.sessions.into_iter().next())
+        self.check_session(session)?;
+        crate::session_history::snapshot::run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadRecord {
+                catalog: self.clone(),
+                session: session.to_owned(),
+            })
+        })
+        .await
     }
     /// Preparing neither writes the marker nor replays a handler. Host may
     /// atomically commit this decision with its original provider receipt.
@@ -327,15 +314,24 @@ impl Query for ReadLineage {
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let owner = self.catalog.owner_key()?;
         let raw: Option<Option<String>> = c
-            .query_row(
+            .prepare_cached(
                 "SELECT lineage FROM agent_catalog_controls WHERE owner=?1 AND session=?2",
-                params![owner, self.session],
-                |row| row.get(0),
-            )
+            )?
+            .query_row(params![owner, self.session], |row| row.get(0))
             .optional()?;
         raw.flatten()
             .map(|json| serde_json::from_str(&json).map_err(StoreError::from))
             .transpose()
+    }
+}
+struct ReadRecord {
+    catalog: SessionCatalog,
+    session: String,
+}
+impl Query for ReadRecord {
+    type Output = crate::session_history::snapshot::IndexedRead<Option<Record>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        query::record(c, self)
     }
 }
 struct ReadRevision {

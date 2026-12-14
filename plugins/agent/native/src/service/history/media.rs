@@ -84,7 +84,7 @@ pub(crate) async fn attachment_descriptor(
         )
         .await
         .map_err(|e| e.to_string())?;
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(descriptor.map(|record| {
         let is_image = supported_image(&record.artifact);
         ui::AttachmentDescriptor {
@@ -323,7 +323,7 @@ pub(crate) async fn read_attachment_bytes(
                 .await
                 .map_err(|error| error.to_string())?
             else {
-                authorize(owner, scope, session_id).await?;
+                check_cancelled(scope)?;
                 return Ok(AttachmentReadOutcome::Absent);
             };
             let Some(attachment) = message
@@ -332,7 +332,7 @@ pub(crate) async fn read_attachment_bytes(
                 .as_ref()
                 .and_then(|attachments| attachments.get(*attachment_index as usize))
             else {
-                authorize(owner, scope, session_id).await?;
+                check_cancelled(scope)?;
                 return Ok(AttachmentReadOutcome::Absent);
             };
             let artifact_id = id(&attachment.storage_ref, session_id)?;
@@ -411,7 +411,7 @@ pub(crate) async fn read_attachment_bytes(
                 .attachments
                 .get(*attachment_index as usize)
             else {
-                authorize(owner, scope, session_id).await?;
+                check_cancelled(scope)?;
                 return Ok(AttachmentReadOutcome::Absent);
             };
             match &selected.data {
@@ -442,7 +442,7 @@ pub(crate) async fn read_attachment_bytes(
                         .await
                         .map_err(|error| error.to_string())?
                     else {
-                        authorize(owner, scope, session_id).await?;
+                        check_cancelled(scope)?;
                         return Ok(AttachmentReadOutcome::Absent);
                     };
                     read_snapshot_attachment(
@@ -497,7 +497,7 @@ pub(crate) async fn read_attachment_bytes(
             }
         }
     };
-    authorize(owner, scope, session_id).await?;
+    check_cancelled(scope)?;
     Ok(outcome)
 }
 
@@ -845,7 +845,7 @@ pub(crate) async fn attachment_chunk(
             .await?
         }
     };
-    authorize(owner, scope, session_id).await?;
+    check_cancelled(scope)?;
     Ok(chunk)
 }
 fn bounded_data(metadata: &impl serde::Serialize, bytes: &[u8]) -> Result<String, String> {
@@ -946,7 +946,7 @@ pub(crate) async fn attachment_image(
             .await?
         }
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     let mut page = ui::AttachmentImagePage::Ready {
         source: input.source,
         offset: input.offset,
@@ -1017,7 +1017,7 @@ pub(crate) async fn tool_image(
     .await?;
     let reference = stream::selected_image(&selected, input.image, &scope.cancellation).await?;
     let image = historical(owner, scope, &selected, &reference, input.offset).await?;
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     let mut page = ui::ToolImagePage::Ready {
         through: cut.through_sequence,
         position: input.position,

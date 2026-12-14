@@ -65,7 +65,7 @@ pub(crate) async fn search(
         }
         request.after = page.next_after;
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistorySearchPage::Ready {
         through: cut.through_sequence,
         matches: page
@@ -108,7 +108,7 @@ pub(crate) async fn landmarks(
         .landmarks(64, &extra_turns, scope.cancellation.clone())
         .await
         .map_err(|error| error.to_string())?;
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistoryLandmarks {
         through: cut.through_sequence,
         landmarks: landmarks

@@ -3704,7 +3704,7 @@ mod external_steering_index {
             "history_items",
             crate::session_history::HISTORY_ITEMS_SQL,
             params!["[1,2]", 1i64, 100i64],
-            "SEARCH p USING INDEX agent_session_history_session (namespace_id=? AND rowid<?)",
+            "SEARCH h USING INTEGER PRIMARY KEY (rowid=?)",
         );
         assert_indexed(
             "terminated_at",
