@@ -526,6 +526,7 @@
   "Scan up to 10 pages and 16 MiB at a time.": "一度にスキャンできるのは 10 ページ、16 MiB までです。",
   "Take photos, record videos and scan documents in chat, or scan a QR code to pair with your Maka Host.": "チャットで写真やビデオを撮影したり、書類をスキャンしたり、QRコードを読み取ってMakaホストとペアリングしたりするために使用します。",
   "Scan again": "再スキャン",
+  "Reply sections": "返信の目次",
   "Back to reading position": "元の位置に戻る",
   "Show original: {text}": "原文を表示：{text}",
   "Scroll to latest": "最新へスクロール",

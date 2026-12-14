@@ -18,8 +18,26 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
+import {
+  Clipboard,
+  computed,
+  effect,
+  Image,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  type ViewRef,
+} from 'nsh';
+import {
+  ContextMenu,
+  TextView,
+  type TextViewHeading,
+  type TextViewRef,
+  type TextViewImage,
+  type TextViewImageContext,
+} from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { tr } from '../../locale';
@@ -153,7 +171,14 @@ function replyImage(
   );
 }
 
+export type ReplyOutline = {
+  key: string;
+  view: TextViewRef;
+  headings: readonly TextViewHeading[];
+};
+
 export function MessageBody(props: {
+  publishOutline?: (outline: ReplyOutline) => () => void;
   rootId: string;
   row: HistoryRow;
   inlineImage?: ReplyImages['inlineImage'];
@@ -170,6 +195,14 @@ export function MessageBody(props: {
   let area: ViewRef | undefined;
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
+  const document = signal<TextViewRef>();
+  const outline = signal<{ source: string; headings: TextViewHeading[] }>();
+  effect(() => {
+    const parsed = outline();
+    const view = document();
+    if (!parsed || !view || parsed.source !== props.row.text || sourceId()) return;
+    return props.publishOutline?.({ key: props.row.key, view, headings: parsed.headings });
+  });
   const quoteSelection = () => {
     const text = selectedExcerpt();
     if (text && !props.limitReached && props.onQuote(props.row, text)) {
@@ -220,6 +253,10 @@ export function MessageBody(props: {
           when={props.row.first.role === 'user'}
           else={
             <TextView
+              ref={(view) => document.set(view)}
+              onHeadingsChange={({ headings }) =>
+                outline.set(headings.length >= 2 ? { source: props.row.text, headings } : undefined)
+              }
               markdown={props.row.text}
               renderImage={
                 props.inlineImage &&

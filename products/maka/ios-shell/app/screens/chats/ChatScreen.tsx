@@ -158,6 +158,7 @@ import {
   QuoteReturnButton,
   MessageBody,
   ReplyActions,
+  type ReplyOutline,
 } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
@@ -179,6 +180,7 @@ type ActivityBody = { kind: 'body'; key: string; row: HistoryRow; projected: boo
 type ActivitySummary = { thoughts: number; tools: number };
 
 interface DisplayTurn {
+  order: AgentHistoryChunk['order'];
   kind: 'agent';
   key: string;
   role: 'user' | 'assistant';
@@ -319,6 +321,7 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
       if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
         turns.push({
           kind: 'agent',
+          order: ch.order,
           key: row.key,
           role: 'user',
           activityKey: row.key,
@@ -341,6 +344,7 @@ function groupHistoryTurns(chunks: readonly AgentHistoryChunk[]): DisplayTurn[] 
     if (target?.role !== 'assistant' || lastTurn !== turn) {
       target = {
         kind: 'agent',
+        order: ch.order,
         key: row.key,
         role: 'assistant',
         // A steer can split one Host turn into independently expandable segments.
@@ -820,8 +824,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () =>
-    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -1425,6 +1428,27 @@ export function ChatScreen(
     if (!props.active()) detailsOpen.set(false);
   });
 
+  const topKey = signal<string>();
+  const outline = signal<ReplyOutline>();
+  const publishOutline = (value: ReplyOutline) => {
+    outline.set(value);
+    return () => outline.update((active) => (active === value ? undefined : active));
+  };
+  const sectionOrigin = signal<Pick<DisplayTurn, 'key' | 'order'> & { offset: number }>();
+  const readingWidth = computed(() => windowSize().width);
+  let sectionRequest = 0;
+  const clearSections = () => {
+    sectionRequest++;
+    sectionOrigin.set(undefined);
+  };
+  effect(() => {
+    generation();
+    props.active();
+    readingWidth();
+    fontScale();
+    clearSections();
+  });
+
   type QuoteJump =
     | { kind: 'seeking'; anchor: SideAnchor; generation: number | undefined }
     | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
@@ -1432,6 +1456,7 @@ export function ChatScreen(
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
     cancelJump();
+    clearSections();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
     awaySince.set(null);
@@ -1662,9 +1687,14 @@ export function ChatScreen(
     history,
     empty: () => !ctrl.hasDraftEdits(),
   });
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
+  const AssistantBody = (props: { row: HistoryRow; projected: boolean; single?: boolean }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
+        publishOutline={
+          props.single && topKey() === props.row.key && isCompleteHistoryRow(props.row)
+            ? publishOutline
+            : undefined
+        }
         rootId={rootId}
         row={props.row}
         inlineImage={attachmentPreview.inlineImage}
@@ -1770,7 +1800,17 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected />}
+              {(row) => (
+                <AssistantBody
+                  row={row()}
+                  projected
+                  single={
+                    props.turn.bodies.length === 1 &&
+                    !expanded() &&
+                    (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                  }
+                />
+              )}
             </Each>
             <If
               when={
@@ -2197,6 +2237,7 @@ export function ChatScreen(
       const latest = !showLatest();
       pagingDrag = undefined;
       composerSheet.set(null);
+      sectionRequest++;
       quoteJump.set(pending);
       try {
         const rows = turns();
@@ -2270,6 +2311,66 @@ export function ChatScreen(
         viewOffset: -jump.offset - (jump.fromEnd ? pageHeight() : 0),
         animated: !reduceMotion(),
       });
+    };
+
+    const sections = () =>
+      !quoteJump() && !compact() && !keyboardHeight() && !ctrl.loadingEarlier()
+        ? outline()
+        : undefined;
+    const visitSection = async (id: string) => {
+      const target = sections();
+      if (!target) return;
+      const list = transcriptRef();
+      const heading = target.headings.find((h) => target.key + ':' + h.blockIndex === id);
+      if (!list || !heading || !props.active()) return;
+      const request = ++sectionRequest;
+      const current = () =>
+        request === sectionRequest && props.active() && transcriptRef() === list;
+      const unavailable = () => showToast(tr('Source unavailable'));
+      try {
+        const [position, viewport, body, y] = await Promise.all([
+          list.measureScrollPosition(),
+          list.measure(),
+          target.view.node.measure(),
+          target.view.headingOffset(heading.blockIndex),
+        ]);
+        if (!current() || sections() !== target) return;
+        const turn = position && turns()[position.index];
+        if (!position || !viewport || !body || y === null || !turn || turn.key !== target.key)
+          return unavailable();
+        // Convert the document-local heading to the outer turn's coordinates.
+        const depth = position.offset + body.pagePosition.y - viewport.pagePosition.y + y;
+        pagingDrag = undefined;
+        followLatest.set(false);
+        if (sectionOrigin()?.key !== turn.key)
+          sectionOrigin.set({ key: turn.key, order: turn.order, offset: position.offset });
+        list.scrollToIndex({
+          index: position.index,
+          viewOffset: transcriptTop() - depth,
+          animated: !reduceMotion(),
+        });
+      } catch (cause) {
+        if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+      }
+    };
+    const returnFromSection = () => {
+      const origin = sectionOrigin();
+      const list = transcriptRef();
+      clearSections();
+      if (!origin || !list) return;
+      // Paging shifts indices, but assembled turns stay ordered by their first chunk.
+      const rows = turns();
+      let low = 0;
+      let high = rows.length;
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (compareHistoryRows(rows[mid], origin) < 0) low = mid + 1;
+        else high = mid;
+      }
+      if (rows[low]?.key !== origin.key || compareHistoryRows(rows[low], origin) !== 0)
+        return showToast(tr('Source unavailable'));
+      followLatest.set(false);
+      list.scrollToIndex({ index: low, viewOffset: -origin.offset, animated: !reduceMotion() });
     };
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
@@ -2719,7 +2820,9 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
+          onViewableItemsChange={({ viewableItems }) => topKey.set(viewableItems[0]?.key)}
           onScrollDragStart={({ offset }) => {
+            sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
               ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
@@ -2992,7 +3095,12 @@ export function ChatScreen(
           </View>
         </If>
 
-        <If when={(quoteJump() || (!compact() && showLatest())) && !suggestions.visible()}>
+        <If
+          when={
+            (quoteJump() || sectionOrigin() || sections() || (!compact() && showLatest())) &&
+            !suggestions.visible()
+          }
+        >
           <View
             style={{
               position: 'absolute',
@@ -3005,6 +3113,34 @@ export function ChatScreen(
               pointerEvents: 'box-none',
             }}
           >
+            <If when={sections()}>
+              {(active) => (
+                <MenuButton
+                  accessibilityLabel={tr('Reply sections')}
+                  items={active().headings.map((h, index) => ({
+                    id: active().key + ':' + h.blockIndex,
+                    label: formatCount(index + 1) + '. ' + h.text,
+                  }))}
+                  onSelect={({ id }) => void visitSection(id)}
+                >
+                  <View
+                    testID="chat-reply-sections"
+                    style={{
+                      ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                      width: spacing.rowMinHeight,
+                      height: spacing.rowMinHeight,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Icon name="sections" color={token('glass-foreground')} size={20} />
+                  </View>
+                </MenuButton>
+              )}
+            </If>
+            <If when={!quoteJump() && sectionOrigin()}>
+              <QuoteReturnButton seeking={false} onPress={returnFromSection} />
+            </If>
             <If when={quoteJump()?.kind === 'seeking'}>
               <QuoteReturnButton seeking onPress={cancelJump} />
             </If>
