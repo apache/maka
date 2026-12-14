@@ -258,7 +258,10 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     app.press(batch).unwrap();
     app.wait_for("text:batch 9: 2").unwrap();
     let shares = app.call_fake(fake, "shares", &[]).unwrap();
-    assert_eq!(shares[6]["text"], format!("a*b\n- user\n  2) next\n\n{plain}"));
+    assert_eq!(
+        shares[6]["text"],
+        format!("a*b\n- user\n  2) next\n\n{plain}")
+    );
 
     app.on_dialog(|_| DialogAnswer::Press("Export Markdown (.md)".into()));
     app.press(batch).unwrap();
