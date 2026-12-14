@@ -574,7 +574,7 @@ async function acp(id, method, params) {
   }
   if (method === 'session/close' && params.sessionId === thread) {
     if (job?.label === 'ACP-stuck-close') return record('close_pending');
-    if (job?.label === 'ACP-delayed-close') {
+    if (job?.label?.startsWith('ACP-delayed-close')) {
       closeRequest = id;
       return record('close_pending');
     }
@@ -683,7 +683,8 @@ createInterface({ input: socket }).on('line', (line) => {
         return record('challenge', { nonce: command.nonce, thread, turn });
       if (
         command.action === 'complete' &&
-        ['ACP-schedule', 'ACP-peer', 'ACP-child', 'ACP-delayed-close'].includes(job?.label)
+        (['ACP-schedule', 'ACP-peer', 'ACP-child'].includes(job?.label) ||
+          job?.label?.startsWith('ACP-delayed-close'))
       )
         return reply(command.promptId, { stopReason: 'end_turn' });
       if (command.action === 'complete' && ['B', 'D'].includes(job?.label))

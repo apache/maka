@@ -883,7 +883,7 @@ impl NativeDriver {
             NativeBackend::Executor(executor) => {
                 // External executors share `self.workers` with child-process teardown,
                 // Host effects, and publications; never block shutdown on a wedged worker.
-                executor.retire_root_observation().await?;
+                let _ = executor.retire_root_observation().await?;
                 executor.workers.close();
             }
         }
@@ -932,8 +932,12 @@ impl NativeDriver {
             cells.coordinator.cancel();
             cells.close_original_workers();
         }
-        if let NativeBackend::Executor(executor) = &self.backend {
-            executor.retire_root_observation().await?
+        if let NativeBackend::Executor(executor) = &self.backend
+            && executor.retire_root_observation().await?
+                == super::driver_executor::RootObservation::Deferred
+        {
+            self.workers.close();
+            return Ok(CleanupProbe::WorkersPending);
         }
         self.workers.close();
         if !self.workers.is_empty() {

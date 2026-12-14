@@ -485,8 +485,9 @@ impl RetainedScope {
                         None => return,
                     }
                 };
-                let shutdown_requested =
-                    retained.close_requested.is_cancelled() || owner.stop.is_cancelled();
+                let shutdown_requested = retained.close_requested.is_cancelled()
+                    || owner.stop.is_cancelled()
+                    || owner.retiring.is_cancelled();
                 let close_round = shutdown_requested && !retained.close_checked.is_cancelled();
                 let probe = std::panic::AssertUnwindSafe(async {
                     if close_round {
@@ -593,6 +594,7 @@ impl RetainedScope {
                     biased;
                     () = retained.close_requested.cancelled(), if !retained.close_checked.is_cancelled() => {},
                     () = owner.stop.cancelled(), if !retained.close_checked.is_cancelled() => {},
+                    () = owner.retiring.cancelled(), if !retained.close_checked.is_cancelled() => {},
                     changed = async { model_changes.as_mut().expect("original model receiver branch enabled").changed().await }, if model_changes.is_some() => if changed.is_err() { model_changes = None; },
                     changed = async { notices.as_mut().expect("SQL receiver branch enabled").changed().await }, if notices.is_some() => if changed.is_err() { notices = None; },
                     _ = physical.next(), if !physical.is_empty() => {},

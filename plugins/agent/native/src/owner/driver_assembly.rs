@@ -702,14 +702,7 @@ impl Owner {
                         && let Some(control) = runs.controls.remove(&view.spec.session_id)
                     {
                         client_mcp = control.basis.client_mcp;
-                        client_mcp_settlement = client_mcp.and_then(|_| {
-                            self.store
-                                .observe_work_settlement(
-                                    access.custody().as_ref(),
-                                    &view.spec.session_id,
-                                )
-                                .ok()
-                        });
+                        client_mcp_settlement = client_mcp.map(|_| effects.settlement_observer());
                         runs.finishing.insert(
                             view.spec.session_id.clone(),
                             FinishingRun {
