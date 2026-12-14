@@ -181,6 +181,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS dialog zoom:** Full-screen dialogs accept the page `ios.zoomTransition`
+  shared key. UIKit resolves the current weak source for presentation and
+  return, and owns downward interactive dismissal at minimum magnification.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not

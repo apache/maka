@@ -45,10 +45,13 @@ type ReplyImages = {
   onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
 };
 
+let nextReplyImage = 0;
+
 function ReplyImage(
   props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
 ) {
   const loaded = props.inlineImage(() => props.id);
+  const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
   const linked = () => props.context.link != null;
   // Inline attachments are measured without a paragraph width constraint.
@@ -62,6 +65,10 @@ function ReplyImage(
     maxWidth: '100%' as const,
   });
   const failed = signal<string | undefined>(undefined);
+  const zoomSource = () =>
+    loaded()?.url && loaded()?.url !== failed() && !linked()
+      ? 'reply-image-' + instance + ':' + props.id
+      : undefined;
   const content = () => (
     <If
       when={loaded()?.url !== failed() ? loaded()?.url : undefined}
@@ -79,6 +86,7 @@ function ReplyImage(
     >
       {(url) => (
         <Image
+          sharedElement={zoomSource()}
           src={url()}
           accessibilityLabel={props.name}
           onError={({ message }) => {
@@ -115,6 +123,7 @@ function ReplyImage(
           }}
           onPress={() =>
             props.onPreviewImage({
+              zoomSource: zoomSource(),
               location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
             })
           }

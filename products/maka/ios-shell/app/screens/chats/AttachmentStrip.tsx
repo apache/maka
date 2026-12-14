@@ -122,13 +122,20 @@ function durationLabel(seconds: number) {
   return Math.floor(time / 60) + ':' + String(time % 60).padStart(2, '0');
 }
 
+let nextThumbnail = 0;
+
 function AttachmentRow(props: {
   item: DraftAttachment;
   composer: AttachmentComposer;
-  onPreview: (item: DraftAttachment) => void;
+  onPreview: (item: DraftAttachment, zoomSource?: string) => void;
   sheet?: boolean;
 }) {
   const item = () => props.item;
+  const thumbnail = 'draft-image-' + ++nextThumbnail;
+  const zoomSource = () =>
+    !props.sheet && item().local && isPreviewableImage(item().info.mimeType)
+      ? thumbnail
+      : undefined;
   const label = () => item().info.name;
   const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
@@ -186,7 +193,11 @@ function AttachmentRow(props: {
       >
         {(url) => (
           <View style={{ width: 48, height: 44, borderRadius: 8, overflow: 'hidden' }}>
-            <Image src={url()} style={{ width: 48, height: 44, objectFit: 'cover' }} />
+            <Image
+              sharedElement={zoomSource()}
+              src={url()}
+              style={{ width: 48, height: 44, objectFit: 'cover' }}
+            />
             <If when={item().video}>
               {(video) => (
                 <View
@@ -260,7 +271,7 @@ function AttachmentRow(props: {
         <Button
           accessibilityLabel={tr('Preview {name}', { name: label() })}
           accessibilityHint={[size(), detail()].filter(Boolean).join(' · ')}
-          onPress={() => props.onPreview(item())}
+          onPress={() => props.onPreview(item(), zoomSource())}
           activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
           style={{ ...summaryStyle, minHeight: 44, borderRadius: 8 }}
         >
@@ -315,7 +326,7 @@ function AttachmentRow(props: {
 
 export function AttachmentStrip(props: {
   composer: AttachmentComposer;
-  onPreview: (item: DraftAttachment) => void;
+  onPreview: (item: DraftAttachment, zoomSource?: string) => void;
   sheet?: boolean;
 }) {
   const rows = () => (

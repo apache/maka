@@ -25,9 +25,11 @@ import {
   Image,
   inputAction,
   List,
+  platform,
   reduceMotion,
   Scroll,
   signal,
+  type Signal,
   Text,
   Video,
   View,
@@ -56,10 +58,20 @@ type PreviewProps = {
   draftAction?: { issue?: string; add(): void };
 };
 
+function zoomSource(preview: AttachmentPreview) {
+  const state = preview.state();
+  return state?.kind === 'ready' && !reduceMotion() && Number.parseInt(platform.version, 10) >= 18
+    ? state.request.zoomSource
+    : undefined;
+}
+
 export function AttachmentPreviewModal(props: PreviewProps) {
+  const zoomed = signal(false);
   return (
     <Dialog
       presentation="fullScreen"
+      ios={{ zoomTransition: zoomSource(props.preview) }}
+      closeOnSwipe={!zoomed()}
       animation={reduceMotion() ? 'none' : 'fade'}
       accessibilityLabel={tr('Attachment preview')}
       statusBar={{ foreground: 'light' }}
@@ -68,12 +80,12 @@ export function AttachmentPreviewModal(props: PreviewProps) {
       }}
       style={{ flex: 1, backgroundColor: token('image-viewer-bg') }}
     >
-      <PreviewBody {...props} />
+      <PreviewBody {...props} zoomed={zoomed} />
     </Dialog>
   );
 }
 
-function PreviewBody(props: PreviewProps) {
+function PreviewBody(props: PreviewProps & { zoomed: Signal<boolean> }) {
   const info = () => props.preview.state()?.request.info;
   const replyImage = () => {
     const location = props.preview.state()?.request.location;
@@ -81,7 +93,7 @@ function PreviewBody(props: PreviewProps) {
   };
   const shareLabel = () => (replyImage() ? tr('Save to Photos or share…') : tr('Share or save'));
   const gallery = () => props.preview.state()?.request.gallery;
-  const zoomed = signal(false);
+  const zoomed = props.zoomed;
   const image = () => isPreviewableImage(info()?.mimeType ?? '');
   const video = () => isVideo(info()?.mimeType ?? '');
   const sharing = signal(false);
@@ -244,14 +256,18 @@ function PreviewBody(props: PreviewProps) {
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
         <View
-          pan={{ y: drag }}
+          pan={zoomSource(props.preview) ? undefined : { y: drag }}
           panActivation={{ direction: 'down' }}
-          onPanEnd={(event) => {
-            if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
-              props.preview.close();
-            else if (reduceMotion()) drag.set(0);
-            else drag.spring(0, { velocity: event.velocity.y });
-          }}
+          onPanEnd={
+            zoomSource(props.preview)
+              ? undefined
+              : (event) => {
+                  if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
+                    props.preview.close();
+                  else if (reduceMotion()) drag.set(0);
+                  else drag.spring(0, { velocity: event.velocity.y });
+                }
+          }
           style={{
             ...previewGlass(),
             flex: 1,

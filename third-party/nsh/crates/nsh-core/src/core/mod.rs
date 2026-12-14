@@ -195,7 +195,7 @@ struct RootState {
     laid_out: Option<(Size<Points>, f32)>,
     /// Screen options (screens).
     screen: ScreenConfig,
-    /// `ios={{ zoomTransition }}` (screens): the shared element key the
+    /// `ios={{ zoomTransition }}` (screens and dialogs): the shared element key the
     /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
     zoom_transition: Option<std::sync::Arc<str>>,
     /// Modal options (modals).
@@ -9223,10 +9223,14 @@ impl<M: TextEngine> Core<M> {
                         // Taken by `set_prop`.
                         ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
                     }
-                    // Header changes move the content.
-                    root.laid_out = None;
-                    self.needs_layout = true;
-                    flags |= dirty::SCREEN;
+                    if node.kind == Kind::Modal {
+                        flags |= dirty::MODAL;
+                    } else {
+                        // Header changes move the content.
+                        root.laid_out = None;
+                        self.needs_layout = true;
+                        flags |= dirty::SCREEN;
+                    }
                 }
             }
             Prop::NativeId(name) => {
@@ -12600,8 +12604,7 @@ impl<M: TextEngine> Core<M> {
             if flags & dirty::MODAL != 0
                 && let Some(root) = &node.root
             {
-                let mut config = root.modal.clone();
-                config.window = self.window_of(key);
+                let config = self.modal_config(key, root);
                 // A platform presents a dialog when it is inserted, over the
                 // window its config names: a dialog inserted in this batch
                 // (one that mounts in a window of the app's own already
@@ -14481,6 +14484,16 @@ impl<M: TextEngine> Core<M> {
             room -= BACK;
         }
         Some(room.max(1.0))
+    }
+
+    fn modal_config(&self, key: Key, root: &RootState) -> ModalConfig {
+        let mut config = root.modal.clone();
+        config.window = self.window_of(key);
+        config.zoom_source = root
+            .zoom_transition
+            .as_deref()
+            .and_then(|name| self.shared_source(name, key));
+        config
     }
 
     /// The options of screen `key`, with its header items.

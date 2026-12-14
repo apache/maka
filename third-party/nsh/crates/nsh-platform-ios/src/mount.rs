@@ -2227,12 +2227,13 @@ impl Mounter {
             }
             MountItem::NativeProps { id, props } => self.set_native_props(id, props),
             MountItem::ModalConfig { id, config } => {
+                let source = config.zoom_source.and_then(|s| self.ui_view(s));
                 if let Some(Slot {
                     native: Native::Modal(modal),
                     ..
                 }) = self.slot_mut(id)
                 {
-                    modal.configure(config);
+                    modal.configure(config, source.as_deref());
                 }
             }
             MountItem::Animation(op) => {

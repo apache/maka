@@ -413,6 +413,7 @@ fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
 }
 
 pub(crate) struct ModalIvars {
+    zoom_source: RefCell<Weak<UIView>>,
     id: NodeId,
     control: EngineControl,
     reported: Cell<Option<(CGSize, EdgeInsets)>>,
@@ -624,6 +625,7 @@ define_class!(
 impl ModalController {
     fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ModalIvars {
+            zoom_source: RefCell::new(Weak::default()),
             id,
             control,
             reported: Cell::new(None),
@@ -642,6 +644,97 @@ impl ModalController {
         unsafe {
             msg_send![super(this), initWithNibName: Option::<&NSString>::None, bundle: Option::<&NSObject>::None]
         }
+    }
+
+    fn zoom_source(&self) -> Option<Retained<UIView>> {
+        if objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled() {
+            return None;
+        }
+        let source = self.ivars().zoom_source.borrow().load()?;
+        let window = source.window()?;
+        let mut visible = source.convertRect_toView(source.bounds(), Some(&window));
+        visible = objc2_core_graphics::CGRectIntersection(visible, window.bounds());
+        let mut view = Some(source.clone());
+        while let Some(v) = view {
+            if v.isHidden() || v.alpha() < 0.01 {
+                return None;
+            }
+            if v.clipsToBounds() {
+                let clip = v.convertRect_toView(v.bounds(), Some(&window));
+                visible = objc2_core_graphics::CGRectIntersection(visible, clip);
+            }
+            if visible.is_empty() {
+                return None;
+            }
+            view = v.superview();
+        }
+        Some(source)
+    }
+
+    fn allow_zoom_dismiss(
+        &self,
+        context: &objc2_ui_kit::UIZoomTransitionInteractionContext,
+    ) -> bool {
+        let velocity = context.velocity();
+        if !context.willBegin()
+            || velocity.dy <= velocity.dx.abs()
+            || !self.ivars().close_on_swipe.get()
+            || objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
+        {
+            return false;
+        }
+        let mut hit = self
+            .view()
+            .and_then(|v| v.hitTest_withEvent(context.location(), None));
+        while let Some(view) = hit {
+            if let Some(scroll) = view.downcast_ref::<UIScrollView>()
+                && (scroll.isZooming() || scroll.zoomScale() > scroll.minimumZoomScale())
+            {
+                return false;
+            }
+            hit = view.superview();
+        }
+        true
+    }
+
+    fn install_zoom(&self, enabled: bool) {
+        if !self.respondsToSelector(sel!(setPreferredTransition:)) {
+            return;
+        }
+        if !enabled || self.zoom_source().is_none() {
+            if self.preferredTransition().is_some() {
+                self.setPreferredTransition(None);
+            }
+            return;
+        }
+        let options = objc2_ui_kit::UIZoomTransitionOptions::new();
+        let weak = Weak::from(self);
+        let should_begin = RcBlock::new(
+            move |context: NonNull<objc2_ui_kit::UIZoomTransitionInteractionContext>| {
+                // SAFETY: UIKit supplies a live context for the duration of this callback.
+                objc2::runtime::Bool::new(
+                    weak.load()
+                        .is_some_and(|c| c.allow_zoom_dismiss(unsafe { context.as_ref() })),
+                )
+            },
+        );
+        options.setInteractiveDismissShouldBegin(Some(&should_begin));
+        let weak = Weak::from(self);
+        let provider = RcBlock::new(
+            move |_: NonNull<objc2_ui_kit::UIZoomTransitionSourceViewProviderContext>| {
+                weak.load()
+                    .and_then(|c| c.zoom_source())
+                    .map_or(std::ptr::null_mut(), Retained::autorelease_return)
+            },
+        );
+        // SAFETY: UIKit receives an autoreleased live view or nil, never a borrowed pointer.
+        let transition = unsafe {
+            objc2_ui_kit::UIViewControllerTransition::zoomWithOptions_sourceViewProvider(
+                Some(&options),
+                &provider,
+            )
+        };
+        self.setPreferredTransition(Some(&transition));
     }
 
     /// Applies the close flags (also while presented).
@@ -3275,6 +3368,7 @@ impl ModalHost {
             ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
             _ => UIModalTransitionStyle::CoverVertical,
         });
+        controller.install_zoom(!sheet && !at_once && c.animation != ModalAnimation::None);
         if let Some(view) = controller.view() {
             let color = if sheet {
                 UIColor::systemBackgroundColor()
@@ -3314,12 +3408,32 @@ impl ModalHost {
 
     /// Applies `config` (the close flags and the sheet's detents also
     /// while presented).
-    pub(crate) fn configure(&mut self, config: ModalConfig) {
+    pub(crate) fn configure(&mut self, config: ModalConfig, source: Option<&UIView>) {
+        self.controller
+            .ivars()
+            .zoom_source
+            .replace(source.map(Weak::from).unwrap_or_default());
         self.controller.set_flags(&config);
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
         }
         self.config = config;
+    }
+
+    // JS can release the entire subtree in the removal batch, before UIKit starts dismissing.
+    fn hold_zoom_content(&self) -> Option<Retained<UIView>> {
+        if self
+            .controller
+            .respondsToSelector(sel!(preferredTransition))
+            && self.controller.preferredTransition().is_some()
+            && !objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
+            && let Some(root) = self.controller.view()
+            && let Some(snapshot) = root.snapshotViewAfterScreenUpdates(false)
+        {
+            root.addSubview(&snapshot);
+            return Some(snapshot);
+        }
+        None
     }
 
     /// Dismisses the modal (at once when `at_once`: a shader draws its
@@ -3339,8 +3453,18 @@ impl ModalHost {
         if let Some(view) = self.controller.view() {
             view.endEditing(true);
         }
-        let block = block2::RcBlock::new(done);
         let animated = self.config.animation != ModalAnimation::None && !at_once;
+        let closing_view = if animated {
+            self.hold_zoom_content()
+        } else {
+            None
+        };
+        let block = block2::RcBlock::new(move || {
+            if let Some(view) = &closing_view {
+                view.removeFromSuperview();
+            }
+            done();
+        });
         // Through the presenter: a modal that presents another one (a sheet
         // over it) would otherwise only dismiss that one, and stay on
         // screen with its content already gone (closing a sheet and its
