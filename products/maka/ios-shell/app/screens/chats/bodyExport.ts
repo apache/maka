@@ -23,7 +23,9 @@ export type BodyFormat = 'md' | 'txt';
 
 // A selection is already rendered text. Never interpret it as another Markdown document.
 export function literalText(text: string, format: BodyFormat) {
-  return format === 'txt' ? text : escapeBlockStarts(escapeInline(text));
+  if (format === 'txt') return text;
+  if (/^[ \t]|[\r\n]/.test(text)) return code(text, true);
+  return escapeBlockStarts(escapeInline(text));
 }
 
 function escapeInline(text: string) {
@@ -42,12 +44,13 @@ function escapeBlockStarts(text: string) {
   );
 }
 
-function code(text: string, block: boolean) {
+function code(text: string, block: boolean, language?: string) {
   let size = block ? 3 : 1;
   for (const ticks of text.matchAll(/`+/g)) size = Math.max(size, ticks[0].length + 1);
   const fence = '`'.repeat(size);
   const padding = block ? '\n' : /^`|`$/.test(text) ? ' ' : '';
-  return fence + padding + text + padding + fence;
+  const info = language && /^[a-zA-Z0-9_+#.-]+$/.test(language) ? language : '';
+  return fence + info + padding + text + padding + fence;
 }
 
 // Rebuild both formats from visible nodes only. Raw Markdown can carry private link
@@ -100,7 +103,7 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
         return md && title ? '#'.repeat(block.level) + ' ' + title : title;
       }
       case 'codeBlock':
-        return md ? code(block.code, true) : block.code;
+        return md ? code(block.code, true, block.language) : block.code;
       case 'math':
         return md ? '$$\n' + block.tex + '\n$$' : block.tex;
       case 'rule':
@@ -128,7 +131,9 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
           .map((row) =>
             row.map((cell) => {
               const text = inlines(cell.content).replace(/\s*\n\s*/g, ' ');
-              return md ? text.replace(/\\*\|/g, (part) => (part.length % 2 ? '\\' + part : part)) : text;
+              return md
+                ? text.replace(/\\*\|/g, (part) => (part.length % 2 ? '\\' + part : part))
+                : text;
             }),
           );
         if (!rows.some((row) => row.some(Boolean))) return '';

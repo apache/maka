@@ -25,12 +25,22 @@ test('literal export protects block markers on every line but leaves prose and t
   const prose = 'A - B + C, v1.2, 1) end.\n-5\n+foo\n1.example\n1)text';
   const text = '- one\r\n + two\n  1. three\n   42) four\nTitle\n===\n--\n---\n-- --\n' + prose;
   assert.equal(literalText(text, 'txt'), text);
-  assert.equal(literalText('    - list\n\t2) item', 'md'), '&#32;   \\- list\n&#9;2\\) item');
-  assert.equal(
-    literalText(text, 'md'),
-    '\\- one\r\n \\+ two\n  1\\. three\n   42\\) four\nTitle\n\\===\n\\--\n\\---\n\\-- --\n' +
-      prose,
-  );
+  assert.equal(literalText(text, 'md'), '```\n' + text + '\n```');
+  assert.equal(literalText('  indented', 'md'), '```\n  indented\n```');
+  assert.equal(literalText('code\n```', 'md'), '````\ncode\n```\n````');
+  assert.equal(literalText('- one', 'md'), '\\- one');
+  assert.equal(literalText('1. two', 'md'), '1\\. two');
+  assert.equal(literalText('1) two', 'md'), '1\\) two');
+  assert.equal(literalText('---', 'md'), '\\---');
+  assert.equal(literalText('===', 'md'), '\\===');
+  assert.equal(literalText('v1.2 + text', 'md'), 'v1.2 + text');
+});
+
+test('code exports retain only safe language identifiers', () => {
+  const render = (language: string) =>
+    projectBody([{ type: 'codeBlock', language, code: 'let x = 1;' }], 'md');
+  assert.equal(render('rust'), '```rust\nlet x = 1;\n```');
+  assert.equal(render('rust\n```'), '```\nlet x = 1;\n```');
 });
 
 test('generated Markdown survives while literal paragraph starts across spans are escaped', () => {
@@ -61,18 +71,31 @@ test('generated Markdown survives while literal paragraph starts across spans ar
 });
 
 test('table cells preserve columns across inline code, text and breaks', () => {
-  const blocks = [{
-    type: 'table',
-    head: [
-      { content: [{ type: 'code', code: 'a | b || c' }] },
-      { content: [{ type: 'text', text: 'plain | text' }] },
-    ],
-    rows: [[
-      { content: [{ type: 'text', text: 'first' }, { type: 'break' }, { type: 'text', text: 'second' }] },
-      { content: [{ type: 'text', text: 'last' }] },
-    ]],
-  }] as Parameters<typeof projectBody>[0];
-  assert.equal(projectBody(blocks, 'md'), '| `a \\| b \\|\\| c` | plain \\| text |\n| --- | --- |\n| first second | last |');
+  const blocks = [
+    {
+      type: 'table',
+      head: [
+        { content: [{ type: 'code', code: 'a | b || c' }] },
+        { content: [{ type: 'text', text: 'plain | text' }] },
+      ],
+      rows: [
+        [
+          {
+            content: [
+              { type: 'text', text: 'first' },
+              { type: 'break' },
+              { type: 'text', text: 'second' },
+            ],
+          },
+          { content: [{ type: 'text', text: 'last' }] },
+        ],
+      ],
+    },
+  ] as Parameters<typeof projectBody>[0];
+  assert.equal(
+    projectBody(blocks, 'md'),
+    '| `a \\| b \\|\\| c` | plain \\| text |\n| --- | --- |\n| first second | last |',
+  );
   assert.equal(projectBody(blocks, 'txt'), 'a | b || c\tplain | text\nfirst second\tlast');
   assert.equal(literalText('$x$', 'md'), '\\$x\\$');
   assert.equal(literalText('$x$', 'txt'), '$x$');
