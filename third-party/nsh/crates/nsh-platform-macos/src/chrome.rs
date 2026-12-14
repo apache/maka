@@ -1773,16 +1773,23 @@ pub(crate) fn menu_icon_scale(mtm: MainThreadMarker) -> f32 {
         .fold(1.0, f32::max)
 }
 
-/// Gives `item` its icon once it has loaded (now when it is in memory); one
-/// that fails leaves the item as it is. The load goes in `loads`, whose
-/// owner gives it up with the menu.
+/// Gives `item` its image: the SF Symbol `symbol` names, which takes the
+/// place of `icon` (an unknown name falls back to it), or `icon` once it has
+/// loaded (now when it is in memory); one that fails leaves the item as it
+/// is. The load goes in `loads`, whose owner gives it up with the menu.
 fn set_icon(
     surface: &Surface,
     item: &NSMenuItem,
     icon: Option<&ImageSource>,
+    symbol: Option<&str>,
     loads: &mut Vec<crate::image::Load>,
 ) {
-    let Some(icon) = icon else { return };
+    let symbol = symbol.and_then(|name| {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+    });
+    if symbol.is_none() && icon.is_none() {
+        return;
+    }
     // From macOS 27 AppKit hides menu items' images unless they ask to be
     // shown (`NSMenuItemImageVisibilityVisible`, a system symbol's too; not
     // in objc2-app-kit yet).
@@ -1790,6 +1797,11 @@ fn set_icon(
         // SAFETY: the property, an `NSInteger`, exists: just checked.
         let () = unsafe { msg_send![item, setPreferredImageVisibility: 1_isize] };
     }
+    if let Some(symbol) = symbol {
+        item.setImage(Some(&symbol));
+        return;
+    }
+    let Some(icon) = icon else { return };
     let item = item.retain();
     let uri = icon.uri.clone();
     let scale = menu_icon_scale(surface.mtm);
@@ -1873,7 +1885,20 @@ pub(crate) fn menu(
                 if let Some(checked) = action.checked {
                     ns.setState(if checked { 1 } else { 0 });
                 }
-                set_icon(surface, &ns, action.icon.as_ref(), loads);
+                // `NSMenuItem.subtitle` is macOS 14.4's; earlier systems
+                // show the label alone.
+                if let Some(subtitle) = &action.subtitle
+                    && ns.respondsToSelector(sel!(setSubtitle:))
+                {
+                    ns.setSubtitle(Some(&NSString::from_str(subtitle)));
+                }
+                set_icon(
+                    surface,
+                    &ns,
+                    action.icon.as_ref(),
+                    action.symbol.as_deref(),
+                    loads,
+                );
                 menu.addItem(&ns);
                 last_separator = false;
             }
@@ -1882,12 +1907,13 @@ pub(crate) fn menu(
                 enabled,
                 items,
                 icon,
+                symbol,
                 ..
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
                 let ns = holder(surface, label, *enabled, items, loads);
-                set_icon(surface, &ns, icon.as_ref(), loads);
+                set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
             }
@@ -2182,6 +2208,7 @@ mod tests {
             icon: None,
             symbol: None,
             destructive: false,
+            subtitle: None,
         };
         assert_eq!(title(&action, &labels), "コピー");
         assert_eq!(title(&action, &english), "Copy");

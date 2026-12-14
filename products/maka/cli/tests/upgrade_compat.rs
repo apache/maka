@@ -482,11 +482,34 @@ async fn wait_work_completed(client: &Client, session: &str, target: Value) -> V
     }
 }
 
+async fn set_global_memory(client: &Client, enabled: bool) {
+    let prefs = call(
+        client,
+        "settings",
+        "assistantPreferences",
+        json!({}),
+        Attachments::new(),
+    )
+    .await;
+    let result = call(
+        client,
+        "settings",
+        "updateAssistantPreferences",
+        json!({
+            "expectedRevision": prefs["revision"],
+            "mutation": {"kind": "memory", "value": {"enabled": enabled, "agentReadEnabled": enabled}}
+        }),
+        Attachments::new(),
+    ).await;
+    assert_eq!(result["kind"], "committed", "{result}");
+}
+
 async fn seed_automatic_memory(
     client: &Client,
     workspace: &Path,
     connection_id: &str,
 ) -> AutomaticMemoryCapsule {
+    set_global_memory(client, false).await;
     let automatic_session = call(
             client,
             "agent",
@@ -513,6 +536,28 @@ async fn seed_automatic_memory(
     .await;
     assert_eq!(seeded["kind"], "queued", "{seeded}");
     wait_run_completed(client, &session_id, seeded["messageId"].as_str().unwrap()).await;
+    let before = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId":session_id}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(before["enabled"], false, "{before}");
+    assert_eq!(before["epoch"], 0, "{before}");
+    set_global_memory(client, true).await;
+    let inherited = call(
+        client,
+        "agent",
+        "automaticMemory",
+        json!({"sessionId": session_id}),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(inherited["enabled"], true, "{inherited}");
+    assert_eq!(inherited["epoch"], 0, "{inherited}");
+    assert_eq!(inherited["receipts"], json!([]), "{inherited}");
     let (status, authorization) = call_with_ref(
         client,
         "agent",
@@ -966,6 +1011,30 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&98) {
+                let retired: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_memories WHERE state='unresolved')
+                        OR EXISTS(SELECT 1 FROM agent_memory_relations WHERE kind='conflict')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    !retired,
+                    "memory conflict candidates survived upgrade in {rel}"
+                );
+                let mut receipts = conn.prepare(
+                    "SELECT result FROM agent_memory_automatic_receipts WHERE result IS NOT NULL",
+                ).unwrap();
+                let mut rows = receipts.query([]).unwrap();
+                while let Some(row) = rows.next().unwrap() {
+                    serde_json::from_str::<maka_agent_facts::memory::MemoryBatchResult>(
+                        row.get_ref(0).unwrap().as_str().unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
             if has_runs > 0 && versions.contains(&72) {
                 // v72 installs an empty preparation journal on old Roots, without
                 // treating any existing Session or inspection archive as activated.
@@ -1474,7 +1543,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         }
                     }
                 }
-                for missing in expected_former.difference(&existing_former) {
+                if let Some(missing) = expected_former.difference(&existing_former).next() {
                     panic!(
                         "migration 87 left Bot identity without former/ marker {missing} on {rel}"
                     );
@@ -2737,18 +2806,6 @@ async fn produce_capsule(
         let memory_id = memory["id"].as_str().unwrap().to_owned();
         let _ = recall_search(&client, &nonce).await;
 
-        let prefs = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
-        let memory_enabled = call(
-            &client,
-            "settings",
-            "updateAssistantPreferences",
-            json!({
-                "expectedRevision": prefs["revision"],
-                "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
-            }),
-            Attachments::new(),
-        ).await;
-        assert_eq!(memory_enabled["kind"], "committed", "{memory_enabled}");
         let automatic_memory = Some(seed_automatic_memory(&client, &dirs.workspace, &connection_id).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
@@ -3391,7 +3448,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 "cold upgrade did not preserve exactly the valid legacy pairing");
         }
         if let Some((_, directory, fixture, config_revision)) = &maka_server {
-            maka_server_compat::verify_live(directory, fixture, &manifest).await;
+            maka_server_compat::verify_live(directory, fixture, &manifest, &dirs).await;
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
                     match tokio::fs::read(dirs.root.join("shared-config.json")).await {
@@ -3531,6 +3588,9 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             Attachments::new(),
         )
         .await;
+        let global_memory_policy = manifest.migrations["configuration-rust.sqlite"].contains(&12);
+        assert_eq!(prefs["memory"]["enabled"], global_memory_policy, "{prefs}");
+        assert_eq!(prefs["memory"]["agentReadEnabled"], global_memory_policy, "{prefs}");
         assert_eq!(
             prefs["compactionPrompt"], COMPACTION_PROMPT,
             "assistantPreferences lost across upgrade: {prefs}"
@@ -3795,7 +3855,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 json!({"sessionId": automatic.session_id}),
                 Attachments::new(),
             ).await;
-            for field in ["enabled", "epoch", "settledThrough", "pendingThrough", "receipts"] {
+            assert_eq!(restored["enabled"], global_memory_policy, "{restored}");
+            for field in ["epoch", "settledThrough", "pendingThrough", "receipts"] {
                 assert_eq!(restored[field], automatic.status[field], "{restored}");
             }
             let authorization = call(
@@ -4149,6 +4210,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 json!({"sessionId": automatic.session_id}),
                 Attachments::new(),
             ).await;
+            assert_eq!(after_continuation["enabled"], true, "{after_continuation}");
             assert_eq!(after_continuation["settledThrough"], automatic.status["settledThrough"]);
             assert!(after_continuation["pendingThrough"].is_null());
             let manual = call(&client, "agent", "compact", json!({
@@ -5330,8 +5392,16 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         assert!(
+            upgraded_migrations["runtime-rust.sqlite"].contains(&98),
+            "cold startup must retire pending memory candidates",
+        );
+        assert!(
             upgraded_migrations["configuration-rust.sqlite"].contains(&7),
             "cold startup must apply the unified Settings migration",
+        );
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&12),
+            "cold startup must migrate global memory consent",
         );
         assert!(
             upgraded_migrations["configuration-rust.sqlite"].contains(&10),
@@ -5402,6 +5472,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         sender_id: "compat-sender".into(),
                         external_message_id: "compat-msg-1".into(),
                         text: "hello".into(),
+                    attachments: Vec::new(),
                         reply_target: json!({"chat": "compat-conv"}),
                     },
                 )
@@ -5413,7 +5484,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             };
             assert!(
                 compat_settings
-                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into())
+                    .channel_outbox_enqueue(dep, ch_id, 1, seq, 1, "reply".into(), Vec::new())
                     .await
                     .unwrap()
             );
@@ -5486,7 +5557,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                         "compat-bot-1".into(),
                         2,
                         "proactive compat".into(),
-                    )
+                     Vec::new(),)
                     .await
                     .unwrap()
             );
@@ -5511,10 +5582,68 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 compat_settings
                     .channel_outbox_ack(
                         dep,
-                        provider,
+                        provider.clone(),
                         ch_id,
                         2,
                         proactive_id,
+                        OutboxAckOutcome::Delivered,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                OutboxAckResult::Updated { status, .. } if status == "delivered"
+            ));
+            let maka_config::channel_media::StageOutboundMedia::Staged(staged_media) =
+                compat_settings
+                    .channel_media_stage_outbound(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat.png".into(),
+                        "image/png".into(),
+                        b"compat-png".to_vec(),
+                    )
+                    .await
+                    .unwrap()
+            else {
+                panic!("outbound media should stage after v13 upgrade");
+            };
+            assert!(
+                compat_settings
+                    .channel_proactive_enqueue(
+                        dep,
+                        ch_id,
+                        2,
+                        "compat-bot-1".into(),
+                        3,
+                        String::new(),
+                        vec![staged_media.clone()],
+                    )
+                    .await
+                    .unwrap()
+            );
+            let media_outbox_id = match compat_settings
+                .channel_outbox_pull(dep, provider.clone(), ch_id, 2, 10)
+                .await
+                .unwrap()
+            {
+                OutboxPullResult::Ready { items, .. } => {
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].text.is_empty());
+                    assert_eq!(items[0].attachments, vec![staged_media.clone()]);
+                    items[0].id
+                }
+                other => panic!("expected attachment-only proactive item, got {other:?}"),
+            };
+            assert!(matches!(
+                compat_settings
+                    .channel_outbox_ack(
+                        dep,
+                        provider,
+                        ch_id,
+                        2,
+                        media_outbox_id,
                         OutboxAckOutcome::Delivered,
                         None,
                         None,

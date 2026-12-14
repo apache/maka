@@ -360,28 +360,49 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(u
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
     }
-    let utf16 = |byte: usize| plain[..byte].encode_utf16().count() as i64;
-    let want = i64::from(start.unwrap_or(0));
-    let mut best: Option<(i64, usize, usize)> = None;
-    for i in 0..=hay.len() - needle.len() {
-        if hay[i..i + needle.len()]
-            .iter()
-            .zip(&needle)
-            .all(|(h, b)| h.ch == *b)
-        {
-            let from = hay[i].start;
-            let to = hay[i + needle.len() - 1].end;
-            // Skip matches that cover only synthetic delimiters and no text in `plain`.
-            if from == to {
-                continue;
-            }
-            let distance = (utf16(from) - want).abs();
-            if best.is_none_or(|(d, _, _)| distance < d) {
-                best = Some((distance, from, to));
-            }
-            if start.is_none() {
-                break;
-            }
+    // KMP keeps the matching prefix after a mismatch or a full match:
+    // overlapping occurrences can be closest to the reported selection.
+    let mut prefix = vec![0; needle.len()];
+    for i in 1..needle.len() {
+        let mut n = prefix[i - 1];
+        while n > 0 && needle[n] != needle[i] {
+            n = prefix[n - 1];
+        }
+        prefix[i] = n + usize::from(needle[n] == needle[i]);
+    }
+
+    let want = start.unwrap_or(0) as usize;
+    let (mut byte, mut utf16) = (0, 0usize);
+    let mut best: Option<(usize, usize, usize)> = None;
+    let mut matched = 0;
+    for (i, h) in hay.iter().enumerate() {
+        while matched > 0 && needle[matched] != h.ch {
+            matched = prefix[matched - 1];
+        }
+        matched += usize::from(needle[matched] == h.ch);
+        if matched != needle.len() {
+            continue;
+        }
+        matched = prefix[matched - 1];
+        let from = hay[i + 1 - needle.len()].start;
+        let to = h.end;
+        // A synthetic delimiter alone covers no document text.
+        if from == to {
+            continue;
+        }
+        if want == 0 {
+            return Some((from, to));
+        }
+        // Starts only advance. Count each intervening UTF-16 unit once,
+        // stopping at the first match on or beyond the requested start.
+        utf16 += plain[byte..from].encode_utf16().count();
+        byte = from;
+        let distance = utf16.abs_diff(want);
+        if best.is_none_or(|(d, _, _)| distance < d) {
+            best = Some((distance, from, to));
+        }
+        if utf16 >= want {
+            break;
         }
     }
     best.map(|(_, from, to)| (from, to))
@@ -872,6 +893,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Strikethrough { content } => wrap("~~", content, out),
         Inline::Underline { content } => tag("u", content, out),
         Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::SearchMatch { content, .. } => md_inlines(content, out),
         // Markdown has no colors: a colored run is written as the HTML
         // span that carries its color, its content Markdown.
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
@@ -1159,6 +1181,7 @@ fn html_inline(inline: &Inline, out: &mut String) {
         Inline::Strikethrough { content } => tag("del", content, out),
         Inline::Underline { content } => tag("u", content, out),
         Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::SearchMatch { content, .. } => html_inlines(content, out),
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
             Some(color) => {
                 out.push_str("<span style=\"color: ");
@@ -1415,6 +1438,36 @@ mod tests {
             sel("2.5 kg\n\nx", "2.5 k", TextSelectionFormat::Markdown),
             "2.5 k"
         );
+    }
+
+    #[test]
+    fn overlapping_matches_use_utf16_distance_and_keep_the_earlier_tie() {
+        let plain = "😀  a a a a";
+        let hay = shown(plain);
+        // The overlapping matches start at UTF-16 positions 4, 6 and 8.
+        for (start, expected) in [
+            (None, (6, 9)),
+            (Some(5), (6, 9)),
+            (Some(6), (8, 11)),
+            (Some(7), (8, 11)),
+            (Some(u32::MAX), (10, 13)),
+        ] {
+            assert_eq!(locate(plain, &hay, "a a", start), Some(expected));
+        }
+        let plain = "abababac";
+        assert_eq!(locate(plain, &shown(plain), "ababac", None), Some((2, 8)));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_locate_repeated_text() {
+        let plain = "item ".repeat(20_000);
+        let hay = shown(&plain);
+        let text = "item ".repeat(8);
+        let start = std::time::Instant::now();
+        let found = locate(&plain, &hay, &text, Some(90_000));
+        eprintln!("locate repeated: {:?}", start.elapsed());
+        assert_eq!(found, Some((90_000, 90_039)));
     }
 
     #[test]

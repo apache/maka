@@ -54,6 +54,13 @@ pub(super) async fn routed_read(
             bytes: STANDARD.decode(data).map_err(failed)?,
             mime_type,
         },
+        ReadOutput::Audio { mime_type, data } => {
+            let bytes = STANDARD.decode(data).map_err(failed)?;
+            if bytes.len() > maka_workspace_api::files::MAX_CROSS_SESSION_AUDIO_READ_BYTES {
+                return Err(failed("Cross-session audio exceeds the 20 MiB Read limit"));
+            }
+            Output::Audio { bytes, mime_type }
+        }
     })
 }
 

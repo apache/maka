@@ -1669,6 +1669,9 @@ struct Surface {
     grabber_style: Prop<Style>,
     grabber_content: Prop<Option<Slot>>,
     grabber_accessibility_label: Prop<Option<SharedString>>,
+    /// As a popup: a press outside closes it (`Menu`'s
+    /// `closeOnPressOutside`; a context menu's always does).
+    close_on_press_outside: Prop<bool>,
 }
 
 impl Surface {
@@ -2119,7 +2122,7 @@ fn surface(
                     .inset_0()
                     .focusable(false)
                     .pointer_events(move || {
-                        if open.get() {
+                        if open.get() && parts.close_on_press_outside.get() {
                             PointerEvents::Auto
                         } else {
                             PointerEvents::None
@@ -2142,6 +2145,7 @@ fn surface(
             };
             let dismiss = dismiss.clone();
             let placed = placed.clone();
+            let kept = emit.clone();
             let room = signal(None::<Points>);
             let popup = presence
                 .part(popup)
@@ -2157,10 +2161,21 @@ fn surface(
                     room.set(Some(p.available.height));
                     placed(MenuEvent::Position(p.placement, p.bounds, p.available))
                 })
+                // Left open by a press outside, it lets a secondary click
+                // there open the menu under the pointer as it hears it.
+                .pass_secondary_press(move || !parts.close_on_press_outside.get())
                 .on_press_outside(move |_: &Point<Points>| {
-                    // A touch screen's went to the overlay under it.
-                    if !touch {
+                    // A touch screen's press: the backdrop took it when it
+                    // closes the menu; left open, the press went to what is
+                    // under the finger and is not reported (as `Popover`).
+                    if touch {
+                        return;
+                    }
+                    if parts.close_on_press_outside.get_untracked() {
                         dismiss(OpenChangeReason::PressOutside)
+                    } else if open.get_untracked() {
+                        // The attempt is reported; the app may close it.
+                        kept(MenuEvent::Cancel);
                     }
                 })
                 .on_cancel(cancel.clone())
@@ -2202,6 +2217,17 @@ pub struct MenuProps {
     /// As a popup: the distance it keeps from the edges of the safe area.
     #[prop(default)]
     pub margin: Prop<Points>,
+    /// As a popup: a press outside it closes it (default true). Set false,
+    /// it stays open: on the desktops `onCancel` still hears the press,
+    /// which goes on to what is under the pointer as always, and a
+    /// secondary click there also opens the menu it asks for (the view's
+    /// `onContextMenu`, the platform's) rather than only closing this one,
+    /// so the app can close this menu and show that one in one click. On
+    /// touch screens the press is then no press of the menu's: it goes to
+    /// what is under the finger, and `onCancel` does not hear it. A
+    /// sheet's backdrop closes it whatever this says.
+    #[prop(default = true)]
+    pub close_on_press_outside: Prop<bool>,
     /// The classes of the popup the items are in, or of the sheet; its
     /// submenus' popups take them too.
     pub popup_class: Prop<Option<SharedString>>,
@@ -2390,6 +2416,7 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         grabber_style: props.grabber_style,
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
+        close_on_press_outside: props.close_on_press_outside,
     };
     let toggle = change.clone();
     // In a toolbar, the trigger is one of its items.
@@ -2618,15 +2645,6 @@ pub struct ContextMenuProps {
 /// set true: below the trigger).
 #[component]
 pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> impl IntoElement {
-    // Without a trigger nothing opens the menu and nothing is shown: the
-    // content it is about passed as children (the menu's items) is a
-    // common slip that type checks.
-    if props.trigger.with_untracked(Option::is_none) {
-        log::warn!(
-            target: "js",
-            "`ContextMenu` has no `trigger`: nothing is shown; the content the menu is about goes in `trigger`, its children are the menu's items"
-        );
-    }
     let open = OpenState::new(props.open, Prop::from(false));
     let items = props.items;
     // The system's menu: iOS and Android with items. Elsewhere there is
@@ -2666,6 +2684,21 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // asking for its row's menu) rather than by the trigger: below the
     // trigger with the first enabled item focused, as from the keyboard.
     let shown = stored(false);
+    // Without a trigger nothing opens the menu and nothing is shown: the
+    // content it is about passed as children (the menu's items) is a
+    // common slip that type checks. A slot is `Some` only once what fills
+    // it has nodes, and a trigger made by a closure (`dynamic`, a slot
+    // passed on with `place`) gets them after this view is made, in the
+    // same update: so the check waits for the update's views. `shown` is
+    // the menu's own, gone if the menu was taken down meanwhile.
+    nsh_core::element::after_render(move || {
+        if shown.try_with(|_| ()).is_some() && props.trigger.with_untracked(Option::is_none) {
+            log::warn!(
+                target: "js",
+                "`ContextMenu` has no `trigger`: nothing is shown; the content the menu is about goes in `trigger`, its children are the menu's items"
+            );
+        }
+    });
     effect(move || {
         let now = open.get();
         let before = shown.replace(now);
@@ -2693,8 +2726,11 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         grabber_style: props.grabber_style,
         grabber_content: props.grabber_content,
         grabber_accessibility_label: props.grabber_accessibility_label,
+        close_on_press_outside: Prop::from(true),
     };
-    let hold = stored(None::<(Spawned<()>, Point<Points>)>);
+    // The armed hold: its timer, where the finger went down, and the
+    // Start's timestamp (ms on the touch's own clock).
+    let hold = stored(None::<(Spawned<()>, Point<Points>, f64)>);
     let opener = change.clone();
     let disabled = props.disabled;
     view()
@@ -2734,6 +2770,20 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                 // secondary button does).
                 .on_touch(move |e: &TouchEvent| {
                     let at = e.points.first().map(|p| p.page);
+                    // The hold came due: opens the menu at `page`.
+                    let held = {
+                        let on_hold = on_hold.clone();
+                        move |page: Point<Points>| {
+                            // The finger went to the menu: lifting it
+                            // presses nothing (no `onPress` or
+                            // `onPressUp`) and the trigger's `active:`
+                            // styles reset now.
+                            anchor.cancel_press();
+                            keyed.replace(None);
+                            point.set(Some(page));
+                            on_hold(true, OpenChangeReason::LongPress);
+                        }
+                    };
                     if is_system() {
                         preview.touched(e.phase);
                     }
@@ -2756,36 +2806,42 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                         // iOS opens its system menu itself: the hold is
                         // taken, with no timer.
                         TouchPhase::Start if takes && !opens_itself() => {
-                            let on_hold = on_hold.clone();
                             let page = at.unwrap_or_default();
                             let task = set_timeout(HOLD, move || {
-                                hold.replace(None);
-                                // The finger went to the menu: lifting it
-                                // presses nothing (no `onPress` or
-                                // `onPressUp`) and the trigger's `active:`
-                                // styles reset now.
-                                anchor.cancel_press();
-                                keyed.replace(None);
-                                point.set(Some(page));
-                                on_hold(true, OpenChangeReason::LongPress);
+                                if let Some((_, page, _)) = hold.replace(None) {
+                                    held(page);
+                                }
                             });
-                            if let Some((old, _)) = hold.replace(Some((task, page))) {
+                            if let Some((old, ..)) = hold.replace(Some((task, page, e.timestamp))) {
                                 old.cancel();
                             }
                         }
                         TouchPhase::Move => {
                             let moved = hold.with(|h| {
-                                h.as_ref().zip(at).is_some_and(|((_, from), to)| {
+                                h.as_ref().zip(at).is_some_and(|((_, from, _), to)| {
                                     let (dx, dy) = (to.x.0 - from.x.0, to.y.0 - from.y.0);
                                     dx * dx + dy * dy > SLOP * SLOP
                                 })
                             });
-                            if moved && let Some((old, _)) = hold.replace(None) {
+                            if moved && let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
                             }
                         }
+                        // A release that comes after the hold was due opens
+                        // the menu even if the hold's timer has not run yet:
+                        // the engine handles queued input before the timers
+                        // that came due, so a slow frame would otherwise
+                        // lose the long press (#5966).
+                        TouchPhase::End => {
+                            if let Some((old, page, start)) = hold.replace(None) {
+                                old.cancel();
+                                if e.timestamp - start >= HOLD.as_secs_f64() * 1000.0 {
+                                    held(page);
+                                }
+                            }
+                        }
                         _ => {
-                            if let Some((old, _)) = hold.replace(None) {
+                            if let Some((old, ..)) = hold.replace(None) {
                                 old.cancel();
                             }
                         }

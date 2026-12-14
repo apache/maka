@@ -65,6 +65,50 @@ final class SystemUi {
     }
 
     /**
+     * Hides the status and navigation bars of {@code root}'s window while a page holds the screen
+     * ({@code element.requestFullscreen()} in a web view); a swipe from the edge shows them for a moment, as in a
+     * browser's full screen. Returns what {@link #restoreBars} puts back (null: nothing was changed).
+     */
+    @SuppressWarnings("deprecation")
+    static int[] hideBars(View root) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = root.getWindowInsetsController();
+            if (c == null) return null;
+            int bars = WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars();
+            WindowInsets insets = root.getRootWindowInsets();
+            int shown = 0;
+            if (insets == null || insets.isVisible(WindowInsets.Type.statusBars())) {
+                shown |= WindowInsets.Type.statusBars();
+            }
+            if (insets == null || insets.isVisible(WindowInsets.Type.navigationBars())) {
+                shown |= WindowInsets.Type.navigationBars();
+            }
+            int[] before = {c.getSystemBarsBehavior(), shown};
+            c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            c.hide(bars);
+            return before;
+        }
+        int flags = root.getSystemUiVisibility();
+        root.setSystemUiVisibility(flags | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        return new int[] {flags};
+    }
+
+    /** Shows the bars {@link #hideBars} hid on {@code root}'s window again, as they were. */
+    @SuppressWarnings("deprecation")
+    static void restoreBars(View root, int[] before) {
+        if (before == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = root.getWindowInsetsController();
+            if (c == null) return;
+            c.setSystemBarsBehavior(before[0]);
+            if (before[1] != 0) c.show(before[1]);
+            return;
+        }
+        root.setSystemUiVisibility(before[0]);
+    }
+
+    /**
      * An alert, or with {@code sheet} a list of actions. Answers with
      * {@link Native#DIALOG}: the button index, or -1 when dismissed.
      * Alerts map buttons as React Native does: the last is positive, the

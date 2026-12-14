@@ -753,7 +753,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         );
     }
     let args: Vec<String> = if single {
-        std::env::args().collect()
+        // As `links::launch_args`: `args` panics on an argument that is not UTF-8.
+        std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
     } else if links {
         crate::links::launch_args(&options.schemes, &options.file_types)
     } else {

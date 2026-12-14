@@ -1244,10 +1244,5 @@ pub(super) async fn project(
         }
         _ => {}
     }
-    for row in &mut result {
-        if row.chunk.role == Role::ToolResult {
-            super::media::describe_source(reader, item, row, stop).await?;
-        }
-    }
     Ok(result)
 }

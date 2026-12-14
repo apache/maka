@@ -20,8 +20,11 @@
 import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
 import {
   cleanup,
+  createMotion,
   effect,
+  nativeComponent,
   Overlay,
+  platform,
   reduceMotion,
   safeAreaInsets,
   signal,
@@ -122,7 +125,7 @@ import {
   startSessionsStore,
   type ScopedSession,
 } from './state/sessions';
-import { type } from './theme/tokens';
+import { motion, type } from './theme/tokens';
 import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
@@ -1174,6 +1177,34 @@ function MirrorPage(props: {
   );
 }
 
+const LaunchMark = nativeComponent('MakaLaunchMark', { props: [] });
+
+function LaunchSurface() {
+  const visible = signal(true);
+  const fade = createMotion();
+  effect(() => {
+    if (!isBootstrapped()) return;
+    void fade.play('fadeOut', { duration: motion.fast }).then(() => visible.set(false));
+  });
+  return (
+    <If when={visible()}>
+      <LaunchMark
+        accessibilityElementsHidden
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          pointerEvents: 'none',
+          backgroundColor: token('canvas'),
+          ...fade.style,
+        }}
+      />
+    </If>
+  );
+}
+
 export function App() {
   const insets = safeAreaInsets();
   const pairingModalPresented = signal(false);
@@ -1186,10 +1217,7 @@ export function App() {
 
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
-      <If
-        when={isBootstrapped()}
-        else={<View style={{ flex: 1, backgroundColor: token('canvas') }} />}
-      >
+      <If when={isBootstrapped()}>
         <View style={{ flex: 1 }}>
           <If when={hostBootstrapError()}>
             <View style={{ paddingTop: insets().top + 16 }}>
@@ -1227,6 +1255,10 @@ export function App() {
             </Dialog>
           </If>
         </View>
+      </If>
+
+      <If when={platform.os === 'ios'}>
+        <LaunchSurface />
       </If>
 
       <If when={!(hasPairedHosts() && isPairingModalOpen())}>

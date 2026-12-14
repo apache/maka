@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, Scroll, Text, token, View, windowSize } from 'nsh';
+import { computed, Scroll, Text, token, View } from 'nsh';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { checkoutLabel, type createChatProjects, projectName } from '../../state/chatProjects';
@@ -100,7 +100,7 @@ export function ProjectFilter(props: { projects: Projects }) {
       <Sheet
         open={projects.open()}
         accessibilityLabel={tr('Projects')}
-        detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+        detents={['large']}
         onOpenChange={({ open }) => projects.open.set(open)}
         backdropStyle={{ backgroundColor: token('scrim') }}
         popupStyle={{

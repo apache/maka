@@ -384,7 +384,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   dropdown under its field) can be touched where they are drawn: UIKit and Android only look for a touch's target
   inside a view's bounds, so the core mounts, for each view whose descendants reach outside it, the area they cover
   (`MountItem::Overflow`, in the view's coordinates, from the layout frames and the descendants' `hitSlop`, only
-  when it changes; clipping views, scroll views, lists and stacks have none). A child's slop reaching out of its parent
+  when it changes; clipping views, scroll views, lists and stacks have none). When a view is made after layout
+  (a paced list row, culled content or a command for it) or reclaimed, the same batch updates the hit areas of its
+  ancestors, as it does when hit slop changes without layout (`Core::flush_overflow`). A child's slop reaching out of its parent
   so takes touches through every view around it that does not clip; siblings keep their order (the topmost first). `NshView`'s `hitTest` looks in its subviews when the point is outside its
   bounds (and hit slop) but in that area, and never returns the view itself there; Android's `Box` delivers the touch
   (and the rest of the gesture) to the child whose area holds it, which passes it on to its children only, and the touch
@@ -503,7 +505,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   field's error line), looked up the same way into `Accessibility::described_by`; while that element is there, its
   text (its labels and texts, the hidden ones left out) is also `Accessibility::description`, in the place of the
   element's own `accessibilityDescription`, so every platform reads it where it reads a description; the web also
-  sets `aria-describedby` on the focused element. Views without a label read their texts. The props go as one `MountItem::ViewProps`, except
+  sets `aria-describedby` on the focused element. Views without a label read their texts. An element with a `tooltip`
+  and no name of its own (no `accessibilityLabel`, no labels or texts inside it: an icon-only button) takes the
+  tooltip's text as its `Accessibility::label` while the tooltip is plain text (texts in views only), as the web's
+  `title` does; the element's own label is kept apart and wins (`core/relations.rs`). The props go as one `MountItem::ViewProps`, except
   a label changing alone on mounted props (one that follows app state: a count, a price), which goes as
   `MountItem::AccessibilityLabel`. Android tells TalkBack when new props change what a mounted view's node says,
   as its own widgets do (`A11y.changed`, the choice in `A11yChanges`): a new state description (mixed, expanded,
@@ -939,6 +944,17 @@ put `html { overflow: hidden !important; }` in each document (Android from `WebB
 as the document starts and when the prop changes, never by keeping moves from the
 WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
 and trackpad scrolls from the page.
+
+A page's own full-screen request (`element.requestFullscreen()`, a video's full-screen
+button) needs no prop or capability. iOS and macOS turn on `WKPreferences`'
+`elementFullscreenEnabled` and WebKit takes the screen. Android's `WebBox` puts the view
+WebView hands to `WebChromeClient.onShowCustomView` over the root view of the web view's
+window (the activity's, or a modal's dialog) and hides the system bars
+(`SystemUi.hideBars`) until `onHideCustomView`. While it is up, Back leaves it before
+anything else (`Mounter.handleBack`, `ModalHost.backPressed`) and the status bar the app
+asks for waits until it ends. Windows and Linux do not handle the request yet: WebView2
+shows the element at the web view's own size, and WebKitGTK's default handler is left as
+it is.
 
 
 

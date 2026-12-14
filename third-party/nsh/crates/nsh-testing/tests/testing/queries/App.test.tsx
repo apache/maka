@@ -40,6 +40,15 @@ test("waits for what goes away and for a condition", async () => {
   await expect(() => app.waitUntil(() => false, { timeout: 100 })).rejects.toMatchObject({ code: "ETIMEDOUT" });
 });
 
+test("a wait or timeout that is no length of time rejects", async () => {
+  const app = await open("./App.tsx");
+  for (const ms of [NaN, Infinity, Number.MAX_VALUE, 1e22]) {
+    await expect(() => app.wait(ms)).rejects.toThrow("a time is milliseconds");
+    await expect(() => app.waitFor("Milk", { timeout: ms })).rejects.toThrow("a time is milliseconds");
+    await expect(() => app.waitUntil(() => true, { timeout: ms })).rejects.toThrow("a time is milliseconds");
+  }
+});
+
 test("text selectors take a regex", async () => {
   const app = await open("./App.tsx");
   expect(app.count("text:/^(Milk|Eggs)$/")).toBe(2);

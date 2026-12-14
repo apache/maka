@@ -803,7 +803,18 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
     } else {
         window.makeKeyAndOrderFront(None);
         crate::popup::make_first_responder(window, Some(surface.root.ns()));
-        NSApplication::sharedApplication(surface.mtm).activate();
+        // Launch Services brings the app front itself unless the launch
+        // asked it not to (`open -g`, #5491); a process that ran the app
+        // directly leaves it to the app.
+        let app = NSApplication::sharedApplication(surface.mtm);
+        if !crate::window::launch_left_to_system(app.isActive()) {
+            app.activate();
+        }
+        if !app.isActive() {
+            // Shown without the app coming front, as `order_front` shows a
+            // window of an inactive app.
+            window.orderFrontRegardless();
+        }
     }
     crate::box_none::shown(window);
 }
@@ -972,8 +983,11 @@ define_class!(
             }
             // A link opened while the app runs brings it forward. The host
             // stays hidden: the app's `reopen` listeners open or focus the
-            // window they want.
-            app.activate();
+            // window they want. One that launched the app leaves it to
+            // Launch Services (`open -g <url>`, #5491).
+            if !crate::window::launch_left_to_system(app.isActive()) {
+                app.activate();
+            }
             let surface = RUNNING.with(|running| {
                 running
                     .borrow()
@@ -1656,6 +1670,7 @@ fn run_window(
     options.notifications = true;
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
+    crate::window::note_launch();
     let app = NSApplication::sharedApplication(mtm);
     let policy = activation_policy(&options);
     app.setActivationPolicy(policy);

@@ -11,7 +11,7 @@ use nsh_core::{
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle, ReservedRegion, ReservedRegions},
 };
-use nsh_dev::protocol::{ClockChange, TestStep};
+use nsh_dev::protocol::{ClockChange, TestStep, ViewStyle};
 use serde_json::Value;
 
 use crate::{
@@ -76,6 +76,13 @@ pub(crate) trait Driver: Send {
         }))
     }
     fn hover(&mut self, selector: &str) -> Result<(), String>;
+    /// A mouse wheel turns over the middle of `selector` by `delta` points
+    /// (positive: content moves up / left, as DOM's `deltaY`/`deltaX`),
+    /// carrying the modifier keys `hold_keys` holds.
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        let _ = (selector, delta);
+        Err(headless_only("wheel"))
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String>;
     /// Pastes `content` into the input `selector` names, as the user's
     /// paste does with it on the clipboard.
@@ -118,6 +125,12 @@ pub(crate) trait Driver: Send {
     fn set_reserved_regions(&mut self, regions: Vec<ReservedRegion>) -> Result<(), String> {
         let _ = regions;
         Err(headless_only("setReservedRegions"))
+    }
+    /// The software keyboard over the viewport becomes `height` points tall
+    /// (`keyboardFrame()`), as the platform reports it.
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let _ = height;
+        Err(headless_only("setKeyboardHeight"))
     }
     /// The OS asks the app to show itself (`Application.on("reopen")`).
     fn reopen(&mut self) -> Result<(), String> {
@@ -213,7 +226,27 @@ pub(crate) trait Driver: Send {
     fn shows(&mut self, selector: &str) -> Result<bool, String>;
     fn value(&mut self, selector: &str) -> Result<Option<String>, String>;
     fn span_style(&mut self, selector: &str) -> Result<ResolvedTextStyle, String>;
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String>;
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String>;
+    /// The registered native component the view `selector` names hosts
+    /// (`app.nativeProps`). A real platform runs the component itself.
+    fn native_component(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+        let _ = selector;
+        Err(headless_only("`nativeProps()`"))
+    }
+    /// The native component `selector` names emits its event `name` with
+    /// `data` (`app.nativeEvent`), which then settles.
+    fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        let _ = (name, data);
+        Err(headless_only(&format!("`nativeEvent({selector:?})`")))
+    }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String>;
     fn accessibility(
         &mut self,
@@ -317,6 +350,9 @@ impl Driver for Headless {
     fn hover(&mut self, selector: &str) -> Result<(), String> {
         Headless::hover(self, selector)
     }
+    fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
+        Headless::wheel(self, selector, delta)
+    }
     fn right_click(&mut self, selector: &str) -> Result<(), String> {
         Headless::right_click(self, selector)
     }
@@ -376,6 +412,10 @@ impl Driver for Headless {
         self.set_environment(&what, |e| {
             e.reserved_regions = ReservedRegions::new(regions)
         })
+    }
+    fn set_keyboard_height(&mut self, height: Points) -> Result<(), String> {
+        let what = format!("setKeyboardHeight({})", height.0);
+        self.set_environment(&what, |e| e.keyboard_height = height)
     }
     fn reopen(&mut self) -> Result<(), String> {
         Headless::reopen(self)
@@ -479,9 +519,27 @@ impl Driver for Headless {
         self.catch_up();
         self.screen().span_style(selector)
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
         self.catch_up();
-        self.screen().view_style(selector)
+        Ok(self
+            .screen()
+            .view_style_with_shadows(selector)?
+            .map(crate::style_protocol::view_style))
+    }
+    fn native_component(
+        &mut self,
+        selector: &str,
+    ) -> Result<Option<crate::screen::NativeComponent>, String> {
+        self.catch_up();
+        self.screen().native_component(selector)
+    }
+    fn native_event(
+        &mut self,
+        selector: &str,
+        name: &str,
+        data: nsh_core::JsonValue,
+    ) -> Result<(), String> {
+        Headless::native_event(self, selector, name, data)
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.catch_up();
@@ -979,15 +1037,10 @@ impl Driver for Remote {
             selector: selector.into(),
         })
     }
-    fn view_style(&mut self, selector: &str) -> Result<Option<crate::screen::ViewStyle>, String> {
-        let style: Option<nsh_dev::protocol::ViewStyle> = self.query(TestStep::ViewStyle {
+    fn view_style(&mut self, selector: &str) -> Result<Option<ViewStyle>, String> {
+        self.query(TestStep::ViewStyle {
             selector: selector.into(),
-        })?;
-        Ok(style.map(|s| crate::screen::ViewStyle {
-            background_color: s.background_color,
-            opacity: s.opacity,
-            effective_opacity: s.effective_opacity,
-        }))
+        })
     }
     fn layout(&mut self, selector: &str) -> Result<Option<nsh_dev::protocol::ViewLayout>, String> {
         self.query(TestStep::Layout {

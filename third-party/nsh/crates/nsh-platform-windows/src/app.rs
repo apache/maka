@@ -21,7 +21,7 @@ use windows::{
         System::Ole::OleInitialize,
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
-            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+            WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, PostQuitMessage},
         },
     },
     core::HSTRING,
@@ -105,6 +105,10 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 
 /// What [`run_app`] runs.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one source per view; keep the public constructor API without allocation"
+)]
 pub enum AppSource {
     /// A Rust app: its root component.
     Rust(Root),
@@ -793,6 +797,34 @@ pub fn quit_app() {
     with_running_view(|view| crate::chrome::quit(&view.surface));
 }
 
+fn run_on_ui_thread<F>(work: F) -> std::process::ExitCode
+where
+    F: FnOnce() -> std::process::ExitCode + Send + 'static,
+{
+    let (done, ended) = std::sync::mpsc::channel();
+    let ui = std::thread::Builder::new()
+        .name("nsh-ui".into())
+        // Deep view trees recurse in drawing and hit testing.
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let code = work();
+            let _ = done.send(code);
+            // Keep the UI thread alive until process exit so post-OleUninitialize
+            // COM/Direct2D thread-local destructors do not run during thread teardown.
+            loop {
+                std::thread::park();
+            }
+        });
+    if let Err(err) = ui {
+        fatal_error(&format!("Cannot start the UI thread: {err}"));
+        return std::process::ExitCode::FAILURE;
+    }
+    match ended.recv() {
+        Ok(code) => code,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+
 fn run(
     start: Start,
     mut options: AppOptions,
@@ -801,10 +833,10 @@ fn run(
     /// The app, moved to the UI thread.
     struct Job(Start, AppOptions, Option<ActivationHandler>);
     // SAFETY: the options hold `Rc`s (the native components), so they are
-    // not `Send`. They move to the UI thread whole while this thread waits
-    // for its run to end and never touches them; the process ends then,
-    // so clones the caller kept are never used again and the reference
-    // counts are never changed from two threads at once.
+    // not `Send`. They move to the UI thread whole while this thread blocks
+    // in `ended.recv()` without touching any clones; `work` drops `job`
+    // completely on the UI thread before signaling `done`, establishing a
+    // happens-before edge before `run` returns to the caller.
     unsafe impl Send for Job {}
     let _instance = if options.single_instance && options.preclaimed_instance.is_none() {
         match crate::claim_single_instance(&options.app_id, options.instance_key.as_deref()) {
@@ -819,30 +851,10 @@ fn run(
         None
     };
     let job = Job(start, options, on_active);
-    let (done, ended) = std::sync::mpsc::channel();
-    let ui = std::thread::Builder::new()
-        .name("nsh-ui".into())
-        // Deep view trees recurse in drawing and hit testing.
-        .stack_size(8 << 20)
-        .spawn(move || {
-            let job = job;
-            let code = run_on_this_thread(job.0, job.1, job.2);
-            let _ = done.send(code);
-            // The process ends while this thread waits (below).
-            loop {
-                std::thread::park();
-            }
-        });
-    if let Err(err) = ui {
-        fatal_error(&format!("Cannot start the UI thread: {err}"));
-        return std::process::ExitCode::FAILURE;
-    }
-    // The run has ended (or the UI thread panicked, dropping `done`): the
-    // process ends with the UI thread still waiting, as the doc above says.
-    let succeeded = ended
-        .recv()
-        .is_ok_and(|code| code == std::process::ExitCode::SUCCESS);
-    std::process::exit(if succeeded { 0 } else { 1 })
+    run_on_ui_thread(move || {
+        let job = job;
+        run_on_this_thread(job.0, job.1, job.2)
+    })
 }
 
 /// Whether the app was started with
@@ -1015,7 +1027,19 @@ fn run_on_this_thread(
     *RUNNING_UI.lock().unwrap() = Some(crate::window::UiThread::current());
     match start {
         Start::Source(AppSource::Rust(root)) => view.load(App::Rust(root)),
-        Start::Source(AppSource::Bundle(bundle)) => view.load(App::Js(bundle)),
+        Start::Source(AppSource::Bundle(bundle)) => {
+            // A bundle that fails to load runs no JS, so nothing opens the
+            // app's windows: say so and quit, rather than leave a process
+            // with no window (a bundle that calls a runtime it was not
+            // built for: an export of `nsh:rt` this runner does not have).
+            let title = options.title.clone();
+            view.surface().set_load_failed(Box::new(move |message| {
+                fatal_error(&format!("{title} could not start.\n\n{message}"));
+                // SAFETY: a plain call on this, the UI thread.
+                unsafe { PostQuitMessage(1) };
+            }));
+            view.load(App::Js(bundle))
+        }
         #[cfg(feature = "dev")]
         Start::Source(AppSource::DevServer(url)) => crate::dev::start(&view, url),
         Start::Config(config) => view.load_with_config(*config),
@@ -1029,8 +1053,9 @@ fn run_on_this_thread(
         view.show();
     }
     let code = crate::window::run_loop();
-    // `run` ends in std::process::exit on the caller thread, so this explicit
-    // UI-thread cleanup must happen before the result crosses that boundary.
+    // The UI thread stays parked after returning the exit code so COM TLS
+    // destructors do not run post-OleUninitialize, so this explicit UI-thread
+    // cleanup must happen before the result crosses back to the caller.
     crate::tray::remove();
     view.surface.activation_changed(false);
     *RUNNING_UI.lock().unwrap() = None;
@@ -1395,5 +1420,35 @@ mod tests {
         assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
         #[cfg(feature = "dev")]
         assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
+    }
+
+    #[test]
+    fn run_on_ui_thread_returns_exit_code_after_dropping_work_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let code = run_on_ui_thread(move || {
+            let _held = flag;
+            std::process::ExitCode::SUCCESS
+        });
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "work state must be dropped on the UI thread before returning"
+        );
+
+        let failed = run_on_ui_thread(|| std::process::ExitCode::FAILURE);
+        assert_eq!(failed, std::process::ExitCode::FAILURE);
+
+        let panicked = run_on_ui_thread(|| panic!("simulated UI thread panic"));
+        assert_eq!(panicked, std::process::ExitCode::FAILURE);
     }
 }

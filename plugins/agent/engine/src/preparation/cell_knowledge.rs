@@ -60,10 +60,11 @@ pub async fn project_cell_knowledge(
     cell: CellId,
     children: &BTreeMap<Uuid, CellChild>,
     language: Language,
-    modalities: maka_agent_facts::configuration::InputModalities,
+    media_projection: super::MediaProjection,
     resources: &ModelPreparationResources,
     cancellation: &CancellationToken,
 ) -> Result<(Message, Vec<ContentRef>), RunError> {
+    let modalities = media_projection.modalities;
     check(cancellation)?;
     let mut remaining = INLINE_BYTES;
     let originals = OriginalChild {
@@ -248,7 +249,7 @@ pub async fn project_cell_knowledge(
                         &projection,
                         result.is_error,
                         language,
-                        modalities,
+                        media_projection,
                         resources,
                         cancellation,
                     )

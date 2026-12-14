@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { inputModality, mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Editor, Input } from "nsh/base";
 
@@ -14,6 +14,7 @@ function App() {
       <View class="absolute inset-0 bg-red-300"><Input testID="over" value={over()} onChange={e => over.set(e.value)} class="h-8" /></View>
     </View>
     <Text>{`under=${under()} over=${over()}`}</Text>
+    <Text>{`Input: ${inputModality() ?? "none"}`}</Text>
   </View>;
 }
 mount(() => <Window id="main">{App}</Window>);

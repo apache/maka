@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { messageDateTime, messageTime, tr } from './locale';
+import { messageDateTime, messageTime } from './localDayClock';
+import { tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
 import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
 import type { JSX, Signal } from 'nsh';
@@ -612,10 +613,7 @@ export function MessageRow({
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
         const timestamp = () => {
           const value = row().timestamp;
-          if (typeof value !== 'number') return '';
-          const date = new Date(value);
-          if (Number.isNaN(date.getTime())) return '';
-          return messageTime(value);
+          return typeof value === 'number' ? messageTime(value) : '';
         };
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
@@ -1046,7 +1044,14 @@ export function MessageRow({
                   <View
                     style={
                       compactChat
-                        ? { flexDirection: 'row-reverse', alignItems: 'center', gap: 8 }
+                        ? {
+                            width: '100%',
+                            flexDirection: 'row-reverse',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            justifyContent: 'flex-start',
+                            gap: 8,
+                          }
                         : undefined
                     }
                   >
@@ -1115,9 +1120,12 @@ export function MessageRow({
                         compactChat
                           ? {
                               flexDirection: 'row',
+                              flexWrap: 'wrap',
                               alignItems: 'center',
+                              justifyContent: 'flex-end',
                               gap: 5,
-                              flexShrink: 0,
+                              flexShrink: 1,
+                              minWidth: 0,
                             }
                           : {
                               alignSelf: 'flex-end',
@@ -1136,15 +1144,12 @@ export function MessageRow({
                     >
                       <If when={timestamp()}>
                         <Text
-                          tooltip={
-                            compactChat
-                              ? textTooltip(() =>
-                                  row().timestamp != null
-                                    ? messageDateTime(row().timestamp!)
-                                    : undefined,
-                                )
-                              : undefined
-                          }
+                          tooltip={textTooltip(() => {
+                            const value = row().timestamp;
+                            return typeof value === 'number' && Number.isFinite(value)
+                              ? messageDateTime(value)
+                              : undefined;
+                          })}
                           style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}

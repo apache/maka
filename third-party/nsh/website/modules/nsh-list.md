@@ -103,6 +103,7 @@ interface ReadonlyListSource<T> {
 | `loadMoreThreshold` | `number` | `1` | How close to the end (in viewport lengths) `onLoadMore` fires. |
 | `onLoadMoreAtStart` | `() => void` | | Called when the start comes within `loadMoreAtStartThreshold` viewports after the user or a scroll command moved the list: load what comes before the first item. |
 | `loadMoreAtStartThreshold` | `number` | `1` | How close to the start (in viewport lengths) `onLoadMoreAtStart` fires. |
+| `onPrefetch` | `(e: { first: number; last: number }) => void` | | Called as rows come within a few rows past the rendered ones, in the direction the list scrolls: items `first` to `last` are next. |
 | `refreshing` | `boolean` | | The pull-to-refresh spinner shows. |
 | `onRefresh` | `() => void` | | Enables pull to refresh; set `refreshing` while you load. |
 | `refreshIndicator` | `{ height: number }` | | The app draws its own pull-to-refresh indicator, `height` tall, in place of the spinner. |
@@ -156,6 +157,7 @@ interface ViewabilityConfig {
 | Event | Payload | When |
 |---|---|---|
 | `onScroll` | `ScrollEvent`: `{ offset, contentSize, size, zoomScale }` | While scrolling. |
+| `onContentSizeChange` | `{ size }`: `{ width, height }` | The laid-out content's size changed, after visible rows finish measuring. |
 | `onScrollDragStart` | `{ offset }` | A drag starts. |
 | `onScrollDragEnd` | `{ offset }` | The finger lifts. |
 | `onMomentumStart` | `{ offset }` | A glide starts after the drag. |

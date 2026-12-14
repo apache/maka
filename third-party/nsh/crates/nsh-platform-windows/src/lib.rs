@@ -44,6 +44,7 @@ mod fps;
 mod geom;
 mod gfx;
 mod global_shortcut;
+mod gpu_view;
 mod image;
 mod input;
 mod keyboard;
@@ -107,5 +108,6 @@ pub use crate::{
         Wheel,
     },
     presenting::{ElementBounds, element_bounds, presenting_window},
+    system::system_locale_settings,
     text::DWriteTextEngine,
 };

@@ -253,6 +253,23 @@ pub struct AccessibilityValue {
     pub now: Option<f32>,
     /// A textual description of the value; wins over the range.
     pub text: Option<Arc<str>>,
+    /// The selection in [`AccessibilityValue::text`], as UTF-16 offsets
+    /// (start, end), of an input that stands for text it does not hold:
+    /// an editor's keyboard sink, whose own text and selection are the
+    /// keyboard's context, not the document. With it the platform reports
+    /// the element as the text box its parent view is (its frame), this
+    /// selection, and [`AccessibilityValue::text_selection_rects`] as the
+    /// bounds of the selected range (nsh#5292).
+    ///
+    /// The editors' channel to the platform inputs, not app API.
+    #[doc(hidden)]
+    pub text_selection: Option<(u32, u32)>,
+    /// Where [`AccessibilityValue::text_selection`] is drawn, relative to
+    /// the element's own origin (the sink moves with the caret and the
+    /// scroll, so scrolling changes neither): the caret's rect for an
+    /// empty selection, else one rect per line of it.
+    #[doc(hidden)]
+    pub text_selection_rects: Arc<[crate::geometry::Bounds<crate::geometry::Points>]>,
 }
 
 /// How changes of an element are announced (Android `accessibilityLiveRegion`).

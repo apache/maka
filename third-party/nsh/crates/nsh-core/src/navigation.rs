@@ -37,10 +37,19 @@ pub fn ease(t: f64) -> f32 {
 pub fn screen_motion(animation: ScreenAnimation, reduce_motion: bool) -> Option<(Duration, bool)> {
     match animation {
         ScreenAnimation::None => None,
-        ScreenAnimation::Fade => Some((FADE, true)),
+        // A page fades around its shared elements.
+        ScreenAnimation::Fade | ScreenAnimation::Shared => Some((FADE, true)),
         ScreenAnimation::Default if reduce_motion => Some((FADE, true)),
         ScreenAnimation::Default => Some((SLIDE, false)),
     }
+}
+
+/// The payload of `onTransitionStart`, `onTransitionEnd` and
+/// `onGestureCancel`: `closing`, the page is going (popped) rather than
+/// coming in (pushed).
+#[doc(hidden)]
+pub fn transition_payload(closing: bool) -> EventPayload {
+    EventPayload::Map(vec![("closing", PayloadValue::Bool(closing))])
 }
 
 /// How a modal comes and goes: the duration and whether it fades;
@@ -463,6 +472,10 @@ mod tests {
         assert_eq!(
             screen_motion(ScreenAnimation::Default, true),
             Some((FADE, true))
+        );
+        assert_eq!(
+            screen_motion(ScreenAnimation::Shared, false),
+            screen_motion(ScreenAnimation::Fade, false)
         );
         assert_eq!(
             screen_motion(ScreenAnimation::Fade, false),

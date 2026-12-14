@@ -1250,6 +1250,8 @@ pub(crate) fn publish(args: &Args, platform: ApplePlatform) -> anyhow::Result<()
     let app_id = args.account.app_id(platform)?;
     let credentials = args.account.credentials()?;
     let store = if args.testflight_only && args.beta_groups.is_empty() {
+        // TestFlight needs no listing; the package and the explicit or
+        // already-read app id are enough.
         crate::store::read(&args.account.entry).unwrap_or_default()
     } else {
         crate::store::read(&args.account.entry)?
@@ -1257,6 +1259,9 @@ pub(crate) fn publish(args: &Args, platform: ApplePlatform) -> anyhow::Result<()
     let mut file = File::open(&args.ipa).with_context(|| format!("open {kind}"))?;
     let size = file.metadata()?.len();
     let ipa = Package::read(platform, &mut file)?;
+    // The package is self-contained and may be published away from the app's
+    // source: this comparison is advisory, so a manifest that does not read
+    // does not stop the upload (the store listing read above does when needed).
     if let Ok(config) = crate::package::read_config(&crate::store::app_entry(&args.account.entry))
         && let Some(version) = &config.version
         && version != &ipa.version
