@@ -1068,6 +1068,19 @@ impl Handler for Agent {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.mark_bot_read(decode(input)?).await?)
             }),
+            "respondBotChoice" => box_rpc(&mut args, |owner, input, context| async move {
+                let input: BotChoiceRespond = decode(input).map_err(HandlerError::from)?;
+                let operation = context
+                    .operation()
+                    .ok_or("agent_mutation_required")
+                    .map_err(HandlerError::from)?;
+                owner
+                    .respond_bot_choice(input, operation, context.scope())
+                    .await
+                    .map_err(HandlerError::from)?
+                    .complete(&context)
+                    .map_err(HandlerError::from)
+            }),
             "botOutbox" => json_rpc(&mut args, |owner, input, _context| async move {
                 encode(owner.bot_outbox(&decode(input)?).await?)
             }),
@@ -1078,7 +1091,15 @@ impl Handler for Agent {
                 loop {
                     changes.borrow_and_update();
                     let page = owner.bot_outbox(&input).await?;
-                    let observed = (page.session_id.clone(), page.through, page.read_through);
+                    let observed = (
+                        page.session_id.clone(),
+                        page.through,
+                        page.read_through,
+                        page.discovery_link.as_ref().map(|link| link.revision),
+                        page.choice_resolution
+                            .as_ref()
+                            .map(|update| update.revision),
+                    );
                     if through.as_ref() != Some(&observed) {
                         through = Some(observed);
                         context.emit(encode(page)?).await?;

@@ -4671,5 +4671,16 @@
   "Start task from note": "Aufgabe aus Notiz starten",
   "Change note status": "Notizstatus ändern",
   "Clear status": "Status entfernen",
-  "Current conversation cannot accept input right now": "Die aktuelle Unterhaltung kann derzeit keine Eingaben annehmen"
+  "Current conversation cannot accept input right now": "Die aktuelle Unterhaltung kann derzeit keine Eingaben annehmen",
+  "Single choice": "Einzelauswahl",
+  "Multiple choice": "Mehrfachauswahl",
+  "Decided": "Entschieden",
+  "Add a note (optional)": "Notiz hinzufügen (optional)",
+  "Submit decision": "Entscheidung absenden",
+  "Selected": "Ausgewählt",
+  "Workspace is unavailable right now. Try again.": "Der Arbeitsbereich ist derzeit nicht verfügbar. Bitte erneut versuchen.",
+  "Model is unavailable right now. Try again.": "Das Modell ist derzeit nicht verfügbar. Bitte erneut versuchen.",
+  "That option is no longer valid.": "Diese Option ist nicht mehr gültig.",
+  "Your note is too long. Shorten it and try again.": "Ihre Notiz ist zu lang. Kürzen Sie sie und versuchen Sie es erneut.",
+  "Could not submit your decision. Try again.": "Ihre Entscheidung konnte nicht gesendet werden. Bitte erneut versuchen."
 }

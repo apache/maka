@@ -196,6 +196,26 @@ impl PreparedAgentSend {
         }
         Ok(queued)
     }
+
+    pub(super) fn execute_for_bot_choice(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> Result<(Prepared<maka_agent_state::queue::QueueCommit>, bool), StoreError> {
+        self.validate_workspace(connection)?;
+        let (copy_changed, copy_notification) = match &self.copies {
+            Some(copies) => copies.execute(connection)?,
+            None => (false, maka_event_log::writeback::Notification::NONE),
+        };
+        let (mut queued, steered) = self.queue.execute_for_bot_choice(connection)?;
+        queued.changed |= copy_changed;
+        queued.notification = queued.notification.combine(copy_notification);
+        if let Some(completion) = &self.completion {
+            let registered = completion.execute(connection)?;
+            queued.changed |= registered.changed;
+            queued.notification = queued.notification.combine(registered.notification);
+        }
+        Ok((queued, steered))
+    }
 }
 
 impl Statement for PreparedAgentSend {

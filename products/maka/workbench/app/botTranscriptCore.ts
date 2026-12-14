@@ -36,6 +36,8 @@ type Query = (
   isBot: boolean;
   through: number;
   discoveryLink?: ServiceMethods['agent']['botOutbox']['output']['discoveryLink'];
+  choiceResolution?: ServiceMethods['agent']['botOutbox']['output']['choiceResolution'];
+  choiceResolutions?: ServiceMethods['agent']['botOutbox']['output']['choiceResolutions'];
   nextAfter?: number | null;
   messages: BotTranscriptMessage[];
 }>;
@@ -45,6 +47,11 @@ type Subscribe = (
   input: { limit: number },
 ) => Promise<{ next(): Promise<any | null>; close(): Promise<void> }>;
 export type BotHost = { query: Query; subscribe: Subscribe };
+export type BotTranscriptChoiceResolution = NonNullable<
+  NonNullable<
+    ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices']
+  >['resolution']
+>;
 export type BotTranscriptMessage = {
   discovery?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['discovery'];
   sequence: number;
@@ -52,6 +59,7 @@ export type BotTranscriptMessage = {
   index: number;
   text: string;
   attachments?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['attachments'];
+  choices?: ServiceMethods['agent']['botOutbox']['output']['messages'][number]['choices'];
   at: number;
   turnId?: string;
 };
@@ -71,6 +79,7 @@ export function botTurnReply(messages: readonly BotTranscriptMessage[]): string 
   const latest = messages.at(-1);
   if (!latest) return undefined;
   if (latest.text.trim()) return latest.text;
+  if (latest.choices?.prompt?.trim()) return latest.choices.prompt;
   const atts = latest.attachments;
   if (!atts || atts.length === 0) return latest.text;
   return atts.length === 1 ? `[${atts[0]!.name}]` : `[${atts[0]!.name} +${atts.length - 1}]`;
@@ -120,7 +129,62 @@ export function createBotTranscriptCore(
   let stream: { close(): Promise<void> } | null = null;
   let cursor = 0;
   let linkRevision = 0;
+  let choiceResolutionRevision = 0;
   let latest: BotTranscriptMessage | null = null;
+  // Monotonic cache of terminal choice resolutions (keyed by `sequence:choiceId`) so an
+  // in-flight `catchUp` page returning an older snapshot can never regress a settled card back to null.
+  const knownResolutions = new Map<string, BotTranscriptChoiceResolution>();
+  const resolutionKey = (sequence: number, choiceId: string) => `${sequence}:${choiceId}`;
+
+  const preserveKnownResolution = (message: BotTranscriptMessage): BotTranscriptMessage => {
+    if (!message.choices) return message;
+    const key = resolutionKey(message.sequence, message.choices.id);
+    if (message.choices.resolution) {
+      knownResolutions.set(key, message.choices.resolution);
+      return message;
+    }
+    const known = knownResolutions.get(key);
+    return known ? { ...message, choices: { ...message.choices, resolution: known } } : message;
+  };
+
+  const patchChoiceResolution = (
+    sequence: number,
+    choiceId: string,
+    resolution: BotTranscriptChoiceResolution,
+    turnId?: string | null,
+  ): boolean => {
+    knownResolutions.set(resolutionKey(sequence, choiceId), resolution);
+    const updateMessage = (m: BotTranscriptMessage): BotTranscriptMessage => {
+      if (m.sequence !== sequence || !m.choices || m.choices.id !== choiceId) return m;
+      return { ...m, choices: { ...m.choices, resolution } };
+    };
+    let updated = false;
+    const targetTurnIds = turnId && byTurn.has(turnId) ? [turnId] : [...byTurn.keys()];
+    for (const id of targetTurnIds) {
+      const list = byTurn.get(id);
+      if (!list) continue;
+      let turnChanged = false;
+      const mapped = list.map((m) => {
+        const next = updateMessage(m);
+        if (next !== m) turnChanged = true;
+        return next;
+      });
+      if (turnChanged) {
+        byTurn = new Map(byTurn).set(id, mapped);
+        updated = true;
+        break;
+      }
+    }
+    if (latest) {
+      const nextLatest = updateMessage(latest);
+      if (nextLatest !== latest) {
+        latest = nextLatest;
+        updated = true;
+      }
+    }
+    if (updated) changed();
+    return updated;
+  };
 
   const catchUp = async (through: number, rebuild = false) => {
     let after = rebuild ? 0 : cursor;
@@ -129,18 +193,41 @@ export function createBotTranscriptCore(
     while (alive && after < through) {
       const page = await host.query('agent', 'botOutbox', { after, sessionId });
       if (!alive || !page.isBot || page.messages.length === 0) return false;
-      const next = new Map(turns);
-      for (const message of page.messages) {
+      // Start from the latest `byTurn` on incremental catchUp so patches applied while awaiting
+      // the page fetch are never overwritten by a stale local `turns` reference, without
+      // rebuilding untouched historical turn arrays on every page.
+      const next = new Map<string, BotTranscriptMessage[]>(rebuild ? turns : byTurn);
+      for (const rawMessage of page.messages) {
+        const message = preserveKnownResolution(rawMessage);
         after = message.sequence;
         if (!message.turnId) continue;
         last = message;
-        next.set(message.turnId, [...(next.get(message.turnId) ?? []), message]);
+        const existing = next.get(message.turnId) ?? [];
+        const existingIndex = existing.findIndex((item) => item.sequence === message.sequence);
+        if (existingIndex >= 0) {
+          const replaced = [...existing];
+          replaced[existingIndex] = message;
+          next.set(message.turnId, replaced);
+        } else {
+          next.set(message.turnId, [...existing, message]);
+        }
+      }
+      if (rebuild && (after >= through || page.nextAfter == null) && knownResolutions.size > 0) {
+        for (const [turnId, list] of next) {
+          let patched = false;
+          const updated = list.map((item) => {
+            const preserved = preserveKnownResolution(item);
+            if (preserved !== item) patched = true;
+            return preserved;
+          });
+          if (patched) next.set(turnId, updated);
+        }
       }
       turns = next;
       if (!rebuild || after >= through || page.nextAfter == null) {
         cursor = after;
         byTurn = turns;
-        latest = last;
+        latest = last ? preserveKnownResolution(last) : null;
         changed();
       }
       if (page.nextAfter == null) break;
@@ -152,12 +239,53 @@ export function createBotTranscriptCore(
     const head = await host.query('agent', 'botOutbox', { limit: 0, sessionId });
     if (!alive || !head.isBot) return;
     const link = head.discoveryLink;
-    if (link && link.revision !== linkRevision) {
-      if (cursor && link.revision !== linkRevision + 1) {
-        // After missed link edits, keep the old transcript visible until all replacement pages arrive.
-        if (await catchUp(head.through, true)) linkRevision = link.revision;
-        return;
+    const ring =
+      head.choiceResolutions && head.choiceResolutions.length > 0
+        ? head.choiceResolutions
+        : head.choiceResolution
+          ? [head.choiceResolution]
+          : [];
+    const latestChoice = ring.at(-1) ?? head.choiceResolution ?? null;
+    const latestChoiceRev = latestChoice?.revision ?? 0;
+
+    const missedLink = Boolean(
+      link && link.revision !== linkRevision && cursor && link.revision !== linkRevision + 1,
+    );
+
+    let pendingChoices: typeof ring = [];
+    let missedChoice = false;
+    if (latestChoice && latestChoiceRev > choiceResolutionRevision && cursor) {
+      pendingChoices = ring
+        .filter((entry) => entry.revision > choiceResolutionRevision)
+        .sort((a, b) => a.revision - b.revision);
+      let contiguous =
+        pendingChoices.length > 0 && pendingChoices[0]!.revision === choiceResolutionRevision + 1;
+      if (contiguous) {
+        for (let i = 1; i < pendingChoices.length; i += 1) {
+          if (pendingChoices[i]!.revision !== pendingChoices[i - 1]!.revision + 1) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (pendingChoices.at(-1)!.revision !== latestChoiceRev) {
+          contiguous = false;
+        }
       }
+      if (!contiguous) {
+        missedChoice = true;
+      }
+    }
+
+    if (missedLink || missedChoice) {
+      // After missed edits beyond the head ring buffer, keep the old transcript visible until
+      // all replacement pages arrive.
+      if (await catchUp(head.through, true)) {
+        if (link) linkRevision = link.revision;
+        if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+      }
+      return;
+    }
+    if (link && link.revision !== linkRevision) {
       const turn = link.turnId && byTurn.get(link.turnId);
       if (link.turnId && turn) {
         const update = (m: BotTranscriptMessage) =>
@@ -168,7 +296,15 @@ export function createBotTranscriptCore(
       }
       linkRevision = link.revision;
     }
-    await catchUp(head.through);
+    if (pendingChoices.length > 0) {
+      for (const entry of pendingChoices) {
+        patchChoiceResolution(entry.sequence, entry.choiceId, entry.resolution, entry.turnId);
+      }
+      choiceResolutionRevision = latestChoiceRev;
+    }
+    if (await catchUp(head.through)) {
+      if (latestChoiceRev > choiceResolutionRevision) choiceResolutionRevision = latestChoiceRev;
+    }
   };
 
   let ready: () => void = () => {};
@@ -293,6 +429,14 @@ export function createBotTranscriptCore(
     forTurn: (turnId: string): BotTranscriptMessage[] => byTurn.get(turnId) ?? [],
     turns: () => byTurn,
     latest: () => latest,
+    // Optimistic UI patch only; `watch`/`sync` remains the single source of truth for
+    // `choiceResolutionRevision` so out-of-order AlreadyResolved replies can never skip peer updates.
+    applyChoiceResolution: (
+      sequence: number,
+      choiceId: string,
+      resolution: BotTranscriptChoiceResolution,
+      turnId?: string | null,
+    ) => patchChoiceResolution(sequence, choiceId, resolution, turnId),
     close() {
       alive = false;
       resolveIdentified();

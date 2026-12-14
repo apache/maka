@@ -245,6 +245,10 @@ import {
   createBotTranscript,
 } from '../../../../products/maka/workbench/app/botTranscript';
 import { createScopedCatalog } from '../../../../products/maka/workbench/app/scopedCatalog';
+import type {
+  BotChoiceRespondInput,
+  BotChoiceRespondResultLike,
+} from '../../../../products/maka/workbench/app/botChoicesCore';
 import { BotNote, BotReply, BotWorking } from '../../../../products/maka/workbench/app/BotReply';
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
@@ -7082,6 +7086,41 @@ export function Conversation(props: ConversationProps) {
                 }
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
+                onSubmitChoice={
+                  formerBot()
+                    ? undefined
+                    : async (input: BotChoiceRespondInput): Promise<BotChoiceRespondResultLike> => {
+                        const attempt = await host.control('respondBotChoice', input);
+                        const reply = attempt.reply as OperationReply;
+                        if (
+                          reply.receipt.kind !== 'recorded' ||
+                          reply.receipt.outcome.kind !== 'returned'
+                        ) {
+                          throw new Error('bot_choice_outcome_unknown');
+                        }
+                        if (reply.receipt.outcome.result.kind === 'failure') {
+                          throw new Error(reply.receipt.outcome.result.diagnostic);
+                        }
+                        const result = reply.receipt.outcome.result
+                          .value as BotChoiceRespondResultLike;
+                        if (result.kind === 'resolved' || result.kind === 'already_resolved') {
+                          bot.applyChoiceResolution(
+                            result.sequence,
+                            result.choiceId,
+                            {
+                              selectedOptionIds: [...result.resolution.selectedOptionIds],
+                              selectedLabels: [...result.resolution.selectedLabels],
+                              note: result.resolution.note ?? undefined,
+                              resolvedAt: result.resolution.resolvedAt,
+                              messageId: result.resolution.messageId ?? undefined,
+                              turnId: result.resolution.turnId ?? undefined,
+                            },
+                            initial.turnId,
+                          );
+                        }
+                        return result;
+                      }
+                }
                 previewImage={props.previewImage}
                 openAttachment={props.openAttachment}
                 openLink={openLink}

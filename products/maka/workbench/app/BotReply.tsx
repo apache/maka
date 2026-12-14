@@ -25,6 +25,8 @@ import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
+import { BotChoiceCard, type BotChoiceSubmitHandler } from './BotChoiceCard';
+import { formatBotMessagePlainText } from './botChoicesCore';
 import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
@@ -87,6 +89,7 @@ export function BotReply(props: {
   multiSelect?: MessageMultiSelectHandle;
   previewImage?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
+  onSubmitChoice?: BotChoiceSubmitHandler;
 }) {
   const marked = signal<ReadonlySet<string>>(new Set());
   const segmentMatches = new Map<string, readonly string[]>();
@@ -112,6 +115,7 @@ export function BotReply(props: {
       <Each of={props.messages()} key={(message) => String(message.sequence)}>
         {(message) => {
           const segments = computed(() => splitSpecMarkdown(message().text));
+          const plainText = () => formatBotMessagePlainText(message());
           const hasText = () => isBotMessageExportable(message());
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
@@ -164,7 +168,7 @@ export function BotReply(props: {
           const runQuote = (selected: string | null) => {
             if (!props.quote) return;
             const trimmed = selected?.trim();
-            const text = trimmed ? selected! : message().text;
+            const text = trimmed ? selected! : plainText();
             if (!text.trim()) return;
             if (props.quote(message(), text) !== false && trimmed) selection.clear();
           };
@@ -359,7 +363,7 @@ export function BotReply(props: {
                               </If>
                               <MenuItem
                                 accessibilityLabel={tr('Copy message')}
-                                onSelect={() => copyText(message().text)}
+                                onSelect={() => copyText(plainText())}
                                 style={{ ...menuRowStyle(), minWidth: 160 }}
                                 hoverStyle={menuRowHoverStyle()}
                                 focusStyle={menuRowHoverStyle()}
@@ -434,7 +438,7 @@ export function BotReply(props: {
                           >
                             <MenuItem
                               accessibilityLabel={tr('Copy message')}
-                              onSelect={() => copyText(message().text)}
+                              onSelect={() => copyText(plainText())}
                               style={{ ...menuRowStyle(), minWidth: 160 }}
                               hoverStyle={menuRowHoverStyle()}
                               focusStyle={menuRowHoverStyle()}
@@ -487,6 +491,14 @@ export function BotReply(props: {
                     userScroll={props.userScroll}
                   />
                 </If>
+                <If when={Boolean(message().choices)}>
+                  <BotChoiceCard
+                    sessionId={props.sessionId}
+                    sequence={message().sequence}
+                    choices={() => message().choices!}
+                    onSubmit={props.onSubmitChoice}
+                  />
+                </If>
                 <If when={!!message().discovery && !!props.openInvestigation}>
                   <Button
                     accessibilityLabel={tr('Open investigation')}
@@ -522,7 +534,7 @@ export function BotReply(props: {
                         marginLeft: compactCopyInset,
                       }}
                     >
-                      <LocalMessageCopy text={() => message().text} />
+                      <LocalMessageCopy text={plainText} />
                       <If when={showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
@@ -557,7 +569,7 @@ export function BotReply(props: {
                     metrics={() => props.metrics!(message().at)}
                     copy={
                       <If when={hasText()}>
-                        <LocalMessageCopy text={() => message().text} />
+                        <LocalMessageCopy text={plainText} />
                       </If>
                     }
                     extra={

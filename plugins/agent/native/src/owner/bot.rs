@@ -110,6 +110,10 @@ struct Head {
     through: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery_link: Option<BotDiscoveryLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choice_resolution: Option<BotChoiceResolutionUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choice_resolutions: Vec<BotChoiceResolutionUpdate>,
 }
 /// One `SendUser` call. Calls are never evicted, so a reused `messageId` is always
 /// recognized.
@@ -267,6 +271,7 @@ impl maka_event_log::writeback::Statement for AppendBotOutbox {
                     index: index as u32,
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
+                    choices: item.choices.clone().map(|c| c.into_prompt(sequence)),
                     at: self.at,
                     turn_id: Some(self.turn.clone()),
                 })?),
@@ -342,8 +347,15 @@ fn message_key(session: &str, sequence: u64) -> String {
     format!("{}{sequence:020}", messages_prefix(session))
 }
 
+mod choices;
 mod publication;
 mod wake;
+
+pub(in crate::owner) use choices::{
+    BotChoiceImSelection, combine_bot_message_text_and_choices,
+    format_bot_choice_im_already_resolved, format_bot_choice_im_invalid,
+    parse_bot_choice_im_command, parse_bot_choice_im_selection,
+};
 
 #[derive(Clone)]
 struct LandmarkLabelCache {
@@ -363,6 +375,7 @@ pub(super) struct Bot {
     landmark_scan_count: std::sync::atomic::AtomicU64,
     creation: Arc<Mutex<()>>,
     changed: tokio::sync::watch::Sender<()>,
+    choice_locks: choices::BotChoiceLocks,
 }
 impl Bot {
     pub fn new(store: Arc<RootStore>, prefix: String) -> Self {
@@ -380,6 +393,7 @@ impl Bot {
             landmark_scan_count: std::sync::atomic::AtomicU64::new(0),
             creation: Arc::new(Mutex::new(())),
             changed: tokio::sync::watch::channel(()).0,
+            choice_locks: choices::BotChoiceLocks::default(),
         }
     }
     /// Read the registered Bot before any queued work is scheduled.
@@ -510,7 +524,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), or both. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user. This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 2..8 single/multi options, multiple cards may coexist across messages), or any combination. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -787,7 +801,11 @@ impl Bot {
                 let Some(turn_id) = message.turn_id.filter(|id| !id.is_empty()) else {
                     continue;
                 };
-                let label = landmark_preview_fields(&message.text, &message.attachments);
+                let label = landmark_preview_fields(
+                    &message.text,
+                    message.choices.as_ref().map(|c| c.prompt.as_str()),
+                    &message.attachments,
+                );
                 if !label.is_empty() {
                     labels.insert(turn_id, label);
                 } else {
@@ -855,18 +873,23 @@ struct SendUserInput {
 pub(super) struct RecordedBotMessage {
     pub text: String,
     pub attachments: Vec<crate::contract::BotAttachment>,
+    pub choices: Option<choices::NormalizedChoiceInput>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendUserMessage {
-    /// Markdown text shown to the user. May be omitted when `attachments` is non-empty.
+    /// Markdown text shown to the user. May be omitted when `attachments` or `choices` is set.
     #[serde(default)]
     text: String,
     /// Optional attachments delivered directly to the user: `attachment:<id>` or
     /// `maka://session/<id>/attachments/<id>`.
     #[serde(default)]
     attachments: Vec<String>,
+    /// Optional non-blocking inline choice card for structured user decisions (multiple cards
+    /// may coexist across messages; user replies arrive asynchronously as ordinary messages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    choices: Option<choices::SendUserChoiceInput>,
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -956,27 +979,31 @@ impl ToolPreparer for Bot {
             if input.messages.is_empty() {
                 return Err(invalid("messages must not be empty"));
             }
-            if input
-                .messages
-                .iter()
-                .any(|message| message.text.trim().is_empty() && message.attachments.is_empty())
-            {
+            if input.messages.iter().any(|message| {
+                message.text.trim().is_empty()
+                    && message.attachments.is_empty()
+                    && message.choices.is_none()
+            }) {
                 return Err(invalid(
-                    "every message needs non-empty text or at least one attachment",
+                    "every message needs non-empty text, at least one attachment, or choices",
                 ));
             }
-            let has_attachments = input.messages.iter().any(|m| !m.attachments.is_empty());
+            let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = input
+                .messages
+                .iter()
+                .map(|message| {
+                    message
+                        .choices
+                        .as_ref()
+                        .map(choices::validate_and_normalize_choice)
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()
+                .map_err(invalid)?;
             let discovery = input.discovery;
-            let fingerprint = hex::encode(Sha256::digest(if has_attachments {
-                serde_json::to_vec(&(&input.messages, &discovery)).map_err(invalid)?
-            } else {
-                let texts: Vec<&str> = input.messages.iter().map(|m| m.text.as_str()).collect();
-                if discovery.is_some() {
-                    serde_json::to_vec(&(&texts, &discovery)).map_err(invalid)?
-                } else {
-                    serde_json::to_vec(&texts).map_err(invalid)?
-                }
-            }));
+            let fingerprint =
+                send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
+                    .map_err(invalid)?;
             let raw_messages = input.messages;
             // Checked here and again at execution: state can change in between.
             owner
@@ -1021,7 +1048,11 @@ impl ToolPreparer for Bot {
                                 call_key(&context.execution.session_id, &message_id);
                             let mut recorded = Vec::with_capacity(raw_messages.len());
                             let mut pending_copies = Vec::new();
-                            for (msg_index, msg) in raw_messages.iter().enumerate() {
+                            for (msg_index, (msg, choice)) in raw_messages
+                                .iter()
+                                .zip(normalized_choices.iter())
+                                .enumerate()
+                            {
                                 let (attachments, copies) = captured
                                     .prepare_bot_outbox_attachments(
                                         &context.execution.session_id,
@@ -1036,6 +1067,7 @@ impl ToolPreparer for Bot {
                                 recorded.push(RecordedBotMessage {
                                     text: msg.text.clone(),
                                     attachments,
+                                    choices: choice.clone(),
                                 });
                             }
                             let writer = captured
@@ -1574,6 +1606,11 @@ impl Owner {
             }
             None => (0, String::new()),
         };
+        let choice_resolutions = if !head.choice_resolutions.is_empty() {
+            head.choice_resolutions
+        } else {
+            head.choice_resolution.clone().into_iter().collect()
+        };
         Ok(BotOutbox {
             enabled: self.settings.bot,
             session_id,
@@ -1582,6 +1619,8 @@ impl Owner {
             preview,
             through,
             discovery_link: head.discovery_link,
+            choice_resolution: head.choice_resolution,
+            choice_resolutions,
             messages,
             next_after,
         })
@@ -1592,6 +1631,12 @@ pub(super) fn preview_message(message: &BotMessage) -> String {
     let text = preview(&message.text);
     if !text.is_empty() {
         return text;
+    }
+    if let Some(choices) = &message.choices {
+        let prompt = preview(&choices.prompt);
+        if !prompt.is_empty() {
+            return prompt;
+        }
     }
     match message.attachments.as_slice() {
         [] => String::new(),
@@ -1608,6 +1653,12 @@ struct BotLandmarkAttachment {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BotLandmarkChoice {
+    prompt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BotLandmarkEntry {
     #[serde(default)]
     sequence: u64,
@@ -1615,11 +1666,22 @@ struct BotLandmarkEntry {
     #[serde(default)]
     attachments: Vec<BotLandmarkAttachment>,
     #[serde(default)]
+    choices: Option<BotLandmarkChoice>,
+    #[serde(default)]
     turn_id: Option<String>,
 }
 
-fn landmark_preview_fields(text: &str, attachments: &[BotLandmarkAttachment]) -> String {
+fn landmark_preview_fields(
+    text: &str,
+    choice_prompt: Option<&str>,
+    attachments: &[BotLandmarkAttachment],
+) -> String {
     let mut summary = preview(text);
+    if summary.is_empty()
+        && let Some(prompt) = choice_prompt
+    {
+        summary = preview(prompt);
+    }
     if summary.is_empty() {
         summary = match attachments {
             [] => String::new(),
@@ -1944,9 +2006,38 @@ pub(super) fn bot_prompt(
             language,
         ));
     }
+    text.push_str(" When asking the user to make a structured decision, you may attach a non-blocking `choices` card (2-8 single/multi options, optional free-text note) inside SendUser; multiple choice cards may remain open at once without blocking other work.");
     text.push_str(&bot_modality_guidance(held, modalities));
     text.push_str(maka_agent_facts::i18n::bot::prompt_ending(language));
     text
+}
+
+fn send_user_fingerprint(
+    messages: &[SendUserMessage],
+    normalized_choices: &[Option<choices::NormalizedChoiceInput>],
+    discovery: &Option<DiscoveryDecision>,
+) -> Result<String, serde_json::Error> {
+    let has_choices = normalized_choices.iter().any(Option::is_some);
+    let has_attachments = messages.iter().any(|m| !m.attachments.is_empty());
+    let bytes = if has_choices {
+        let canonical: Vec<(&str, &[String], Option<&choices::NormalizedChoiceInput>)> = messages
+            .iter()
+            .zip(normalized_choices.iter())
+            .map(|(m, c)| (m.text.as_str(), m.attachments.as_slice(), c.as_ref()))
+            .collect();
+        serde_json::to_vec(&(&canonical, discovery))?
+    } else if has_attachments {
+        // Keep byte-for-byte parity with legacy attachment SendUser calls stored before `choices`.
+        serde_json::to_vec(&(messages, discovery))?
+    } else {
+        let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
+        if discovery.is_some() {
+            serde_json::to_vec(&(&texts, discovery))?
+        } else {
+            serde_json::to_vec(&texts)?
+        }
+    };
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 fn invalid(error: impl std::fmt::Display) -> ToolRejection {
@@ -2182,9 +2273,111 @@ mod prompt_tests {
     }
 
     #[test]
+    fn send_user_fingerprint_preserves_legacy_text_and_attachment_hashes() {
+        #[derive(Serialize)]
+        struct LegacyMessage {
+            text: String,
+            attachments: Vec<String>,
+        }
+
+        // 1. Legacy plain-text call (without and with discovery)
+        let text_msgs = vec![SendUserMessage {
+            text: "Hello".into(),
+            attachments: Vec::new(),
+            choices: None,
+        }];
+        let legacy_text = hex::encode(Sha256::digest(
+            serde_json::to_vec(&vec!["Hello"]).expect("legacy text"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&text_msgs, &[None], &None).expect("fp"),
+            legacy_text
+        );
+
+        let discovery = Some(DiscoveryDecision {
+            record: "rec-1".into(),
+            reason: "important".into(),
+        });
+        let legacy_text_disc = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&vec!["Hello"], &discovery)).expect("legacy text+disc"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&text_msgs, &[None], &discovery).expect("fp"),
+            legacy_text_disc
+        );
+
+        // 2. Legacy attachment call without choices must remain byte-for-byte identical
+        let att_msgs = vec![SendUserMessage {
+            text: "See chart".into(),
+            attachments: vec!["attachment:att-1".into()],
+            choices: None,
+        }];
+        let legacy_att_msgs = vec![LegacyMessage {
+            text: "See chart".into(),
+            attachments: vec!["attachment:att-1".into()],
+        }];
+        let legacy_att_hash = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&legacy_att_msgs, &discovery)).expect("legacy att"),
+        ));
+        assert_eq!(
+            send_user_fingerprint(&att_msgs, &[None], &discovery).expect("fp"),
+            legacy_att_hash
+        );
+
+        // 3. Choice-bearing call uses normalized choices (whitespace/newline equivalent -> same hash)
+        let c1 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
+            id: None,
+            prompt: "Deploy now?".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                choices::SendUserChoiceOptionInput {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    description: None,
+                },
+                choices::SendUserChoiceOptionInput {
+                    id: "no".into(),
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_other: false,
+        })
+        .unwrap();
+        let c2 = choices::validate_and_normalize_choice(&choices::SendUserChoiceInput {
+            id: None,
+            prompt: "  Deploy\nnow?  ".into(),
+            mode: BotChoiceMode::Single,
+            options: vec![
+                choices::SendUserChoiceOptionInput {
+                    id: "yes".into(),
+                    label: " Yes ".into(),
+                    description: Some("   ".into()),
+                },
+                choices::SendUserChoiceOptionInput {
+                    id: "no".into(),
+                    label: "No".into(),
+                    description: None,
+                },
+            ],
+            allow_other: false,
+        })
+        .unwrap();
+        let choice_msg = vec![SendUserMessage {
+            text: String::new(),
+            attachments: Vec::new(),
+            choices: None,
+        }];
+        assert_eq!(
+            send_user_fingerprint(&choice_msg, &[Some(c1)], &None).expect("fp1"),
+            send_user_fingerprint(&choice_msg, &[Some(c2)], &None).expect("fp2")
+        );
+    }
+
+    #[test]
     fn landmark_preview_message_caps_utf8_bytes_and_falls_back_to_attachments() {
         let long_cjk = format!("## 调研报告\n\n{}", "核心指标分析".repeat(20));
-        let preview = landmark_preview_fields(&long_cjk, &[]);
+        let preview = landmark_preview_fields(&long_cjk, None, &[]);
         assert!(
             preview.len() <= 96,
             "byte length exceeded 96: {}",
@@ -2201,7 +2394,11 @@ mod prompt_tests {
             },
         ];
         assert_eq!(
-            landmark_preview_fields("   \n\t  ", &attachments),
+            landmark_preview_fields("   \n\t  ", Some("Deploy to staging?"), &attachments),
+            "Deploy to staging?"
+        );
+        assert_eq!(
+            landmark_preview_fields("   \n\t  ", None, &attachments),
             "[summary.pdf +1]"
         );
     }
@@ -2673,6 +2870,7 @@ mod prompt_tests {
                             index: 0,
                             text: "Async report ready".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 3_010,
                             turn_id: Some("t-async".into()),
                         })
@@ -2686,6 +2884,8 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 1,
                             discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
@@ -2840,6 +3040,7 @@ mod prompt_tests {
                             index: 0,
                             text: "First report".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 1_000,
                             turn_id: Some("t-1".into()),
                         })
@@ -2853,6 +3054,8 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 1,
                             discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
@@ -2886,6 +3089,7 @@ mod prompt_tests {
                             index: 0,
                             text: "Second report".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 2_000,
                             turn_id: Some("t-2".into()),
                         })
@@ -2899,6 +3103,8 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 2,
                             discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
@@ -2943,6 +3149,7 @@ mod prompt_tests {
                             index: 0,
                             text: "Bot B report".into(),
                             attachments: Vec::new(),
+                            choices: None,
                             at: 3_000,
                             turn_id: Some("tb-1".into()),
                         })
@@ -2956,6 +3163,8 @@ mod prompt_tests {
                         serde_json::to_value(Head {
                             through: 1,
                             discovery_link: None,
+                            choice_resolution: None,
+                            choice_resolutions: Vec::new(),
                         })
                         .unwrap(),
                     ),
