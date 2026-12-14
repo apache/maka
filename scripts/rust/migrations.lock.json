@@ -465,6 +465,10 @@
       "plugins/settings/store/migrations/0013_channel_attachments.sql": {
         "version": 13,
         "sha384": "248debbde69ae6e54e29644368e3ea5629c6a487dabcfa96273c7c5e17eaebeb0e48dae2c57931271b323b8485685964"
+      },
+      "plugins/settings/store/migrations/0014_channel_outbox_recipient_seq.sql": {
+        "version": 14,
+        "sha384": "7f85161333c123b51fb6be9d9a218909e7b911520456c772b313043dd17b031307feb4751da6831e431edf7927832020"
       }
     },
     "deployment": {
