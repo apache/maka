@@ -23,7 +23,23 @@ export type BodyFormat = 'md' | 'txt';
 
 // A selection is already rendered text. Never interpret it as another Markdown document.
 export function literalText(text: string, format: BodyFormat) {
-  return format === 'txt' ? text : text.replace(/[\\`*_[\]<>~|&#]/g, '\\$&');
+  return format === 'txt' ? text : escapeBlockStarts(escapeInline(text));
+}
+
+function escapeInline(text: string) {
+  return text.replace(/[\\`*_[\]<>~|&#]/g, '\\$&');
+}
+
+// Check assembled lines, not individual spans: punctuation after emphasis is still mid-line.
+function escapeBlockStarts(text: string) {
+  return (
+    text
+      .replace(/^([ \t]*)([+-](?=[ \t]|$)|-(?=[- \t]*$)|=(?==*[ \t]*$))/gm, '$1\\$2')
+      .replace(/^([ \t]*\d{1,9})([.)])(?=[ \t]|$)/gm, '$1\\$2')
+      // A backslash inside an indented code block would itself become visible.
+      .replace(/^ {4}/gm, '&#32;   ')
+      .replace(/^( {0,3})\t/gm, '$1&#9;')
+  );
 }
 
 function code(text: string, block: boolean) {
@@ -43,7 +59,7 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
       .map((node): string => {
         switch (node.type) {
           case 'text':
-            return literalText(node.text, format);
+            return md ? escapeInline(node.text) : node.text;
           case 'code':
             return md ? code(node.code, false) : node.code;
           case 'keyboard':
@@ -75,13 +91,14 @@ export function projectBody(blocks: TextViewBlock[], format: BodyFormat): string
   const blockText = (block: TextViewBlock): string => {
     switch (block.type) {
       case 'paragraph':
-        return inlines(block.content);
+      case 'details': {
+        const body = inlines(block.type === 'paragraph' ? block.content : block.summary);
+        return md ? escapeBlockStarts(body) : body;
+      }
       case 'heading': {
         const title = inlines(block.content);
         return md && title ? '#'.repeat(block.level) + ' ' + title : title;
       }
-      case 'details':
-        return inlines(block.summary);
       case 'codeBlock':
         return md ? code(block.code, true) : block.code;
       case 'math':
