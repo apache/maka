@@ -20,14 +20,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildQuickQaSelectionSystemPrompt,
+  buildQuickQaSystemPrompt,
   createQuickQaSelectionBridge,
+  createSelectionRequestConsumer,
+  describeQuickQaResponseLanguage,
   formatQuickQaPrompt,
+  formatQuickQaSelectionText,
   getQuickQaSelectionBridge,
   GLOBAL_QUICK_QA_SELECTION_KEY,
   MAX_QUICK_QA_IMPORT_BYTES,
   MAX_QUICK_QA_QUOTE_BYTES,
   normalizeQuickQaQuote,
   previewQuickQaQuote,
+  QUICK_QA_DEFAULT_SYSTEM_PROMPT,
   quickQaSelection,
   utf8ByteLength,
 } from '../app/quickQaSelection.ts';
@@ -183,4 +189,79 @@ test('globalThis singleton shares state across independent bundle imports', () =
     if (previous === undefined) delete globalThis[GLOBAL_QUICK_QA_SELECTION_KEY];
     else globalThis[GLOBAL_QUICK_QA_SELECTION_KEY] = previous;
   }
+});
+
+test('formatQuickQaSelectionText trims, enforces 8KB UTF-8 limit, and marks truncation cleanly', () => {
+  assert.equal(formatQuickQaSelectionText({ text: '   \r\n\t  ', truncated: false }), '');
+  assert.equal(
+    formatQuickQaSelectionText({ text: '  Symbol.hasInstance  ', truncated: false }),
+    'Symbol.hasInstance',
+  );
+  assert.equal(
+    formatQuickQaSelectionText({ text: 'trimmed quote', truncated: true }),
+    'trimmed quote…',
+  );
+  assert.equal(
+    formatQuickQaSelectionText({ text: 'already marked…', truncated: true }),
+    'already marked…',
+  );
+
+  const oversizedEmoji = '🚀'.repeat(3000);
+  const formattedEmoji = formatQuickQaSelectionText({ text: oversizedEmoji, truncated: false });
+  assert.ok(formattedEmoji.endsWith('…'));
+  assert.ok(utf8ByteLength(formattedEmoji) <= MAX_QUICK_QA_QUOTE_BYTES);
+  assert.equal(formattedEmoji, Array.from(formattedEmoji).join(''));
+});
+
+test('buildQuickQaSystemPrompt separates selection lookup from manual/follow-up prompts and follows UI locale', () => {
+  assert.equal(buildQuickQaSystemPrompt(), QUICK_QA_DEFAULT_SYSTEM_PROMPT);
+  assert.equal(
+    buildQuickQaSystemPrompt({ selectionOnly: false, uiLocale: 'zh-CN' }),
+    QUICK_QA_DEFAULT_SYSTEM_PROMPT,
+  );
+
+  const zhCnPrompt = buildQuickQaSystemPrompt({ selectionOnly: true, uiLocale: 'zh-CN' });
+  assert.notEqual(zhCnPrompt, QUICK_QA_DEFAULT_SYSTEM_PROMPT);
+  assert.match(zhCnPrompt, /selected this text for a quick lookup/i);
+  assert.match(zhCnPrompt, /term, concept, code snippet, error message, or statement/i);
+  assert.match(zhCnPrompt, /itself a question/i);
+  assert.ok(zhCnPrompt.includes('Respond in Simplified Chinese (zh-CN).'));
+
+  assert.equal(describeQuickQaResponseLanguage('zh_TW.UTF-8'), 'Traditional Chinese (zh-TW)');
+  assert.equal(describeQuickQaResponseLanguage('zh-Hant-HK'), 'Traditional Chinese (zh-HK)');
+  assert.equal(describeQuickQaResponseLanguage('en'), 'English');
+  assert.equal(describeQuickQaResponseLanguage('en-GB'), 'English (en-GB)');
+  assert.equal(describeQuickQaResponseLanguage('ja'), 'Japanese (ja)');
+  assert.equal(describeQuickQaResponseLanguage('pt-BR'), 'Brazilian Portuguese (pt-BR)');
+  assert.equal(describeQuickQaResponseLanguage('nl-NL'), 'the language for locale "nl-NL"');
+  assert.equal(describeQuickQaResponseLanguage(''), null);
+  assert.equal(describeQuickQaResponseLanguage('   '), null);
+  assert.equal(describeQuickQaResponseLanguage('invalid locale tag!!'), null);
+
+  const fallbackPrompt = buildQuickQaSelectionSystemPrompt(null);
+  assert.match(fallbackPrompt, /Respond in the user's language./);
+});
+
+test('createSelectionRequestConsumer guarantees one-shot consumption and rejects stale or duplicate requests', () => {
+  const consumer = createSelectionRequestConsumer();
+  const id1 = consumer.issue();
+  const id2 = consumer.issue();
+  assert.ok(id2 > id1);
+
+  const params1 = { fromSelection: true };
+  assert.equal(consumer.consume(id1, params1), true);
+  // Re-render / effect re-run with same request id must not re-trigger.
+  assert.equal(consumer.consume(id1, params1), false);
+  // Newer request id succeeds once.
+  const params2 = { fromSelection: true };
+  assert.equal(consumer.consume(id2, params2), true);
+  assert.equal(consumer.consume(id2, params2), false);
+  // Late out-of-order older request id must be ignored.
+  assert.equal(consumer.consume(id1, { fromSelection: true }), false);
+
+  // Fallback object-token deduplication when no explicit numeric requestId is supplied.
+  const tokenOnly = { fromSelection: true };
+  assert.equal(consumer.consume(undefined, tokenOnly), true);
+  assert.equal(consumer.consume(undefined, tokenOnly), false);
+  assert.equal(consumer.consume(undefined, undefined), false);
 });

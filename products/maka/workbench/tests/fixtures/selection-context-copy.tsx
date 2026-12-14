@@ -317,6 +317,7 @@ mount(() => {
   const readingMode = signal<'chat' | 'trajectory'>('chat');
   const quickQaEnabled = signal(true);
   const rejectQuickQaOpen = signal(false);
+  const slowNextSample = signal(false);
   const launcherOpened = signal(false);
   const launcherActiveEntry = signal<string | null>(null);
   const launcherCloseCount = signal(0);
@@ -324,6 +325,7 @@ mount(() => {
   const quickQaPanel = signal<{ id: number; viewId: string; params?: unknown } | null>(null);
   const quickQaHandle = signal<QuickToolHandle | null>(null);
   const lastSamplePrompt = signal('none');
+  const lastSampleSystemKind = signal('none');
   const staleCancelled = signal(false);
   const completedSamples = signal(0);
   let releaseSlowStream: (() => void) | null = null;
@@ -354,10 +356,22 @@ mount(() => {
     },
     beginMutation: async (method: string, input: unknown) => {
       if (method !== 'sample') throw new Error('unexpected beginMutation: ' + method);
-      const payload = input as { messages?: Array<{ role: string; content: string }> };
+      const payload = input as {
+        system?: string;
+        messages?: Array<{ role: string; content: string }>;
+      };
       const last = payload.messages?.at(-1)?.content ?? '';
       lastSamplePrompt.set(last.replace(/\n/g, '|'));
-      const isSlow = last.includes('Slow question');
+      const system = payload.system ?? '';
+      lastSampleSystemKind.set(
+        system.includes('selected this text for a quick lookup')
+          ? 'selection'
+          : system.includes("Answer the user's question")
+            ? 'default'
+            : 'other',
+      );
+      const isSlow = slowNextSample() || last.includes('Slow question');
+      if (slowNextSample()) slowNextSample.set(false);
       let step = 0;
       return {
         cancel() {
@@ -648,7 +662,7 @@ mount(() => {
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
-          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|system=${lastSampleSystemKind()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Button
@@ -681,6 +695,9 @@ mount(() => {
             onPress={() => rejectQuickQaOpen.set(!rejectQuickQaOpen())}
           >
             <Text>Toggle reject open</Text>
+          </Button>
+          <Button accessibilityLabel="Arm slow stream" onPress={() => slowNextSample.set(true)}>
+            <Text>Arm slow stream</Text>
           </Button>
           <Button
             accessibilityLabel="Show QA history"

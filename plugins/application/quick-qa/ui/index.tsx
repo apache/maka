@@ -33,10 +33,12 @@ import {
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { localizedKeywords, tr } from '../../../../products/maka/workbench/app/locale';
 import {
+  createSelectionRequestConsumer,
   QUICK_QA_HISTORY_DETAIL_CHARS,
   previewQuickQaQuote,
   quickQaSelection,
   type QuickQaQuote,
+  type QuickQaSelectionRequestConsumer,
 } from '../../../../products/maka/workbench/app/quickQaSelection';
 import { afterKeyword, matchOf } from '../../../shared/quick-search';
 import { QuickQuestionPanel } from './panel';
@@ -47,6 +49,7 @@ interface PanelParams {
   readonly fromHistory?: boolean;
   readonly fromSelection?: boolean;
   readonly quote?: QuickQaQuote;
+  readonly selectionRequestId?: number;
 }
 
 const keywords = () =>
@@ -59,8 +62,9 @@ function QuickQaTool(props: {
   input: QuickToolInput;
   store: QuickQaStore;
   panelOpen: Signal<boolean>;
+  selectionConsumer: QuickQaSelectionRequestConsumer;
 }) {
-  const { input, store, panelOpen } = props;
+  const { input, store, panelOpen, selectionConsumer } = props;
   const inHistory = () => input.activeEntry() === 'history';
   effect(() => {
     if (input.visible() && inHistory() && !panelOpen()) {
@@ -71,8 +75,9 @@ function QuickQaTool(props: {
   });
 
   const openFromSelection = (quote: QuickQaQuote): boolean => {
+    const selectionRequestId = selectionConsumer.issue();
     const opened = input.openPanel('question', {
-      params: { fromSelection: true, quote } satisfies PanelParams,
+      params: { fromSelection: true, quote, selectionRequestId } satisfies PanelParams,
     });
     return opened !== false;
   };
@@ -181,13 +186,22 @@ function QuickQaPanelView(props: {
   store: QuickQaStore;
   host: ReturnType<typeof createHost>;
   panelOpen: Signal<boolean>;
+  selectionConsumer: QuickQaSelectionRequestConsumer;
 }) {
   const params = props.input.params as PanelParams | undefined;
   const fromHistory = params?.fromHistory === true;
   const fromSelection = params?.fromSelection === true;
-  // Reset only once the panel actually commits and mounts so a rejected openPanel leaves active runs intact.
-  if (fromSelection) props.store.question.reset();
+  const triggerSelectionAutoSubmit = () => {
+    const currentParams = props.input.params as PanelParams | undefined;
+    if (currentParams?.fromSelection !== true || !currentParams.quote) return;
+    if (!props.selectionConsumer.consume(currentParams.selectionRequestId, currentParams)) return;
+    void props.store.question.askSelection(currentParams.quote);
+  };
+  // Consume and submit only once the panel commits and mounts so a rejected openPanel leaves
+  // active runs intact, while the initial frame already reflects the submitted selection.
+  triggerSelectionAutoSubmit();
   effect(() => {
+    triggerSelectionAutoSubmit();
     props.panelOpen.set(true);
     cleanup(() => props.panelOpen.set(false));
   });
@@ -195,7 +209,6 @@ function QuickQaPanelView(props: {
     <HostProvider value={props.host}>
       <QuickQuestionPanel
         question={props.store.question}
-        initialQuote={fromSelection ? params?.quote : undefined}
         closeOnBack={fromSelection}
         promoting={props.store.promoting}
         promote={() =>
@@ -222,20 +235,32 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = createHost(context.application);
   const store = createQuickQaStore(agent);
   const panelOpen = signal(false);
+  const selectionConsumer = createSelectionRequestConsumer();
   return {
     exports: {
       tool: {
         kind: 'view',
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) => (
-          <QuickQaTool input={input} store={store} panelOpen={panelOpen} />
+          <QuickQaTool
+            input={input}
+            store={store}
+            panelOpen={panelOpen}
+            selectionConsumer={selectionConsumer}
+          />
         ),
       },
       question: {
         kind: 'view',
         contract: quickPanelView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickPanelInput, JSX.Element>) => (
-          <QuickQaPanelView input={input} store={store} host={host} panelOpen={panelOpen} />
+          <QuickQaPanelView
+            input={input}
+            store={store}
+            host={host}
+            panelOpen={panelOpen}
+            selectionConsumer={selectionConsumer}
+          />
         ),
       },
       preferences: {
