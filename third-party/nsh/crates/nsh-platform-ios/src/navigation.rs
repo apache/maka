@@ -2119,6 +2119,10 @@ fn set_item_label(mtm: MainThreadMarker, button: &UIBarButtonItem, label: Option
 /// The button's accessibility identifier from the item's `key`, as a view's
 /// `testID` is: what UI tests (a test's selector `id:<key>`) find it by.
 fn set_item_id(button: &UIBarButtonItem, item: &HeaderItem) {
+    if button.respondsToSelector(objc2::sel!(setIdentifier:)) {
+        let transition = item.transition_id.as_deref().map(NSString::from_str);
+        button.setIdentifier(transition.as_deref());
+    }
     let id = item.key.as_deref().map(NSString::from_str);
     // SAFETY: UIBarButtonItem's `UIAccessibilityIdentification` setter, an
     // optional string.

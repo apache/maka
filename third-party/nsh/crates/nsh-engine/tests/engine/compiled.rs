@@ -1826,6 +1826,7 @@ mount(() => (
               },
               {
                 key: "more",
+                transitionId: "overflow",
                 symbol: "ellipsis.circle",
                 badge: "",
                 menu: [
@@ -1894,6 +1895,11 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         config.right_items[1].content,
         nsh_core::HeaderItemContent::Symbol("ellipsis.circle".into())
     );
+    assert_eq!(
+        config.right_items[1].transition_id.as_deref(),
+        Some("overflow")
+    );
+    assert_eq!(config.right_items[1].key.as_deref(), Some("more"));
     // No badge; `""`, a dot; a text, shown as given.
     assert_eq!(config.right_items[0].badge, None);
     assert_eq!(config.right_items[1].badge.as_deref(), Some(""));
