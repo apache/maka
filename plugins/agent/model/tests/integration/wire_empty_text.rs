@@ -18,529 +18,323 @@
  */
 
 use bytes::Bytes;
-use maka_agent_facts::{
-    language::Language,
-    model::{
-        PlaintextReasoningReplay, PlaintextResponses, ToolInput,
-        prompt::{AssistantPart, Message},
-        prompt_source::{
-            WireSource,
-            source::{
-                AssistantRecipe, ByteCursor, ByteSource, ChargedBuffer, IdentifiedText, JsonSource,
-                MessageMetadata, MessageRecipe, MessageRole, MessageSource, NextRecipe, ReadSource,
-                RecipeCursor, RecipeSource, SourceBudget, SourceBytes, SourceRead, TextEncoding,
-                TextSource, ToolCallKind, ToolInputRecipe, generated::GeneratedMessages,
-            },
-        },
-    },
+use maka_agent_facts::language::Language;
+use maka_agent_facts::model::prompt_source::source::{
+    AssistantRecipe as Part, ByteCursor, ByteSource, ChargedBuffer, DecodedTextMeasure, JsonSource,
+    MessageMetadata, MessageRecipe, MessageRole, MessageSource, ReadSource, RecipeCursor,
+    RecipeSource, SourceBudget, SourceBytes, SourceRead, TextEncoding, TextSource, ToolCallKind,
+    ToolInputRecipe, generated::GeneratedRecipes,
 };
+use maka_agent_facts::model::{PlaintextReasoningReplay, PlaintextResponses};
 use maka_model::{
-    ModelError, ModelPreparationResources, PreparationPolicy, ProviderAuth, ProviderConfig,
-    ProviderKind, WireEncoding,
+    ModelPreparationResources, PreparationPolicy, ProviderAuth, ProviderConfig, ProviderKind,
+    WireEncoding,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
-struct CountingBytes {
-    bytes: Bytes,
-    known_len: bool,
-    opens: Arc<AtomicUsize>,
-}
-
-impl CountingBytes {
-    fn json_string(raw: &'static [u8], known_len: bool) -> (TextSource, Arc<AtomicUsize>) {
-        let opens = Arc::new(AtomicUsize::new(0));
-        let source = Arc::new(Self {
-            bytes: Bytes::from_static(raw),
-            known_len,
-            opens: opens.clone(),
-        });
-        (
-            TextSource::new(SourceBytes::Source(source), TextEncoding::JsonString),
-            opens,
-        )
-    }
-}
-
-struct SliceCursor {
-    bytes: Bytes,
-    pos: usize,
-}
+struct CountingBytes(Bytes, bool, Arc<AtomicUsize>);
+struct SliceCursor(Bytes, usize);
 
 impl ByteSource for CountingBytes {
     fn len(&self) -> Option<u64> {
-        self.known_len.then_some(self.bytes.len() as u64)
+        self.1.then_some(self.0.len() as u64)
     }
-
-    fn open(&self, _budget: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
-        self.opens.fetch_add(1, Ordering::Relaxed);
-        Box::new(SliceCursor {
-            bytes: self.bytes.clone(),
-            pos: 0,
-        })
+    fn open(&self, _: Arc<dyn SourceBudget>) -> Box<dyn ByteCursor> {
+        self.2.fetch_add(1, Ordering::Relaxed);
+        Box::new(SliceCursor(self.0.clone(), 0))
     }
 }
 
 impl ByteCursor for SliceCursor {
-    fn read_chunk(&mut self, mut buffer: ChargedBuffer) -> ReadSource<'_> {
+    fn read_chunk(&mut self, mut buf: ChargedBuffer) -> ReadSource<'_> {
         Box::pin(async move {
-            let remaining = self.bytes.len() - self.pos;
-            let n = remaining.min(buffer.as_mut().len());
-            buffer.as_mut()[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
-            self.pos += n;
+            let n = (self.0.len() - self.1).min(buf.as_mut().len());
+            buf.as_mut()[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+            self.1 += n;
             Ok(SourceRead {
-                buffer,
+                buffer: buf,
                 bytes_read: n,
-                eof: self.pos == self.bytes.len(),
+                eof: self.1 == self.0.len(),
             })
         })
     }
 }
 
-struct VecRecipes<T>(Vec<T>);
-
-struct VecCursor<T> {
-    items: Vec<T>,
-    index: usize,
-}
-
-impl<T: Clone + Send + Sync + 'static> RecipeSource<T> for VecRecipes<T> {
+struct OneMsg(GeneratedRecipes<MessageRecipe>);
+impl RecipeSource<MessageRecipe> for OneMsg {
     fn len(&self) -> usize {
         self.0.len()
     }
-
-    fn open(&self, start: usize) -> Box<dyn RecipeCursor<T>> {
-        Box::new(VecCursor {
-            items: self.0.clone(),
-            index: start,
-        })
+    fn open(&self, start: usize) -> Box<dyn RecipeCursor<MessageRecipe>> {
+        self.0.open(start)
     }
 }
-
-impl<T: Clone + Send + 'static> RecipeCursor<T> for VecCursor<T> {
-    fn next(&mut self) -> NextRecipe<'_, T> {
-        Box::pin(async move {
-            let item = self.items.get(self.index).cloned();
-            if item.is_some() {
-                self.index += 1;
-            }
-            Ok(item)
-        })
-    }
-}
-
-impl MessageSource for VecRecipes<MessageRecipe> {
+impl MessageSource for OneMsg {
     fn open_metadata(&self, start: usize) -> Box<dyn RecipeCursor<MessageMetadata>> {
-        let empty: Arc<dyn RecipeSource<IdentifiedText>> = Arc::new(VecRecipes(Vec::new()));
-        let metadata = self
-            .0
-            .iter()
-            .enumerate()
-            .map(|(message_index, _)| MessageMetadata {
-                message_index,
-                is_pinned_memory: false,
-                logical_identity: Arc::from(format!("msg-{message_index}")),
-                role: MessageRole::Assistant,
-                last_is_tool_result: false,
-                is_native_checkpoint: false,
-                local_tool_names: empty.clone(),
-                settled_tool_call_ids: empty.clone(),
-            })
-            .collect();
-        Box::new(VecCursor {
-            items: metadata,
-            index: start,
-        })
+        let empty = Arc::new(GeneratedRecipes::new(Vec::new()));
+        GeneratedRecipes::new(vec![MessageMetadata {
+            message_index: 0,
+            is_pinned_memory: false,
+            logical_identity: Arc::from("m0"),
+            role: MessageRole::Assistant,
+            last_is_tool_result: false,
+            is_native_checkpoint: false,
+            local_tool_names: empty.clone(),
+            settled_tool_call_ids: empty,
+        }])
+        .open(start)
     }
 }
 
-fn resources() -> ModelPreparationResources {
-    ModelPreparationResources::new(PreparationPolicy {
-        staging_bytes: 16 * 1024 * 1024,
-        resident_bytes: 16 * 1024 * 1024,
-        progress_bytes: 512 * 1024,
-        work_bytes: 256 * 1024,
-    })
-    .unwrap()
+struct Wire(WireEncoding, ModelPreparationResources);
+impl Wire {
+    fn new(kind: ProviderKind) -> Self {
+        let provider = ProviderConfig {
+            image_input: None,
+            adapter: None,
+            connection_id: None,
+            capabilities: Default::default(),
+            kind,
+            model: "fixture".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            auth: ProviderAuth::ApiKey("test".into()),
+            headers: Default::default(),
+            network: Default::default(),
+            body_overlay: None,
+            request_compression: Default::default(),
+            input_modalities: Default::default(),
+            media_transport: Default::default(),
+        };
+        let enc = WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap();
+        let res = ModelPreparationResources::new(PreparationPolicy {
+            staging_bytes: 16 * 1024 * 1024,
+            resident_bytes: 16 * 1024 * 1024,
+            progress_bytes: 512 * 1024,
+            work_bytes: 256 * 1024,
+        })
+        .unwrap();
+        Self(enc, res)
+    }
+    fn msg(parts: Vec<Part>) -> Arc<OneMsg> {
+        Arc::new(OneMsg(GeneratedRecipes::new(vec![
+            MessageRecipe::Assistant {
+                content: Arc::new(GeneratedRecipes::new(parts)),
+                provider_options: None,
+            },
+        ])))
+    }
+    async fn count(&self, parts: &[Part]) {
+        self.0
+            .count_source(Self::msg(parts.to_vec()), self.1.clone())
+            .await
+            .unwrap();
+    }
+    async fn render(&self, parts: Vec<Part>) -> Vec<Value> {
+        let wire = self
+            .0
+            .prepare_source(Self::msg(parts), self.1.clone())
+            .await
+            .unwrap();
+        let (mut cursor, mut out, mut buf) = (wire.source.open(0), Vec::new(), Vec::new());
+        while let Some(chunk) = cursor.next().await.unwrap() {
+            if chunk.item_start {
+                buf.clear();
+            }
+            buf.extend_from_slice(&chunk.bytes);
+            if chunk.item_end {
+                out.push(serde_json::from_slice(&buf).unwrap());
+            }
+        }
+        out
+    }
+    async fn err(&self, parts: Vec<Part>, needle: &str) {
+        let e = self
+            .0
+            .prepare_source(Self::msg(parts), self.1.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains(needle), "got '{e}'");
+    }
 }
 
-fn encoding_for(kind: ProviderKind) -> WireEncoding {
-    let provider = ProviderConfig {
-        image_input: None,
-        adapter: None,
-        connection_id: None,
-        capabilities: Default::default(),
-        kind,
-        model: "fixture".into(),
-        base_url: "http://127.0.0.1:1".into(),
-        auth: ProviderAuth::ApiKey("test".into()),
-        headers: Default::default(),
-        network: Default::default(),
-        body_overlay: None,
-        request_compression: Default::default(),
-        input_modalities: Default::default(),
-        media_transport: Default::default(),
+enum Src {
+    Measured(&'static [u8]),
+    Utf8(bool),
+    Json(bool),
+    Inline,
+}
+
+fn text_src(raw: &'static [u8], kind: Src) -> (TextSource, Arc<AtomicUsize>) {
+    let opens = Arc::new(AtomicUsize::new(0));
+    let bytes = Bytes::from_static(raw);
+    let backed = |k| SourceBytes::Source(Arc::new(CountingBytes(bytes.clone(), k, opens.clone())));
+    let text = match kind {
+        Src::Inline => TextSource::new(SourceBytes::Inline(bytes), TextEncoding::JsonString),
+        Src::Utf8(k) => TextSource::new(backed(k), TextEncoding::Utf8),
+        Src::Json(k) => TextSource::new(backed(k), TextEncoding::JsonString),
+        Src::Measured(dec) => TextSource::measured(
+            backed(false),
+            TextEncoding::JsonString,
+            DecodedTextMeasure {
+                bytes: dec.len() as u64,
+                sha256: Sha256::digest(dec).into(),
+            },
+        ),
     };
-    WireEncoding::new(Language::EN, &provider, &json!({}), &[]).unwrap()
+    (text, opens)
 }
 
-fn utf8_text(value: &'static str) -> TextSource {
-    TextSource::new(
-        SourceBytes::Inline(Bytes::from_static(value.as_bytes())),
-        TextEncoding::Utf8,
-    )
+fn txt(text: TextSource) -> Part {
+    Part::Text {
+        text,
+        provider_options: None,
+    }
 }
-
-fn json_source(value: &Value) -> JsonSource {
-    JsonSource::new(SourceBytes::Inline(Bytes::from(
-        serde_json::to_vec(value).unwrap(),
-    )))
+fn rsn(text: TextSource, provider_options: Option<JsonSource>) -> Part {
+    Part::Reasoning {
+        text,
+        provider_options,
+    }
 }
-
-fn tool_call_recipe(id: &'static str) -> AssistantRecipe {
-    AssistantRecipe::ToolCall {
-        tool_call_id: utf8_text(id),
-        tool_name: utf8_text("read"),
-        input: ToolInputRecipe::Json(json_source(&json!({"path": "a.txt"}))),
+fn call(id: &'static str) -> Part {
+    let u = |s| {
+        TextSource::new(
+            SourceBytes::Inline(Bytes::from_static(s)),
+            TextEncoding::Utf8,
+        )
+    };
+    Part::ToolCall {
+        tool_call_id: u(id.as_bytes()),
+        tool_name: u(b"read"),
+        input: ToolInputRecipe::Json(JsonSource::new(SourceBytes::Inline(Bytes::from_static(
+            br#"{"p":1}"#,
+        )))),
         kind: ToolCallKind::Function,
         provider_executed: None,
         provider_options: None,
     }
 }
 
-fn tool_call_part(id: &str) -> AssistantPart {
-    AssistantPart::ToolCall {
-        tool_call_id: id.into(),
-        tool_name: "read".into(),
-        input: ToolInput::Json(json!({"path": "a.txt"})),
-        provider_executed: None,
-        provider_options: None,
-    }
-}
-
-async fn try_collect_wire_items(source: &dyn WireSource) -> Result<Vec<Vec<u8>>, ModelError> {
-    let mut cursor = source.open(0);
-    let mut items = Vec::new();
-    let mut current: Option<Vec<u8>> = None;
-    while let Some(chunk) = cursor.next().await? {
-        if chunk.item_start {
-            current = Some(Vec::new());
-        }
-        if let Some(bytes) = current.as_mut() {
-            bytes.extend_from_slice(&chunk.bytes);
-        }
-        if chunk.item_end {
-            items.push(current.take().unwrap());
-        }
-    }
-    Ok(items)
-}
-
 #[tokio::test]
-async fn chat_wire_matches_reference_for_text_before_tool_call_and_skips_compile_decode() {
-    let encoding = encoding_for(ProviderKind::OpenaiChatCompletions);
-    let res = resources();
+async fn chat_wire_empty_text_fast_paths_reasoning_and_ordering() {
+    let wire = Wire::new(ProviderKind::OpenaiChatCompletions);
+    let j = |raw| text_src(raw, Src::Json(true)).0;
 
-    let (plain_text, plain_opens) = CountingBytes::json_string(br#""Plain reply""#, true);
-    let plain_recipes = Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-        content: Arc::new(VecRecipes(vec![AssistantRecipe::Text {
-            text: plain_text,
-            provider_options: None,
-        }])),
-        provider_options: None,
-    }]));
-    let _plan = encoding
-        .count_source(plain_recipes.clone(), res.clone())
-        .await
-        .unwrap();
-    assert_eq!(plain_opens.load(Ordering::Relaxed), 0);
+    for (raw, kind, has_call, expected_opens, content) in [
+        (
+            br#""""#.as_slice(),
+            Src::Measured(b""),
+            true,
+            0,
+            Value::Null,
+        ),
+        (br#""hi""#, Src::Measured(b"hi"), true, 0, json!("hi")),
+        (b"", Src::Utf8(true), true, 0, Value::Null),
+        (b"hi", Src::Utf8(true), true, 0, json!("hi")),
+        (b"hi", Src::Utf8(false), true, 1, json!("hi")),
+        (br#""""#, Src::Json(true), true, 1, Value::Null),
+        (br#""""#, Src::Inline, true, 0, Value::Null),
+        (br#""ok""#, Src::Json(true), false, 0, json!("ok")),
+        (br#""hi""#, Src::Json(true), true, 0, json!("hi")),
+        (br#""hi""#, Src::Json(false), true, 1, json!("hi")),
+    ] {
+        let (text, opens) = text_src(raw, kind);
+        let parts = if has_call {
+            vec![txt(text), call("c1")]
+        } else {
+            vec![txt(text)]
+        };
+        wire.count(&parts).await;
+        assert_eq!(opens.load(Ordering::Relaxed), expected_opens);
+        let item = &wire.render(parts).await[0];
+        assert_eq!(item.get("content"), Some(&content));
+        if has_call {
+            assert_eq!(item["tool_calls"][0]["id"], json!("c1"));
+        }
+    }
 
-    let plain_wire = encoding
-        .prepare_source(plain_recipes, res.clone())
-        .await
-        .unwrap();
-    let plain_bytes = try_collect_wire_items(plain_wire.source.as_ref())
-        .await
-        .unwrap();
-
-    let plain_ref = encoding
-        .prepare_source(
-            Arc::new(GeneratedMessages::new(&[Message::Assistant {
-                content: vec![AssistantPart::Text {
-                    text: "Plain reply".into(),
-                    provider_options: None,
-                }],
-                provider_options: None,
-            }])),
-            res.clone(),
-        )
-        .await
-        .unwrap();
+    let mixed = &wire
+        .render(vec![txt(j(br#""""#)), txt(j(br#""Later""#)), call("c2")])
+        .await[0];
+    assert_eq!(mixed.get("content"), Some(&json!("Later")));
     assert_eq!(
-        plain_bytes,
-        try_collect_wire_items(plain_ref.source.as_ref())
-            .await
-            .unwrap()
+        wire.render(vec![txt(j(br#""""#))]).await[0].get("content"),
+        Some(&json!(""))
     );
 
-    for known_len in [true, false] {
-        let (lead_text, lead_opens) = CountingBytes::json_string(br#""Checking now""#, known_len);
-        let recipes = Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-            content: Arc::new(VecRecipes(vec![
-                AssistantRecipe::Text {
-                    text: lead_text,
-                    provider_options: None,
-                },
-                tool_call_recipe("call_1"),
-            ])),
-            provider_options: None,
-        }]));
-        let _plan = encoding
-            .count_source(recipes.clone(), res.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            lead_opens.load(Ordering::Relaxed),
-            if known_len { 0 } else { 1 }
-        );
+    let no_r = &wire.render(vec![rsn(j(br#""""#), None)]).await[0];
+    assert!(no_r.get("reasoning_content").is_none() && no_r.get("reasoning").is_none());
 
-        let wire = encoding.prepare_source(recipes, res.clone()).await.unwrap();
-        let actual = try_collect_wire_items(wire.source.as_ref()).await.unwrap();
-        let reference = encoding
-            .prepare_source(
-                Arc::new(GeneratedMessages::new(&[Message::Assistant {
-                    content: vec![
-                        AssistantPart::Text {
-                            text: "Checking now".into(),
-                            provider_options: None,
-                        },
-                        tool_call_part("call_1"),
-                    ],
-                    provider_options: None,
-                }])),
-                res.clone(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            actual,
-            try_collect_wire_items(reference.source.as_ref())
-                .await
-                .unwrap()
-        );
-        let parsed: Value = serde_json::from_slice(&actual[0]).unwrap();
-        assert_eq!(parsed["content"], json!("Checking now"));
-        assert_eq!(parsed["tool_calls"][0]["id"], json!("call_1"));
-    }
+    let (r_text, r_opens) = text_src(br#""Thinking""#, Src::Json(true));
+    let r_parts = vec![rsn(r_text, None)];
+    wire.count(&r_parts).await;
+    assert_eq!(r_opens.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        wire.render(r_parts).await[0].get("reasoning_content"),
+        Some(&json!("Thinking"))
+    );
+    wire.err(vec![rsn(j(b"ab"), None)], "lacks opening quote")
+        .await;
 
-    let (empty_only, _) = CountingBytes::json_string(br#""""#, true);
-    let empty_call_wire = encoding
-        .prepare_source(
-            Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                content: Arc::new(VecRecipes(vec![
-                    AssistantRecipe::Text {
-                        text: empty_only,
-                        provider_options: None,
-                    },
-                    tool_call_recipe("call_2"),
-                ])),
-                provider_options: None,
-            }])),
-            res.clone(),
+    for (raw, known, needle) in [
+        (b"".as_slice(), true, "incomplete JSON string source"),
+        (br#"""#, true, "incomplete JSON string source"),
+        (br#""a"#, true, "incomplete JSON string source"),
+        (b"ab", true, "lacks opening quote"),
+        (b"abc", true, "lacks opening quote"),
+        (b"abc", false, "lacks opening quote"),
+    ] {
+        wire.err(
+            vec![txt(text_src(raw, Src::Json(known)).0), call("bad")],
+            needle,
         )
-        .await
-        .unwrap();
-    let empty_call_items = try_collect_wire_items(empty_call_wire.source.as_ref())
-        .await
-        .unwrap();
-    let parsed_null: Value = serde_json::from_slice(&empty_call_items[0]).unwrap();
-    assert!(parsed_null["content"].is_null());
-
-    let (empty_first, _) = CountingBytes::json_string(br#""""#, true);
-    let (nonempty_second, _) = CountingBytes::json_string(br#""Later""#, true);
-    let mixed_wire = encoding
-        .prepare_source(
-            Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                content: Arc::new(VecRecipes(vec![
-                    AssistantRecipe::Text {
-                        text: empty_first,
-                        provider_options: None,
-                    },
-                    AssistantRecipe::Text {
-                        text: nonempty_second,
-                        provider_options: None,
-                    },
-                    tool_call_recipe("call_3"),
-                ])),
-                provider_options: None,
-            }])),
-            res.clone(),
-        )
-        .await
-        .unwrap();
-    let mixed_items = try_collect_wire_items(mixed_wire.source.as_ref())
-        .await
-        .unwrap();
-    let parsed_mixed: Value = serde_json::from_slice(&mixed_items[0]).unwrap();
-    assert_eq!(parsed_mixed["content"], json!("Later"));
-
-    let (pure_empty, _) = CountingBytes::json_string(br#""""#, true);
-    let pure_empty_wire = encoding
-        .prepare_source(
-            Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                content: Arc::new(VecRecipes(vec![AssistantRecipe::Text {
-                    text: pure_empty,
-                    provider_options: None,
-                }])),
-                provider_options: None,
-            }])),
-            res.clone(),
-        )
-        .await
-        .unwrap();
-    let pure_empty_items = try_collect_wire_items(pure_empty_wire.source.as_ref())
-        .await
-        .unwrap();
-    let parsed_empty: Value = serde_json::from_slice(&pure_empty_items[0]).unwrap();
-    assert_eq!(parsed_empty["content"], json!(""));
-
-    for invalid in [b"ab".as_slice(), b"abc".as_slice()] {
-        let (bad_text, _) = CountingBytes::json_string(invalid, true);
-        let result = encoding
-            .prepare_source(
-                Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                    content: Arc::new(VecRecipes(vec![
-                        AssistantRecipe::Text {
-                            text: bad_text,
-                            provider_options: None,
-                        },
-                        tool_call_recipe("call_bad"),
-                    ])),
-                    provider_options: None,
-                }])),
-                res.clone(),
-            )
-            .await;
-        match result {
-            Err(_) => {}
-            Ok(wire) => {
-                assert!(
-                    try_collect_wire_items(wire.source.as_ref()).await.is_err(),
-                    "invalid JsonString {:?} must be rejected",
-                    invalid
-                );
-            }
-        }
+        .await;
     }
 }
 
 #[tokio::test]
 async fn responses_wire_empty_text_checks_preserve_plaintext_reasoning_and_replay_contracts() {
-    let res = resources();
-
-    let plaintext_encoding = encoding_for(ProviderKind::OpenResponses(PlaintextResponses {
+    let j = |raw| text_src(raw, Src::Json(true)).0;
+    let plaintext = Wire::new(ProviderKind::OpenResponses(PlaintextResponses {
         reasoning_replay: PlaintextReasoningReplay::PlaintextContent,
         compatibility: None,
     }));
-    let (empty_reasoning, _) = CountingBytes::json_string(br#""""#, true);
-    let (nonempty_reasoning, reasoning_opens) = CountingBytes::json_string(br#""Step 1""#, true);
-    let reasoning_recipes = Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-        content: Arc::new(VecRecipes(vec![
-            AssistantRecipe::Reasoning {
-                text: empty_reasoning,
-                provider_options: None,
-            },
-            AssistantRecipe::Reasoning {
-                text: nonempty_reasoning,
-                provider_options: None,
-            },
-        ])),
-        provider_options: None,
-    }]));
-    let _plan = plaintext_encoding
-        .count_source(reasoning_recipes.clone(), res.clone())
-        .await
-        .unwrap();
-    assert_eq!(reasoning_opens.load(Ordering::Relaxed), 0);
-
-    let wire = plaintext_encoding
-        .prepare_source(reasoning_recipes, res.clone())
-        .await
-        .unwrap();
-    let items = try_collect_wire_items(wire.source.as_ref()).await.unwrap();
+    let (step1, step1_opens) = text_src(br#""Step 1""#, Src::Json(true));
+    let parts = vec![rsn(j(br#""""#), None), rsn(step1, None)];
+    plaintext.count(&parts).await;
+    assert_eq!(step1_opens.load(Ordering::Relaxed), 0);
+    let items = plaintext.render(parts).await;
     assert_eq!(items.len(), 1);
-    let parsed: Value = serde_json::from_slice(&items[0]).unwrap();
-    assert_eq!(parsed["type"], json!("reasoning"));
-    assert_eq!(parsed["content"][0]["text"], json!("Step 1"));
+    assert_eq!(items[0]["type"], json!("reasoning"));
+    assert_eq!(items[0]["content"][0]["text"], json!("Step 1"));
+    plaintext
+        .err(vec![rsn(j(b"ab"), None)], "lacks opening quote")
+        .await;
 
-    let (bad_reasoning, _) = CountingBytes::json_string(b"ab", true);
-    assert!(
-        plaintext_encoding
-            .prepare_source(
-                Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                    content: Arc::new(VecRecipes(vec![AssistantRecipe::Reasoning {
-                        text: bad_reasoning,
-                        provider_options: None,
-                    }])),
-                    provider_options: None,
-                }])),
-                res.clone(),
-            )
-            .await
-            .is_err()
+    let replay = Wire::new(ProviderKind::OpenaiResponses);
+    let opts = Some(JsonSource::new(SourceBytes::Inline(Bytes::from_static(
+        br#"{"openai":{"responsesReplay":{"version":1,"fields":{"type":"reasoning","summary":[]}}}}"#,
+    ))));
+    assert_eq!(
+        replay.render(vec![rsn(j(br#""""#), opts.clone())]).await[0]["type"],
+        json!("reasoning")
     );
 
-    let replay_encoding = encoding_for(ProviderKind::OpenaiResponses);
-    let replay_options = Some(json_source(&json!({
-        "openai": {
-            "responsesReplay": {
-                "version": 1,
-                "fields": {
-                    "type": "reasoning",
-                    "summary": []
-                }
-            }
-        }
-    })));
-
-    let (empty_replay_text, _) = CountingBytes::json_string(br#""""#, true);
-    let ok_wire = replay_encoding
-        .prepare_source(
-            Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                content: Arc::new(VecRecipes(vec![AssistantRecipe::Reasoning {
-                    text: empty_replay_text,
-                    provider_options: replay_options.clone(),
-                }])),
-                provider_options: None,
-            }])),
-            res.clone(),
+    let (nonempty, rp_opens) = text_src(br#""nonempty""#, Src::Json(true));
+    replay
+        .err(
+            vec![rsn(nonempty, opts.clone())],
+            "omitted its canonical text",
         )
-        .await
-        .unwrap();
-    let ok_items = try_collect_wire_items(ok_wire.source.as_ref())
-        .await
-        .unwrap();
-    let parsed_replay: Value = serde_json::from_slice(&ok_items[0]).unwrap();
-    assert_eq!(parsed_replay["type"], json!("reasoning"));
-
-    let (nonempty_replay_text, replay_opens) = CountingBytes::json_string(br#""nonempty""#, true);
-    let err = replay_encoding
-        .prepare_source(
-            Arc::new(VecRecipes(vec![MessageRecipe::Assistant {
-                content: Arc::new(VecRecipes(vec![AssistantRecipe::Reasoning {
-                    text: nonempty_replay_text,
-                    provider_options: replay_options,
-                }])),
-                provider_options: None,
-            }])),
-            res,
-        )
-        .await
-        .err()
-        .expect("nonempty canonical text without textField must fail");
-    assert!(err.to_string().contains("omitted its canonical text"));
-    assert_eq!(replay_opens.load(Ordering::Relaxed), 0);
+        .await;
+    assert_eq!(rp_opens.load(Ordering::Relaxed), 0);
+    replay
+        .err(vec![rsn(j(b"ab"), opts)], "lacks opening quote")
+        .await;
 }
