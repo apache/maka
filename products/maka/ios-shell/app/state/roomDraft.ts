@@ -23,8 +23,10 @@ import {
   roomAuthorSession,
   roomDeliveryReasonKey,
   roomInlineSegments,
+  roomMemberId,
 } from '../../../workbench/app/roomMessage.ts';
 import type { AgentRoomMessage } from '../bridge';
+import type { RoomMember } from './sessions';
 
 export interface RoomReply {
   id: string;
@@ -51,11 +53,39 @@ export function roomReply(message: AgentRoomMessage): RoomReply {
   return { id: message.id, sender: roomAuthorSession(message), preview: text.slice(0, 160) };
 }
 
-export function roomAddress(roomId: string, text: string, reply?: RoomReply) {
+export function roomAddress(
+  roomId: string,
+  text: string,
+  reply: RoomReply | undefined,
+  members: readonly Pick<RoomMember, 'sessionId' | 'rootId'>[],
+) {
   const mentions = new Set(extractInlineMentionIds(text));
-  if (reply?.sender) mentions.add(reply.sender);
+  if (reply?.sender && members.some((member) => roomMemberId(member) === reply.sender))
+    mentions.add(reply.sender);
   mentions.delete(roomId);
   return { mentions: [...mentions], replyTo: reply?.id ?? null };
+}
+
+export function historyRoomParticipants(
+  messages: readonly AgentRoomMessage[],
+  participants: readonly RoomMember[],
+): RoomMember[] {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    const sender = roomAuthorSession(message);
+    if (sender) ids.add(sender);
+    for (const delivery of message.deliveryStates ?? []) ids.add(delivery.sessionId);
+  }
+  return participants.filter((member) => ids.has(roomMemberId(member)));
+}
+
+export function mergeRoomParticipants(
+  previous: readonly RoomMember[],
+  current: readonly RoomMember[],
+): RoomMember[] {
+  const members = new Map(previous.map((member) => [roomMemberId(member), member]));
+  for (const member of current) members.set(roomMemberId(member), member);
+  return [...members.values()];
 }
 
 // A post is already in the Room even when an individual recipient rejected it.
