@@ -20,19 +20,45 @@
 // List deltas exclude anchor corrections, but animated jumps and momentum still emit them.
 export function createReadingDrag() {
   let travel: number | undefined;
+  let content = 0;
+  let viewport = 0;
+  const canScroll = () => content - viewport > 1;
+  const restore = () => {
+    if (travel !== undefined) travel = 0;
+    return false;
+  };
   return {
+    canScroll,
+    contentHeight(folded: boolean, height: number) {
+      content = height;
+      return canScroll() ? folded : restore();
+    },
+    viewportHeight(folded: boolean, height: number) {
+      viewport = height;
+      return canScroll() ? folded : restore();
+    },
     start() {
       travel = 0;
     },
     end() {
       travel = undefined;
     },
-    move(folded: boolean, delta: number, offset: number, end: number) {
-      if (travel === undefined || end <= 1 || !delta) return folded;
+    move(
+      folded: boolean,
+      delta: number,
+      offset: number,
+      contentHeight: number,
+      viewportHeight: number,
+    ) {
+      content = contentHeight;
+      viewport = viewportHeight;
+      if (offset <= 1 || !canScroll()) return restore();
+      if (travel === undefined || !delta) return folded;
+      const end = content - viewport;
       const clamp = (y: number) => Math.max(0, Math.min(y, end));
       const dy = clamp(offset) - clamp(offset - delta);
       travel = folded ? Math.min(0, travel + dy) : Math.max(0, travel + dy);
-      if (folded ? travel <= -16 || (dy < 0 && offset <= 1) : travel >= 44) {
+      if (folded ? travel <= -16 : travel >= 44) {
         travel = 0;
         return !folded;
       }

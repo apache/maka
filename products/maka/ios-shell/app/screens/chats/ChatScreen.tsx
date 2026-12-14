@@ -782,7 +782,7 @@ export function ChatScreen(
   const followLatest = signal(true);
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
-  let transcriptCanScroll = false;
+  const reading = createReadingDrag();
   let inputRef: InputRef | undefined;
   let openedTranscript = false;
 
@@ -1447,7 +1447,7 @@ export function ChatScreen(
     )
       return;
     pagingDrag = undefined;
-    const restoreShortTail = !transcriptCanScroll && followLatest();
+    const restoreShortTail = !reading.canScroll() && followLatest();
     const connection = generation();
     followLatest.set(false);
     void ctrl.loadEarlier(retry).then(async () => {
@@ -1457,7 +1457,7 @@ export function ChatScreen(
         props.active() &&
         generation() === connection &&
         !ctrl.loadingEarlier() &&
-        !transcriptCanScroll &&
+        !reading.canScroll() &&
         (!position || (position.index === 0 && position.offset <= 1))
       ) {
         followLatest.set(true);
@@ -2140,11 +2140,11 @@ export function ChatScreen(
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
     const showContext = () => !compact() && !keyboardHeight();
-    const reading = createReadingDrag();
     effect(() => {
       if (!props.active() || !showContext()) reading.end();
     });
-    const foldedStatus = () => (folded() && !fitsTitleStatus() ? titleStatus() : null);
+    const foldedStatus = () =>
+      folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
     const left = () => Math.max(spacing.pageX, insets().left);
@@ -2727,6 +2727,12 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
+          onLayout={({ bounds }) =>
+            folded.set(reading.viewportHeight(folded(), bounds.size.height))
+          }
+          onContentSizeChange={({ size }) =>
+            folded.set(reading.contentHeight(folded(), size.height))
+          }
           onScrollDragStart={({ offset }) => {
             if (props.active() && showContext()) reading.start();
             if (quoteJump()?.kind === 'seeking') cancelJump();
@@ -2735,13 +2741,12 @@ export function ChatScreen(
                 ? undefined
                 : generation();
             // UIKit reports a drag even when a short transcript only bounces.
-            if (offset.y <= 1 && !transcriptCanScroll) loadEarlierFromDrag();
+            if (offset.y <= 1 && !reading.canScroll()) loadEarlierFromDrag();
           }}
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
             const end = contentSize.height - size.height;
-            folded.set(reading.move(folded(), delta.y, offset.y, end));
-            transcriptCanScroll = end > 1;
+            folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
             if (nearEnd) awaySince.set(null);
             else if (!showLatest() && ctrl.historyLoaded()) {
@@ -2751,7 +2756,7 @@ export function ChatScreen(
                   : (ctrl.historyFence()?.through ?? 0),
               );
             }
-            if (!transcriptCanScroll && !ctrl.loadingEarlier()) followLatest.set(true);
+            if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
             if (delta.y > 0 && nearEnd) followLatest.set(true);
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();

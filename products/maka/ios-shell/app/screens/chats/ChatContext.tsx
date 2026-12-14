@@ -104,7 +104,9 @@ export function ChatContext(props: {
                     accessibilityLabel={[
                       pin().title,
                       pin().detail,
-                      ...(props.status ? [props.status] : []),
+                      ...(props.status && props.status !== hostStatusText(props.rootId)
+                        ? [props.status]
+                        : []),
                       props.subtitle,
                       hostStatusText(props.rootId),
                     ].join(' · ')}

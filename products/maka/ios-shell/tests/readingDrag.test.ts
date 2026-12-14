@@ -23,25 +23,63 @@ import { createReadingDrag } from '../app/screens/chats/readingDrag.ts';
 
 test('only direct dragging folds context, with a shorter reverse stroke to restore', () => {
   const drag = createReadingDrag();
-  assert.equal(drag.move(false, 100, 100, 500), false);
+  assert.equal(drag.move(false, 100, 100, 1000, 500), false);
   drag.start();
-  assert.equal(drag.move(false, 30, 130, 500), false);
-  assert.equal(drag.move(false, 0, 230, 600), false);
-  assert.equal(drag.move(false, 20, 250, 600), true);
-  assert.equal(drag.move(true, -5, 245, 600), true);
-  assert.equal(drag.move(true, -15, 230, 600), false);
+  assert.equal(drag.move(false, 30, 130, 1000, 500), false);
+  assert.equal(drag.move(false, 0, 230, 1100, 500), false);
+  assert.equal(drag.move(false, 20, 250, 1100, 500), true);
+  assert.equal(drag.move(true, -5, 245, 1100, 500), true);
+  assert.equal(drag.move(true, -15, 230, 1100, 500), false);
   drag.end();
-  assert.equal(drag.move(false, 200, 430, 600), false);
+  assert.equal(drag.move(false, 200, 430, 1100, 500), false);
 });
 
 test('bounce does not count as reading, and reaching the start restores context', () => {
   const drag = createReadingDrag();
   drag.start();
-  assert.equal(drag.move(false, 60, 60, 0), false);
-  assert.equal(drag.move(false, 65, 5, 500), false);
-  assert.equal(drag.move(false, 60, 550, 500), false);
+  assert.equal(drag.move(false, 60, 60, 500, 500), false);
+  assert.equal(drag.move(false, 65, 5, 1000, 500), false);
+  assert.equal(drag.move(false, 60, 550, 1000, 500), false);
   drag.end();
   drag.start();
-  assert.equal(drag.move(true, -50, 500, 500), true);
-  assert.equal(drag.move(true, -5, 0, 500), false);
+  assert.equal(drag.move(true, -50, 500, 1000, 500), true);
+  assert.equal(drag.move(true, -5, 0, 1000, 500), false);
+});
+
+test('a glide, instant jump or pull into top bounce restores without starting a drag', () => {
+  const drag = createReadingDrag();
+  assert.equal(drag.move(true, -120, 0, 1000, 500), false);
+  assert.equal(drag.move(true, 0, 1, 1000, 500), false);
+  assert.equal(drag.move(false, 100, 101, 1000, 500), false);
+  drag.start();
+  assert.equal(drag.move(true, -30, -30, 1000, 500), false);
+  assert.equal(drag.move(false, 40, 10, 1000, 500), false);
+});
+
+test('content shrink and viewport growth restore without a scroll event', () => {
+  const drag = createReadingDrag();
+  drag.start();
+  assert.equal(drag.move(false, 48, 148, 1000, 500), true);
+  drag.end();
+  assert.equal(drag.contentHeight(true, 900), true);
+  assert.equal(drag.contentHeight(true, 501), false);
+  assert.equal(drag.canScroll(), false);
+  assert.equal(drag.contentHeight(false, 1000), false);
+  assert.equal(drag.canScroll(), true);
+  assert.equal(drag.viewportHeight(true, 1050), false);
+  assert.equal(drag.viewportHeight(false, 500), false);
+  assert.equal(drag.move(true, 0, 20, 499, 500), false);
+});
+
+test('only in-drag travel counts through the release sample in either direction', () => {
+  const drag = createReadingDrag();
+  assert.equal(drag.move(false, 60, 60, 1000, 500), false);
+  drag.start();
+  assert.equal(drag.move(false, 40, 100, 1000, 500), false);
+  assert.equal(drag.move(false, 8, 108, 1000, 500), true);
+  drag.end();
+  assert.equal(drag.move(true, -50, 58, 1000, 500), true);
+  drag.start();
+  assert.equal(drag.move(true, -12, 46, 1000, 500), true);
+  assert.equal(drag.move(true, -6, 40, 1000, 500), false);
 });
