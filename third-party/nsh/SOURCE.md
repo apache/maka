@@ -185,6 +185,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS header transitions:** Header items can opt into UIKit 26 transition matching with `transitionId`, independent of the page-local key, menu and handler.
 - **iOS header menus:** UIKit actions and queued selections keep their original
   JS menu binding alive across header updates and prop removal. The last native
   reference wakes the VM to release callbacks; disposing the page cancels them.
