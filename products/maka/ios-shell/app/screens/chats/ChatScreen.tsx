@@ -2300,6 +2300,7 @@ export function ChatScreen(
         onExpandedChange={queueExpanded.set}
         running={isRunning()}
         generation={generation()}
+        dictating={dictation.active()}
         onPreview={openRemotePreview}
         focusComposer={() => {
           composerSheet.set(null);

@@ -130,7 +130,7 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
         <MenuButton
           title={tr('Dictation')}
           accessibilityLabel={tr('Dictation') + ', ' + currentLabel()}
-          disabled={!selected() || saving()}
+          disabled={!selected() || (!options() && !error()) || saving()}
           items={items().map((item) => ({
             ...item,
             checked: item.id === selected(),
@@ -142,7 +142,7 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
             title={tr('Dictation')}
             subtitle={currentLabel()}
             chevron
-            disabled={!selected() || saving()}
+            disabled={!selected() || (!options() && !error()) || saving()}
           />
         </MenuButton>
       </InsetGroup>

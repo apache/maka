@@ -115,7 +115,7 @@ export function createDictation(
           report(tr('Allow microphone access in iOS Settings to dictate.'));
         else if (error === 'no-speech') report(tr('No speech detected.'));
         else if (error === 'limit') report(tr('Recording exceeded two minutes and was discarded.'));
-        else if (current.phase === 'finishing')
+        else if (error === 'transcribe')
           report(tr('DeepSeek transcription failed. The recording won’t be resent.'));
         else report(tr('Dictation stopped. Try again.'));
         return;

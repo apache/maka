@@ -212,10 +212,12 @@ pub(super) async fn record(
         biased;
         _ = interrupted.cancelled() => Err(CAPTURE),
         _ = full.cancelled() => Err("limit"),
-        _ = tokio::time::sleep(Duration::from_secs(SECONDS as u64)) => Err("limit"),
         result = async {
-            stop.cancelled().await;
-            recording.finish().await
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => recording.finish().await,
+                _ = tokio::time::sleep(Duration::from_secs(SECONDS as u64)) => Err("limit"),
+            }
         } => result,
     }
 }
