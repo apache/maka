@@ -121,9 +121,10 @@ import {
 } from './noteSession.ts';
 import {
   formatNoteUri,
-  invalidateWorkspaceMarkdownCache,
   listWorkspaceMarkdownFiles,
   parseNoteUri,
+  updateWorkspaceMarkdownCacheEntry,
+  upsertWorkspaceMarkdownEntry,
   VIDEO_ASSET_EXT_RE,
   type CollectionDocSummary,
   type PersonalNotesStore,
@@ -770,12 +771,15 @@ export function NotesStageView(props: {
         );
         const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
         if (result.kind === 'saved') {
-          invalidateWorkspaceMarkdownCache(target.sessionId);
-          void listWorkspaceMarkdownFiles(host, target.sessionId)
-            .then((files) => {
-              if (alive && sessionId === target.sessionId) workspaceDocs.set(files);
-            })
-            .catch(() => undefined);
+          const updated = updateWorkspaceMarkdownCacheEntry(
+            target.sessionId,
+            target.path,
+            target.title,
+            content,
+          );
+          if (alive && sessionId === target.sessionId) {
+            workspaceDocs.set(upsertWorkspaceMarkdownEntry(workspaceDocs(), updated));
+          }
           return { kind: 'saved', version: result.version, diskText: content };
         }
         if (result.kind === 'conflict') {

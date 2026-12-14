@@ -1204,3 +1204,43 @@ test('applyFrontmatterMarkdown returns aborted (never saved) if document switche
   saveGate.resolve();
   assert.equal(await statusPromise, 'aborted');
 });
+
+test('consecutive frontmatter edits on a plain note do not produce a double blank line', async () => {
+  const save1Gate = deferred();
+  let calls = 0;
+  const h = makeHarness({
+    personal: [['a', { id: 'a', content: '# Heading\nBody', revision: 'r1' }]],
+    savePersonal: async (id, content, expectedRevision) => {
+      calls += 1;
+      if (calls === 1) await save1Gate.promise;
+      const cur = h.personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      h.personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+  });
+
+  await h.session.openPersonal('a');
+  // 1st edit adds frontmatter + single blank-line separator; save #1 pauses in flight.
+  const firstSave = h.session.applyFrontmatterMarkdown('---\nstatus: idea\n---\n\n# Heading\nBody');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // 2nd edit updates frontmatter (adds priority) while save #1 is still in flight.
+  const secondSave = h.session.applyFrontmatterMarkdown(
+    '---\nstatus: idea\npriority: high\n---\n\n# Heading\nBody',
+  );
+
+  save1Gate.resolve();
+  await firstSave;
+  assert.equal(await secondSave, 'saved');
+  // Must have EXACTLY ONE blank line between frontmatter and "# Heading", never "\n\n\n".
+  assert.equal(
+    h.personal.get('a')?.content,
+    '---\nstatus: idea\npriority: high\n---\n\n# Heading\nBody',
+  );
+  h.session.dispose();
+});

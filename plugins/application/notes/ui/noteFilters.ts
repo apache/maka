@@ -389,3 +389,98 @@ export function buildNoteSessionPrompt(input: NoteSessionPromptInput): NoteSessi
     mode: input.mode,
   };
 }
+
+/**
+ * Replace an existing workspace Markdown entry matching `updated.label` in place,
+ * or insert it in sorted `label` order without mutating the input array.
+ */
+export function upsertWorkspaceMarkdownEntry<T extends { readonly label: string }>(
+  files: readonly T[],
+  updated: T,
+): T[] {
+  const idx = files.findIndex((f) => f.label === updated.label);
+  if (idx >= 0) {
+    const next = [...files];
+    next[idx] = updated;
+    return next;
+  }
+  return [...files, updated].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+interface WorkspaceCacheSlot<T extends { readonly label: string }> {
+  fetchedAt: number;
+  files: T[];
+  inflight?: Promise<T[]>;
+  pendingUpdates?: Map<string, T>;
+}
+
+/**
+ * Session-scoped workspace Markdown index cache with TTL, in-flight deduplication,
+ * and race-free incremental updates (saves observed while a full scan is in flight
+ * are merged on top of the scan result so stale scans never overwrite newer edits).
+ */
+export function createWorkspaceMarkdownCache<T extends { readonly label: string }>(
+  ttlMs = 15_000,
+  nowFn: () => number = () => Date.now(),
+) {
+  const entries = new Map<string, WorkspaceCacheSlot<T>>();
+
+  const invalidate = (sessionId?: string | null) => {
+    if (sessionId) entries.delete(sessionId);
+    else entries.clear();
+  };
+
+  const getOrScan = async (sessionId: string, scan: () => Promise<T[]>): Promise<T[]> => {
+    const now = nowFn();
+    const existing = entries.get(sessionId);
+    if (existing && now - existing.fetchedAt < ttlMs && !existing.inflight) {
+      return existing.files;
+    }
+    if (existing?.inflight) {
+      return existing.inflight;
+    }
+    const slot: WorkspaceCacheSlot<T> = {
+      fetchedAt: now,
+      files: existing?.files ?? [],
+      pendingUpdates: new Map(),
+    };
+    const inflight = scan().then(
+      (scanned) => {
+        let merged = scanned;
+        if (slot.pendingUpdates && slot.pendingUpdates.size > 0) {
+          for (const updated of slot.pendingUpdates.values()) {
+            merged = upsertWorkspaceMarkdownEntry(merged, updated);
+          }
+        }
+        if (entries.get(sessionId) === slot) {
+          entries.set(sessionId, { fetchedAt: nowFn(), files: merged });
+        }
+        return merged;
+      },
+      (err) => {
+        if (entries.get(sessionId) === slot) {
+          entries.delete(sessionId);
+        }
+        throw err;
+      },
+    );
+    slot.inflight = inflight;
+    entries.set(sessionId, slot);
+    return inflight;
+  };
+
+  const applyIncrementalUpdate = (sessionId: string, updated: T): T[] | null => {
+    const existing = entries.get(sessionId);
+    if (!existing) return null;
+    existing.files = upsertWorkspaceMarkdownEntry(existing.files, updated);
+    if (existing.inflight) {
+      if (!existing.pendingUpdates) existing.pendingUpdates = new Map();
+      existing.pendingUpdates.set(updated.label, updated);
+    } else {
+      existing.fetchedAt = nowFn();
+    }
+    return existing.files;
+  };
+
+  return { invalidate, getOrScan, applyIncrementalUpdate };
+}

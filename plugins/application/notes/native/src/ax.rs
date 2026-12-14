@@ -84,7 +84,8 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn parse_markdown_outline(content: &str) -> Vec<NoteOutlineHeading> {
-    let lines: Vec<&str> = content.lines().collect();
+    let normalized = content.strip_prefix('﻿').unwrap_or(content);
+    let lines: Vec<&str> = normalized.lines().collect();
     let total = lines.len();
     if total == 0 {
         return Vec::new();
@@ -93,7 +94,8 @@ pub(crate) fn parse_markdown_outline(content: &str) -> Vec<NoteOutlineHeading> {
     let mut idx = 0usize;
     if lines[0].trim() == "---" {
         for (i, line) in lines.iter().enumerate().skip(1) {
-            if line.trim() == "---" {
+            let trimmed = line.trim();
+            if trimmed == "---" || trimmed == "..." {
                 idx = i + 1;
                 break;
             }
@@ -322,7 +324,7 @@ pub(crate) fn search_notes_sync(
     let status = input
         .status
         .as_deref()
-        .map(|s| crate::normalize_frontmatter_status(s, false))
+        .map(|s| crate::normalize_frontmatter_status(s, true))
         .filter(|s| !s.is_empty());
     let limit = input
         .limit
@@ -1085,6 +1087,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plain_hits.notes[0].summary.status, "");
+
+        // Typed JSON status: "null" must NOT degrade to unfiltered search.
+        let null_hits_empty = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                status: Some("null".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(null_hits_empty.total_matches, 0);
+
+        write_note_sync(
+            dir.path(),
+            "ideas/literal-null",
+            "---\nstatus: \"null\"\n---\n# Literal null status\n",
+        )
+        .unwrap();
+        let null_hits = search_notes_sync(
+            dir.path(),
+            &cache,
+            &SearchInput {
+                status: Some("null".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(null_hits.total_matches, 1);
+        assert_eq!(null_hits.notes[0].summary.id, "ideas/literal-null");
+
+        // Outline skips BOM + `...` frontmatter without skipping headings before a body `---` HR.
+        let outline_doc = "﻿---\ntitle: Doc\n...\n# Intro\nText\n---\n## Details\n";
+        let outline = parse_markdown_outline(outline_doc);
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].text, "Intro");
+        assert_eq!(outline[0].start_line, 4);
+        assert_eq!(outline[1].text, "Details");
+        assert_eq!(outline[1].start_line, 7);
     }
 
     #[test]

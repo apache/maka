@@ -2437,6 +2437,14 @@ fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
     (None, normalized)
 }
 
+fn is_quote_token_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || matches!(
+            bytes[idx - 1],
+            b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}' | b':'
+        )
+}
+
 fn strip_yaml_inline_comment(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     let mut in_single = false;
@@ -2466,12 +2474,12 @@ fn strip_yaml_inline_comment(raw: &str) -> &str {
             i += 1;
             continue;
         }
-        if i == 0 && b == b'\'' {
+        if b == b'\'' && is_quote_token_boundary(bytes, i) {
             in_single = true;
             i += 1;
             continue;
         }
-        if i == 0 && b == b'"' {
+        if b == b'"' && is_quote_token_boundary(bytes, i) {
             in_double = true;
             i += 1;
             continue;
@@ -2482,6 +2490,82 @@ fn strip_yaml_inline_comment(raw: &str) -> &str {
         i += 1;
     }
     raw.trim_end()
+}
+
+fn split_yaml_flow_list(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && is_quote_token_boundary(bytes, i) {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && is_quote_token_boundary(bytes, i) {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            items.push(&inner[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    items.push(&inner[start..]);
+    items
+}
+
+fn find_closing_quote_byte(raw: &str, quote: u8, start: usize) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote == b'"' {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                return Some(i);
+            }
+        } else if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn unquote_yaml_scalar(raw: &str) -> (String, bool) {
@@ -2598,7 +2682,41 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                         }
                     }
                     "status" => {
-                        if is_yaml_block_header(v) {
+                        let raw_val = val.trim();
+                        let first_byte = raw_val.as_bytes().first().copied();
+                        if matches!(first_byte, Some(b'"' | b'\'')) {
+                            let quote = first_byte.unwrap();
+                            if let Some(close) = find_closing_quote_byte(raw_val, quote, 1) {
+                                let (clean, _) = unquote_yaml_scalar(&raw_val[..=close]);
+                                status = normalize_frontmatter_status(&clean, true);
+                            } else {
+                                // Multiline quoted scalar: scan only indented/blank continuation lines.
+                                let mut combined = raw_val.to_owned();
+                                let mut closed_at = None;
+                                for (j, next) in lines.iter().enumerate().skip(i + 1) {
+                                    if !next.trim().is_empty() && !next.starts_with([' ', '\t']) {
+                                        break;
+                                    }
+                                    if let Some(close) = find_closing_quote_byte(next, quote, 0) {
+                                        combined.push(' ');
+                                        combined.push_str(next[..=close].trim_start());
+                                        closed_at = Some(j);
+                                        break;
+                                    }
+                                    combined.push(' ');
+                                    combined.push_str(next.trim());
+                                }
+                                if let Some(end_idx) = closed_at {
+                                    let (clean, _) = unquote_yaml_scalar(&combined);
+                                    status = normalize_frontmatter_status(&clean, true);
+                                    i = end_idx + 1;
+                                    continue;
+                                } else {
+                                    // Malformed unclosed quote: stay on this line only.
+                                    status = normalize_frontmatter_status(&raw_val[1..], true);
+                                }
+                            }
+                        } else if is_yaml_block_header(v) {
                             let mut parts = Vec::new();
                             let mut j = i + 1;
                             while j < lines.len() {
@@ -2652,8 +2770,45 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                                 status.clear();
                             }
                         } else {
-                            let (clean, was_quoted) = unquote_yaml_scalar(v);
-                            status = normalize_frontmatter_status(&clean, was_quoted);
+                            // Plain scalar (may fold across indented non-comment continuation lines when no inline comment).
+                            let had_inline_comment = v.len() < raw_val.len();
+                            let mut parts = vec![v];
+                            let mut end_idx = i;
+                            if !had_inline_comment {
+                                let mut j = i + 1;
+                                while j < lines.len() {
+                                    let next = lines[j];
+                                    let trimmed_next = next.trim();
+                                    if next.starts_with([' ', '\t'])
+                                        && !trimmed_next.is_empty()
+                                        && !trimmed_next.starts_with('#')
+                                    {
+                                        parts.push(trimmed_next);
+                                        end_idx = j;
+                                        j += 1;
+                                    } else if trimmed_next.is_empty() {
+                                        let mut look = j + 1;
+                                        while look < lines.len() && lines[look].trim().is_empty() {
+                                            look += 1;
+                                        }
+                                        if look < lines.len()
+                                            && lines[look].starts_with([' ', '\t'])
+                                            && !lines[look].trim().starts_with('#')
+                                        {
+                                            j += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            status = normalize_frontmatter_status(&parts.join(" "), false);
+                            if end_idx > i {
+                                i = end_idx + 1;
+                                continue;
+                            }
                         }
                     }
                     "priority" => {
@@ -2674,7 +2829,7 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                         } else if let Some(inner) =
                             v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                         {
-                            for part in inner.split(',') {
+                            for part in split_yaml_flow_list(inner) {
                                 let (clean, _) = unquote_yaml_scalar(part);
                                 let clean = clean.trim();
                                 if !clean.is_empty() {
@@ -2682,9 +2837,12 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                                 }
                             }
                         } else {
-                            let (clean, _) = unquote_yaml_scalar(v);
+                            let (clean, was_quoted) = unquote_yaml_scalar(v);
                             let clean = clean.trim();
-                            if !clean.is_empty() {
+                            if !clean.is_empty()
+                                && (was_quoted
+                                    || !matches!(clean.to_ascii_lowercase().as_str(), "null" | "~"))
+                            {
                                 tags.push(clean.to_owned());
                             }
                         }
@@ -3125,8 +3283,29 @@ mod tests {
             ("---\nstatus: \"null\"\n---\n", "null"),
             ("---\nmeta:\n  status: nested-only\n---\n", ""),
             ("---\nstatus: draft\nstatus: active\n---\n", "active"),
+            ("---\nstatus: \"in\n  progress\"\n---\n", "in-progress"),
+            ("---\nstatus: in\n  progress\n---\n", "in-progress"),
         ] {
             assert_eq!(parse_frontmatter(raw).status, expected, "raw={raw:?}");
         }
+
+        // Quoted flow-list tags with " # " and "," parse losslessly; unquoted null/~ tags stay empty.
+        let quoted_tags = parse_frontmatter(
+            "---\ntags: [ux, \"x # y\", \"a,b\", 中文] # trailing comment\n---\n# Body",
+        );
+        assert_eq!(quoted_tags.tags, vec!["ux", "x # y", "a,b", "中文"]);
+        assert!(parse_frontmatter("---\ntags: null\n---\n").tags.is_empty());
+        assert!(parse_frontmatter("---\ntags: ~\n---\n").tags.is_empty());
+        assert_eq!(
+            parse_frontmatter("---\ntags: \"null\"\n---\n").tags,
+            vec!["null"]
+        );
+
+        // Unclosed quote on status must not swallow subsequent top-level fields.
+        let unclosed = parse_frontmatter(
+            "---\nstatus: \"draft\nowner: Alice\ntitle: \"Keep me\"\ntags: [重要]\n---\n# Body",
+        );
+        assert_eq!(unclosed.title.as_deref(), Some("Keep me"));
+        assert_eq!(unclosed.tags, vec!["重要"]);
     }
 }

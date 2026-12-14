@@ -142,6 +142,21 @@ export function joinFrontmatter(frontmatter: string, body: string): string {
   return `${fm}${body}`;
 }
 
+function isQuoteTokenBoundary(text: string, idx: number): boolean {
+  if (idx === 0) return true;
+  const prev = text[idx - 1]!;
+  return (
+    prev === ' ' ||
+    prev === '\t' ||
+    prev === ',' ||
+    prev === '[' ||
+    prev === ']' ||
+    prev === '{' ||
+    prev === '}' ||
+    prev === ':'
+  );
+}
+
 function splitYamlInlineComment(valuePart: string): { value: string; comment: string } {
   let inSingle = false;
   let inDouble = false;
@@ -162,11 +177,11 @@ function splitYamlInlineComment(valuePart: string): { value: string; comment: st
       if (ch === '"') inDouble = false;
       continue;
     }
-    if (ch === "'" && i === 0) {
+    if (ch === "'" && isQuoteTokenBoundary(valuePart, i)) {
       inSingle = true;
       continue;
     }
-    if (ch === '"' && i === 0) {
+    if (ch === '"' && isQuoteTokenBoundary(valuePart, i)) {
       inDouble = true;
       continue;
     }
@@ -182,6 +197,45 @@ function splitYamlInlineComment(valuePart: string): { value: string; comment: st
     }
   }
   return { value: valuePart.trimEnd(), comment: '' };
+}
+
+function splitYamlFlowListItems(inner: string): string[] {
+  const items: string[] = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        if (inner[i + 1] === "'") i += 1;
+        else inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'" && isQuoteTokenBoundary(inner, i)) {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"' && isQuoteTokenBoundary(inner, i)) {
+      inDouble = true;
+      continue;
+    }
+    if (ch === ',') {
+      items.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  items.push(inner.slice(start));
+  return items;
 }
 
 function formatInlineComment(comment: string): string {
@@ -443,6 +497,11 @@ function parseScalarSpan(
     let comment = '';
     for (let j = startIdx + 1; j < lines.length; j += 1) {
       const nextText = lines[j]!.text;
+      // YAML block-mapping multiline scalar continuations must be indented (or blank).
+      // Stop immediately on any unindented non-empty line so unclosed quotes never swallow later fields.
+      if (nextText.trim() !== '' && !/^[ \t]/.test(nextText)) {
+        break;
+      }
       const closePos = findClosingQuoteIndex(nextText, firstChar, 0);
       if (closePos >= 0) {
         const piece = nextText.slice(0, closePos + 1).trimStart();
@@ -578,7 +637,7 @@ function findTopLevelTagsSpans(lines: readonly FrontmatterLine[]): TopLevelTagsS
         break;
       }
     } else if (value.startsWith('[') && value.endsWith(']')) {
-      for (const part of value.slice(1, -1).split(',')) {
+      for (const part of splitYamlFlowListItems(value.slice(1, -1))) {
         const clean = unquoteYamlScalar(part).trim();
         if (clean) tags.push(clean);
       }

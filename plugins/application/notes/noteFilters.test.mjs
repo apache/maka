@@ -32,6 +32,7 @@ import {
   buildNoteSessionPrompt,
   clearNoteFilters,
   countActiveNoteFilters,
+  createWorkspaceMarkdownCache,
   DEFAULT_NOTE_FILTER_STATE,
   extractNoteFilterFacets,
   filterAndSortNotes,
@@ -42,6 +43,7 @@ import {
   normalizeNoteTag,
   prioritySortRank,
   truncateCodePoints,
+  upsertWorkspaceMarkdownEntry,
 } from './ui/noteFilters.ts';
 
 test('normalization helpers canonicalize statuses, priorities, and tags cleanly', () => {
@@ -544,4 +546,104 @@ test('truncateCodePoints and buildNoteSessionPrompt never split UTF-16 surrogate
   });
   assert.equal(payload.quotes[0].text, 'a'.repeat(399) + emoji);
   assert.equal(payload.quotes[0].text.isWellFormed(), true);
+});
+
+test('unclosed quote never crosses unindented top-level fields even when later fields contain quotes', () => {
+  const broken = '---\nstatus: "draft\nowner: Alice\ntitle: "Keep me"\ntags: [重要]\n---\n# Body';
+  const updatedStatus = updateFrontmatterStatus(broken, 'done');
+  assert.equal(
+    updatedStatus,
+    '---\nstatus: done\nowner: Alice\ntitle: "Keep me"\ntags: [重要]\n---\n# Body',
+  );
+  const updatedPriority = updateFrontmatterPriority(updatedStatus, 'P0');
+  assert.equal(
+    updatedPriority,
+    '---\nstatus: done\nowner: Alice\ntitle: "Keep me"\ntags: [重要]\npriority: P0\n---\n# Body',
+  );
+  const parsed = parseFrontmatterMeta(updatedPriority);
+  assert.equal(parsed.title, 'Keep me');
+  assert.equal(parsed.priority, 'P0');
+  assert.deepEqual(parsed.tags, ['重要']);
+});
+
+test('quoted inline tags containing " # " and "," round-trip losslessly across parse and update', () => {
+  const withHash = '---\ntags: [ux, "x # y"] # keep comment\n---\n# Body';
+  assert.deepEqual(parseFrontmatterMeta(withHash).tags, ['ux', 'x # y']);
+  const added = updateFrontmatterTags(withHash, ['ux', 'x # y', 'a,b', '中文']);
+  assert.equal(added, '---\ntags: [ux, "x # y", "a,b", 中文] # keep comment\n---\n# Body');
+  assert.deepEqual(parseFrontmatterMeta(added).tags, ['ux', 'x # y', 'a,b', '中文']);
+
+  const removed = updateFrontmatterTags(added, ['a,b', '中文']);
+  assert.equal(removed, '---\ntags: ["a,b", 中文] # keep comment\n---\n# Body');
+  assert.deepEqual(parseFrontmatterMeta(removed).tags, ['a,b', '中文']);
+});
+
+test('workspace Markdown cache supports O(1) incremental updates without racing in-flight scans', async () => {
+  let now = 1_000;
+  const cache = createWorkspaceMarkdownCache(15_000, () => now);
+  let scanCalls = 0;
+
+  // 1. Seed cache via initial scan, then incrementally update one file with zero rescan.
+  const initial = await cache.getOrScan('s1', async () => {
+    scanCalls += 1;
+    return [
+      { label: 'a.md', title: 'Old A', rawStatus: null },
+      { label: 'b.md', title: 'B', rawStatus: 'idea' },
+    ];
+  });
+  assert.equal(scanCalls, 1);
+  assert.equal(initial[0].rawStatus, null);
+
+  const afterSave = cache.applyIncrementalUpdate('s1', {
+    label: 'a.md',
+    title: 'New A',
+    rawStatus: 'active',
+  });
+  assert.deepEqual(afterSave, [
+    { label: 'a.md', title: 'New A', rawStatus: 'active' },
+    { label: 'b.md', title: 'B', rawStatus: 'idea' },
+  ]);
+  // Subsequent read hits fresh cache with zero rescan.
+  const cached = await cache.getOrScan('s1', async () => {
+    scanCalls += 1;
+    return [];
+  });
+  assert.equal(scanCalls, 1);
+  assert.equal(cached[0].rawStatus, 'active');
+
+  // 2. If a save occurs while an older full scan is still in flight, the newer save wins.
+  now += 20_000;
+  let releaseScan;
+  const scanPromise = cache.getOrScan(
+    's1',
+    () =>
+      new Promise((resolve) => {
+        releaseScan = () =>
+          resolve([
+            { label: 'a.md', title: 'Stale A', rawStatus: 'draft' },
+            { label: 'b.md', title: 'B', rawStatus: 'idea' },
+          ]);
+      }),
+  );
+  cache.applyIncrementalUpdate('s1', {
+    label: 'a.md',
+    title: 'Fresh Saved A',
+    rawStatus: 'done',
+  });
+  releaseScan();
+  const merged = await scanPromise;
+  assert.equal(merged[0].title, 'Fresh Saved A');
+  assert.equal(merged[0].rawStatus, 'done');
+
+  // 3. upsertWorkspaceMarkdownEntry inserts brand-new files in sorted order without mutating input.
+  const added = upsertWorkspaceMarkdownEntry(merged, {
+    label: 'a-new.md',
+    title: 'Added',
+    rawStatus: 'idea',
+  });
+  assert.deepEqual(
+    added.map((f) => f.label),
+    ['a-new.md', 'a.md', 'b.md'],
+  );
+  assert.equal(merged.length, 2);
 });

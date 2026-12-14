@@ -576,7 +576,6 @@ export function createNotesDocSession(options: {
     const savingVersion = saveState.editVersion;
     const savingDocJson = editor.getDocJson();
     const savingRaw = doc.rawDraft !== null;
-    const savingFrontmatter = doc.frontmatter;
     const savingFrontmatterGap = doc.frontmatterGap;
     const savingHasBom = doc.hasBom;
     const text = serializeCurrentMarkdown(doc);
@@ -623,7 +622,11 @@ export function createNotesDocSession(options: {
         if (doc.hasBom === savingHasBom) {
           doc.hasBom = result.diskText.startsWith('\uFEFF');
         }
-        if (doc.frontmatter === savingFrontmatter && doc.frontmatterGap === savingFrontmatterGap) {
+        if (
+          doc.frontmatterGap !== '' &&
+          savingFrontmatterGap === doc.frontmatterGap &&
+          splitFrontmatter(result.diskText).frontmatter !== ''
+        ) {
           doc.frontmatterGap = '';
         }
         if (!alive || current !== doc) {
