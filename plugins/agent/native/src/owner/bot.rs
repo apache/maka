@@ -32,6 +32,7 @@ use maka_agent_facts::{
 };
 use maka_plugin_core::storage::{Data, Mutation, Namespace, Scan, Store, StoreError};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 pub(super) const SEND_USER: &str = "SendUser";
@@ -681,6 +682,34 @@ impl Bot {
         let more = messages.len() > limit;
         messages.truncate(limit);
         Ok((head, messages, more))
+    }
+
+    async fn all_messages(&self, session: &str) -> Result<Vec<BotMessage>, StoreError> {
+        let prefix = messages_prefix(session);
+        let mut cursor = None;
+        let mut messages = Vec::new();
+        loop {
+            let page = self
+                .storage
+                .scan(Scan {
+                    prefix: prefix.clone(),
+                    after: cursor.clone(),
+                })
+                .await?;
+            for entry in page.entries {
+                if let Some(value) = entry.record.data.value() {
+                    messages.push(
+                        serde_json::from_value::<BotMessage>(value.clone())
+                            .map_err(|error| StoreError::Unavailable(error.to_string()))?,
+                    );
+                }
+            }
+            if page.next_after.is_none() {
+                break;
+            }
+            cursor = page.next_after;
+        }
+        Ok(messages)
     }
 
     pub(super) async fn recent_messages(
@@ -1370,6 +1399,36 @@ impl Owner {
         self.bot.is_or_was(session).await
     }
 
+    /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for a Bot session.
+    /// Returns empty for ordinary sessions so landmark queries stay on their fast path.
+    pub(crate) async fn bot_turn_landmark_labels(
+        &self,
+        session: &str,
+    ) -> Result<HashMap<String, String>, String> {
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.bot.is_or_was(session).await? {
+            return Ok(HashMap::new());
+        }
+        let messages = self
+            .bot
+            .all_messages(session)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut labels = HashMap::new();
+        for message in messages {
+            let Some(turn_id) = message.turn_id.as_deref().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let label = landmark_preview_message(&message);
+            if !label.is_empty() {
+                labels.insert(turn_id.to_owned(), label);
+            } else {
+                labels.entry(turn_id.to_owned()).or_default();
+            }
+        }
+        Ok(labels)
+    }
+
     pub async fn bot_outbox(&self, input: &BotOutboxRead) -> Result<BotOutbox, String> {
         self.bot.load().await.map_err(|error| error.to_string())?;
         let session_id = self.bot.session();
@@ -1438,6 +1497,14 @@ pub(super) fn preview_message(message: &BotMessage) -> String {
         [only] => preview(&format!("[{}]", only.name)),
         [first, rest @ ..] => preview(&format!("[{} +{}]", first.name, rest.len())),
     }
+}
+
+fn landmark_preview_message(message: &BotMessage) -> String {
+    let text = preview_message(message);
+    text[..text.floor_char_boundary(text.len().min(96))]
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn preview(text: &str) -> String {
@@ -1986,5 +2053,53 @@ mod prompt_tests {
         assert!(!minimal.contains("VideoView"), "{minimal}");
         assert!(!minimal.contains("ModelList"), "{minimal}");
         assert!(!minimal.contains("Stage selections"), "{minimal}");
+    }
+
+    #[test]
+    fn landmark_preview_message_caps_utf8_bytes_and_falls_back_to_attachments() {
+        let long_cjk = BotMessage {
+            discovery: None,
+            sequence: 1,
+            message_id: "m1".into(),
+            index: 0,
+            text: format!("## 调研报告\n\n{}", "核心指标分析".repeat(20)),
+            attachments: Vec::new(),
+            at: 1,
+            turn_id: Some("t1".into()),
+        };
+        let preview = landmark_preview_message(&long_cjk);
+        assert!(
+            preview.len() <= 96,
+            "byte length exceeded 96: {}",
+            preview.len()
+        );
+        assert!(preview.starts_with("## 调研报告 核心指标分析"));
+
+        let att_only = BotMessage {
+            discovery: None,
+            sequence: 2,
+            message_id: "m2".into(),
+            index: 0,
+            text: "   \n\t  ".into(),
+            attachments: vec![
+                BotAttachment {
+                    id: "att1".into(),
+                    name: "summary.pdf".into(),
+                    mime_type: "application/pdf".into(),
+                    bytes: 128,
+                    kind: maka_agent_facts::attachment::AttachmentKind::Pdf,
+                },
+                BotAttachment {
+                    id: "att2".into(),
+                    name: "chart.png".into(),
+                    mime_type: "image/png".into(),
+                    bytes: 64,
+                    kind: maka_agent_facts::attachment::AttachmentKind::Image,
+                },
+            ],
+            at: 2,
+            turn_id: Some("t2".into()),
+        };
+        assert_eq!(landmark_preview_message(&att_only), "[summary.pdf +1]");
     }
 }

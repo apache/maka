@@ -376,6 +376,7 @@ import {
 import {
   botNavigationCardReply,
   buildTurnNavigationItems,
+  navigationHistoryPosition,
   resolveLoadedNavigationAnchorKey,
   resolveNavigationPreviewSync,
   type TurnNavigationItem,
@@ -4205,7 +4206,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const target: HistoryNavigation = { kind: 'turn', item };
-    const position = { kind: 'row', position: item.anchor.position, field: 'body' } as const;
+    const position = navigationHistoryPosition(item);
     historyDestination = {
       position,
       explicit: true,

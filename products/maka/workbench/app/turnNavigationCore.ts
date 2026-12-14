@@ -19,6 +19,7 @@
 
 import type {
   AgentHistoryLandmark,
+  HistoryField,
   HistoryOrder,
   HistoryRowAddress,
 } from '../../../../packages/plugin-sdk/src/index.js';
@@ -35,12 +36,13 @@ export type TurnNavigationItem = {
    */
   botReply?: boolean;
   anchor:
-    | { kind: 'loaded'; position: HistoryRowAddress }
+    | { kind: 'loaded'; position: HistoryRowAddress; field?: HistoryField }
     | {
         kind: 'landmark';
         through: number;
         position: HistoryRowAddress;
         lastPosition: HistoryRowAddress;
+        field?: HistoryField;
       };
 };
 
@@ -60,6 +62,7 @@ export type NavigationRowInput = Pick<
   | 'fragments'
   | 'turnId'
   | 'importedTurn'
+  | 'work'
 >;
 
 export type BuildTurnNavigationItemsInput = {
@@ -90,11 +93,6 @@ export function normalizeNavigationLabel(text: string): string {
  * host wake-up prompt text.
  */
 export function botReplyNavigationLabel(messages: readonly BotTranscriptMessage[]): string {
-  const primary = botTurnReply(messages);
-  if (primary !== undefined) {
-    const normalized = normalizeNavigationLabel(primary);
-    if (normalized) return normalized;
-  }
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const candidate = botTurnReply([messages[index]!]);
     if (candidate !== undefined) {
@@ -105,28 +103,42 @@ export function botReplyNavigationLabel(messages: readonly BotTranscriptMessage[
   return '';
 }
 
-type AnchoredRow = NavigationRowInput & {
+type BotTurnAnchor = {
   order: HistoryOrder;
   position: HistoryRowAddress;
+  field: HistoryField;
 };
 
-function selectBotTurnAnchorRow(rows: readonly NavigationRowInput[]): AnchoredRow | null {
-  let earliestAny: AnchoredRow | null = null;
-  let earliestBody: AnchoredRow | null = null;
+function selectBotTurnAnchorRow(rows: readonly NavigationRowInput[]): BotTurnAnchor | null {
+  let earliestBody: BotTurnAnchor | null = null;
+  let earliestThinking: BotTurnAnchor | null = null;
+  let earliestWork: BotTurnAnchor | null = null;
   for (const row of rows) {
     if (!row.order || !row.position) continue;
-    const anchored = row as AnchoredRow;
-    if (!earliestAny || compareHistoryOrder(anchored.order, earliestAny.order) < 0) {
-      earliestAny = anchored;
+    if (row.work) {
+      const endField = row.work.end.field;
+      if (endField === 'body' || endField === 'thinking') {
+        if (!earliestWork || compareHistoryOrder(row.order, earliestWork.order) < 0) {
+          earliestWork = {
+            order: row.order,
+            position: row.work.end.position,
+            field: endField,
+          };
+        }
+      }
+      continue;
     }
-    if (
-      anchored.field === 'body' &&
-      (!earliestBody || compareHistoryOrder(anchored.order, earliestBody.order) < 0)
-    ) {
-      earliestBody = anchored;
+    if (row.field === 'body') {
+      if (!earliestBody || compareHistoryOrder(row.order, earliestBody.order) < 0) {
+        earliestBody = { order: row.order, position: row.position, field: 'body' };
+      }
+    } else if (row.field === 'thinking') {
+      if (!earliestThinking || compareHistoryOrder(row.order, earliestThinking.order) < 0) {
+        earliestThinking = { order: row.order, position: row.position, field: 'thinking' };
+      }
     }
   }
-  return earliestBody ?? earliestAny;
+  return earliestBody ?? earliestThinking ?? earliestWork;
 }
 
 /**
@@ -145,7 +157,8 @@ export function buildTurnNavigationItems(
       if (input.onInvalidLandmark) input.onInvalidLandmark(item);
       throw new Error('A history landmark has no source turn identity.');
     }
-    if (isBotView && item.origin != null) {
+    if (item.origin != null) {
+      if (!isBotView) continue;
       const messages = input.botMessagesForTurn?.(turnKey) ?? [];
       if (messages.length === 0) continue;
       items.set(turnKey, {
@@ -216,7 +229,7 @@ export function buildTurnNavigationItems(
         order: anchorRow.order,
         label: botReplyNavigationLabel(messages),
         botReply: true,
-        anchor: { kind: 'loaded', position: anchorRow.position },
+        anchor: { kind: 'loaded', position: anchorRow.position, field: anchorRow.field },
       });
     }
   }
@@ -266,6 +279,19 @@ export function botNavigationCardReply(
  * Standalone Bot report items always return their clean `SendUser` label and never expose
  * internal host wake-up prompts.
  */
+/** Build the canonical `Position::Row` payload for `resetHistory`, preserving anchor field. */
+export function navigationHistoryPosition(item: TurnNavigationItem): {
+  readonly kind: 'row';
+  readonly position: HistoryRowAddress;
+  readonly field: HistoryField;
+} {
+  return {
+    kind: 'row',
+    position: item.anchor.position,
+    field: item.anchor.field ?? 'body',
+  };
+}
+
 export function resolveNavigationPreviewSync(
   item: TurnNavigationItem,
   loadedUserRow: Pick<NavigationRowInput, 'text' | 'origin'> | undefined,

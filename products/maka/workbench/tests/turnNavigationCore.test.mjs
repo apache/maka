@@ -25,6 +25,7 @@ import {
   botNavigationCardReply,
   botReplyNavigationLabel,
   buildTurnNavigationItems,
+  navigationHistoryPosition,
   resolveLoadedNavigationAnchorKey,
   resolveNavigationPreviewSync,
 } from '../app/turnNavigationCore.ts';
@@ -507,4 +508,205 @@ test('landmarks with origin in Bot view filter silent turns and sanitize visible
   assert.equal(items[0].botReply, true);
   assert.equal(items[0].label, '定时汇报正文');
   assert.equal(resolveNavigationPreviewSync(items[0], undefined), '定时汇报正文');
+  assert.deepEqual(navigationHistoryPosition(items[0]), {
+    kind: 'row',
+    position: livePos(20),
+    field: 'body',
+  });
+});
+
+test('landmarks with origin are unconditionally blocked in unknown and ordinary views', () => {
+  const landmarks = {
+    through: 30,
+    items: [
+      makeLandmark({ sequence: 5, turnId: 't-human', label: '人类提问' }),
+      makeLandmark({
+        sequence: 10,
+        turnId: 't-silent',
+        label: '[消息来源（Host 提供）：{"kind":"session_completion"}]',
+        origin: { kind: 'session_completion', sessionId: 'w-1', messageId: 'm-1' },
+      }),
+      makeLandmark({
+        sequence: 20,
+        turnId: 't-auto',
+        label: '[消息来源（Host 提供）：{"kind":"automation"}]',
+        origin: { kind: 'automation', automationId: 'a-1', title: '巡检' },
+      }),
+    ],
+  };
+
+  for (const botView of ['unknown', 'ordinary']) {
+    const items = buildTurnNavigationItems({
+      landmarks,
+      userRows: [],
+      rowsByTurn: new Map(),
+      botView,
+      botMessagesForTurn: () => [makeBotMsg({ sequence: 1, turnId: 't-auto', text: '汇报' })],
+    });
+    assert.deepEqual(
+      items.map((item) => item.turnKey),
+      ['t-human'],
+      `botView=${botView} must drop origin landmarks`,
+    );
+  }
+});
+
+test('bot turn anchor preserves thinking field and avoids synthetic work field for Position::Row', () => {
+  const botTurns = new Map([
+    [
+      't-thinking-only',
+      [makeBotMsg({ sequence: 1, turnId: 't-thinking-only', text: '仅思考截断页汇报' })],
+    ],
+    ['t-work-only', [makeBotMsg({ sequence: 2, turnId: 't-work-only', text: '仅折叠工作行汇报' })]],
+    ['t-mixed', [makeBotMsg({ sequence: 3, turnId: 't-mixed', text: '混合行汇报' })]],
+  ]);
+
+  const rowsByTurn = new Map([
+    [
+      't-thinking-only',
+      [
+        makeRow({
+          sequence: 10,
+          turnId: 't-thinking-only',
+          role: 'assistant',
+          field: 'thinking',
+          text: 'internal chain of thought',
+        }),
+      ],
+    ],
+    [
+      't-work-only',
+      [
+        {
+          ...makeRow({
+            sequence: 20,
+            turnId: 't-work-only',
+            role: 'assistant',
+            field: 'work',
+            text: '',
+          }),
+          work: {
+            end: { position: livePos(22), field: 'thinking', offset: 0 },
+          },
+        },
+      ],
+    ],
+    [
+      't-mixed',
+      [
+        {
+          ...makeRow({
+            sequence: 30,
+            turnId: 't-mixed',
+            role: 'assistant',
+            field: 'body',
+            text: '',
+          }),
+          work: {
+            end: { position: livePos(30), field: 'thinking', offset: 0 },
+          },
+        },
+        makeRow({
+          sequence: 31,
+          turnId: 't-mixed',
+          role: 'assistant',
+          field: 'thinking',
+          text: 'thought',
+        }),
+        makeRow({
+          sequence: 32,
+          turnId: 't-mixed',
+          role: 'assistant',
+          field: 'body',
+          text: 'final body',
+        }),
+      ],
+    ],
+  ]);
+
+  const items = buildTurnNavigationItems({
+    landmarks: { through: 40, items: [] },
+    userRows: [],
+    rowsByTurn,
+    botView: 'bot',
+    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+  });
+
+  assert.deepEqual(
+    items.map((item) => ({
+      turnKey: item.turnKey,
+      position: navigationHistoryPosition(item),
+    })),
+    [
+      {
+        turnKey: 't-thinking-only',
+        position: { kind: 'row', position: livePos(10), field: 'thinking' },
+      },
+      {
+        turnKey: 't-work-only',
+        position: { kind: 'row', position: livePos(22), field: 'thinking' },
+      },
+      {
+        turnKey: 't-mixed',
+        position: { kind: 'row', position: livePos(32), field: 'body' },
+      },
+    ],
+  );
+});
+
+test('cold-history Bot report landmark stays navigable when historyRows resets to another window', () => {
+  const botTurns = new Map([
+    [
+      't-old-async',
+      [makeBotMsg({ sequence: 1, turnId: 't-old-async', text: '## 历史异步汇报\n\n详细结论' })],
+    ],
+  ]);
+
+  // Simulate historyRows cleared/rebuilt on a newer page (t-old-async not in rowsByTurn).
+  const items = buildTurnNavigationItems({
+    landmarks: {
+      through: 200,
+      items: [
+        makeLandmark({
+          sequence: 12,
+          turnId: 't-old-async',
+          label: '## 历史异步汇报 详细结论',
+          origin: { kind: 'session_completion', sessionId: 'worker-old', messageId: 'm-old' },
+        }),
+        makeLandmark({ sequence: 180, turnId: 't-recent-human', label: '最近的提问' }),
+      ],
+    },
+    userRows: [],
+    rowsByTurn: new Map(),
+    botView: 'bot',
+    botMessagesForTurn: (turnKey) => botTurns.get(turnKey) ?? [],
+  });
+
+  assert.deepEqual(
+    items.map((item) => ({
+      turnKey: item.turnKey,
+      anchorKind: item.anchor.kind,
+      botReply: Boolean(item.botReply),
+      label: item.label,
+    })),
+    [
+      {
+        turnKey: 't-old-async',
+        anchorKind: 'landmark',
+        botReply: true,
+        label: '## 历史异步汇报 详细结论',
+      },
+      {
+        turnKey: 't-recent-human',
+        anchorKind: 'landmark',
+        botReply: false,
+        label: '最近的提问',
+      },
+    ],
+  );
+  assert.deepEqual(navigationHistoryPosition(items[0]), {
+    kind: 'row',
+    position: livePos(12),
+    field: 'body',
+  });
 });
