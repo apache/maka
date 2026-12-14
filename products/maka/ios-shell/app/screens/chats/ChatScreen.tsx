@@ -58,7 +58,6 @@ import {
   type AgentSession,
   type HistoryRowAddress,
 } from '../../bridge';
-import { trimHostWhitespace } from '../../hostText';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
@@ -130,6 +129,7 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
+import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
   AttachmentStrip,
@@ -170,6 +170,14 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
+import {
+  createMessageSelection,
+  unchanged,
+  replySource,
+  type SelectionTurn,
+} from './messageSelection';
+import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
+import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -375,7 +383,7 @@ type ActivityRead = {
 
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
-  live?: boolean;
+  live?: { waiting: boolean; runningTools: number };
   history?: {
     summary?: ActivitySummary;
     expanded: boolean;
@@ -399,7 +407,9 @@ function CollapsibleActivity(props: {
 
   const summaryText = () => {
     const counts = summary();
-    const toolCount = counts?.tools ?? 0;
+    if (props.live?.waiting) return tr('Waiting for your response');
+    const toolCount = props.live?.runningTools ?? counts?.tools ?? 0;
+    if (!toolCount && counts?.tools) return tr('Preparing…');
     const hasThink = (counts?.thoughts ?? 0) > 0;
     if (toolCount > 0 && hasThink) {
       return props.live
@@ -820,7 +830,7 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () => !hostOnline() && !hostConnectionProgress(rootId);
+  const canReconnect = () => !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
@@ -854,7 +864,8 @@ export function ChatScreen(
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
-  const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
+  const composerAvailable = () =>
+    props.active() && !selection.active() && picker() === null && !attachments?.picking();
 
   effect(() => {
     const target = picker();
@@ -903,7 +914,7 @@ export function ChatScreen(
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
     void ctrl.sendTemplate(text).then((sent) => {
-      if (sent && props.active()) scrollToBottom(false);
+      if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
   };
   const send = (
@@ -932,7 +943,7 @@ export function ChatScreen(
     if (sideDraft) void sideDraft.submit();
     else
       void ctrl.sendMessage(delivery, target).then((sent) => {
-        if (sent && props.active()) scrollToBottom(false);
+        if (sent && props.active() && !selection.active()) scrollToBottom(false);
       });
   };
   let unbindSend: (() => void) | undefined;
@@ -1503,6 +1514,49 @@ export function ChatScreen(
     const fence = ctrl.historyFence();
     if (props.active() && fence?.generation === generation()) return fence;
   };
+  const selectionGeneration = () =>
+    !pending && !ctrl.isRoom() && hostOnline() ? liveFence()?.generation : undefined;
+  const replyImage = signal<readonly HistoryRow[] | null>(null);
+  const previewImage = (rows: readonly HistoryRow[]) => {
+    if (replyImage()) return;
+    inputRef?.blur();
+    replyImage.set(rows);
+  };
+  const shareScope = computed(() =>
+    props.active() && !ctrl.isRoom() ? { generation: generation() } : undefined,
+  );
+  effect(() => {
+    shareScope();
+    cleanup(() => replyImage.set(null));
+  });
+  const selection = createMessageSelection({
+    previewImage,
+    generation: selectionGeneration,
+    canQuote: () => canBranch() && !ctrl.sending(),
+    quote: addReplies,
+    turns,
+    hasMoreBefore,
+    expanded: (key) => expandedUserMessages().has(key),
+    compact: () => windowSize().width < 600,
+  });
+  const canSelect = () =>
+    selectionGeneration() !== undefined &&
+    composerAvailable() &&
+    !dictation.active() &&
+    !composing() &&
+    !queueEditor() &&
+    !ctrl.sending();
+  const startSelecting = (turn?: DisplayTurn) => {
+    if (!canSelect()) return;
+    const initial = turn && selection.candidate(turn);
+    if (turn && !initial) return;
+    inputRef?.blur();
+    suggestions.focused.set(false);
+    unbindComposerSend();
+    closeThinking();
+    composerSheet.set(null);
+    selection.enter(initial);
+  };
   const readFoldedTurn = (
     anchor: AgentHistoryChunk,
     fence: HistoryFence,
@@ -1534,59 +1588,15 @@ export function ChatScreen(
     );
   };
 
-  const selectedReplies = signal<ReadonlySet<string> | null>(null);
-  const addingReplies = signal(false);
-  const cancelSelection = () => selectedReplies.set(null);
-  cleanup(cancelSelection);
-  const selectionGeneration = computed(() =>
-    canBranch() && !ctrl.sending() ? liveFence()?.generation : undefined,
-  );
-  effect(() => {
-    selectionGeneration();
-    cancelSelection();
-  });
-  const replySource = (row: HistoryRow) =>
-    row.first.role === 'assistant' &&
-    row.first.field === 'body' &&
-    !row.first.sourceCitation &&
-    !!trimHostWhitespace(row.text);
-  const selectable = (turn: DisplayTurn) =>
-    selectionGeneration() != null &&
-    turn.role === 'assistant' &&
-    (!hasMoreBefore() || turn.key !== turns()[0]?.key) &&
-    (turn.folded || turn.bodies.every(isCompleteHistoryRow)) &&
-    turn.bodies.some(replySource);
-  const toggleReply = (turn: DisplayTurn) => {
-    if (addingReplies() || !selectable(turn)) return;
-    const next = new Set(selectedReplies());
-    if (!next.delete(turn.key)) {
-      if (next.size + quotes().length >= quoteLimit) {
-        showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
-        return;
-      }
-      next.add(turn.key);
-    }
-    if (!selectedReplies()) inputRef?.blur();
-    selectedReplies.set(next);
-    hapticSelection();
-  };
-  const addReplies = async () => {
-    const keys = selectedReplies();
+  async function addReplies(selected: readonly SelectionTurn[], current: () => boolean) {
     const fence = liveFence();
-    if (!keys?.size || !fence || addingReplies() || selectionGeneration() == null) return;
-    const current = () => selectedReplies() === keys && selectionGeneration() === fence.generation;
+    if (!fence || !current()) return false;
     const wanted = () => current() && liveFence()?.through === fence.through;
-    const selected = turns().filter((turn) => keys.has(turn.key));
     const additions: Omit<DraftQuote, 'id'>[] = [];
-    addingReplies.set(true);
     try {
-      if (selected.length !== keys.size || !selected.every(selectable)) {
-        showToast(tr('Refresh and try again.'));
-        return;
-      }
       for (const turn of selected) {
         const bodies = turn.folded ? await fullReply(turn.folded, wanted) : turn.bodies;
-        if (!current()) return;
+        if (!current()) return false;
         const rows = bodies?.filter(replySource);
         const fields = turn.folded && rows && new Set(rows.map(historyField));
         if (
@@ -1596,7 +1606,7 @@ export function ChatScreen(
           (fields && turn.bodies.some((row) => replySource(row) && !fields.has(historyField(row))))
         ) {
           showToast(tr('Refresh and try again.'));
-          return;
+          return false;
         }
         additions.push(
           messageQuote(
@@ -1606,16 +1616,14 @@ export function ChatScreen(
           ),
         );
       }
-      if (appendDraftQuotes(rootId, sessionId, additions)) {
-        cancelSelection();
-        hapticSelection();
-      }
+      if (!appendDraftQuotes(rootId, sessionId, additions)) return false;
+      hapticSelection();
+      return true;
     } catch (cause) {
       if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      addingReplies.set(false);
+      return false;
     }
-  };
+  }
 
   const activityTurns = computed(
     () =>
@@ -1752,13 +1760,21 @@ export function ChatScreen(
     history,
     empty: () => !ctrl.hasDraftEdits(),
   });
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
+  const AssistantBody = (props: {
+    row: HistoryRow;
+    projected: boolean;
+    share?: ReplyShare;
+    onSelectMessages?: () => void;
+  }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
         row={props.row}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
+        share={props.share}
+        onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
+        selecting={selection.active()}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1824,10 +1840,59 @@ export function ChatScreen(
 
   let headSize: { key: string; height: number } | undefined;
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
-    const checked = () => !!selectedReplies()?.has(props.turn.key);
+    const candidate = computed(() => selection.candidate(props.turn));
+    let mounted = true;
+    cleanup(() => {
+      mounted = false;
+    });
+    const share = computed(() => {
+      const scope = shareScope();
+      if (!scope || selection.active() || props.turn.role !== 'assistant') return;
+      const reply = candidate()?.exportable;
+      if (!reply) return;
+      return replyShare(
+        reply,
+        () =>
+          mounted &&
+          scope === shareScope() &&
+          !selection.active() &&
+          unchanged(reply, candidate()?.exportable),
+        previewImage,
+      );
+    });
+    const select = () => startSelecting(props.turn);
+    return (
+      <View style={{ flexDirection: 'row' }}>
+        <If when={selection.active() ? candidate() : undefined}>
+          {(message) => (
+            <MessageCheckbox
+              excerpt={message().rows[0].text.slice(0, 80)}
+              selected={selection.selected(message())}
+              disabled={selection.busy()}
+              onPress={() => selection.toggle(message())}
+            />
+          )}
+        </If>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <AgentMessage
+            turn={props.turn}
+            share={share()}
+            onSelectMessages={canSelect() && candidate() ? select : undefined}
+          />
+        </View>
+      </View>
+    );
+  };
+  const AgentMessage = (props: {
+    turn: DisplayTurn;
+    share?: ReplyShare;
+    onSelectMessages?: () => void;
+  }) => {
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
+    const hasReply = () =>
+      props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1847,71 +1912,27 @@ export function ChatScreen(
             style={{ width: '100%', gap: 4 }}
           >
             <If
-              when={
-                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-              }
-              else={<Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>}
-            >
-              <If
-                when={selectedReplies() !== null}
-                else={
-                  <ReplyActions
-                    onSelectMultiple={
-                      selectable(props.turn) ? () => toggleReply(props.turn) : undefined
-                    }
-                    bodies={props.turn.bodies}
-                    loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
-                    limitReached={quoteLimitReached()}
-                    onQuote={quoteMessage}
-                    fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                    onAskSide={
-                      canBranch() && replyAnchor(props.turn.bodies)
-                        ? () => askAboutReply(props.turn.bodies)
-                        : undefined
-                    }
-                  />
-                }
-              >
-                <View style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center' }}>
-                  <Text style={{ ...type.caption, color: token('muted-foreground'), flex: 1 }}>
-                    Maka
-                  </Text>
-                  <If when={selectable(props.turn)}>
-                    <Button
-                      accessibilityLabel={
-                        (checked() ? tr('Deselect reply') : tr('Select reply')) +
-                        ': ' +
-                        props.turn.bodies.find(replySource)?.text.slice(0, 80)
-                      }
-                      accessibilityState={{ selected: checked() }}
-                      disabled={addingReplies()}
-                      onPress={() => toggleReply(props.turn)}
-                      style={{
-                        width: 44,
-                        height: 44,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
-                    >
-                      <View
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: 11,
-                          borderWidth: 1.5,
-                          borderColor: checked() ? token('primary') : token('muted-foreground'),
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}
-                      >
-                        <If when={checked()}>
-                          <Icon name="check" size={16} color={token('primary')} />
-                        </If>
-                      </View>
-                    </Button>
-                  </If>
+              when={!selection.active() && hasReply()}
+              else={
+                <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
+                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
                 </View>
-              </If>
+              }
+            >
+              <ReplyActions
+                onSelectMessages={props.onSelectMessages}
+                share={props.share}
+                bodies={props.turn.bodies}
+                loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
+                limitReached={quoteLimitReached()}
+                onQuote={quoteMessage}
+                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
+                onAskSide={
+                  canBranch() && replyAnchor(props.turn.bodies)
+                    ? () => askAboutReply(props.turn.bodies)
+                    : undefined
+                }
+              />
             </If>
             <CollapsibleActivity
               activity={activity()}
@@ -1927,7 +1948,14 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected />}
+              {(row) => (
+                <AssistantBody
+                  row={row()}
+                  projected
+                  share={props.share}
+                  onSelectMessages={props.onSelectMessages}
+                />
+              )}
             </Each>
           </View>
         }
@@ -1939,11 +1967,18 @@ export function ChatScreen(
               <UserMessageBody
                 text={() => row().text}
                 expanded={expandedUserMessages().has(props.turn.key)}
-                onToggle={() => toggleUserMessage(props.turn.key)}
+                onToggle={() => {
+                  if (selection.busy()) return;
+                  const message = selection.candidate(props.turn);
+                  if (message && selection.selected(message)) selection.toggle(message);
+                  toggleUserMessage(props.turn.key);
+                }}
               >
                 <MessageBody
                   rootId={rootId}
                   row={row()}
+                  selecting={selection.active()}
+                  onSelectMessages={props.onSelectMessages}
                   limitReached={quoteLimitReached()}
                   onQuote={quoteMessage}
                 />
@@ -1984,6 +2019,9 @@ export function ChatScreen(
       const actions = runActions();
       return [
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(canSelect()
+          ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
+          : []),
         ...(familyAvailable()
           ? [
               {
@@ -2044,8 +2082,10 @@ export function ChatScreen(
     { equals: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
   );
   const selectNavigationAction = (id: string) => {
-    if (!props.active()) return;
+    if (!props.active() || selection.active()) return;
     switch (id) {
+      case 'select-messages':
+        return startSelecting();
       case 'files':
         return openFiles();
       case 'family':
@@ -2095,46 +2135,34 @@ export function ChatScreen(
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
-    headerRightItems: sideDraft
-      ? []
-      : [
-          { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
-          ...(canBringBack()
-            ? [
-                {
-                  key: 'bring-main',
-                  symbol: 'link',
-                  label: bringBackLabel(),
-                  onPress: () => void bringBack(),
-                },
-              ]
-            : []),
-          {
-            key: 'more',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
-              label,
-              symbol: icon ?? undefined,
-              disabled: Boolean(disabled),
-              destructive,
-              onSelect: () => selectNavigationAction(id),
-            })),
-          },
-        ],
-  }));
-  const selectionHeader = computed(() => ({
-    headerLeftItems: [
-      { key: 'cancel-selection', systemItem: 'cancel' as const, onPress: cancelSelection },
-    ],
-    headerRightItems: [
-      {
-        key: 'quote-selection',
-        label: tr('Quote'),
-        disabled: !selectedReplies()?.size || addingReplies(),
-        onPress: () => void addReplies(),
-      },
-    ],
+    headerRightItems:
+      sideDraft || selection.active()
+        ? []
+        : [
+            { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
+            ...(canBringBack()
+              ? [
+                  {
+                    key: 'bring-main',
+                    symbol: 'link',
+                    label: bringBackLabel(),
+                    onPress: () => void bringBack(),
+                  },
+                ]
+              : []),
+            {
+              key: 'more',
+              symbol: 'ellipsis.circle',
+              label: tr('More'),
+              menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
+                label,
+                symbol: icon ?? undefined,
+                disabled: Boolean(disabled),
+                destructive,
+                onSelect: () => selectNavigationAction(id),
+              })),
+            },
+          ],
   }));
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
@@ -2186,15 +2214,9 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={
-        selectedReplies()
-          ? addingReplies()
-            ? tr('Loading…')
-            : tr('{count} selected', { count: selectedReplies()!.size })
-          : sessionTitle()
-      }
+      title={sessionTitle()}
       headerTitle={
-        !selectedReplies() && fitsTitleStatus() && titleStatus() ? (
+        fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -2226,19 +2248,21 @@ export function ChatScreen(
           </View>
         ) : undefined
       }
-      headerBackVisible={!selectedReplies() && !sideDraft?.busy()}
-      popOnBack={!selectedReplies() && !sideDraft?.busy()}
-      onBackPress={selectedReplies() ? cancelSelection : undefined}
+      headerBackVisible={!selection.active() && !sideDraft?.busy()}
+      popOnBack={!selection.active() && !sideDraft?.busy()}
+      onBackPress={selection.active() ? selection.cancel : undefined}
       hidesBottomBarWhenPushed
       headerShadowVisible={false}
-      ios={selectedReplies() ? selectionHeader() : nativeHeader()}
+      ios={nativeHeader()}
       header={
         <ScreenHeader
           compact
           title={sessionTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
-          onBack={sideDraft?.busy() ? undefined : props.onBack}
-          trailing={sideDraft ? undefined : headerActions()}
+          onBack={
+            selection.active() ? selection.cancel : sideDraft?.busy() ? undefined : props.onBack
+          }
+          trailing={sideDraft || selection.active() ? undefined : headerActions()}
         />
       }
     >
@@ -2584,7 +2608,7 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
+      if (canReconnect() && manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
@@ -2795,6 +2819,37 @@ export function ChatScreen(
       />
     );
 
+    function BottomDock(dock: { children?: JSX.Element }) {
+      return (
+        <View
+          testID={selection.active() ? 'chat-selection-bar' : 'chat-composer'}
+          ios={{
+            scrollEdgeElement: transcriptRef()
+              ? { scrollView: transcriptRef()!, edge: 'bottom' }
+              : undefined,
+          }}
+          onLayout={({ bounds }) =>
+            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
+          }
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+            paddingLeft: left(),
+            paddingRight: right(),
+            paddingBottom: bottomGap(),
+            pointerEvents: 'box-none',
+          }}
+        >
+          <If when={!selection.active()} else={<MessageSelectionBar selection={selection} />}>
+            {dock.children}
+          </If>
+        </View>
+      );
+    }
+
     function ComposerSheet(props: {
       title: string;
       scrollId: string;
@@ -2889,7 +2944,9 @@ export function ChatScreen(
           estimatedItemSize={100}
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
-          maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
+          maintainVisibleContentPosition={
+            !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
+          }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
           onScrollDragStart={({ offset }) => {
@@ -3020,7 +3077,15 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity activity={liveActivity()} live />
+                  <CollapsibleActivity
+                    activity={liveActivity()}
+                    live={{
+                      waiting:
+                        ctrl.observation()?.run?.state === 'waiting_for_user' ||
+                        ctrl.pendingInteractions().length > 0,
+                      runningTools: ctrl.livePreview().tools.filter((tool) => tool.running).length,
+                    }}
+                  />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}
@@ -3157,7 +3222,13 @@ export function ChatScreen(
           </View>
         </If>
 
-        <If when={(quoteJump() || (!compact() && showLatest())) && !suggestions.visible()}>
+        <If
+          when={
+            !selection.active() &&
+            (quoteJump() || (!compact() && showLatest())) &&
+            !suggestions.visible()
+          }
+        >
           <View
             style={{
               position: 'absolute',
@@ -3204,28 +3275,7 @@ export function ChatScreen(
           </View>
         </If>
 
-        <View
-          testID="chat-composer"
-          ios={{
-            scrollEdgeElement: transcriptRef()
-              ? { scrollView: transcriptRef()!, edge: 'bottom' }
-              : undefined,
-          }}
-          onLayout={({ bounds }) =>
-            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
-          }
-          style={{
-            position: 'absolute',
-            left: 0,
-            right: 0,
-            bottom: 0,
-            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
-            paddingLeft: left(),
-            paddingRight: right(),
-            paddingBottom: bottomGap(),
-            pointerEvents: 'box-none',
-          }}
-        >
+        <BottomDock>
           <If when={hasChatSettings()}>
             <PredictionRow
               rootId={rootId}
@@ -3397,9 +3447,9 @@ export function ChatScreen(
               </View>
             </View>
           </View>
-        </View>
+        </BottomDock>
 
-        <If when={!sideDraft}>
+        <If when={!sideDraft && !selection.active()}>
           <InputAccessoryView nativeID={accessoryId} style={{ backgroundColor: 'transparent' }}>
             <View
               style={{
@@ -3715,6 +3765,9 @@ export function ChatScreen(
           >
             {pendingDock(true)}
           </ChatSheet>
+        </If>
+        <If when={replyImage()}>
+          {(rows) => <ReplyImagePreview rows={rows()} close={() => replyImage.set(null)} />}
         </If>
         <If when={attachmentPreview.state() !== null}>
           <AttachmentPreviewModal
