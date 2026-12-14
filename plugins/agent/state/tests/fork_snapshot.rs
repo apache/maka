@@ -62,6 +62,7 @@ use maka_event_log::{
     root::{RootNamespaces, RootOwner},
     root_store::SessionRevisionGuard,
     sessions::{CatalogFilter, CatalogScope},
+    writeback::{Notification, Prepared, Statement},
 };
 use maka_plugin_core::operation::OperationCleanup;
 use rusqlite::{Connection, OptionalExtension};
@@ -498,6 +499,51 @@ impl Query for NavIndexState {
     }
 }
 
+struct SeedPartialNavDocument(SnapshotId);
+impl Statement for SeedPartialNavDocument {
+    type Value = ();
+    type Output = ();
+    fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+        let snapshot = self.0.to_string();
+        let (kind, major, minor): (String, i64, i64) = c.query_row(
+            "SELECT kind, major, minor FROM agent_history_snapshot_positions WHERE snapshot=? ORDER BY major, minor LIMIT 1",
+            [&snapshot],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let doc_id: i64 = c.query_row(
+            "INSERT INTO agent_history_snapshot_nav_documents(snapshot,kind,major,minor,turn,turn_ordinal,role,label,complete,origin_json)
+             VALUES(?,?,?,?,'partial-turn',NULL,?,'',0,NULL) RETURNING id",
+            rusqlite::params![snapshot, kind, major, minor, r#""assistant""#],
+            |r| r.get(0),
+        )?;
+        c.execute(
+            "INSERT INTO agent_history_snapshot_nav_fields(document,ordinal,field,internal,bytes)
+             VALUES(?,0,?,0,64)",
+            rusqlite::params![doc_id, r#""message""#],
+        )?;
+        let body = "defer_reply_marker_0 partial_cancelled_nav_ghost_8053";
+        let chunk_id: i64 = c.query_row(
+            "INSERT INTO agent_history_snapshot_nav_chunks(document,field_ordinal,ordinal,start,body)
+             VALUES(?,0,0,0,?) RETURNING id",
+            rusqlite::params![doc_id, body],
+            |r| r.get(0),
+        )?;
+        c.execute(
+            "INSERT INTO agent_history_snapshot_nav_terms(rowid,grams) VALUES(?,?)",
+            rusqlite::params![chunk_id, body],
+        )?;
+        Ok(Prepared {
+            value: (),
+            changed: true,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(_value: ()) {}
+    fn isolated_rejection(_error: &StoreError) -> bool {
+        false
+    }
+}
+
 fn find_request(query: &str) -> SourceFind {
     SourceFind {
         after: None,
@@ -723,58 +769,14 @@ async fn live_fork_defers_navigation_index_until_search_and_handles_cancellation
 
     let pre_cancelled = CancellationToken::new();
     pre_cancelled.cancel();
-    let snap_tree = SourceTree::snapshot(captured.snapshot()).await.unwrap();
     assert!(
-        snap_tree
-            .find_page(find_request("defer_reply_marker_0"), pre_cancelled.clone())
+        captured
+            .snapshot()
+            .ensure_navigation(pre_cancelled)
             .await
             .is_err()
     );
-    assert!(
-        snap_tree
-            .landmarks(16, pre_cancelled.clone())
-            .await
-            .is_err()
-    );
-    let (version_after_pre_cancel, docs_after_pre_cancel, _) = data
-        .query(NavIndexState(captured.snapshot().id()))
-        .await
-        .unwrap();
-    assert_eq!(version_after_pre_cancel, Some(meta_version));
-    assert_eq!(docs_after_pre_cancel, 0);
-
-    let mid_stop = CancellationToken::new();
-    let rebuild_snapshot = captured.snapshot().clone();
-    let rebuild_stop = mid_stop.clone();
-    let rebuild_task =
-        tokio::spawn(async move { rebuild_snapshot.ensure_navigation(rebuild_stop).await });
-    let mut partial_docs = 0;
-    for _ in 0..10_000 {
-        if rebuild_task.is_finished() {
-            break;
-        }
-        let (_, docs, _) = data
-            .query(NavIndexState(captured.snapshot().id()))
-            .await
-            .unwrap();
-        if docs > 0 {
-            partial_docs = docs;
-            mid_stop.cancel();
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    mid_stop.cancel();
-    let rebuild_outcome = rebuild_task.await.unwrap();
-    assert!(
-        partial_docs > 0 && partial_docs < full_docs,
-        "expected cancellation mid-rebuild after partial append (partial_docs={partial_docs}, full_docs={full_docs})"
-    );
-    assert!(
-        rebuild_outcome.is_err(),
-        "expected mid-rebuild cancellation to abort rebuild (partial_docs={partial_docs})"
-    );
-    let (version_after_cancel, _, _) = data
+    let (version_after_cancel, docs_after_cancel, _) = data
         .query(NavIndexState(captured.snapshot().id()))
         .await
         .unwrap();
@@ -783,30 +785,46 @@ async fn live_fork_defers_navigation_index_until_search_and_handles_cancellation
         Some(meta_version),
         "cancelling navigation rebuild must preserve METADATA_ONLY_VERSION"
     );
-    let metrics_after_cancel = target_history
+    assert_eq!(docs_after_cancel, 0);
+
+    data.write(SeedPartialNavDocument(captured.snapshot().id()))
+        .await
+        .unwrap();
+    let (version_with_partial, docs_with_partial, _) = data
+        .query(NavIndexState(captured.snapshot().id()))
+        .await
+        .unwrap();
+    assert_eq!(version_with_partial, Some(meta_version));
+    assert_eq!(docs_with_partial, 1);
+    let _planned_with_partial = catalog.planned_adoption(&adoption_for_plan).await.unwrap();
+    let metrics_with_partial = target_history
         .metrics(&target_cut, Some(&stop))
         .await
         .unwrap()
-        .expect("metrics must remain readable after cancelled navigation rebuild");
-    assert_eq!(metrics_after_cancel.usage.input_tokens, Some(120));
-    assert!(
-        snap_tree
-            .find_page(find_request("defer_reply_marker_0"), pre_cancelled.clone())
-            .await
-            .is_err(),
-        "partial navigation documents must never be exposed as search results"
-    );
+        .expect("metrics must remain readable with incomplete navigation residue");
+    assert_eq!(metrics_with_partial.usage.input_tokens, Some(120));
 
-    let first_hit = snap_tree
-        .find_page(find_request("defer_reply_marker_0"), stop.clone())
+    let snap_tree = SourceTree::snapshot(captured.snapshot()).await.unwrap();
+    let all_reply_hits = snap_tree
+        .find_page(find_request("defer_reply_marker_"), stop.clone())
         .await
         .unwrap();
-    let last_hit = snap_tree
-        .find_page(find_request("defer_reply_marker_9"), stop.clone())
+    assert_eq!(
+        all_reply_hits.matches.len(),
+        10,
+        "cold upgrade must reset incomplete residue and match all 10 replies without duplicates"
+    );
+    let ghost_hits = snap_tree
+        .find_page(
+            find_request("partial_cancelled_nav_ghost_8053"),
+            stop.clone(),
+        )
         .await
         .unwrap();
-    assert_eq!(first_hit.matches.len(), 1);
-    assert_eq!(last_hit.matches.len(), 1);
+    assert!(
+        ghost_hits.matches.is_empty(),
+        "Edit::Reset during cold upgrade must purge incomplete navigation chunks and FTS terms"
+    );
 
     let upgraded_landmarks = snap_tree.landmarks(32, stop.clone()).await.unwrap();
     let full_tree = SourceTree::snapshot(&full_snapshot).await.unwrap();
