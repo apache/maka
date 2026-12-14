@@ -330,6 +330,7 @@ mount(() => {
   const lastSampleLang = signal('none');
   const staleCancelled = signal(false);
   const completedSamples = signal(0);
+  const hotReloads = signal(0);
   let releaseSlowStream: (() => void) | null = null;
 
   const agentService: UiService = {
@@ -456,25 +457,28 @@ mount(() => {
     },
   };
 
-  const quickQaModule = activateQuickQa({
-    services: { agent: [agentService] },
-    application: {
-      query: host.query,
-      mutation: async () => ({ reply: {} }),
-      beginMutation: async () => {
-        throw new Error('unused');
-      },
-      subscribe: async () => {
-        throw new Error('unused');
-      },
-    } as never,
-  } as never);
-  const quickQaToolExport = quickQaModule.exports.tool as {
-    render(props: { input: QuickToolInput }): JSX.Element;
+  const activateQuickQaExports = () => {
+    const mod = activateQuickQa({
+      services: { agent: [agentService] },
+      application: {
+        query: host.query,
+        mutation: async () => ({ reply: {} }),
+        beginMutation: async () => {
+          throw new Error('unused');
+        },
+        subscribe: async () => {
+          throw new Error('unused');
+        },
+      } as never,
+    } as never);
+    return {
+      tool: mod.exports.tool as { render(props: { input: QuickToolInput }): JSX.Element },
+      panel: mod.exports.question as { render(props: { input: QuickPanelInput }): JSX.Element },
+    };
   };
-  const quickQaPanelExport = quickQaModule.exports.question as {
-    render(props: { input: QuickPanelInput }): JSX.Element;
-  };
+  const initialExports = activateQuickQaExports();
+  const quickQaToolExport = initialExports.tool;
+  let quickQaPanelExport = initialExports.panel;
   const closeLauncher = () => {
     quickQaPanel.set(null);
     launcherOpened.set(false);
@@ -671,7 +675,7 @@ mount(() => {
         </View>
         <View style={{ flexDirection: 'row', gap: 8 }}>
           <Text>{`sibling-escape:${siblingEscapes()}`}</Text>
-          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|system=${lastSampleSystemKind()}|lang=${lastSampleLang()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
+          <Text>{`quick-qa:enabled=${quickQaEnabled()}|open=${quickQaPanel() !== null}|closes=${launcherCloseCount()}|staleCancelled=${staleCancelled()}|samples=${completedSamples()}|reloads=${hotReloads()}|system=${lastSampleSystemKind()}|lang=${lastSampleLang()}|history=${historySummary()}|prompt=${lastSamplePrompt()}`}</Text>
         </View>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
           <Button
@@ -736,6 +740,18 @@ mount(() => {
             }}
           >
             <Text>Release stale stream</Text>
+          </Button>
+          <Button
+            accessibilityLabel="Hot reload Quick Q&A"
+            onPress={() => {
+              const current = quickQaPanel();
+              if (!current) return;
+              quickQaPanelExport = activateQuickQaExports().panel;
+              quickQaPanel.set({ ...current, id: ++nextQuickQaPanelId });
+              hotReloads.set(hotReloads() + 1);
+            }}
+          >
+            <Text>Hot reload</Text>
           </Button>
           <View
             onFocusIn={() => siblingFocused.set(true)}

@@ -502,7 +502,7 @@ mod tests {
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
         app.wait_for(
-            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|system=none|lang=none|history=none|prompt=none",
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|reloads=0|system=none|lang=none|history=none|prompt=none",
         )
         .unwrap();
 
@@ -529,8 +529,19 @@ mod tests {
 
         app.wait_for("text:/Quick answer:/").unwrap();
         app.wait_for("text:Ask a follow-up").unwrap();
-        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|system=selection\\|lang=en/")
+        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|reloads=0\\|system=selection\\|lang=en/")
             .unwrap();
+
+        // Hot-reloading the plugin (fresh activate() instance remounting with preserved panel.params)
+        // must never re-submit the already-consumed selection request.
+        app.press("role:button[Hot reload Quick Q&A]").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=1/").unwrap();
+        assert!(
+            app.screen()
+                .matches("text:/samples=1\\|reloads=1/")
+                .unwrap(),
+            "hot-reloading with preserved panel.params must not trigger a duplicate sample"
+        );
         assert!(
             !app.screen().matches("role:button[Remove quote]").unwrap(),
             "selection Quick Q&A must auto-submit instead of staging a pending quote banner"
@@ -565,13 +576,14 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("text:/samples=2\\|system=selection/").unwrap();
+        app.wait_for("text:/samples=2\\|reloads=1\\|system=selection/")
+            .unwrap();
 
         app.type_text("text:Ask a follow-up", "What is this?")
             .unwrap();
         app.press_key("enter").unwrap();
         app.wait_for("text:What is this?").unwrap();
-        app.wait_for("text:/samples=3\\|system=default.*\\|prompt=What is this\\?/")
+        app.wait_for("text:/samples=3\\|reloads=1\\|system=default.*\\|prompt=What is this\\?/")
             .unwrap();
 
         // Switching to QuickQaTool's history scope must surface the saved selection turn.
@@ -590,7 +602,7 @@ mod tests {
         app.right_click("text:/Bot apple banana/").unwrap();
         app.wait_for("role:menuitem[快问快答]").unwrap();
         app.press("role:menuitem[快问快答]").unwrap();
-        app.wait_for("text:/samples=4\\|system=selection\\|lang=zh-CN/")
+        app.wait_for("text:/samples=4\\|reloads=1\\|system=selection\\|lang=zh-CN/")
             .unwrap();
         app.press("role:button[Switch locale en]").unwrap();
         app.press("role:button[Launcher actions]").unwrap();
@@ -680,7 +692,8 @@ mod tests {
         app.press("role:menuitem[Quick Q&A]").unwrap();
         app.wait_for("text:/staleCancelled=true/").unwrap();
         app.wait_for("text:/Quick answer:/").unwrap();
-        app.wait_for("text:/samples=1\\|system=selection/").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=0\\|system=selection/")
+            .unwrap();
         assert!(
             !app.screen().matches("text:unsent draft").unwrap(),
             "re-opening Quick Q&A with a new selection must reset unsent follow-up draft"

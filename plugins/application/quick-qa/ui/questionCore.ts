@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { normalizeLocaleTag } from '../../../../packages/plugin-sdk/src/i18n.ts';
 import type {
   AgentHistoryChunk,
   OperationReply,
@@ -24,99 +25,14 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 
 export const QUICK_HISTORY_PREFIX = 'maka.quick-history.';
-export const MAX_SELECTION_TEXT_BYTES = 8000;
 export const QUICK_QA_DEFAULT_SYSTEM_PROMPT =
   "Answer the user's question directly and concisely in their language.";
 
 const ELLIPSIS = '…';
-const ELLIPSIS_BYTES = 3;
-
-function utf8CodePointBytes(code: number): number {
-  if (code <= 0x7f) return 1;
-  if (code <= 0x7ff) return 2;
-  if (code <= 0xffff) return 3;
-  return 4;
-}
-
-export function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let i = 0; i < text.length; ) {
-    const code = text.codePointAt(i)!;
-    bytes += utf8CodePointBytes(code);
-    i += code > 0xffff ? 2 : 1;
-  }
-  return bytes;
-}
-
-function truncatePlainUtf8ByCodePoints(
-  text: string,
-  maxBytes: number,
-): { text: string; truncated: boolean } {
-  if (maxBytes <= 0) return { text: '', truncated: text.length > 0 };
-  let bytes = 0;
-  let i = 0;
-  while (i < text.length) {
-    const code = text.codePointAt(i)!;
-    const width = code > 0xffff ? 2 : 1;
-    const cpBytes = utf8CodePointBytes(code);
-    if (bytes + cpBytes > maxBytes) {
-      return { text: text.slice(0, i).trimEnd(), truncated: true };
-    }
-    bytes += cpBytes;
-    i += width;
-  }
-  return { text, truncated: false };
-}
-
-/**
- * Formats a direct selection lookup as plain text within the UTF-8 byte budget without
- * deducting Markdown blockquote prefixes per line, preserving valid code points and surrogate pairs.
- */
-export function formatQuickQaSelectionText(
-  quote: { readonly text: string; readonly truncated?: boolean | undefined },
-  maxBytes = MAX_SELECTION_TEXT_BYTES,
-): string {
-  const normalized = quote.text.replace(/\r\n?/g, '\n').trim();
-  if (!normalized) return '';
-  const limit = Math.max(ELLIPSIS_BYTES + 1, Math.floor(maxBytes));
-  const fullWithMark =
-    quote.truncated && !normalized.endsWith(ELLIPSIS) ? normalized + ELLIPSIS : normalized;
-  if (utf8ByteLength(fullWithMark) <= limit) return fullWithMark;
-  const clipped = truncatePlainUtf8ByCodePoints(normalized, limit - ELLIPSIS_BYTES);
-  if (!clipped.text) return '';
-  return clipped.text.endsWith(ELLIPSIS) ? clipped.text : clipped.text + ELLIPSIS;
-}
-
-function normalizeQuickQaLocaleTag(raw: string): string | null {
-  const head = raw.trim().split(/[.@]/, 1)[0]?.trim() ?? '';
-  if (!head || head.length > 35) return null;
-  const parts = head.replaceAll('_', '-').split('-');
-  const first = parts[0];
-  if (!first || !/^[a-zA-Z]{2,3}$/.test(first)) return null;
-  const out = [first.toLowerCase()];
-  let inExtension = false;
-  for (let i = 1; i < parts.length; i += 1) {
-    const part = parts[i]!;
-    if (!/^[a-zA-Z0-9]{1,8}$/.test(part)) return null;
-    if (part.length === 1) {
-      inExtension = true;
-      out.push(part.toLowerCase());
-    } else if (inExtension) {
-      out.push(part.toLowerCase());
-    } else if (i === 1 && /^[a-zA-Z]{4}$/.test(part)) {
-      out.push(part[0]!.toUpperCase() + part.slice(1).toLowerCase());
-    } else if (/^[a-zA-Z]{2}$/.test(part) || /^[0-9]{3}$/.test(part)) {
-      out.push(part.toUpperCase());
-    } else {
-      out.push(part.toLowerCase());
-    }
-  }
-  return out.join('-');
-}
 
 export function describeQuickQaResponseLanguage(uiLocale?: string | null): string | null {
   if (typeof uiLocale !== 'string') return null;
-  const normalized = normalizeQuickQaLocaleTag(uiLocale);
+  const normalized = normalizeLocaleTag(uiLocale);
   if (!normalized) return null;
   const parts = normalized.toLowerCase().split('-');
   const lang = parts[0]!;
@@ -184,6 +100,52 @@ export function buildQuickQaSystemPrompt(options?: {
   return QUICK_QA_DEFAULT_SYSTEM_PROMPT;
 }
 
+export interface QuickThreadQuote {
+  text: string;
+  truncated?: boolean;
+}
+
+export interface SelectionAutoSubmitRequest {
+  readonly quote: QuickThreadQuote;
+  consumed: boolean;
+}
+
+export interface QuickQaPanelParams {
+  readonly fromHistory?: boolean;
+  readonly fromSelection?: boolean;
+  readonly selectionRequest?: SelectionAutoSubmitRequest;
+}
+
+export function createSelectionAutoSubmitRequest(
+  quote: QuickThreadQuote,
+): SelectionAutoSubmitRequest {
+  return { quote, consumed: false };
+}
+
+/**
+ * Consumes a selection request on the request object itself so hot-reloads / re-activations
+ * that remount QuickQaPanelView with preserved panel.params never re-submit an already-handled selection.
+ */
+export function consumeSelectionAutoSubmitRequest(
+  params: QuickQaPanelParams | undefined,
+): QuickThreadQuote | null {
+  if (params?.fromSelection !== true) return null;
+  const request = params.selectionRequest;
+  if (!request || request.consumed) return null;
+  request.consumed = true;
+  return request.quote;
+}
+
+export function triggerSelectionAutoSubmit(
+  params: QuickQaPanelParams | undefined,
+  askSelection: (quote: QuickThreadQuote) => Promise<void> | void,
+): boolean {
+  const quote = consumeSelectionAutoSubmitRequest(params);
+  if (!quote) return false;
+  void askSelection(quote);
+  return true;
+}
+
 export interface QuickQuestionSignal<T> {
   (): T;
   set(value: T): void;
@@ -226,11 +188,6 @@ function returnedSample(
   throw Error(translate('Quick question failed.'));
 }
 
-export interface QuickThreadQuote {
-  text: string;
-  truncated?: boolean;
-}
-
 export interface QuickThread {
   id: string;
   turns: {
@@ -255,8 +212,8 @@ export interface CreateQuickQuestionControllerDeps {
   onCleanup?(dispose: () => void): void;
   translate(key: QuickQuestionErrorKey): string;
   getUiLocale?: () => string | null | undefined;
-  formatPrompt?: (question: string, quote: QuickThreadQuote | null) => string;
-  maxSelectionBytes?: number;
+  formatPrompt: (question: string, quote: QuickThreadQuote | null) => string;
+  normalizeSelection: (raw: string) => QuickThreadQuote | null;
   openBot: () => Promise<string>;
   beginSample?: (input: unknown) => Promise<UiMutation>;
   isPromoted?: (threadId: string) => boolean;
@@ -270,18 +227,6 @@ interface ActiveRunState {
   mutation?: UiMutation;
 }
 
-function defaultFormatPrompt(question: string, quote: QuickThreadQuote | null): string {
-  const trimmed = question.trim();
-  if (!quote) return trimmed;
-  const block = quote.text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => (line.length > 0 ? `> ${line}` : '>'))
-    .join('\n');
-  const quoted = quote.truncated && !block.endsWith(ELLIPSIS) ? block + ELLIPSIS : block;
-  return trimmed ? `${quoted}\n\n${trimmed}` : quoted;
-}
-
 export function createQuickQuestionController(deps: CreateQuickQuestionControllerDeps) {
   const {
     createSignal,
@@ -289,8 +234,8 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     onCleanup,
     translate,
     getUiLocale,
-    formatPrompt = defaultFormatPrompt,
-    maxSelectionBytes = MAX_SELECTION_TEXT_BYTES,
+    formatPrompt,
+    normalizeSelection,
     openBot,
     beginSample,
     isPromoted,
@@ -334,15 +279,6 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
   };
 
   onCleanup?.(stop);
-
-  const readUiLocale = (): string | null | undefined => {
-    if (!getUiLocale) return undefined;
-    try {
-      return getUiLocale();
-    } catch {
-      return undefined;
-    }
-  };
 
   const ask = async (
     text: string,
@@ -410,7 +346,7 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
       messages.push({ role: 'user', content: formatPrompt(question, turnQuote ?? null) });
       const system = buildQuickQaSystemPrompt({
         selectionOnly,
-        uiLocale: selectionOnly ? readUiLocale() : undefined,
+        uiLocale: selectionOnly ? getUiLocale?.() : undefined,
       });
       const mutation = await beginSample({
         system,
@@ -494,12 +430,13 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
     }
   };
 
-  const askSelection = async (quote: {
-    readonly text: string;
-    readonly truncated?: boolean | undefined;
-  }) => {
-    const selectionText = formatQuickQaSelectionText(quote, maxSelectionBytes);
-    if (!selectionText) return;
+  const askSelection = async (quote: QuickThreadQuote) => {
+    const normalized = normalizeSelection(quote.text);
+    if (!normalized) return;
+    const selectionText =
+      (quote.truncated || normalized.truncated) && !normalized.text.endsWith(ELLIPSIS)
+        ? `${normalized.text}${ELLIPSIS}`
+        : normalized.text;
     await ask(selectionText, null, null, { selectionOnly: true, replace: true });
   };
 
@@ -516,4 +453,88 @@ export function createQuickQuestionController(deps: CreateQuickQuestionControlle
       await storage.removeItem((await prefix()) + id);
     },
   };
+}
+
+export interface PromotedThreadRef {
+  readonly threadId: string;
+  readonly sessionId: string;
+}
+
+export interface PromoteQuickThreadDeps {
+  readonly thread: QuickQuestionSignal<QuickThread | null>;
+  readonly running: QuickQuestionSignal<boolean>;
+  readonly error: QuickQuestionSignal<string>;
+  readonly promoting: QuickQuestionSignal<boolean>;
+  readonly getPromoted: () => PromotedThreadRef | null;
+  readonly setPromoted: (next: PromotedThreadRef | null) => void;
+  readonly findExistingSessionId: (threadId: string) => Promise<string | undefined>;
+  readonly importThread: (item: QuickThread) => Promise<string>;
+  readonly removeLocal: (threadId: string) => Promise<void>;
+  readonly openMainSession: (id: string) => Promise<boolean>;
+  readonly openFailedMessage: () => string;
+}
+
+export async function promoteQuickThread(deps: PromoteQuickThreadDeps): Promise<void> {
+  const item = deps.thread();
+  if (!item || deps.promoting() || deps.running() || !item.turns.length) return;
+  const stillSameThread = () => deps.thread()?.id === item.id;
+  deps.promoting.set(true);
+  deps.error.set('');
+  try {
+    const currentPromoted = deps.getPromoted();
+    let id = currentPromoted?.threadId === item.id ? currentPromoted.sessionId : undefined;
+    if (!id) {
+      id = await deps.findExistingSessionId(item.id);
+    }
+    if (!id) {
+      id = await deps.importThread(item);
+    }
+    deps.setPromoted({ threadId: item.id, sessionId: id });
+    await deps.removeLocal(item.id);
+    // Keep the committed import and local cleanup, but do not steal focus or dismiss a newer selection.
+    if (!stillSameThread()) {
+      deps.setPromoted(null);
+      return;
+    }
+    const opened = await deps.openMainSession(id);
+    if (!opened) {
+      if (stillSameThread()) deps.error.set(deps.openFailedMessage());
+      return;
+    }
+    deps.setPromoted(null);
+  } catch (reason) {
+    if (stillSameThread()) deps.error.set(String(reason));
+  } finally {
+    deps.promoting.set(false);
+  }
+}
+
+export interface QuickQaHistorySearchEntry<
+  T extends { readonly title: string; readonly local?: QuickThread },
+> {
+  readonly item: T;
+  readonly displayTitle: string;
+  readonly match: number;
+}
+
+export function filterQuickQaHistoryItems<
+  T extends { readonly title: string; readonly local?: QuickThread },
+>(
+  items: readonly T[],
+  query: string,
+  matchTitle: (fields: readonly string[], query: string) => number | null,
+  previewLocalTitle: (title: string) => string,
+): QuickQaHistorySearchEntry<T>[] {
+  const trimmed = query.trim();
+  return items.flatMap((item) => {
+    const match = trimmed ? matchTitle([item.title], trimmed) : 0;
+    if (match === null) return [];
+    return [
+      {
+        item,
+        displayTitle: item.local ? previewLocalTitle(item.title) : item.title,
+        match,
+      },
+    ];
+  });
 }

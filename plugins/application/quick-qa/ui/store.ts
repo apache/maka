@@ -30,9 +30,7 @@ import type { Output } from '../../../../products/maka/workbench/app/host';
 import { currentLocale, tr } from '../../../../products/maka/workbench/app/locale';
 import {
   formatQuickQaPrompt,
-  MAX_QUICK_QA_QUOTE_BYTES,
-  previewQuickQaQuote,
-  QUICK_QA_HISTORY_DETAIL_CHARS,
+  normalizeQuickQaQuote,
 } from '../../../../products/maka/workbench/app/quickQaSelection';
 import {
   notifyQuickToolsLocalChange,
@@ -41,6 +39,8 @@ import {
 import { roomResult } from '../../../../products/maka/workbench/app/roomMessage';
 import {
   createQuickQuestionController,
+  promoteQuickThread,
+  type PromotedThreadRef,
   type QuickThread,
   type QuickThreadQuote,
 } from './questionCore';
@@ -69,7 +69,7 @@ export function createQuickQuestion(
     translate: tr,
     getUiLocale,
     formatPrompt: formatQuickQaPrompt,
-    maxSelectionBytes: MAX_QUICK_QA_QUOTE_BYTES,
+    normalizeSelection: normalizeQuickQaQuote,
     openBot,
     beginSample,
     isPromoted,
@@ -84,7 +84,7 @@ export function createQuickQaStore(agent: UiService) {
     if (result.kind !== 'opened') throw Error(result.reason);
     return result.sessionId;
   };
-  let promoted: { threadId: string; sessionId: string } | null = null;
+  let promoted: PromotedThreadRef | null = null;
   const question = createQuickQuestion(
     openBot,
     (input) => agent.beginMutation('sample', input),
@@ -151,21 +151,19 @@ export function createQuickQaStore(agent: UiService) {
     return result.session.id;
   };
 
-  const promote = async (openMainSession: (id: string) => Promise<boolean>) => {
-    const item = question.thread();
-    if (!item || promoting() || question.running() || !item.turns.length) return;
-    const stillSameThread = () => question.thread()?.id === item.id;
-    promoting.set(true);
-    question.error.set('');
-    try {
-      let id = promoted?.threadId === item.id ? promoted.sessionId : undefined;
-      if (!id) {
-        const existing = (await formalQuestions()).find((s) =>
-          s.labels.includes('quick:' + item.id),
-        );
-        id = existing?.id;
-      }
-      if (!id) {
+  const promote = (openMainSession: (id: string) => Promise<boolean>) =>
+    promoteQuickThread({
+      thread: question.thread,
+      running: question.running,
+      error: question.error,
+      promoting,
+      getPromoted: () => promoted,
+      setPromoted: (next) => {
+        promoted = next;
+      },
+      findExistingSessionId: async (threadId) =>
+        (await formalQuestions()).find((s) => s.labels.includes('quick:' + threadId))?.id,
+      importThread: async (item) => {
         const sessionId = await openBot();
         const bot = (await agent.query('observe', { sessionId })) as Output<'agent', 'observe'>;
         const receipt = await agent.mutation('import', {
@@ -182,22 +180,12 @@ export function createQuickQaStore(agent: UiService) {
         });
         const result = roomResult<Output<'agent', 'import'>>(receipt.reply);
         if (result.kind !== 'imported') throw Error(result.kind);
-        id = result.session.id;
-      }
-      promoted = { threadId: item.id, sessionId: id };
-      await question.remove(item.id);
-      const opened = await openMainSession(id);
-      if (!opened) {
-        if (stillSameThread()) question.error.set(tr('Could not open the conversation.'));
-        return;
-      }
-      promoted = null;
-    } catch (reason) {
-      if (stillSameThread()) question.error.set(String(reason));
-    } finally {
-      promoting.set(false);
-    }
-  };
+        return result.session.id;
+      },
+      removeLocal: (threadId) => question.remove(threadId),
+      openMainSession,
+      openFailedMessage: () => tr('Could not open the conversation.'),
+    });
 
   const loadHistory = async (stillActive: () => boolean) => {
     const request = ++loadingLibrary;
@@ -213,7 +201,7 @@ export function createQuickQaStore(agent: UiService) {
           .filter((item) => !published.has('quick:' + item.id))
           .map((item) => ({
             id: item.id,
-            title: previewQuickQaQuote(item.turns[0]!.question, QUICK_QA_HISTORY_DETAIL_CHARS),
+            title: item.turns[0]!.question,
             updatedAt: item.updatedAt,
             local: item,
           })),
