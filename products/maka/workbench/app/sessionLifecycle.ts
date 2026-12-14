@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { message as uiMessage, UiError } from './text';
+import { isUiError, message as uiMessage, UiError } from './text';
 import { tr, type MessageKey } from './locale';
 import type { AgentSession, AgentForkPosition } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -74,10 +74,60 @@ export type SessionActionResult =
   | { kind: 'updated' | 'forked'; session: AgentSession }
   | { kind: 'removed'; sessionId: string };
 
+export const SESSION_REVISION_CONFLICT_BRAND = Symbol.for('maka.ui.SessionRevisionConflict');
+
+export function isSessionRevisionConflict(reason: unknown): reason is SessionRevisionConflict {
+  return (
+    isUiError(reason) &&
+    (reason as unknown as Record<symbol, unknown>)[SESSION_REVISION_CONFLICT_BRAND] === true
+  );
+}
+
 export class SessionRevisionConflict extends UiError {
+  readonly [SESSION_REVISION_CONFLICT_BRAND] = true as const;
   constructor() {
     super('This conversation changed. Review its current details, then try the action again.');
   }
+  static [Symbol.hasInstance](value: unknown): boolean {
+    if (this !== SessionRevisionConflict) {
+      return Boolean(Function.prototype[Symbol.hasInstance].call(this, value));
+    }
+    return (
+      Boolean(Function.prototype[Symbol.hasInstance].call(this, value)) ||
+      isSessionRevisionConflict(value)
+    );
+  }
+}
+
+export type ForkFailureResult = {
+  readonly kind: string;
+  readonly reason?: string;
+};
+
+export function forkRejectionError(
+  result: ForkFailureResult,
+  fallbackKey:
+    | 'Conversation action rejected: {reason}'
+    | 'Conversation creation rejected: {reason}' = 'Conversation creation rejected: {reason}',
+): UiError {
+  if (result.kind === 'revision_conflict') return new SessionRevisionConflict();
+  if (result.kind === 'rejected') {
+    if (result.reason === 'history_unavailable') {
+      return new UiError(
+        'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
+      );
+    }
+    if (result.reason === 'busy') {
+      return new UiError(
+        'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+      );
+    }
+    if (result.reason === 'closed') {
+      return new UiError('This conversation is closed.');
+    }
+    return new UiError(fallbackKey, { reason: result.reason ?? result.kind });
+  }
+  return new UiError(fallbackKey, { reason: result.reason ?? result.kind });
 }
 
 // A prefix stays visible when the sidebar truncates the title, and forking a
@@ -159,17 +209,14 @@ export async function performSessionAction(
             : await control('changeSession', { ...identity, action: action.kind });
   if (result.kind === 'revision_conflict') throw new SessionRevisionConflict();
   if (result.kind === 'rejected') {
-    const reason =
-      action.kind === 'fork' && result.reason === 'history_unavailable'
-        ? new UiError(
-            'The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.',
-          )
-        : result.reason === 'busy'
-          ? new UiError(
-              'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
-            )
-          : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
-    throw reason;
+    if (action.kind === 'fork') {
+      throw forkRejectionError(result, 'Conversation action rejected: {reason}');
+    }
+    throw result.reason === 'busy'
+      ? new UiError(
+          'This conversation is working, has queued messages, or still needs your input. Finish it before changing its lifecycle.',
+        )
+      : new UiError('Conversation action rejected: {reason}', { reason: result.reason });
   }
   if (result.kind === 'removed') return { kind: 'removed', sessionId: result.sessionId };
   if (result.kind === 'forked') return { kind: 'forked', session: result.session };
