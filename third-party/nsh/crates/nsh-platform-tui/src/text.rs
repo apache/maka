@@ -270,8 +270,13 @@ fn glyphs(text: &AttributedText, cells: CellSize, alignments: &AttachmentAlignme
             if hidden {
                 style = Style::default();
             }
+            // A control character (a tab, an escape, a carriage return)
+            // has no shape of its own, and the terminal would act on it
+            // instead of drawing it: it keeps its Cells, blank. A line
+            // break ends the row and is never drawn.
+            let control = grapheme.chars().any(char::is_control) && !grapheme.contains('\n');
             Glyph {
-                text: if attachment.is_some() || hidden {
+                text: if attachment.is_some() || hidden || control {
                     Arc::from(" ".repeat(width))
                 } else {
                     Arc::from(grapheme)
@@ -784,6 +789,24 @@ fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_are_drawn_as_blank_cells() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("a\tb\u{1b}[31mc\rd\ne", Default::default());
+        let layout = engine.layout(
+            &engine.prepare(&text),
+            Size::new(Points(320.0), Points(32.0)),
+        );
+        let layout = layout.downcast::<CellLayout>().unwrap();
+        let rows: Vec<String> = layout
+            .rows
+            .iter()
+            .map(|row| row.glyphs.iter().map(|g| &*g.text).collect())
+            .collect();
+        assert_eq!(rows, ["a b [31mc d", "e"]);
+    }
 
     #[test]
     fn caret_and_selection_use_the_cells_of_a_wide_glyph() {

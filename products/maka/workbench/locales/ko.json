@@ -3402,7 +3402,7 @@
   "That connection ID is already in use. Choose another ID.": "이미 사용 중인 연결 ID입니다. 다른 ID를 선택하세요.",
   "The Bot did not reply this time": "이번에는 Bot이 응답하지 않았습니다",
   "The Goal changed. Review it and try again.": "목표가 변경되었습니다. 확인한 뒤 다시 시도하세요.",
-  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "Host가 아직 이 기록을 복사할 수 없습니다. 완료된 턴에서 분기하거나 현재 턴이 끝날 때까지 기다리세요.",
+  "The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.": "여기서 대화를 분기할 수 없습니다. 진행 중인 작업이 있으면 완료될 때까지 기다리세요. 그렇지 않으면 이전 턴에서 분기해 보세요.",
   "The Host closed output without an end marker.": "Host가 종료 표시 없이 출력을 닫았습니다.",
   "The Host closed the terminal list.": "Host가 터미널 목록을 닫았습니다.",
   "The Host closed the terminal resource observation.": "Host가 터미널 리소스 관찰을 종료했습니다.",

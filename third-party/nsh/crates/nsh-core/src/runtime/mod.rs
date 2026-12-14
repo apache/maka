@@ -22,6 +22,7 @@ mod clipboard;
 mod desktop;
 mod desktop_files;
 mod device;
+mod extensions;
 mod fonts;
 mod fps;
 pub(crate) mod fs;
@@ -39,6 +40,7 @@ mod url_scheme;
 mod websocket;
 mod webview;
 
+pub use extensions::{ExtensionInfo, ExtensionState};
 pub use fs::grant_user_files;
 pub use updater::{
     PackageVersion, UpdatePrompt, UpdatePromptOptions, UpdaterHost, UpdaterSink, UpdaterTransport,

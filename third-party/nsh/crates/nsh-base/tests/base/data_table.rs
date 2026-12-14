@@ -267,6 +267,61 @@ fn hiding_the_selected_column_clears_the_selection() {
     app.wait_for("Selected None").unwrap();
 }
 
+#[component]
+fn AutoFitColumns() -> impl IntoElement {
+    let loaded = signal(false);
+    let seen = signal(String::new());
+    let table = component_ref::<nsh_base::DataTable>();
+    let fit = |key| {
+        let mut c = column(key);
+        c.auto_fit = true;
+        c.width = Some(px(100.0));
+        // Reach the cap independently of the headless font metrics.
+        c.fit_padding = Some(px(250.0));
+        c.max_width = Some(px(180.0));
+        c
+    };
+    view()
+        .child(
+            view()
+                .test_id("read")
+                .h(px(20.0))
+                .on_press(move || {
+                    let widths = table.api::<DataTableApi>().unwrap().column_widths();
+                    seen.set(format!(
+                        "Widths {:?}",
+                        widths.iter().map(|w| w.0).collect::<Vec<_>>()
+                    ));
+                    loaded.set(true);
+                })
+                .child(text("Read and load")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![fit("a"), fit("b"), fit("c")])
+                .data(move || {
+                    DataTableRows::new(1)
+                        .texts("a", ["first"])
+                        .texts("b", [if loaded.get() { "later" } else { "" }])
+                        .texts("c", ["third"])
+                })
+                .component_ref(&table),
+        )
+        .child(text(move || seen.get()))
+}
+
+#[test]
+fn auto_fit_waits_for_content_in_each_column() {
+    let mut app = start::<AutoFitColumns>();
+    app.wait_for("first").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Widths [180.0, 100.0, 180.0]").unwrap();
+    app.wait_for("later").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Widths [180.0, 180.0, 180.0]").unwrap();
+}
+
 /// A table whose `last` column the app hides and shows again, with buttons
 /// for the ref's width and dump.
 #[component]

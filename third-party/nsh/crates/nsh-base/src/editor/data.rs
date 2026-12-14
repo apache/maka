@@ -283,14 +283,19 @@ pub struct EditorDecoration {
     /// edge that maps the whole text to its height (Monaco's).
     #[prop(skip_none)]
     pub overview_ruler: Option<EditorOverviewRulerMark>,
-    /// Text shown in place of the range's own (a replacing decoration, as
-    /// CodeMirror's `replace`): a date's source as "Tomorrow 09:00", a
-    /// link's source as its title. The range's text comes back while the
-    /// editor has the focus and a caret or a selection touches the range
-    /// (inside it or at either end), so the caret moves and edits through
-    /// the text as it is; copying, undo, search and screen readers keep
-    /// the text. A range on one line that is not empty shows it; one
-    /// overlapping an earlier replacing decoration does not.
+    /// Text shown in place of a non-empty range's own (a replacing
+    /// decoration, as CodeMirror's `replace`: a date's source as
+    /// "Tomorrow 09:00", a link's source as its title), or inserted inline
+    /// at an empty range without hiding any text (parameter hints,
+    /// end-of-line diagnostics). A non-empty range's text comes back while
+    /// the editor has the focus and a caret or a selection touches the
+    /// range (inside it or at either end), so the caret moves and edits
+    /// through the text as it is; an empty-range label hides nothing and
+    /// stays shown under the caret. Copying, undo, search and screen
+    /// readers keep the buffer text. A non-empty range must lie on one
+    /// line, and one overlapping an earlier replacing decoration does not
+    /// show; an empty-range label inside an active replacing label is
+    /// skipped while that label hides its text.
     #[prop(skip_none)]
     pub label: Option<SharedString>,
     /// Tailwind classes of the label's box (`bg-*`, `rounded-*`, `px-*`,

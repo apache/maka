@@ -79,6 +79,7 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::selectable_view::end_batch(surface);
+        crate::view::warm_spares();
     }
 
     fn get(&self, id: NodeId) -> Option<&NshView> {
@@ -235,6 +236,7 @@ impl Mounter {
                     || old.size.height.0 != frame.size.height.0
                 {
                     view.queue_allocate();
+                    crate::scroll::resized(surface, view);
                 }
                 view.moved();
                 crate::transition::frame_changed(

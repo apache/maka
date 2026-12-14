@@ -27,6 +27,38 @@ test("a press selects a row, a second one is a double press", async () => {
   await app.waitFor("text:/sel=5:-/");
 });
 
+test("a press is the next of a row of presses only where the one before it landed", async () => {
+  // A manual clock: one press after another is within the interval the
+  // driver counts them in, as a pointer that stays is on the platforms.
+  const app = await open(fixture, { ...desktop, clock: {} });
+  await app.waitFor("Person 0");
+  await app.press("text:Person 3");
+  await app.waitFor("text:/press=3:1:1/");
+  // The pointer reaches the whole body through one view, the hit layer's
+  // box, and a headless press lands there too, so the driver counts these
+  // as presses of one place (#5858). Another row and another cell of the
+  // row each start a row of presses, and so does another title.
+  await app.press("text:Person 5");
+  await app.waitFor("text:/press=5:1:1/");
+  await app.press("text:Cairo >> nth=0");
+  await app.waitFor("text:/press=3:2:1/");
+  expect(app.shows("text:/double=/")).toBe(false);
+  await app.press("text:Name");
+  await app.waitFor("text:/col=1:1:0/");
+  expect(app.shows("text:/double=/")).toBe(false);
+  // The same title again is a double press.
+  await app.press("text:Name");
+  await app.waitFor("text:/double=-:1/");
+  await app.waitFor("text:/col=1:2:0/");
+  // The cell after the title is a single press, though the driver counts it
+  // the fourth of the hit layer's; the same cell again is a double press.
+  await app.press("text:Person 5");
+  await app.waitFor("text:/press=5:1:1/");
+  await app.press("text:Person 5");
+  await app.waitFor("text:/double=5:1/");
+  await app.waitFor("text:/press=5:1:2/");
+});
+
 test("a row is not selected when rowSelectable is off", async () => {
   const app = await start();
   await app.press("rows");

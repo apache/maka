@@ -17,7 +17,8 @@
 // shows each under the app's header (`renderFileHeader`, told the file),
 // which collapses it through the ref (`toggleFile`), reported
 // (`onFileToggle`); the ref lists the files (`files`), whose changes
-// count across them. A longer diff reports where its rows are scrolled
+// count across them, and tells a line's file and file line (`lineInfo`,
+// `null` past the last). A longer diff reports where its rows are scrolled
 // (`onScroll`) and where each change is in them (`onHunkBoundsChange`,
 // as the ref's `hunkBounds` gives it), and the ref scrolls them to an
 // offset (`setScrollOffset`) and reads it (`scrollOffset`): an overview
@@ -74,6 +75,7 @@ export default function BaseDiff() {
   let files!: DiffViewRef;
   const listed = signal("none");
   const toggled = signal("none");
+  const lineInfos = signal("none");
   const wrapFiles = signal(false);
   let ruler!: DiffViewRef;
   const scrolled = signal("none");
@@ -187,6 +189,16 @@ export default function BaseDiff() {
       <View testID="wrap-files" style={{ height: 20 }} onPress={() => wrapFiles.set(!wrapFiles())} />
       <Text>{() => `Files: ${listed()}`}</Text>
       <Text>{() => `Toggled: ${toggled()}`}</Text>
+      <Text>{() => `Line info: ${lineInfos()}`}</Text>
+      <View
+        testID="line-info"
+        style={{ height: 20 }}
+        onPress={async () => {
+          const show = (line: { file?: number; number: number } | null) => (line ? `${line.file}:${line.number}` : "null");
+          const info = [await files.lineInfo("new", 2), await files.lineInfo("old", 1), await files.lineInfo("new", 9)];
+          lineInfos.set(info.map(show).join(" "));
+        }}
+      />
       <View testID="files" style={{ height: 20 }} onPress={list} />
       <View style={{ width: 390, height: 100 }}>
         <DiffView

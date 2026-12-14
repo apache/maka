@@ -19,6 +19,7 @@ mod text;
 
 use std::fmt;
 
+pub(crate) use self::text::slice_from_text_with_marks;
 pub use self::{
     html::{DomParser, ParseOptions},
     html_out::{DomSerializer, HtmlFormat, doc_to_html, fragment_to_html},

@@ -930,6 +930,11 @@ fn decode_animation(r: &mut Reader<'_, '_>) -> compat::Result<AnimationOp> {
             node,
             request: r.int()? as nsh_core::animation::AnimationId,
         },
+        ANIMATION_ADJUST => AnimationOp::Adjust {
+            node,
+            factor: r.number()?,
+            offset: r.number()?,
+        },
         other => {
             return Err(Exception::throw_type(
                 r.cx,

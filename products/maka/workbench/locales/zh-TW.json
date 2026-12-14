@@ -3402,7 +3402,7 @@
   "That connection ID is already in use. Choose another ID.": "該連線識別碼已被使用，請選擇其他識別碼。",
   "The Bot did not reply this time": "Bot 這一輪沒有回覆",
   "The Goal changed. Review it and try again.": "目標已變更，請查看後重試。",
-  "The Host cannot copy this history yet. Fork a completed turn, or wait for the current turn to finish.": "主機暫時無法複製此歷史。請分支一個已完成的回合，或等待目前回合結束。",
+  "The Host cannot fork at this point. If work is still running, wait for it to finish. Otherwise, try an earlier turn.": "無法從這裡建立分支。如果仍有工作正在執行，請等工作結束後再試。否則，請嘗試從更早的回合建立分支。",
   "The Host closed output without an end marker.": "Host 關閉了輸出，但未提供結束標記。",
   "The Host closed the terminal list.": "Host 已關閉終端清單。",
   "The Host closed the terminal resource observation.": "Host 已關閉終端資源觀察。",

@@ -538,9 +538,7 @@ pub fn Cell(props: CellProps, _cx: Scope<NoEvent>) -> impl IntoElement {
                         };
                         let q = Var::Node(*q);
                         let (ra, rb) = (bounds(&a), bounds(&b));
-                        let rect = std::array::from_fn(|i| {
-                            Var::Const(rb[i] - ra[i]).mul(&q).add(&Var::Const(ra[i]))
-                        });
+                        let rect = std::array::from_fn(|i| Var::between(ra[i], rb[i], &q));
                         let under = (source.is_some() && target.is_some() && a.color != b.color)
                             .then_some((a.color, q));
                         (rect, under)

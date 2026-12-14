@@ -164,7 +164,8 @@ A few calls have no desktop or browser counterpart yet. On those platforms the c
 | Pick a color from the screen | yes | no | no | no | yes |
 | Auth session (system sign-in sheet) | no | no | no | no | no |
 | Open the app's system settings | no | no | no | no | no |
-| Haptics, orientation lock, the edit menu | no | no | no | no | no |
+| Haptics | yes | no | no | no | no |
+| Orientation lock, the edit menu | no | no | no | no | no |
 
 The table covers desktops and the web; the mobile-only calls in its last three rows are for [iOS](./ios.md) and [Android](./android.md). Check `platform.os` (TSX) or `os()` (Rust) before offering a feature the platform lacks, for example hide a Share button on Linux.
 
