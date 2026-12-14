@@ -2177,4 +2177,122 @@ mod tests {
         assert!(cache.get((5, 5)).is_none());
         assert!(cache.get((4, 4)).is_some());
     }
+
+    #[test]
+    fn list_orphan_pack_ids_uses_partial_index_and_protects_active_and_app_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("orphan-packs.sqlite");
+        let mut conn = Connection::open(&db_path).unwrap();
+        crate::schema::initialize_connection(&conn, crate::ROOT_MIGRATIONS, Some(&db_path))
+            .unwrap();
+        crate::content::register_sql_functions(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM content_packs
+                 WHERE owned_by_apps = 0
+                   AND NOT EXISTS(SELECT 1 FROM contents c WHERE c.pack_id = content_packs.id)
+                 ORDER BY id ASC
+                 LIMIT 256",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("COVERING INDEX content_packs_gc")),
+            "expected list_orphan_pack_ids plan to scan COVERING INDEX content_packs_gc, got: {plan:?}"
+        );
+
+        let insert_batch = |conn: &Connection, tag: &str| -> Vec<(i64, String, Vec<u8>)> {
+            let mut rows = Vec::new();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..PACK_MIN_ROWS_COMPACT {
+                let body = format!(
+                    r#"{{"batch":"{tag}","seq":{i},"pad":"{}"}}"#,
+                    "x".repeat(1200)
+                )
+                .into_bytes();
+                let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+                let cid = crate::content::put(&tx, &sha, &body).unwrap();
+                rows.push((cid, sha, body));
+            }
+            tx.commit().unwrap();
+            rows
+        };
+
+        let pack_next = |conn: &mut Connection| -> i64 {
+            let candidates =
+                fetch_pack_candidates(conn, PACK_MIN_ROWS_COMPACT, PACK_MIN_LOGICAL_COMPACT)
+                    .unwrap()
+                    .expect("expected pack candidates");
+            let advance = candidates.next_cursor;
+            let prepared = build_pack(candidates).unwrap();
+            let report = apply_pack(conn, prepared, advance).unwrap();
+            assert_eq!(report.packed_rows, PACK_MIN_ROWS_COMPACT);
+            conn.query_row(
+                "SELECT MAX(id) FROM content_packs WHERE owned_by_apps = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let orphan_batch_1 = insert_batch(&conn, "orphan-1");
+        let orphan_pack_1 = pack_next(&mut conn);
+        let active_batch = insert_batch(&conn, "active");
+        let active_pack = pack_next(&mut conn);
+        let orphan_batch_2 = insert_batch(&conn, "orphan-2");
+        let orphan_pack_2 = pack_next(&mut conn);
+
+        let app_pack: i64 = {
+            let tx = conn.unchecked_transaction().unwrap();
+            let compressed = zstd::bulk::compress(b"app-pack-payload", 1).unwrap();
+            tx.execute(
+                "INSERT INTO content_packs(logical_bytes, payload, owned_by_apps) VALUES (?1, ?2, 1)",
+                params![16i64, compressed],
+            )
+            .unwrap();
+            let id = tx.last_insert_rowid();
+            tx.commit().unwrap();
+            id
+        };
+
+        for (cid, _, _) in orphan_batch_1.iter().chain(orphan_batch_2.iter()) {
+            conn.execute("DELETE FROM contents WHERE id = ?1", [cid])
+                .unwrap();
+        }
+
+        assert_eq!(list_orphan_pack_ids(&conn, 1).unwrap(), vec![orphan_pack_1]);
+        assert_eq!(
+            list_orphan_pack_ids(&conn, 256).unwrap(),
+            vec![orphan_pack_1, orphan_pack_2]
+        );
+
+        let deleted = delete_orphan_pack_ids(
+            &mut conn,
+            &[orphan_pack_1, active_pack, app_pack, orphan_pack_2],
+        )
+        .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(list_orphan_pack_ids(&conn, 256).unwrap().is_empty());
+
+        let remaining_ids: Vec<i64> = conn
+            .prepare("SELECT id FROM content_packs ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining_ids, vec![active_pack, app_pack]);
+
+        for (_, sha, expected) in &active_batch {
+            let actual = crate::content::read(&conn, sha).unwrap().unwrap();
+            assert_eq!(&actual, expected);
+        }
+    }
 }
