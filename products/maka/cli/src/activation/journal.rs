@@ -110,7 +110,7 @@ impl Journal {
             owner.validate_current()?;
             file.persist(owner.canonical_path().join(FILE))
                 .map_err(|e| e.error)?;
-            #[cfg(not(windows))]
+            #[cfg(unix)]
             std::fs::File::open(owner.canonical_path())?.sync_all()?;
             Ok::<_, HostError>(())
         })
@@ -189,7 +189,10 @@ mod tests {
     async fn open_save_and_read_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path().join("state");
-        let namespaces = RootNamespaces::for_current_account().unwrap();
+        let namespaces = RootNamespaces {
+            ownership: temp.path().join("owners"),
+            control: temp.path().join("control"),
+        };
         let owner = Arc::new(RootOwner::create(&state, &namespaces).unwrap());
         let request: Request = serde_json::from_value(json!({
             "schemaVersion": 1,
