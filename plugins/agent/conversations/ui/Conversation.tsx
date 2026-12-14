@@ -314,9 +314,10 @@ import {
 import { createMessageSenders } from '../../../../products/maka/workbench/app/messageSenders';
 import { SessionActions } from '../../../../products/maka/workbench/app/SessionActions';
 import type { SessionMenuAction } from '../../../../products/maka/workbench/app/SessionMenu';
-import type {
-  SessionAction,
-  SessionActionTarget,
+import {
+  forkRejectionError,
+  type SessionAction,
+  type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
 import { createProjectMcp } from '../../../../products/maka/workbench/app/projectMcp';
@@ -1322,10 +1323,7 @@ export function Conversation(props: ConversationProps) {
           labels: [],
           side: true,
         });
-        if (forked.kind !== 'forked')
-          throw new UiError('Conversation creation rejected: {reason}', {
-            reason: forked.reason ?? forked.kind,
-          });
+        if (forked.kind !== 'forked') throw forkRejectionError(forked);
         sideQuotes.set(
           new Map(sideQuotes()).set(
             forked.session.id,
