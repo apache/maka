@@ -862,6 +862,27 @@ impl ModalController {
         }
     }
 
+    fn freeze_zoom_alignment(&self) {
+        self.ivars().closing_alignment.set(self.zoom_alignment());
+    }
+
+    // JS can release the entire subtree in the removal batch, before UIKit starts dismissing.
+    fn hold_zoom_content(&self) -> Option<Retained<UIView>> {
+        if self.respondsToSelector(sel!(preferredTransition))
+            && self.preferredTransition().is_some()
+            && !objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
+            && let Some(root) = self.view()
+            && let Some(snapshot) = root.snapshotViewAfterScreenUpdates(false)
+        {
+            snapshot.setAutoresizingMask(
+                UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+            );
+            root.addSubview(&snapshot);
+            return Some(snapshot);
+        }
+        None
+    }
+
     /// Escape: reported as `cancel`, and closed natively with
     /// `closeOnEscape` (reported when done).
     fn cancel(&self) {
@@ -874,12 +895,21 @@ impl ModalController {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        let closing_view = if ivars.close_on_escape.get() && ivars.animated.get() {
+            self.freeze_zoom_alignment();
+            self.hold_zoom_content()
+        } else {
+            None
+        };
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;
         }
         ivars.closed.set(true);
         let block = block2::RcBlock::new(move || {
+            if let Some(view) = &closing_view {
+                view.removeFromSuperview();
+            }
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
         });
         self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
@@ -3496,26 +3526,7 @@ impl ModalHost {
     }
 
     pub(crate) fn freeze_zoom_alignment(&self) {
-        self.controller
-            .ivars()
-            .closing_alignment
-            .set(self.controller.zoom_alignment());
-    }
-
-    // JS can release the entire subtree in the removal batch, before UIKit starts dismissing.
-    fn hold_zoom_content(&self) -> Option<Retained<UIView>> {
-        if self
-            .controller
-            .respondsToSelector(sel!(preferredTransition))
-            && self.controller.preferredTransition().is_some()
-            && !objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
-            && let Some(root) = self.controller.view()
-            && let Some(snapshot) = root.snapshotViewAfterScreenUpdates(false)
-        {
-            root.addSubview(&snapshot);
-            return Some(snapshot);
-        }
-        None
+        self.controller.freeze_zoom_alignment();
     }
 
     /// Dismisses the modal (at once when `at_once`: a shader draws its
@@ -3537,7 +3548,7 @@ impl ModalHost {
         }
         let animated = self.config.animation != ModalAnimation::None && !at_once;
         let closing_view = if animated {
-            self.hold_zoom_content()
+            self.controller.hold_zoom_content()
         } else {
             None
         };

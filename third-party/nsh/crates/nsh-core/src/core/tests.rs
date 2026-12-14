@@ -77412,17 +77412,32 @@ fn a_dialog_returns_to_the_current_item_and_not_a_recycled_cell() {
         )
     };
     let pair = |c: &mut Core<FakeEngine>| {
-        c.commit().unwrap().items.into_iter().find_map(|m| match m {
-            MountItem::ModalConfig { id: 4, config } => {
-                Some((config.zoom_source, config.zoom_target))
-            }
-            _ => None,
-        })
+        c.commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .rev()
+            .find_map(|m| match m {
+                MountItem::ModalConfig { id: 4, config } => {
+                    Some((config.zoom_source, config.zoom_target))
+                }
+                _ => None,
+            })
     };
     apply_parts(&mut c, [tagged(4, 1, Tag::Modal, &[]), vec![show("one")]]);
     assert_eq!(pair(&mut c), Some((Some(2), None)));
-    apply(&mut c, shared_view(6, 4, &frame, "one", false));
-    assert_eq!(pair(&mut c), Some((Some(2), Some(6))));
+    apply_parts(
+        &mut c,
+        [vec![show("one")], shared_view(6, 4, &frame, "one", false)],
+    );
+    let batch = c.commit().unwrap();
+    let created = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::Create { id: 6, .. }))
+        .unwrap();
+    let configured = batch.items.iter().rposition(|m| matches!(m, MountItem::ModalConfig { id: 4, config } if config.zoom_target == Some(6))).unwrap();
+    assert!(configured > created, "{:?}", batch.items);
     apply(
         &mut c,
         vec![

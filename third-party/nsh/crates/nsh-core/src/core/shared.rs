@@ -786,17 +786,9 @@ impl<M: TextEngine> Core<M> {
             let id = node.id;
             if node.kind == super::Kind::Modal {
                 let config = self.modal_config(k, node.root.as_ref().unwrap());
-                if let Some(MountItem::ModalConfig {
-                    config: pending, ..
-                }) = self
-                    .mount
-                    .iter_mut()
-                    .find(|m| matches!(m, MountItem::ModalConfig { id: s, .. } if *s == id))
-                {
-                    *pending = config;
-                } else {
-                    self.mount.push(MountItem::ModalConfig { id, config });
-                }
+                // Keep the initial config before insertion, then resolve views
+                // again after every Create in this batch.
+                self.mount.push(MountItem::ModalConfig { id, config });
             } else if let Some(config) = self.screen_config(k) {
                 self.mount
                     .retain(|m| !matches!(m, MountItem::ScreenConfig { id: s, .. } if *s == id));
