@@ -71,7 +71,7 @@ import {
   type RoomAction,
   type RoomState,
 } from './sessions';
-import { type BoundaryPosition, locateRoomVisit } from './roomVisit';
+import { type BoundaryPosition, locateRoomVisit, type RoomPlacement } from './roomVisit';
 import { roomAddress, roomReply, type RoomReply } from './roomDraft';
 import {
   loadModelCatalog,
@@ -1344,8 +1344,8 @@ export function createConversationController(
     }
   };
 
-  const readRoomPage = async (position: BoundaryPosition) => {
-    const result = await queryHistory(position, null);
+  const readRoomPage = async (position: BoundaryPosition, through: number | null) => {
+    const result = await queryHistory(position, through);
     if (
       result.kind !== 'room' ||
       (position.kind === 'around_message' &&
@@ -1354,7 +1354,7 @@ export function createConversationController(
       throw new Error(tr('Could not load conversation history.'));
     return result.page;
   };
-  const around = (messageId: string) => readRoomPage({ kind: 'around_message', messageId });
+  const around = (messageId: string) => readRoomPage({ kind: 'around_message', messageId }, null);
 
   const jumping = signal(false);
   let jumpId = 0;
@@ -1675,11 +1675,12 @@ export function createConversationController(
     return flight.promise;
   };
 
-  const beginRoomVisit = async (generation: number, mayPlace: () => boolean) => {
+  const beginRoomVisit = async (generation: number, placement: RoomPlacement) => {
     const snapshot = await loadObserve(false);
     if (!snapshot || !isCurrent(generation)) return;
     await historyFlight;
-    if (!isCurrent(generation) || historyFence()?.generation !== generation) return;
+    const fence = historyFence();
+    if (!isCurrent(generation) || fence?.generation !== generation || fence.through == null) return;
     const { session } = snapshot;
     // Only inspect the current page, even if the user paged back during observation.
     const window = roomWindow();
@@ -1689,7 +1690,7 @@ export function createConversationController(
     const startLoaded = window
       ? window.page.before == null
       : earlierHistory() === null && messages.length === roomTailLength;
-    return locateRoomVisit(session, rows, startLoaded, !window && mayPlace(), readRoomPage);
+    return locateRoomVisit(session, rows, startLoaded, fence.through, placement, readRoomPage);
   };
 
   const syncIdleTail = (snapshot: AgentObservation) => {

@@ -107,7 +107,7 @@ import {
   showToast,
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
-import { roomPlacement } from '../../state/roomVisit';
+import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { watchSideQuestions, type ScopedSession } from '../../state/sessions';
 import {
   createSideDraft,
@@ -2213,33 +2213,38 @@ export function ChatScreen(
       const connection = generation();
       if (connection === undefined) return;
       let live = true;
+      const current = () => live && generation() === connection && props.active();
+      const placement = roomPlacement(
+        () => current() && !openedTranscript && !ctrl.roomWindow(),
+        roomForeground,
+      );
       cleanup(() => {
         live = false;
+        placement.resume();
       });
-      const current = () => live && generation() === connection && props.active();
-      const mayPlace = () => current() && !openedTranscript;
-      const placement = roomPlacement(mayPlace, roomForeground);
       effect(placement.resume);
       void untracked(async () => {
-        const plan = await ctrl.beginRoomVisit(connection, mayPlace).catch((cause) => {
+        const plan = await ctrl.beginRoomVisit(connection, placement).catch((cause) => {
           if (current()) console.warn('Could not locate the Room read position', cause);
         });
         if (!current()) return;
         if (plan && plan.kind !== 'none') firstUnread.set(plan.target);
         const place = () => {
           if (plan?.kind === 'place') {
-            followLatest.set(false);
             if (plan.window) ctrl.roomWindow.set(plan.window);
-            const index = transcript().findIndex((row) => row.key === plan.target);
-            if (index >= 0) {
+            const destination = roomVisitDestination(transcript(), plan.target);
+            const list = transcriptRef();
+            if (destination.kind === 'message' && list) {
               openedTranscript = true;
-              transcriptRef()?.scrollToIndex({
-                index,
+              followLatest.set(false);
+              list.scrollToIndex({
+                index: destination.index,
                 viewOffset: Math.max(80, transcriptTop()),
                 animated: false,
               });
               return;
             }
+            firstUnread.set(undefined);
           }
           if (ctrl.historyLoaded()) scrollToBottom(false);
         };
