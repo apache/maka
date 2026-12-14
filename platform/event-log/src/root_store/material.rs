@@ -26,9 +26,9 @@ use crate::content::{
     RECOMPRESS_DEFAULT_BATCH_BYTES, RecompressCandidates, apply_recompressed_batch,
     compress_candidates, compress_oversized_candidate, fetch_recompress_candidates,
     packs::{
-        PACK_MIN_LOGICAL_BACKGROUND, PACK_MIN_ROWS_BACKGROUND, PackBacklogEstimate, PackCandidates,
-        apply_pack, build_pack, delete_orphan_pack_ids, fetch_pack_candidates,
-        list_orphan_pack_ids, probe_pack_backlog_high_water,
+        PACK_BACKLOG_PROBE_MAX_ROWS, PACK_MIN_LOGICAL_BACKGROUND, PACK_MIN_ROWS_BACKGROUND,
+        PackBacklogEstimate, PackCandidates, apply_pack, build_pack, delete_orphan_pack_ids,
+        fetch_pack_candidates, list_orphan_pack_ids, probe_pack_backlog_high_water,
     },
 };
 use std::time::Duration;
@@ -74,6 +74,7 @@ pub(super) async fn maintain(
                     log,
                     &stop,
                     MaintenancePolicy::default(),
+                    PACK_BACKLOG_PROBE_MAX_ROWS,
                     run_incremental_vacuum,
                 )
                 .await;
@@ -184,6 +185,7 @@ async fn collect_with_policy<V>(
     log: &EventLog,
     stop: &CancellationToken,
     policy: MaintenancePolicy,
+    backlog_probe_max_rows: usize,
     vacuum: V,
 ) where
     V: Fn(&mut rusqlite::Connection) -> Result<VacuumOutcome, crate::StoreError>
@@ -208,10 +210,7 @@ async fn collect_with_policy<V>(
                 bg.schedule_coalesced(policy);
             }
             match drain_pending_releases(log, stop).await {
-                Ok(true) => {
-                    bg.try_vacuum = true;
-                    bg.backlog.reset();
-                }
+                Ok(true) => bg.try_vacuum = true,
                 Ok(false) => {}
                 Err(error) => bg.fail(error),
             }
@@ -240,6 +239,7 @@ async fn collect_with_policy<V>(
                         log,
                         &mut bg.backlog,
                         policy.pack_backlog_high_water_bytes,
+                        backlog_probe_max_rows,
                     )
                     .await
                     {
@@ -274,6 +274,7 @@ async fn collect_with_policy<V>(
                     log,
                     &mut bg.backlog,
                     policy.pack_backlog_high_water_bytes,
+                    backlog_probe_max_rows,
                 )
                 .await
                 {
@@ -383,12 +384,18 @@ async fn check_pack_backlog_high_water(
     log: &EventLog,
     backlog: &mut PackBacklogEstimate,
     high_water_bytes: usize,
+    scan_limit: usize,
 ) -> Result<bool, crate::StoreError> {
     let mut estimate = *backlog;
     let (updated, high_water) = log
         .connection
         .read(move |connection| {
-            let high = probe_pack_backlog_high_water(connection, &mut estimate, high_water_bytes)?;
+            let high = probe_pack_backlog_high_water(
+                connection,
+                &mut estimate,
+                high_water_bytes,
+                scan_limit,
+            )?;
             Ok((estimate, high))
         })
         .await?;
@@ -455,7 +462,11 @@ async fn run_pack_only_step(
         backlog.reset();
         return Ok(false);
     };
-    apply_pack_candidates(log, candidates, try_vacuum, backlog).await
+    let applied = apply_pack_candidates(log, candidates, try_vacuum, backlog).await?;
+    // Reset after a high-water pass so deleted pending_content_releases cannot leave
+    // positive phantom-byte drift while cross-batch probing still keeps progress before trigger.
+    backlog.reset();
+    Ok(applied)
 }
 
 async fn run_background_step<V>(
@@ -664,6 +675,19 @@ mod tests {
         }
     }
 
+    fn incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.extend_from_slice(&state.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
     struct ReleaseEphemeralBatch {
         tag: usize,
         count: usize,
@@ -679,12 +703,10 @@ mod tests {
         ) -> Result<Prepared<Self::Value>, crate::StoreError> {
             let mut ids = Vec::with_capacity(self.count);
             for i in 0..self.count {
-                let raw = format!(
-                    "ephemeral-prompt-{}-{i:04}-{}",
-                    self.tag,
-                    "p".repeat(8 * 1024)
-                )
-                .into_bytes();
+                // High-entropy 16 KiB blobs resist Zstd compression so deleting them
+                // releases real SQLite pages into the freelist.
+                let seed = ((self.tag as u64) << 16) | (i as u64 + 1);
+                let raw = incompressible_bytes(seed, 16 * 1024);
                 let digest = format!("sha256:{}", hex::encode(Sha256::digest(&raw)));
                 let id = content::put(connection, &digest, &raw)?;
                 connection.execute(
@@ -734,7 +756,7 @@ mod tests {
         }
 
         fn start(&mut self, policy: MaintenancePolicy) {
-            self.start_with_vacuum(policy, run_incremental_vacuum);
+            self.start_with_options(policy, PACK_BACKLOG_PROBE_MAX_ROWS, run_incremental_vacuum);
         }
 
         fn start_with_vacuum<V>(&mut self, policy: MaintenancePolicy, vacuum: V)
@@ -744,10 +766,24 @@ mod tests {
                 + Send
                 + 'static,
         {
+            self.start_with_options(policy, PACK_BACKLOG_PROBE_MAX_ROWS, vacuum);
+        }
+
+        fn start_with_options<V>(
+            &mut self,
+            policy: MaintenancePolicy,
+            backlog_probe_max_rows: usize,
+            vacuum: V,
+        ) where
+            V: Fn(&mut rusqlite::Connection) -> Result<VacuumOutcome, crate::StoreError>
+                + Copy
+                + Send
+                + 'static,
+        {
             let log = Arc::clone(&self.log);
             let stop = self.stop.clone();
             self.worker = Some(tokio::spawn(async move {
-                collect_with_policy(&log, &stop, policy, vacuum).await;
+                collect_with_policy(&log, &stop, policy, backlog_probe_max_rows, vacuum).await;
             }));
         }
 
@@ -958,17 +994,29 @@ mod tests {
      {
         let mut fixture = CollectorFixture::open().await;
         let packable = fixture.insert_packable_loose_rows(0, 300, 12).await;
+        // Enqueue incompressible ephemeral rows upfront so draining them creates real SQLite
+        // freelist pages before Pack is allowed to run.
+        let _ = fixture.enqueue_ephemeral_releases(0, 8).await;
 
         let busy_permit = fixture.log.connection.acquire_write_permit_for_test().await;
         fixture.start(MaintenancePolicy {
             coalesce_window: Duration::from_millis(40),
             busy_retry_delay: Duration::from_millis(40),
-            max_defer_window: Duration::from_millis(200),
+            max_defer_window: Duration::from_millis(240),
             pack_backlog_high_water_bytes: 16 * 1024 * 1024,
         });
 
-        // Continuously delete real ephemeral rows (generating freelist pages) and fire
-        // MATERIAL_RELEASED faster than coalesce_window to verify neither freelist churn
+        assert!(
+            wait_until(Duration::from_secs(2), || async {
+                let (packs, _, pending, free) = fixture.counts().await;
+                packs == 0 && pending == 0 && free > 0
+            })
+            .await,
+            "pending_content_releases must drain and create real freelist pages before Pack runs"
+        );
+
+        // Continuously delete real incompressible ephemeral rows (sustaining freelist pages) and
+        // fire MATERIAL_RELEASED faster than coalesce_window to verify neither freelist churn
         // nor continuous release draining can starve Pack past max_defer_window.
         let spam_log = Arc::clone(&fixture.log);
         let spam_stop = CancellationToken::new();
@@ -976,20 +1024,18 @@ mod tests {
         let released_batches = Arc::new(AtomicUsize::new(0));
         let released_counter = Arc::clone(&released_batches);
         let spammer = tokio::spawn(async move {
-            let mut tag = 0usize;
+            let mut tag = 1usize;
             while !spam_cancel.is_cancelled() {
-                tag += 1;
-                if spam_log
+                spam_log
                     .connection
                     .write(
                         ReleaseEphemeralBatch { tag, count: 4 },
                         spam_log.commits.notice(),
                     )
                     .await
-                    .is_ok()
-                {
-                    released_counter.fetch_add(1, Ordering::Relaxed);
-                }
+                    .expect("release burst write must succeed");
+                released_counter.fetch_add(1, Ordering::Relaxed);
+                tag += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
@@ -1026,30 +1072,40 @@ mod tests {
      {
         let mut fixture = CollectorFixture::open().await;
         // Start with 260 small rows (~140 KiB logical): above pack threshold, below 512 KiB high-water.
+        // With backlog_probe_max_rows = 128, crossing 512 KiB after mid-defer inserts requires
+        // incremental scanning across multiple probe batches (1..128, 129..256, 257..384+).
         let mut packable = fixture.insert_packable_loose_rows(0, 260, 2).await;
 
         let busy_permit = fixture.log.connection.acquire_write_permit_for_test().await;
-        fixture.start(MaintenancePolicy {
-            coalesce_window: Duration::from_millis(40),
-            busy_retry_delay: Duration::from_millis(40),
-            max_defer_window: Duration::from_secs(30),
-            pack_backlog_high_water_bytes: 512 * 1024,
-        });
+        fixture.start_with_options(
+            MaintenancePolicy {
+                coalesce_window: Duration::from_millis(40),
+                busy_retry_delay: Duration::from_millis(40),
+                max_defer_window: Duration::from_secs(30),
+                pack_backlog_high_water_bytes: 512 * 1024,
+            },
+            128,
+            run_incremental_vacuum,
+        );
 
         let spam_log = Arc::clone(&fixture.log);
         let spam_stop = CancellationToken::new();
         let spam_cancel = spam_stop.clone();
+        let released_batches = Arc::new(AtomicUsize::new(0));
+        let released_counter = Arc::clone(&released_batches);
         let spammer = tokio::spawn(async move {
             let mut tag = 1000usize;
             while !spam_cancel.is_cancelled() {
-                tag += 1;
-                let _ = spam_log
+                spam_log
                     .connection
                     .write(
                         ReleaseEphemeralBatch { tag, count: 2 },
                         spam_log.commits.notice(),
                     )
-                    .await;
+                    .await
+                    .expect("release burst write must succeed");
+                released_counter.fetch_add(1, Ordering::Relaxed);
+                tag += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         });
@@ -1064,7 +1120,8 @@ mod tests {
         );
 
         // Push real unpacked backlog past 512 KiB mid-defer while release bursts keep arriving
-        // faster than coalesce_window; the independent high-water cadence must still trigger Pack.
+        // faster than coalesce_window; incremental probing must advance across batches past
+        // backlog_probe_max_rows = 128 without resetting on release drains and trigger Pack.
         let extra = fixture.insert_packable_loose_rows(260, 220, 60).await;
         packable.extend(extra);
 
@@ -1077,8 +1134,12 @@ mod tests {
         drop(busy_permit);
 
         assert!(
+            released_batches.load(Ordering::Relaxed) >= 4,
+            "test must exercise continuous release bursts"
+        );
+        assert!(
             packed,
-            "high-water probe must trigger Pack before max_defer_window even under continuous release bursts"
+            "high-water probe must advance across batches and trigger Pack before max_defer_window"
         );
         assert!(
             wait_until(Duration::from_secs(3), || async {

@@ -471,7 +471,7 @@ fn has_pack_tables(conn: &Connection) -> Result<bool, StoreError> {
         .query_row([], |row| row.get(0))?)
 }
 
-const PACK_BACKLOG_PROBE_MAX_ROWS: usize = 16_384;
+pub(crate) const PACK_BACKLOG_PROBE_MAX_ROWS: usize = 16_384;
 
 /// Incremental estimate of pack-eligible logical bytes ahead of `content_pack_state.cursor_id`.
 /// Advances `scanned_through_id` monotonically so repeated busy-yield checks never re-scan
@@ -506,7 +506,9 @@ pub(crate) fn probe_pack_backlog_high_water(
     conn: &Connection,
     estimate: &mut PackBacklogEstimate,
     high_water_bytes: usize,
+    scan_limit: usize,
 ) -> Result<bool, StoreError> {
+    let scan_limit = scan_limit.max(1);
     if conn.path().is_none_or(|p| p.is_empty()) || !has_pack_tables(conn)? {
         return Ok(false);
     }
@@ -552,7 +554,7 @@ pub(crate) fn probe_pack_backlog_high_water(
         estimate.scanned_through_id,
         super::COMPRESS_THRESHOLD_BYTES as i64,
         PACK_MAX_ROW_LOGICAL_BYTES as i64,
-        PACK_BACKLOG_PROBE_MAX_ROWS as i64,
+        scan_limit as i64,
     ])?;
     let mut count = 0usize;
     let mut last_id = estimate.scanned_through_id;
@@ -568,7 +570,7 @@ pub(crate) fn probe_pack_backlog_high_water(
             return Ok(true);
         }
     }
-    estimate.scanned_through_id = if count < PACK_BACKLOG_PROBE_MAX_ROWS {
+    estimate.scanned_through_id = if count < scan_limit {
         max_id.max(last_id)
     } else {
         last_id
