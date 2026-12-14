@@ -96,7 +96,7 @@ test('a truncated unread Room opens one start page and keeps its continuation an
   assert.deepEqual(reads, [{ kind: 'start' }]);
   assert.equal(plan.kind, 'place');
   assert.equal(plan.target, 'first');
-  assert.deepEqual(plan.window, { anchor: 'first', page });
+  assert.deepEqual(plan.window, { anchor: 'first', page, position: { kind: 'start' } });
 });
 
 test('neither boundary lookup crosses the frozen end or borrows a newer incoming tail', async () => {
@@ -209,6 +209,7 @@ test('start and around follow consecutive 48-row pages at one cut and anchor the
     assert.equal(plan.target, '98');
     assert.deepEqual(plan.window, {
       anchor: '98',
+      position: { kind: 'after_message', messageId: '96' },
       page: { items: history.slice(96, 144), through: 160, before: '97', after: '144' },
     });
   }

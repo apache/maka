@@ -2223,10 +2223,7 @@ export function ChatScreen(
         if (!openedTranscript && ctrl.historyLoaded()) scrollToBottom(false);
         return;
       }
-      const active = props.active();
-      if (active && openedTranscript && untracked(firstUnread)) return;
-      firstUnread.set(undefined);
-      if (!active) return;
+      if (openedTranscript || !props.active() || !ctrl.historyLoaded()) return;
       const connection = generation();
       if (connection === undefined) return;
       let live = true;
@@ -2256,7 +2253,7 @@ export function ChatScreen(
               followLatest.set(false);
               list.scrollToIndex({
                 index: destination.index,
-                viewOffset: Math.max(80, transcriptTop()),
+                viewOffset: transcriptTop() + 80,
                 animated: false,
               });
               return;
@@ -3113,7 +3110,7 @@ export function ChatScreen(
                         }}
                       >
                         <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
-                        <Text style={{ ...type.footnote, color: token('glass-accent') }}>
+                        <Text style={{ ...type.footnote, color: token('glass-accent'), flexShrink: 1, textAlign: 'center' }}>
                           {tr('New messages')}
                         </Text>
                         <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />

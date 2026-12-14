@@ -1109,7 +1109,7 @@ export function createConversationController(
   // the mutation; handoff can then use identity even before the final receipt.
   type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
   let roomTailLength = 0;
-  const roomWindow = signal<{ anchor: string; page: RoomPage } | null>(null);
+  const roomWindow = signal<{ anchor: string; page: RoomPage; position?: BoundaryPosition } | null>(null);
   const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
   const roomState = signal<RoomState | null>(null);
   const roomBusy = signal(false);
@@ -1394,9 +1394,11 @@ export function createConversationController(
       roomState.set(state);
       roomError.set(null);
       if (window && roomWindow() === window) {
-        const page = await around(window.anchor);
+        const page = window.position
+          ? await readRoomPage(window.position, null)
+          : await around(window.anchor);
         if (isCurrent(generation) && roomWindow() === window)
-          roomWindow.set({ anchor: window.anchor, page });
+          roomWindow.set({ ...window, page });
       }
     } catch (cause) {
       if (isCurrent(generation))
