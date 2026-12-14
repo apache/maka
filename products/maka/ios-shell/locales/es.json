@@ -720,7 +720,6 @@
   "View": "Ver",
   "Remaining attachment slots: {count}": "Espacios disponibles para adjuntos: {count}",
   "Could not read the dropped files.": "No se pudieron leer los archivos soltados.",
-  "Attachment preview expired.": "La vista previa de los adjuntos ha caducado.",
   "Release to preview": "Suelta para previsualizar",
   "Preview {name}": "Vista previa de {name}",
   "Adjust sheet height": "Ajustar la altura del panel",

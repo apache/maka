@@ -720,7 +720,6 @@
   "View": "Ansehen",
   "Remaining attachment slots: {count}": "Freie Plätze für Anhänge: {count}",
   "Could not read the dropped files.": "Die abgelegten Dateien konnten nicht gelesen werden.",
-  "Attachment preview expired.": "Die Vorschau der Anhänge ist abgelaufen.",
   "Release to preview": "Zum Anzeigen loslassen",
   "Preview {name}": "{name} in der Vorschau öffnen",
   "Adjust sheet height": "Höhe des Bedienfelds anpassen",

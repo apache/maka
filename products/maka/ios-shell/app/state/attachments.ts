@@ -336,11 +336,10 @@ export function createAttachmentComposer(
     );
   });
   let lease: object | undefined;
-  function detach(dropsOnly: boolean) {
+  function detach() {
     untracked(() =>
       update(owner, (items) =>
         items.map((item) => {
-          if (dropsOnly && item.local?.picker !== 'drop') return item;
           if ('media' in item) {
             // A camera capture has no other copy in Photos. Its owner is the
             // conversation draft, not this screen's connection lease.
@@ -372,11 +371,8 @@ export function createAttachmentComposer(
     cleanup(() => {
       lease = undefined;
       if (untracked(picking) === 'scan') iosAttachments.cancelScan();
-      detach(false);
+      detach();
     });
-  });
-  effect(() => {
-    if (active() && lifecycle() === 'background') detach(true);
   });
   const items = () => draftAttachments(owner);
   const begin = (entry: LocalEntry, bound: number, replace?: number) => {
@@ -454,11 +450,8 @@ export function createAttachmentComposer(
       }
 
       // Until confirm takes this exact batch, no draft or Host call owns its URLs.
-      const previewMs = 60_000;
-      const deadline = Date.now() + previewMs;
       const take = () => {
         if (review() !== pending) return false;
-        clearTimeout(timer);
         review.set(null);
         return true;
       };
@@ -471,10 +464,6 @@ export function createAttachmentComposer(
           batch(() => {
             if (!take()) return;
             if (bound() !== connection || lease !== dropLease) return release();
-            if (Date.now() >= deadline) {
-              release();
-              return showToast(tr('Attachment preview expired.'));
-            }
             if (entries.length > slots()) {
               release();
               return limitNotice();
@@ -483,11 +472,6 @@ export function createAttachmentComposer(
             for (const entry of entries) begin(entry, connection);
           }),
       };
-      const timer = setTimeout(() => {
-        if (review() !== pending) return;
-        pending.cancel();
-        showToast(tr('Attachment preview expired.'));
-      }, previewMs);
       review.set(pending);
     };
     return { listening, slots, hovering, enter, leave, receive, review };

@@ -720,7 +720,6 @@
   "View": "보기",
   "Remaining attachment slots: {count}": "추가로 첨부할 수 있는 파일 수: {count}",
   "Could not read the dropped files.": "놓은 파일을 읽을 수 없습니다.",
-  "Attachment preview expired.": "첨부 파일 미리보기가 만료되었습니다.",
   "Release to preview": "놓아서 미리 보기",
   "Preview {name}": "{name} 미리보기",
   "Adjust sheet height": "시트 높이 조절",

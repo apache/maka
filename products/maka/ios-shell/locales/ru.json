@@ -720,7 +720,6 @@
   "View": "Открыть",
   "Remaining attachment slots: {count}": "Свободных мест для вложений: {count}",
   "Could not read the dropped files.": "Не удалось прочитать перетащенные файлы.",
-  "Attachment preview expired.": "Время предпросмотра вложений истекло.",
   "Release to preview": "Отпустите для предпросмотра",
   "Preview {name}": "Просмотреть {name}",
   "Adjust sheet height": "Изменить высоту панели",

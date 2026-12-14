@@ -62,7 +62,7 @@ export function DropSheet(props: { review: DropReview; computer: string; title: 
       onClose={props.review.cancel}
     >
       <View style={{ gap: 12, paddingVertical: 12 }}>
-        <Text style={{ ...type.headline, color: token('foreground') }}>
+        <Text role="header" style={{ ...type.headline, color: token('foreground') }}>
           {tr('Upload attachments?')}
         </Text>
         <View style={{ gap: 4 }}>
@@ -76,7 +76,7 @@ export function DropSheet(props: { review: DropReview; computer: string; title: 
         <Each of={props.review.entries} key={(entry) => entry.key}>
           {(entry) => (
             <View style={{ gap: 6 }}>
-              <View style={{ flexDirection: 'row', gap: 10, alignItems: 'center', minHeight: 44 }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, alignItems: 'center', minHeight: 44 }}>
                 <AttachmentGlyph mimeType={entry().info.mimeType} />
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={{ ...type.body, color: token('foreground') }}>
@@ -93,6 +93,7 @@ export function DropSheet(props: { review: DropReview; computer: string; title: 
                     style={{
                       minWidth: 44,
                       minHeight: 44,
+                      flexShrink: 0,
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}

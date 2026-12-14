@@ -1424,7 +1424,8 @@ export function ChatScreen(
   const dropHint = () =>
     drop?.listening() && drop.hovering() ? tr('Release to preview') : undefined;
   // Short pages hide the context pill. Reuse the title there instead of covering messages.
-  const headerTitle = () => (compact() ? dropHint() : undefined) ?? sessionTitle();
+  const headerTitle = () =>
+    (compact() || keyboardFrame().height ? dropHint() : undefined) ?? sessionTitle();
   const openDetails = () => {
     if (!props.active() || ctrl.isRoom()) return;
     closeThinking();
@@ -2498,7 +2499,7 @@ export function ChatScreen(
 
     return (
       <View
-        nativeID={drop ? 'maka-chat-drop:' + drop.slots() : undefined}
+        nativeID={drop ? 'maka-chat-drop' : undefined}
         onFileDragEnter={drop?.listening() ? drop.enter : undefined}
         onFileDragLeave={drop?.listening() ? drop.leave : undefined}
         onFileDrop={drop?.listening() ? drop.receive : undefined}
