@@ -95,7 +95,7 @@ mount(() => {
       <Button
         accessibilityLabel="Selection"
         onPress={async () => {
-          await shareSelection('world');
+          await shareSelection('world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===');
           didClose();
         }}
       >

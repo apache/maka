@@ -189,7 +189,13 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
             "role:button[Selection]",
             "Export plain text (.txt)",
             "message.txt",
-            "world",
+            "world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===",
+        ),
+        (
+            "role:button[Selection]",
+            "Export Markdown (.md)",
+            "message.md",
+            "world\n\\- one\n  \\+ two\n1\\. three\n4\\) four\n\\---\nTitle\n\\===",
         ),
     ] {
         app.on_dialog(move |dialog| {
@@ -219,11 +225,11 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
         .unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
     app.press(reply).unwrap();
-    app.wait_for("text:closed 5").unwrap();
+    app.wait_for("text:closed 6").unwrap();
     assert_eq!(app.screen().clipboard(), Some("sentinel"));
     let shares = app.call_fake(fake, "shares", &[]).unwrap();
     assert_eq!(
-        shares[3],
+        shares[4],
         json!({"text":plain,"title":null,"url":null,"files":[],"anchored":false})
     );
     for path in paths {
