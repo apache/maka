@@ -79,7 +79,7 @@ async function copySelection(
     const text = content('txt');
     if (text === undefined) return false;
     if (!text.trim()) {
-      showToast(tr('No text to share.'));
+      showToast(tr('No text to copy.'));
       return false;
     }
     await Clipboard.writeText(text);

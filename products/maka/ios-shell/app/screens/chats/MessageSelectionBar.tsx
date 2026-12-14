@@ -67,13 +67,20 @@ export function MessageSelectionBar(props: { selection: Selection }) {
   return (
     <View
       style={{
-        ...glassSurfaceStyle(spacing.pillRadius),
+        ...glassSurfaceStyle(stacked() ? spacing.panelRadius : spacing.pillRadius),
         paddingHorizontal: 6,
         paddingVertical: 4,
       }}
     >
       <If when={stacked()}>
-        <Text style={{ ...type.body, color: token('glass-foreground'), textAlign: 'center' }}>
+        <Text
+          style={{
+            ...type.body,
+            color: token('glass-foreground'),
+            textAlign: 'center',
+            paddingHorizontal: 12,
+          }}
+        >
           {label()}
         </Text>
       </If>
@@ -88,12 +95,15 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             {label()}
           </Text>
         </If>
+        <If when={stacked()}>
+          <View style={{ flex: 1 }} />
+        </If>
         <Button
           accessibilityLabel={tr('Clear')}
           onPress={clear}
           disabled={busy() || !count()}
           style={{
-            flex: stacked() ? 1 : undefined,
+            flexShrink: 1,
             minHeight: 44,
             minWidth: 44,
             justifyContent: 'center',
@@ -101,7 +111,14 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             paddingHorizontal: 6,
           }}
         >
-          <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              color: token('glass-accent'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
             {tr('Clear')}
           </Text>
         </Button>
