@@ -1530,7 +1530,7 @@ pub(crate) async fn source(
         }
         SourceItem::Imported { .. } => None,
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(ui::HistorySourcePage::Ready {
         through: cut.through_sequence,
         source: Box::new(source),
@@ -1642,7 +1642,7 @@ pub(crate) async fn prompt(
     } else {
         None
     };
-    authorize(owner, scope, &input.session_id).await?;
+    check_cancelled(scope)?;
     Ok(result)
 }
 

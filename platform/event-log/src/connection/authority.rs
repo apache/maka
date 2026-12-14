@@ -57,4 +57,18 @@ impl ConnectionAuthority {
         }
         Ok(())
     }
+
+    pub(super) fn validate_open_read(&self) -> Result<(), StoreError> {
+        let root = match self {
+            Self::Temporary => None,
+            Self::Writer { root, .. } | Self::Inspection { root, .. } => root.as_deref(),
+            Self::Root(root) => Some(root.as_ref()),
+        };
+        if let Some(root) = root
+            && root.is_invalidated()
+        {
+            return Err(std::io::Error::other("root ownership invalidated").into());
+        }
+        Ok(())
+    }
 }

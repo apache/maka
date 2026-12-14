@@ -609,68 +609,54 @@ impl Handler for Agent {
             "list" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(catalog_page(&owner, &decode(input)?, &context.scope().cancellation).await?)
             }),
-            "catalog" => json_rpc(&mut args, |owner, input, context| async move {
-                let mut input: List = decode(input)?;
-                let mut changes = owner
-                    .durable
-                    .subscribe()
-                    .map_err(|error| error.to_string())?;
-                let mut physical = owner.physical_changes();
-                let mut revision = None;
-                let mut physical_changed = false;
-                loop {
-                    // Observe notifications before reading so a racing commit
-                    // remains available to wake the next attempt.
-                    changes.borrow_and_update();
-                    physical_changed |= physical.borrow_and_update().has_changed();
-                    let unchanged = if let Some(revision) = &revision {
-                        catalog_revision(&owner, &input).await? == *revision
-                    } else {
-                        false
-                    };
-                    let mut retry_immediately = false;
-                    if !unchanged || physical_changed {
-                        match catalog_page(&owner, &input, &context.scope().cancellation).await {
-                            Ok(page) => {
-                                revision = Some(page.revision.clone());
-                                if !matches!(input.position, SessionPosition::Start) {
-                                    input.position = page.sessions.first().map_or(
-                                        SessionPosition::Start,
-                                        |session| SessionPosition::At {
-                                            cursor: session.id.clone(),
-                                        },
-                                    );
-                                }
-                                context.emit(encode(page)?).await?;
-                                physical_changed = false;
+            "catalog" => {
+                json_rpc(&mut args, |owner, input, context| async move {
+                    let mut input: List = decode(input)?;
+                    let mut changes = owner
+                        .durable
+                        .subscribe()
+                        .map_err(|error| error.to_string())?;
+                    let mut physical = owner.physical_changes();
+                    let mut revision = None;
+                    let mut physical_changed = false;
+                    loop {
+                        // Observe notifications before reading so a racing commit
+                        // remains available to wake the next attempt.
+                        changes.borrow_and_update();
+                        physical_changed |= physical.borrow_and_update().has_changed();
+                        let unchanged = if let Some(revision) = &revision {
+                            catalog_revision(&owner, &input).await? == *revision
+                        } else {
+                            false
+                        };
+                        if !unchanged || physical_changed {
+                            let page =
+                                catalog_page(&owner, &input, &context.scope().cancellation).await?;
+                            revision = Some(page.revision.clone());
+                            if !matches!(input.position, SessionPosition::Start) {
+                                input.position = page.sessions.first().map_or(
+                                    SessionPosition::Start,
+                                    |session| SessionPosition::At {
+                                        cursor: session.id.clone(),
+                                    },
+                                );
                             }
-                            // Start/At can race an internal snapshot read.
-                            // After/Before require the caller's exact revision
-                            // and cannot be retried after it becomes stale.
-                            Err(error)
-                                if error == "agent_catalog_changed"
-                                    && matches!(
-                                        input.position,
-                                        SessionPosition::Start | SessionPosition::At { .. }
-                                    ) =>
-                            {
-                                retry_immediately = true;
-                            }
-                            Err(error) => return Err(error),
+                            context.emit(encode(page)?).await?;
+                            physical_changed = false;
                         }
+                        let throttle_until =
+                            Some(tokio::time::Instant::now() + CATALOG_REFRESH_MIN_INTERVAL);
+                        wait_for_catalog_refresh(
+                            &mut changes,
+                            &mut physical,
+                            &mut physical_changed,
+                            &context.scope().cancellation,
+                            throttle_until,
+                        )
+                        .await?;
                     }
-                    let throttle_until = (!retry_immediately)
-                        .then(|| tokio::time::Instant::now() + CATALOG_REFRESH_MIN_INTERVAL);
-                    wait_for_catalog_refresh(
-                        &mut changes,
-                        &mut physical,
-                        &mut physical_changed,
-                        &context.scope().cancellation,
-                        throttle_until,
-                    )
-                    .await?;
-                }
-            }),
+                })
+            }
             "recall" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.recall.query(decode(input)?, context.scope()).await?)
             }),
