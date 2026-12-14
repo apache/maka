@@ -23,7 +23,7 @@
 mod availability;
 mod policy;
 
-pub use availability::is_available;
+pub use availability::{is_available, supports_deny_paths};
 
 use crate::{Error, Network, filesystem};
 use mxc_sdk::v1::{

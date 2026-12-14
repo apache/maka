@@ -461,6 +461,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 max: Some(100.0),
                 now: Some(m.channel(ColorSpace::Hsb, ColorChannel::Brightness) as f32),
                 text: Some(m.format(ColorFormat::Hex).into()),
+                ..Default::default()
             })
         })
         .accessibility_actions(vec![action("increment"), action("decrement")])
@@ -824,6 +825,7 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
                 max: Some(spec.max as f32),
                 now: Some(now as f32),
                 text: Some(spec.format(now).into()),
+                ..Default::default()
             })
         })
         .accessibility_actions(vec![action("increment"), action("decrement")])

@@ -440,3 +440,18 @@ event text:WaitTrigger onMouseEnter
 wait 500
 absent WaitTip
 event text:WaitTrigger onMouseLeave
+# base-menu-press-outside-desktop
+tap id:case-base-menu-press-outside-desktop
+tap text:KeptMenu
+expect KeptItem
+# A press outside a menu that says not to close is only reported.
+touch start text:MenuRow 5 5
+touch end
+expect Cancel: heard
+expect KeptItem
+# A secondary click on a row outside it opens the row's menu, which closes
+# this one, in one click.
+event id:row onContextMenu position.x=5 position.y=5 pointerType=mouse
+expect Row: menu
+absent KeptItem
+covers [props] Menu.closeOnPressOutside

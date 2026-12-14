@@ -281,6 +281,27 @@ pub(crate) fn to_string(cx: Ctx, v: Raw) -> R<String> {
     }
 }
 
+/// `f` with `ToString(v)` as [`to_string`] reads it, borrowed when it is
+/// valid UTF-8 (copied only to replace lone surrogates); `None` when that
+/// throws.
+pub(crate) fn with_usv_str<T>(cx: Ctx, v: Raw, f: impl FnOnce(&str) -> T) -> Option<T> {
+    // SAFETY: a live value; the C string is freed after `f`.
+    unsafe {
+        let mut len = 0usize;
+        let p = qjs::JS_ToCStringLen(cx, &mut len, v);
+        if p.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(p.cast::<u8>(), len);
+        let r = match std::str::from_utf8(bytes) {
+            Ok(s) => f(s),
+            Err(_) => f(&from_wtf8(bytes)),
+        };
+        qjs::JS_FreeCString(cx, p);
+        Some(r)
+    }
+}
+
 /// `ToString(v)` as WTF-8: UTF-8 with lone surrogates as 3-byte
 /// sequences (for code that pairs surrogates across strings).
 pub(crate) fn to_wtf8(cx: Ctx, v: Raw) -> R<Vec<u8>> {

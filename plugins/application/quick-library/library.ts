@@ -18,8 +18,10 @@
  */
 
 import type {
+  QuickAction,
   QuickFallback,
   QuickInlineScope,
+  QuickPreview,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { afterKeyword } from '../../shared/quick-search.ts';
 
@@ -365,4 +367,227 @@ export function linkFallbacks(
     });
   }
   return fallbacks;
+}
+
+export const SNIPPET_PLACEHOLDERS = [
+  '{clipboard}',
+  '{date}',
+  '{time}',
+  '{datetime}',
+  '{iso_date}',
+] as const;
+
+export type SnippetPlaceholder = (typeof SNIPPET_PLACEHOLDERS)[number];
+
+const SNIPPET_PLACEHOLDER_PATTERN = /\{(clipboard|date|time|datetime|iso_date)\}/g;
+const SNIPPET_PLACEHOLDER_TEST = /\{(clipboard|date|time|datetime|iso_date)\}/;
+
+export interface SnippetExpandOptions {
+  readonly now?: Date | (() => Date) | undefined;
+  readonly clipboard?: string | (() => string | Promise<string>) | undefined;
+}
+
+export interface SnippetSyncExpandOptions {
+  readonly now?: Date | (() => Date) | undefined;
+  readonly clipboard?: string | undefined;
+}
+
+export const compactSnippetPreview = (value: string) =>
+  value.replace(/\s+/g, ' ').slice(0, MAX_PREVIEW);
+
+export function snippetPlaceholders(template: string): SnippetPlaceholder[] {
+  const found: SnippetPlaceholder[] = [];
+  for (const match of template.matchAll(SNIPPET_PLACEHOLDER_PATTERN)) {
+    const token = match[0] as SnippetPlaceholder;
+    if (!found.includes(token)) found.push(token);
+  }
+  return found;
+}
+
+export function hasSnippetPlaceholders(template: string): boolean {
+  return SNIPPET_PLACEHOLDER_TEST.test(template);
+}
+
+function resolveClock(now?: Date | (() => Date)): Date {
+  if (typeof now === 'function') return now();
+  return now ?? new Date();
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function pad4(value: number): string {
+  return String(value).padStart(4, '0');
+}
+
+function formatLocalDate(date: Date): string {
+  return `${pad4(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function formatLocalTime(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function expandSnippetSync(template: string, options?: SnippetSyncExpandOptions): string {
+  if (!hasSnippetPlaceholders(template)) return template;
+  let resolvedNow: Date | null = null;
+  const currentNow = () => {
+    if (resolvedNow === null) resolvedNow = resolveClock(options?.now);
+    return resolvedNow;
+  };
+  const clipboardText = options?.clipboard ?? '';
+  return template.replace(SNIPPET_PLACEHOLDER_PATTERN, (match, name: string) => {
+    switch (name) {
+      case 'clipboard':
+        return clipboardText;
+      case 'date':
+        return formatLocalDate(currentNow());
+      case 'time':
+        return formatLocalTime(currentNow());
+      case 'datetime': {
+        const now = currentNow();
+        return `${formatLocalDate(now)} ${formatLocalTime(now)}`;
+      }
+      case 'iso_date':
+        return currentNow().toISOString();
+      default:
+        return match;
+    }
+  });
+}
+
+export async function expandSnippet(
+  template: string,
+  options?: SnippetExpandOptions,
+): Promise<string> {
+  const used = snippetPlaceholders(template);
+  if (used.length === 0) return template;
+  let clipboardText = '';
+  if (used.includes('{clipboard}')) {
+    if (typeof options?.clipboard === 'string') {
+      clipboardText = options.clipboard;
+    } else if (typeof options?.clipboard === 'function') {
+      clipboardText = await options.clipboard();
+    }
+  }
+  return expandSnippetSync(template, { now: options?.now, clipboard: clipboardText });
+}
+
+export function snippetPreview(
+  value: string,
+  labels: { readonly preview: string; readonly placeholders: string },
+  now?: Date | (() => Date),
+): QuickPreview {
+  const used = snippetPlaceholders(value);
+  if (used.length === 0) return { text: value, fields: [] };
+  const fields: { label: string; value: string }[] = [];
+  if (!used.includes('{clipboard}')) {
+    fields.push({
+      label: labels.preview,
+      value: compactSnippetPreview(expandSnippetSync(value, { now })),
+    });
+  }
+  fields.push({
+    label: labels.placeholders,
+    value: used.join(', '),
+  });
+  return { text: value, fields };
+}
+
+export interface LibraryItemActionHandlers {
+  readonly copyUrl?: ((url: string) => void) | undefined;
+  readonly copyRaw?: ((value: string) => void) | undefined;
+  readonly onEdit: (item: LibraryItem) => void;
+  readonly onDelete: (item: LibraryItem) => void;
+}
+
+export interface LibraryItemActionLabels {
+  readonly copyUrl: string;
+  readonly copyRawTemplate: string;
+  readonly edit: string;
+  readonly remove: string;
+  readonly confirmDelete: string;
+}
+
+export function libraryItemActions(
+  item: LibraryItem,
+  options: {
+    readonly expandedUrl?: string | undefined;
+    readonly labels: LibraryItemActionLabels;
+    readonly handlers: LibraryItemActionHandlers;
+  },
+): QuickAction[] {
+  const { expandedUrl, labels, handlers } = options;
+  const actions: QuickAction[] = [];
+  if (item.kind === 'snippet') {
+    if (hasSnippetPlaceholders(item.value) && handlers.copyRaw) {
+      actions.push({
+        icon: 'copy',
+        title: labels.copyRawTemplate,
+        run: () => handlers.copyRaw!(item.value),
+      });
+    }
+  } else if (handlers.copyUrl) {
+    const targetUrl = expandedUrl ?? item.value;
+    actions.push({
+      icon: 'copy',
+      title: labels.copyUrl,
+      run: () => handlers.copyUrl!(targetUrl),
+    });
+  }
+  actions.push(
+    {
+      icon: 'edit',
+      startsGroup: true,
+      title: labels.edit,
+      run: () => handlers.onEdit(item),
+    },
+    {
+      icon: 'trash',
+      title: labels.remove,
+      confirm: labels.confirmDelete,
+      run: () => handlers.onDelete(item),
+    },
+  );
+  return actions;
+}
+
+export interface PendingEditQueue {
+  request(id: string, kind: LibraryKind): () => void;
+  take(kind: LibraryKind): string | null;
+}
+
+/**
+ * Non-reactive one-shot handoff from a launcher edit action to a newly mounted settings view.
+ * Plain closure state ensures already-mounted settings views never react to or steal the request.
+ */
+export function createPendingEditQueue(): PendingEditQueue {
+  let pending: { readonly id: string; readonly kind: LibraryKind; readonly token: number } | null =
+    null;
+  let nextToken = 0;
+  return {
+    request(id, kind) {
+      const token = ++nextToken;
+      pending = { id, kind, token };
+      return () => {
+        if (pending?.token === token) pending = null;
+      };
+    },
+    take(kind) {
+      if (pending === null || pending.kind !== kind) return null;
+      const { id } = pending;
+      pending = null;
+      return id;
+    },
+  };
+}
+
+export function upsertLibraryItem(
+  existing: readonly LibraryItem[],
+  item: LibraryItem,
+): LibraryItem[] {
+  return existing.some((other) => other.id === item.id)
+    ? existing.map((other) => (other.id === item.id ? item : other))
+    : [...existing, item];
 }

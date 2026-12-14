@@ -60,6 +60,12 @@ scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.jso
 mise use -g github:longbridge/nsh
 ```
 
+**GitHub Actions**（Linux、macOS 和 Windows，带缓存；[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh)，[见下文](#github-actions)）：
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+```
+
 压缩包（`nsh-macos-arm64.tar.gz`、`nsh-macos-x86_64.tar.gz`、`nsh-linux-x86_64.tar.gz`、`nsh-linux-arm64.tar.gz`、`nsh-windows-x86_64.zip`、`nsh-windows-arm64.zip`，各带一个 `.sha256`）的文件名不含版本号，所以 `https://github.com/longbridge/nsh/releases/latest/download/<压缩包>` 总是下载最新版本。每个压缩包包含 CLI 和所在平台自己的运行时；其他平台的运行时是[组件](#组件)，第一次用到时再安装。嵌入用的 SDK 单独发布，供嵌入 NSH 的原生应用使用：`nsh-embed-ios.zip` 和 `nsh-embed-android.zip`。
 
 > [!NOTE]
@@ -90,6 +96,26 @@ nsh component remove gpui
 | `linux-linker` | 链接器：让 TSX 应用的可执行文件只包含它导入的 `nsh/base` 部件（`nsh package --target linux`） | Linux x86_64 |
 
 组件总是来自与 CLI 相同的构建。`nsh upgrade` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh upgrade`。
+
+## GitHub Actions
+
+[native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) action 会在 Linux、macOS 和 Windows runner 上安装 `nsh` 并加入 `PATH`。不传输入参数时，`native-shell/setup-nsh@v1` 安装最新的 `stable` 正式版：
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+  with:
+    version: "0.9"
+    components: android, web
+```
+
+| 输入 | 默认值 | 说明 |
+|---|---|---|
+| `version` | `stable` | `stable`（最新正式版）、`nightly`（[nightly 版本](#安装-nightly-版本)）、部分版本号（`0.8`）或精确版本（`v0.9.0` 或 `0.9.0`）。使用 `@nightly` 引用时无需设置 `version` 即会选择 `nightly`。 |
+| `components` | 空 | 用逗号或空格分隔的[组件](#组件)列表，通过 `nsh component add` 安装（例如 `android, web`、`ios`），与发行包一起缓存。 |
+| `cache` | `true` | 通过 `RUNNER_TOOL_CACHE` 和 `actions/cache` 缓存发行包及请求的组件。 |
+| `token` | `github.token` | 通过 GitHub API 解析部分版本号时使用的 GitHub token。 |
+
+输出：`version`（已安装版本，如 `0.9.0`）、`nsh-version`（完整的 `nsh --version` 字符串）、`tag`（解析出的 release tag，如 `v0.9.0` 或 `nightly`）、`channel`（`stable` 或 `nightly`）、`cachekey`（用于自定义缓存键的短构建标识）和 `cache-hit`（`true` 或 `false`）。
 
 ## 用 Rust 编写的应用
 

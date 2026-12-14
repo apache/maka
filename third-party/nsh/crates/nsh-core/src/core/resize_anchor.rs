@@ -47,8 +47,10 @@ impl<M: TextEngine> Core<M> {
     fn first_shown(&self, view: Key, offset: f32) -> Option<(Key, f32)> {
         let mut found = None;
         let (mut parent, mut base) = (view, 0.0);
+        let viewport_end = offset + self.nodes[view as usize].frame.size.height.0;
         loop {
             let top = offset - base;
+            let bottom = viewport_end - base;
             let next = self.nodes[parent as usize]
                 .children
                 .iter()
@@ -56,12 +58,13 @@ impl<M: TextEngine> Core<M> {
                     let node = &self.nodes[key as usize];
                     let (y, height) = (node.frame.origin.y.0, node.frame.size.height.0);
                     // `Bounds::UNSET` is NaN: not placed, or inside a text.
-                    let shown = height > 0.0 && y + height > top;
-                    (shown && !node.is_layout_root() && !self.is_out_of_flow(node)).then_some((
-                        key,
-                        y,
-                        node.scroll.is_some(),
-                    ))
+                    let shown = height > 0.0 && y + height > top && y < bottom;
+                    // Hidden layout placeholders have no reading position to preserve.
+                    (shown
+                        && !node.view_style.hidden
+                        && !node.is_layout_root()
+                        && !self.is_out_of_flow(node))
+                    .then_some((key, y, node.scroll.is_some()))
                 });
             let Some((key, y, scrolls)) = next else {
                 return found;

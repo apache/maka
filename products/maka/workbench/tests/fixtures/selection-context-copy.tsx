@@ -218,10 +218,12 @@ mount(() => {
     attachments: [],
   });
 
+  const roomNow = Date.now();
+
   const roomHumanMsg = (): AgentRoomMessage => ({
     id: 'r1',
     sequence: 1,
-    at: 1000,
+    at: roomNow - 3000,
     author: { kind: 'human' },
     content: { text: ROOM_PLAIN_TEXT, attachments: [] },
     mentions: [],
@@ -233,7 +235,7 @@ mount(() => {
   const roomAgentMsg = (): AgentRoomMessage => ({
     id: 'r2',
     sequence: 2,
-    at: 2000,
+    at: roomNow - 2000,
     author: {
       kind: 'session',
       execution: { sessionId: 'agent1', turnId: 't1', runId: 'run1' },
@@ -248,8 +250,8 @@ mount(() => {
   const roomDeletedMsg = (): AgentRoomMessage => ({
     id: 'r3',
     sequence: 3,
-    at: 3000,
-    deletedAt: 3100,
+    at: roomNow - 1000,
+    deletedAt: roomNow - 900,
     author: { kind: 'human' },
     content: { text: 'Deleted room message', attachments: [] },
     mentions: [],
@@ -534,7 +536,6 @@ mount(() => {
     isContinuation: () => false,
     showDateDivider: () => false,
     dayLabel: () => ({ short: '10:32', long: 'Dec 9 Wednesday 10:32' }),
-    timeLabel: '12:00',
     isLive: () => false,
     isHighlighted: () => false,
     highlightTick: () => 0,

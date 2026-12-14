@@ -334,7 +334,8 @@ impl Script {
     pub(crate) fn wants_frame(&self) -> bool {
         self.0.wants_frame()
     }
-    pub(crate) fn run_frame(&self) {
+    // The browser's frames carry their own time (its rAF timestamp).
+    pub(crate) fn run_frame(&self, _: Instant) {
         self.0.run_frame();
     }
     pub(crate) fn set_environment(&self, value: &Environment) {
@@ -372,6 +373,9 @@ impl Script {
         false
     }
     pub(crate) fn collect_garbage(&self) {}
+    pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+        (0, std::time::Duration::ZERO)
+    }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)
     }

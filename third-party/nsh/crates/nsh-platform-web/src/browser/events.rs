@@ -59,6 +59,7 @@ fn modifiers(m: &nsh_core::keymap::Modifiers) -> Result<Value, PropError> {
         ("alt", boolean(m.alt)),
         ("shift", boolean(m.shift)),
         ("platform", boolean(m.cmd)),
+        ("altGraph", boolean(m.alt_graph)),
     ])
 }
 fn scalar(v: &PayloadValue) -> Result<Value, PropError> {

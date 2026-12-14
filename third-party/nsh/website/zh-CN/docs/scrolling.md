@@ -16,6 +16,8 @@ demo: guide-scrolling
 
 滚动视图本身是视口，它的子元素是内容。视口需要父元素给出尺寸（通常是 `flex: 1`、`.flex_1()`）；内容按视口的宽度（纵向）或高度（横向）排版，长度按需延伸。
 
+在原生桌面应用中，Home 和 End 可移至纵向文档的开头或末尾。目标距离超过三个视口高度时会直接跳转。距离较近且系统允许动态效果时，视图会平滑滚动。
+
 ```tsx tabs
 import { mount, Scroll, Text, View } from "nsh";
 import { Window } from "nsh/desktop";

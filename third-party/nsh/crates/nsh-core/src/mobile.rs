@@ -23,7 +23,10 @@
 
 use crate::{
     JsonValue,
-    element::{JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropError, TsTypes, native},
+    element::{
+        JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropEnum as _, PropError, TsTypes,
+        native,
+    },
     platform::TAB_BAR_COMPONENT,
     prelude::*,
 };
@@ -190,6 +193,21 @@ impl TabBarItem {
     }
 }
 
+/// Whether a [`TabBar`]'s tabs show their labels, each tab's title under its
+/// icon (`labelVisibility`, Material's label visibility mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, crate::element::PropEnum)]
+#[non_exhaustive]
+pub enum TabLabelVisibility {
+    /// Each tab's label, its title, under its icon (default), as the
+    /// systems' bars show them.
+    #[default]
+    Visible,
+    /// The icons alone, each centered in its tab, for a bar whose icons say
+    /// enough on their own. A tab's title is still what VoiceOver and
+    /// TalkBack say for it.
+    Hidden,
+}
+
 /// The props of [`TabBar`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct TabBarProps {
@@ -205,6 +223,12 @@ pub struct TabBarProps {
     /// it switches tabs, whose pages are kept and shown again as they were.
     #[prop(default)]
     pub hidden: Prop<bool>,
+    /// Whether the tabs show their labels, their titles, under their icons
+    /// (default [`TabLabelVisibility::Visible`]). Hidden, iOS gives each
+    /// title to VoiceOver alone and Android to TalkBack alone, and the bar
+    /// keeps its height.
+    #[prop(default)]
+    pub label_visibility: Prop<TabLabelVisibility>,
 }
 
 /// The events of a [`TabBar`].
@@ -248,6 +272,9 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
             JsonValue::from(props.selected_index.get())
         })
         .prop("hidden", move || JsonValue::Bool(props.hidden.get()))
+        .prop("labelVisibility", move || {
+            JsonValue::from(props.label_visibility.get().js_name())
+        })
         // One color, for the appearance shown: sent again when either changes.
         .prop("tint", || {
             tokens()

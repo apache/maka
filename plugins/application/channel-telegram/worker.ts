@@ -29,12 +29,18 @@ import {
   type VerifyAccountInput,
 } from './contract.js';
 import {
+  TELEGRAM_ATTACHMENT_PLACEHOLDER,
   TELEGRAM_LONG_POLL_SECONDS,
+  TELEGRAM_MAX_CAPTION_LENGTH,
+  TELEGRAM_MAX_MEDIA_BYTES,
   TELEGRAM_MAX_TEXT_LENGTH,
   TelegramProtocolError,
+  base64ToBytes,
   buildSendChatActionBody,
   buildSendMessageBody,
   buildTelegramApiRequest,
+  buildTelegramFileDownloadUrl,
+  buildTelegramMultipartRequest,
   decodeGetMeResponse,
   decodeGetUpdatesResponse,
   decodeTelegramApiResponse,
@@ -45,10 +51,13 @@ import {
   parseReplyTarget,
   parseVaultCredential,
   redactDiagnostic,
+  selectTelegramOutboundMediaMethod,
   splitOutboundText,
   type TelegramBotCredentials,
   type TelegramBotIdentity,
+  type TelegramInboundMedia,
   type TelegramInboundMessage,
+  type TelegramMediaKind,
   type TelegramReplyTarget,
 } from './protocol.js';
 
@@ -70,8 +79,30 @@ export interface HttpFetchRequest {
   method?: 'GET' | 'POST';
   headers?: Record<string, string>;
   body?: string | null;
+  bodyBinary?: boolean;
+  responseBinary?: boolean;
+  maxResponseBytes?: number;
   timeoutMs: number;
 }
+
+export interface ChannelAttachmentRef {
+  mediaId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  kind: TelegramMediaKind;
+}
+
+export type MediaPutResult =
+  | { kind: 'stored'; attachment: ChannelAttachmentRef }
+  | { kind: 'stale_generation' }
+  | { kind: 'revoked' };
+
+export type MediaGetResult =
+  | { kind: 'ready'; attachment: ChannelAttachmentRef; dataBase64: string }
+  | { kind: 'not_found' }
+  | { kind: 'stale_generation' }
+  | { kind: 'revoked' };
 
 export interface HttpFetchResult {
   status: number;
@@ -125,6 +156,7 @@ export interface OutboxItemRecord {
   senderId: string;
   replyTarget: unknown;
   text: string;
+  attachments?: ChannelAttachmentRef[];
   attempts: number;
   lastError?: string | null;
   updatedAt: number;
@@ -170,6 +202,7 @@ export interface ChannelRuntimeClient {
     senderId: string;
     externalMessageId: string;
     text: string;
+    attachments?: ChannelAttachmentRef[];
     replyTarget: unknown;
   }): Promise<AdmissionResult>;
   pullOutbox(id: string, generation: number, limit?: number): Promise<OutboxPullResult>;
@@ -181,6 +214,14 @@ export interface ChannelRuntimeClient {
     error?: string | null;
   }): Promise<OutboxAckResult>;
   ackFeedback(id: string, generation: number, throughSequence: number): Promise<FenceResult>;
+  putMedia?(input: {
+    id: string;
+    generation: number;
+    name: string;
+    mimeType: string;
+    dataBase64: string;
+  }): Promise<MediaPutResult>;
+  getMedia?(id: string, generation: number, mediaId: string): Promise<MediaGetResult>;
 }
 
 export interface RuntimeTimers {
@@ -621,13 +662,16 @@ export class TelegramAccountWorker {
         let lastAdmittedUpdateId: number | null = null;
         for (const msg of batch.messages) {
           if (this.stopped || this.unauthorized) return;
+          const staged = await this.stageInboundMedia(creds.token, msg);
+          if (this.stopped || this.unauthorized || staged === null) return;
           const admission = await this.runtime.submitInbound({
             id: this.accountId,
             generation: this.generation,
             conversationId: msg.conversationId,
             senderId: msg.senderId,
             externalMessageId: msg.externalMessageId,
-            text: msg.text,
+            text: staged.text,
+            ...(staged.attachments.length > 0 ? { attachments: staged.attachments } : {}),
             replyTarget: msg.replyTarget,
           });
           if (this.stopped || isFenced(admission)) {
@@ -830,6 +874,165 @@ export class TelegramAccountWorker {
     }
   }
 
+  private async stageInboundMedia(
+    token: string,
+    msg: TelegramInboundMessage,
+  ): Promise<{ text: string; attachments: ChannelAttachmentRef[] } | null> {
+    if (!msg.media || msg.media.length === 0) {
+      return { text: msg.text, attachments: [] };
+    }
+    if (!this.runtime.putMedia) {
+      const text = msg.text.trim().length > 0 ? msg.text : TELEGRAM_ATTACHMENT_PLACEHOLDER;
+      return { text, attachments: [] };
+    }
+    const attachments: ChannelAttachmentRef[] = [];
+    const fallbackNotes: string[] = [];
+    for (const media of msg.media) {
+      if (this.stopped || this.unauthorized) return null;
+      if (media.bytes !== undefined && media.bytes > TELEGRAM_MAX_MEDIA_BYTES) {
+        fallbackNotes.push(`[Attachment too large: ${media.name}]`);
+        continue;
+      }
+      try {
+        const downloaded = await this.downloadTelegramMedia(token, media);
+        if (this.stopped || this.unauthorized) return null;
+        const stored = await this.runtime.putMedia({
+          id: this.accountId,
+          generation: this.generation,
+          name: media.name,
+          mimeType: media.mimeType,
+          dataBase64: downloaded,
+        });
+        if (this.stopped || isFenced(stored)) {
+          this.stop();
+          return null;
+        }
+        if (stored.kind === 'stored') {
+          attachments.push(stored.attachment);
+        }
+      } catch (error) {
+        if (error instanceof TelegramProtocolError && error.kind === 'unauthorized') {
+          await this.handleUnauthorized();
+          return null;
+        }
+        fallbackNotes.push(`[Attachment unavailable: ${media.name}]`);
+      }
+    }
+    let text = msg.text;
+    if (fallbackNotes.length > 0) {
+      const joined = fallbackNotes.join('\n');
+      text = text.trim().length > 0 ? `${text}\n\n${joined}` : joined;
+    }
+    if (text.trim().length === 0 && attachments.length === 0) {
+      text = TELEGRAM_ATTACHMENT_PLACEHOLDER;
+    }
+    return { text, attachments };
+  }
+
+  private async downloadTelegramMedia(token: string, media: TelegramInboundMedia): Promise<string> {
+    const fileInfo = await callTelegramApi(
+      this.http,
+      this.apiBaseUrl,
+      token,
+      'getFile',
+      { file_id: media.fileId },
+      this.options.sendMessageTimeoutMs,
+    );
+    if (
+      !fileInfo ||
+      typeof fileInfo !== 'object' ||
+      typeof (fileInfo as Record<string, unknown>).file_path !== 'string'
+    ) {
+      throw new TelegramProtocolError('protocol', 'Telegram getFile missing file_path');
+    }
+    const fileSize = (fileInfo as Record<string, unknown>).file_size;
+    if (typeof fileSize === 'number' && fileSize > TELEGRAM_MAX_MEDIA_BYTES) {
+      throw new TelegramProtocolError('protocol', 'Telegram file exceeds 20 MiB limit');
+    }
+    const downloadUrl = buildTelegramFileDownloadUrl(
+      this.apiBaseUrl,
+      token,
+      (fileInfo as Record<string, unknown>).file_path as string,
+    );
+    const res = await this.http.fetch({
+      url: downloadUrl,
+      method: 'GET',
+      responseBinary: true,
+      maxResponseBytes: TELEGRAM_MAX_MEDIA_BYTES,
+      timeoutMs: Math.max(this.options.sendMessageTimeoutMs, 30_000),
+    });
+    if (!res.ok || !res.body) {
+      throw new TelegramProtocolError('http_error', `Telegram file download HTTP ${res.status}`, {
+        code: res.status,
+        retryable: res.status >= 500,
+      });
+    }
+    return res.body;
+  }
+
+  private async sendMediaWithFallback(
+    target: TelegramReplyTarget,
+    attachment: ChannelAttachmentRef,
+    bytes: Uint8Array,
+    options?: { caption?: string; omitReplyTo?: boolean },
+  ): Promise<void> {
+    const creds = this.credentials;
+    if (!creds) {
+      throw new TelegramProtocolError('invalid_token', 'missing Telegram bot credentials');
+    }
+    const { method, field } = selectTelegramOutboundMediaMethod(
+      attachment.kind,
+      attachment.mimeType,
+      bytes.byteLength,
+    );
+    const buildFields = (omitReplyTo: boolean): Record<string, string> => {
+      const fields: Record<string, string> = { chat_id: target.chatId };
+      if (target.messageThreadId !== undefined) {
+        fields.message_thread_id = String(target.messageThreadId);
+      }
+      if (!omitReplyTo && target.replyToMessageId !== undefined) {
+        fields.reply_to_message_id = String(target.replyToMessageId);
+        fields.allow_sending_without_reply = 'true';
+      }
+      if (options?.caption && options.caption.trim().length > 0) {
+        fields.caption = options.caption.slice(0, TELEGRAM_MAX_CAPTION_LENGTH);
+      }
+      return fields;
+    };
+    const sendOnce = async (omitReplyTo: boolean) => {
+      const req = buildTelegramMultipartRequest(
+        this.apiBaseUrl,
+        creds.token,
+        method,
+        buildFields(omitReplyTo),
+        {
+          field,
+          name: attachment.name,
+          mimeType: attachment.mimeType,
+          bytes,
+        },
+      );
+      const res = await this.http.fetch({
+        ...req,
+        timeoutMs: Math.max(this.options.sendMessageTimeoutMs, 30_000),
+      });
+      decodeTelegramApiResponse(res.status, res.body, res.headers);
+    };
+    try {
+      await sendOnce(Boolean(options?.omitReplyTo));
+    } catch (error) {
+      if (
+        !options?.omitReplyTo &&
+        target.replyToMessageId !== undefined &&
+        isReplyNotFoundError(error)
+      ) {
+        await sendOnce(true);
+        return;
+      }
+      throw error;
+    }
+  }
+
   private async deliverOutboxItem(item: OutboxItemRecord): Promise<boolean> {
     const creds = this.credentials;
     if (!creds || this.stopped || this.unauthorized) return false;
@@ -852,8 +1055,30 @@ export class TelegramAccountWorker {
       return true;
     }
 
-    const chunks = splitOutboundText(item.text, TELEGRAM_MAX_TEXT_LENGTH);
-    if (chunks.length === 0) {
+    const attachments = Array.isArray(item.attachments) ? item.attachments : [];
+    const trimmedText = item.text.trim();
+    const useCaptionOnFirstMedia =
+      attachments.length > 0 &&
+      trimmedText.length > 0 &&
+      trimmedText.length <= TELEGRAM_MAX_CAPTION_LENGTH;
+    type DeliveryStep =
+      | { kind: 'text'; text: string }
+      | { kind: 'media'; attachment: ChannelAttachmentRef; caption?: string };
+    const steps: DeliveryStep[] = [];
+    if (!useCaptionOnFirstMedia) {
+      for (const chunk of splitOutboundText(item.text, TELEGRAM_MAX_TEXT_LENGTH)) {
+        steps.push({ kind: 'text', text: chunk });
+      }
+    }
+    for (let i = 0; i < attachments.length; i += 1) {
+      steps.push({
+        kind: 'media',
+        attachment: attachments[i]!,
+        ...(useCaptionOnFirstMedia && i === 0 ? { caption: trimmedText } : {}),
+      });
+    }
+
+    if (steps.length === 0) {
       this.sentChunkProgress.delete(item.id);
       if (this.stopped) return false;
       const ack = await this.runtime.ackOutbox({
@@ -870,16 +1095,49 @@ export class TelegramAccountWorker {
     }
 
     const allowReplyQuote = item.inboxSequence != null && item.chunkIndex === 0;
-    const startChunk = Math.min(this.sentChunkProgress.get(item.id) ?? 0, chunks.length);
-    for (let idx = startChunk; idx < chunks.length; idx += 1) {
+    const startStep = Math.min(this.sentChunkProgress.get(item.id) ?? 0, steps.length);
+    for (let idx = startStep; idx < steps.length; idx += 1) {
       if (this.stopped || this.unauthorized) return false;
-      const chunk = chunks[idx]!;
+      const step = steps[idx]!;
       let retriedRateLimit = false;
       while (true) {
         try {
-          await this.sendChunkWithFallback(target, chunk, {
-            omitReplyTo: !allowReplyQuote || idx > 0,
-          });
+          if (step.kind === 'text') {
+            await this.sendChunkWithFallback(target, step.text, {
+              omitReplyTo: !allowReplyQuote || idx > 0,
+            });
+          } else if (!this.runtime.getMedia) {
+            const fallback = step.caption
+              ? `${step.caption}\n\n[Attachment: ${step.attachment.name}]`
+              : `[Attachment: ${step.attachment.name}]`;
+            await this.sendChunkWithFallback(target, fallback, {
+              omitReplyTo: !allowReplyQuote || idx > 0,
+            });
+          } else {
+            const fetched = await this.runtime.getMedia(
+              this.accountId,
+              this.generation,
+              step.attachment.mediaId,
+            );
+            if (this.stopped || isFenced(fetched)) {
+              this.stop();
+              return false;
+            }
+            if (fetched.kind === 'ready') {
+              const bytes = base64ToBytes(fetched.dataBase64);
+              await this.sendMediaWithFallback(target, fetched.attachment, bytes, {
+                caption: step.caption,
+                omitReplyTo: !allowReplyQuote || idx > 0,
+              });
+            } else {
+              const fallback = step.caption
+                ? `${step.caption}\n\n[Attachment unavailable: ${step.attachment.name}]`
+                : `[Attachment unavailable: ${step.attachment.name}]`;
+              await this.sendChunkWithFallback(target, fallback, {
+                omitReplyTo: !allowReplyQuote || idx > 0,
+              });
+            }
+          }
           this.setOutboxProgress(item.id, idx + 1);
           break;
         } catch (error) {

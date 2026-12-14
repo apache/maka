@@ -1,0 +1,6 @@
+{
+  "name": "Viewport sheet detents",
+  "id": "com.example.viewport-sheet",
+  "web": { "host": "host.js" },
+  "capabilities": { "host": ["embed", "sheetGeometry"] }
+}

@@ -593,7 +593,7 @@ impl Host {
             {
                 // The durable publication moved. Do not admit under the old
                 // grant; cold startup will reconcile the invitations.
-                self.stop.cancel();
+                self.cancel_stop();
                 return Err(error.to_string());
             }
         }
@@ -869,7 +869,7 @@ impl Host {
         drop(peers);
         drop(rejected);
         self.accept_closed.cancel();
-        self.stop.cancel();
+        self.cancel_stop();
         tasks.wait().await;
         self.shutdown().await?;
         accepted
@@ -1140,7 +1140,7 @@ impl Host {
                     };
                     if stop {
                         self.residency.lock().unwrap().paused = true;
-                        self.stop.cancel();
+                        self.cancel_stop();
                     }
                     stop
                 };
@@ -1705,13 +1705,18 @@ impl Host {
 
     /// Physical transport cleanup precedes Application cleanup and SQL drain.
     /// Errors retain this Host and its original Root for the embedding to hold.
+    pub(super) fn cancel_stop(&self) {
+        self.stop.cancel();
+        self.application.notify_retiring();
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         self.accept_closed.cancel();
         self.shutdown.get_or_init(|| self.drain()).await.clone()
     }
 
     async fn drain(&self) -> Result<()> {
-        self.stop.cancel();
+        self.cancel_stop();
         self.local_peers.close_all();
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         let mut errors = Vec::new();

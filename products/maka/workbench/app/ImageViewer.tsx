@@ -407,25 +407,26 @@ export function ImageViewer(props: {
     alive = false;
     unbind();
   });
-  const headerStyle = {
-    position: 'absolute',
-    flexDirection: 'row',
-    gap: 16,
-    alignItems: 'center',
-    pointerEvents: 'box-none',
-    ...(ownTitleBar
-      ? {
-          top: 0,
-          left: 0,
-          right: 0,
-          minHeight: windowTitleBarHeight,
-          paddingTop: 6,
-          paddingBottom: 6,
-          paddingLeft: 16 + controlsLeft(true),
-          paddingRight: 16 + controlsRight(true),
-        }
-      : { top: 16, left: 16, right: 16 }),
-  } as const;
+  const headerStyle = () =>
+    ({
+      position: 'absolute',
+      flexDirection: 'row',
+      gap: 16,
+      alignItems: 'center',
+      pointerEvents: 'box-none',
+      ...(ownTitleBar
+        ? {
+            top: 0,
+            left: 0,
+            right: 0,
+            minHeight: windowTitleBarHeight,
+            paddingTop: 6,
+            paddingBottom: 6,
+            paddingLeft: 16 + controlsLeft(true),
+            paddingRight: 16 + controlsRight(true),
+          }
+        : { top: 16, left: 16, right: 16 }),
+    }) as const;
   return (
     <WindowDialog
       animation="none"
@@ -457,7 +458,7 @@ export function ImageViewer(props: {
             ]}
           />
         </If>
-        <View style={headerStyle}>
+        <View style={headerStyle()}>
           <View style={[{ flex: 1, gap: 4 }, { pointerEvents: 'none' }]}>
             <Text style={[{ ...captionTextStyle, color: DARK.text }, { numberOfLines: 1 }]}>
               {image().title}

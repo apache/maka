@@ -35,6 +35,6 @@ pub fn is_available() -> bool {
     capabilities().is_some()
 }
 
-pub(super) fn supports_deny_paths() -> bool {
+pub fn supports_deny_paths() -> bool {
     capabilities().is_some_and(|facts| facts.base_container_supports_deny_paths)
 }

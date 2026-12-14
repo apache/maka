@@ -63,7 +63,8 @@ function setLocale(locale: LocaleTag | null): void;
 ```
 
 Shows the app in `locale`, a BCP 47 tag (`"zh-CN"`), whatever the user's language: `t`, `locale()`, the first of
-`localeSettings().languages` and `Intl`'s default locale follow it at once. `null` follows the user's language again.
+`localeSettings().languages`, `Intl`'s default locale and the layout direction (`"ar"` lays the app out right to
+left) follow it at once. `null` follows the user's language again.
 A string that is not a language tag throws a `RangeError`. The choice lasts while the app runs, on its surface only.
 
 ## availableLocales

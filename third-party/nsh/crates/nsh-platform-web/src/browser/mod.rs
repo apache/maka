@@ -291,6 +291,22 @@ impl Runtime {
                 ));
                 Ok(Value(0))
             }
+            // `setFontScale(scale | "system")`, checked by `environment.js`
+            // (`"system"` comes as `null`): the engine shows the app's text
+            // at it and sends the environment again.
+            410 => {
+                let scale = args.index(0)?.as_number().map(|scale| scale as f32);
+                self.bindings.ops.borrow_mut().push(nsh_core::Op::Rust(
+                    nsh_core::element::RustOp {
+                        call: 0,
+                        run: nsh_core::element::RustCall::Op(Box::new(move |_| {
+                            nsh_core::element::set_font_scale(scale);
+                            Ok(Box::new(()))
+                        })),
+                    },
+                ));
+                Ok(Value(0))
+            }
             // `addTranslations(json)`, checked by `i18n.js`: merges runtime
             // translations into the core's dictionary too.
             409 => {

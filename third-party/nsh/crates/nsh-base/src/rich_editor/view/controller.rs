@@ -255,6 +255,11 @@ struct Sink {
     /// The composition's text as the platform last reported it, which
     /// may begin with text the document holds (`composed_beyond`).
     composed: String,
+    /// The text of a composition the app's change ended
+    /// (`end_composition_for_app`), until the sink's next text: a platform
+    /// that commits it as an edit (an input method that commits on reset)
+    /// reports it at that text's end, where it is not typed.
+    dropped: Option<String>,
     /// The sink's edit is being applied on iOS: the keys it makes leave the
     /// sink as the platform holds it, checked once they ran.
     editing: bool,
@@ -289,10 +294,15 @@ struct Sink {
 
 impl Sink {
     /// Whether the text before the place the editor's caret stands for ends
-    /// with `context`, and is empty when that is.
+    /// with `context`, and is empty when that is, or is a shorter end of
+    /// `context` that is not empty: a held Delete that took a character from
+    /// a sink of [`SINK_CONTEXT`] bytes leaves it one short of the context,
+    /// which still reaches further back in the document, and setting it
+    /// again would stop the repeat.
     fn holds(&self, context: &str) -> bool {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
-        before.ends_with(context) && (before.is_empty() || !context.is_empty())
+        (before.ends_with(context) && (before.is_empty() || !context.is_empty()))
+            || (!before.is_empty() && context.ends_with(before))
     }
 
     /// Records a prior sink text that may still be live on the platform until
@@ -434,7 +444,13 @@ pub(crate) struct Rv {
     pub(crate) doc_frames_rev: Signal<u64>,
     doc_frames_pending: Rc<Cell<bool>>,
     /// The session has a state the view has not taken yet.
-    pub(crate) notified: Signal<u64>,
+    notified: Signal<u64>,
+    /// True while [`Self::sync_state`] is applying session states, preventing
+    /// re-entrant `take_state` calls from `on_change` / `on_selection_change`.
+    taking_state: Rc<Cell<bool>>,
+    /// True while [`Self::sink_edited`] is replaying an input edit into the
+    /// session, deferring [`Self::sync_state`] until sink bookkeeping finishes.
+    in_sink_edit: Rc<Cell<bool>>,
     pub(crate) focused: Signal<bool>,
     pub(crate) blink: Signal<bool>,
     pub(crate) composition: Signal<Option<String>>,
@@ -576,6 +592,8 @@ impl Rv {
             doc_frames_rev: signal(0),
             doc_frames_pending: Rc::default(),
             notified: signal(0),
+            taking_state: Rc::default(),
+            in_sink_edit: Rc::default(),
             focused: signal(false),
             blink: signal(true),
             composition: signal(None),
@@ -681,8 +699,7 @@ impl Rv {
             let requests: Vec<ViewRequest> =
                 std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
             untracked(|| {
-                let state = rv.session.state();
-                rv.take_state(state);
+                rv.sync_state();
                 for request in requests {
                     match request {
                         ViewRequest::Focus => rv.focus(),
@@ -738,26 +755,44 @@ impl Rv {
             .into_iter()
             .filter(|spec| spec.copy)
             .collect();
+        // Only whether the selection is empty decides the binding: moving
+        // the caret must not bind again, which sends the whole key table to
+        // the platform on every key typed (#5520).
+        let empty = {
+            let rv = rv.clone();
+            computed(move || {
+                rv.sel_rev.get();
+                untracked(|| rv.session.state().selection().empty())
+            })
+        };
         effect(move || {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
-            rv.sel_rev.get();
-            let empty = untracked(|| rv.session.state().selection().empty());
-            for spec in &copy_keys {
-                let rv = rv.clone();
-                let event = spec.event.clone();
-                on_key_with(
-                    &spec.keystroke,
-                    KeyOptions {
-                        when: When::Always,
-                        for_focus: true,
-                        pass_through: empty,
-                        ..Default::default()
-                    },
-                    move |_| rv.key(&event),
-                );
-            }
+            let initial_empty = untracked(|| empty.get());
+            let handles: Vec<_> = copy_keys
+                .iter()
+                .map(|spec| {
+                    let rv = rv.clone();
+                    let event = spec.event.clone();
+                    nsh_core::element::on_key_with_handle(
+                        &spec.keystroke,
+                        KeyOptions {
+                            when: When::Always,
+                            for_focus: true,
+                            pass_through: initial_empty,
+                            ..Default::default()
+                        },
+                        move |_| rv.key(&event),
+                    )
+                })
+                .collect();
+            effect(move || {
+                let pass_through = empty.get();
+                for handle in &handles {
+                    handle.set_pass_through(pass_through);
+                }
+            });
         });
         // Retries a pending scroll once initial viewport sizing or a newly
         // windowed block's layout lands.
@@ -807,6 +842,32 @@ impl Rv {
         });
     }
 
+    /// Synchronizes the view with any session state not yet applied by
+    /// [`Self::take_state`]. Runs in a bounded loop so transactions dispatched
+    /// by `on_change` / `on_selection_change` listeners are also reflected
+    /// before the next event in the same turn.
+    pub(crate) fn sync_state(&self) {
+        if self.in_sink_edit.get() || self.taking_state.replace(true) {
+            return;
+        }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&self.taking_state);
+        batch(|| {
+            for _ in 0..16 {
+                let state = self.session.state();
+                if self.st.borrow().ptr_eq(&state) {
+                    break;
+                }
+                self.take_state(state);
+            }
+        });
+    }
+
     /// Renders `state`: the blocks when the document changed, the
     /// decorations, the selection; reports the changes.
     pub(crate) fn take_state(&self, state: EditorState) {
@@ -825,6 +886,7 @@ impl Rv {
             .borrow_mut()
             .take()
             .is_some_and(|own| own.doc().ptr_eq(state.doc()) && same_selection(&own, &state));
+        let ended = doc_changed && !own && self.end_composition_for_app(&old, &state);
         if selection_changed {
             if doc_changed {
                 // Boxes found for the old content are not reused.
@@ -854,6 +916,11 @@ impl Rv {
                 )));
         }
         self.restart_blink();
+        // Last, as `composition_changed` reports it: an observer can unmount
+        // the editor.
+        if ended {
+            self.cx.emit(RichEditorEvent::CompositionChange(false));
+        }
     }
 
     // The tree of blocks.
@@ -964,40 +1031,7 @@ impl Rv {
                 let (from, to) = (sel.from(), sel.to());
                 let doc = state.doc();
                 let mode = self.props.focus_mode.get_untracked();
-                if from == to {
-                    if let Ok(rp) = doc.resolve(from) {
-                        let deepest = rp.depth.max(1);
-                        for d in 1..=rp.depth {
-                            let keep = match mode.as_deref() {
-                                Some("shallowest") => d == 1,
-                                Some("deepest") => d == deepest,
-                                _ => true,
-                            };
-                            if keep && let Some(id) = tree.id_at(rp.before(d)) {
-                                new_focused.insert(id);
-                            }
-                        }
-                    }
-                } else {
-                    let depth = |pos: usize| doc.resolve(pos).map(|r| r.depth).unwrap_or(0);
-                    let from_depth = depth(from).max(1);
-                    doc.nodes_between(from, to, &mut |n, pos, _, _| {
-                        if n.is_inline() {
-                            return false;
-                        }
-                        if let Some(id) = tree.id_at(pos) {
-                            let keep = match mode.as_deref() {
-                                Some("shallowest") => depth(pos) == 0,
-                                Some("deepest") => depth(pos) + 1 == from_depth,
-                                _ => true,
-                            };
-                            if keep {
-                                new_focused.insert(id);
-                            }
-                        }
-                        true
-                    });
-                }
+                focused_blocks_in(doc, &tree, from, to, mode.as_deref(), &mut new_focused);
             }
             (new_selected, new_focused, sel_pos)
         };
@@ -1307,7 +1341,17 @@ impl Rv {
 
     /// The sink's text changed: what was deleted and typed since.
     pub(crate) fn sink_changed(&self, text: &str) {
-        self.sink.borrow_mut().pointer_ends.clear();
+        let dropped = {
+            let mut sink = self.sink.borrow_mut();
+            sink.pointer_ends.clear();
+            sink.dropped.take()
+        };
+        // A composition the app's change ended, committed by the platform
+        // after all: its text is not typed into the new content.
+        let text = match dropped {
+            Some(dropped) => text.strip_suffix(dropped.as_str()).unwrap_or(text),
+            None => text,
+        };
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
         // while it lasts; the document takes only the commit. Any prior sink
         // text that is no longer a prefix of what the platform now reports is
@@ -1415,6 +1459,14 @@ impl Rv {
         if !edit.inserted.is_empty() && !self.editable() {
             self.cx.emit(RichEditorEvent::ReadonlyInput);
         }
+        let was_in_sink_edit = self.in_sink_edit.replace(true);
+        struct ResetSinkEdit<'a>(&'a Cell<bool>, bool);
+        impl Drop for ResetSinkEdit<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let sink_edit_guard = ResetSinkEdit(&self.in_sink_edit, was_in_sink_edit);
         let edit = match replaced {
             Some((before, after))
                 if self.sink_replace(&before, &after, &edit.inserted, composed) =>
@@ -1462,6 +1514,8 @@ impl Rv {
         if refill {
             self.empty_sink();
         }
+        drop(sink_edit_guard);
+        self.sync_state();
     }
 
     /// A change of the sink that replaces its text `before` the caret and
@@ -1683,6 +1737,8 @@ impl Rv {
         // caret that edit leaves would not be followed (`sink_selection`).
         sink.deletion = None;
         sink.replacement = None;
+        drop(sink);
+        self.sync_state();
     }
 
     /// Empties the sink, unless an input method is composing there or its
@@ -1737,6 +1793,45 @@ impl Rv {
         }
     }
 
+    /// A state from outside the view changed the document while an input
+    /// method composes in the sink (a composer's Send clearing it,
+    /// `setContent`): when it changed the text the composition goes into
+    /// (the text around the caret in its textblock, [`same_caret_text`]), the
+    /// composition ends there, as ProseMirror's does when a transaction
+    /// redraws the text under it. Its text was never in the document the app
+    /// changed, so it is not typed into the new one: left to the input
+    /// method's own commit, it would land in the next message. The platform
+    /// is told to end the composition (the sink's `commit_composition`) and
+    /// the sink, which still holds the composed text, is emptied; a commit
+    /// the platform reports as an edit after that types nothing
+    /// (`Sink::dropped`). A change elsewhere (a remote edit before the
+    /// line's text or in another block) leaves the composition alone. Whether it ended one; the caller
+    /// reports the end once the state is taken.
+    fn end_composition_for_app(&self, old: &EditorState, state: &EditorState) -> bool {
+        if !self.sink.borrow().composing || same_caret_text(old, state) {
+            return false;
+        }
+        {
+            let mut sink = self.sink.borrow_mut();
+            sink.composing = false;
+            sink.composition = None;
+            let composed = std::mem::take(&mut sink.composed);
+            sink.dropped = (!composed.is_empty()).then_some(composed);
+            // What the platform holds with the composition ended: the text
+            // it last reported, which `empty_sink` replaces and keeps as one
+            // it may still report.
+            if let Some(held) = sink.held.take() {
+                sink.text = held;
+                sink.caret = None;
+            }
+        }
+        self.session.set_composing(false);
+        self.input.commit_composition();
+        self.empty_sink();
+        self.show_composition();
+        true
+    }
+
     /// The text the sink holds for the caret on iOS ([`sink_holds_context`]):
     /// its textblock's before it, the last [`SINK_CONTEXT`] bytes. Empty for
     /// a range, a node selection or a gap cursor, and on other platforms.
@@ -1775,9 +1870,16 @@ impl Rv {
                 && !sink.composing
                 && let Some(start) = start
             {
+                // Assumes the sink caret sits at the end of any retained
+                // emptied text (macOS does not place it mid-text).
                 sink.emptied.retain(|old| utf16_len(old) == start);
             }
             let changed = sink.composing != composing;
+            if composing {
+                // A new composition: what an ended one composed is no
+                // longer the platform's to report.
+                sink.dropped = None;
+            }
             if composing && sink.composition.is_none() {
                 let id = self.next_composition.get();
                 self.next_composition.set(id + 1);
@@ -1879,6 +1981,12 @@ impl Rv {
         if self.sink.borrow().composing {
             return;
         }
+        self.sync_state();
+        self.key_inner(event);
+        self.sync_state();
+    }
+
+    fn key_inner(&self, event: &KeyEvent) {
         let state = self.session.state();
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
@@ -2009,6 +2117,7 @@ impl Rv {
         let target = if apple && event.meta {
             let geo = self.geo.borrow();
             geo.line_edge(head, sel.affinity(), dir > 0)
+                .map(|(pos, _)| pos)
         } else if (apple && event.alt) || (!apple && event.ctrl) {
             self.word_step(&doc, head, dir)
         } else {
@@ -2070,6 +2179,7 @@ impl Rv {
         tr.delete_selection();
         tr.scroll_into_view();
         self.dispatch(tr);
+        self.sync_state();
     }
 
     pub(crate) fn select_all(&self) {
@@ -2077,6 +2187,7 @@ impl Rv {
         let mut tr = state.tr();
         tr.set_selection(crate::rich_editor::state::AllSelection::new(state.doc()).into());
         self.dispatch(tr);
+        self.sync_state();
     }
 
     /// Moves (or extends) the selection.
@@ -2137,22 +2248,35 @@ impl Rv {
                 .map(|p| (p, Affinity::Downstream, None)),
             Unit::LineEdge => {
                 let head = if sel.as_text().is_none() {
-                    match doc.resolve(head) {
-                        Ok(pos) => Selection::near(&pos, -m.dir).head(),
-                        Err(_) => return,
+                    let (edge, bias) = if m.extend {
+                        (head, -m.dir)
+                    } else if sel.is_all() {
+                        if m.dir < 0 {
+                            (sel.from(), 1)
+                        } else {
+                            (sel.to(), -1)
+                        }
+                    } else if m.dir < 0 {
+                        (sel.from(), -1)
+                    } else {
+                        (sel.to(), 1)
+                    };
+                    let Ok(pos) = doc.resolve(edge) else {
+                        return;
+                    };
+                    match Selection::find_from(&pos, bias, true)
+                        .or_else(|| Selection::find_from(&pos, -bias, true))
+                    {
+                        Some(text_sel) => text_sel.head(),
+                        None => return,
                     }
                 } else {
                     head
                 };
-                let geo = self.geo.borrow();
-                geo.line_edge(head, affinity, m.dir > 0).map(|p| {
-                    let side = if m.dir > 0 {
-                        Affinity::Upstream
-                    } else {
-                        Affinity::Downstream
-                    };
-                    (p, side, None)
-                })
+                self.geo
+                    .borrow()
+                    .line_edge(head, affinity, m.dir > 0)
+                    .map(|(p, side)| (p, side, None))
             }
             Unit::Doc => {
                 let s = if m.dir < 0 {
@@ -2408,15 +2532,31 @@ impl Rv {
     }
 
     /// Selects `selection`, which the pointer made: with the `pointer`
-    /// meta.
+    /// meta. A caret it places where the caret is keeps the stored marks.
     pub(crate) fn set_pointer_selection(&self, selection: Selection, scroll: bool) {
         self.select(selection, scroll, true);
     }
 
     fn select(&self, selection: Selection, scroll: bool, pointer: bool) {
         let state = self.session.state();
+        // A press or tap on the caret leaves its position as it is, and the
+        // marks set for the text typed there (a toolbar's italic) stay:
+        // prosemirror-view dispatches no pointer selection equal to the
+        // current one (`updateSelection`), and a selection set clears them.
+        // The press may still change the caret's affinity (past a line's end
+        // after End), which ProseMirror's positions do not have.
+        let current = state.selection();
+        let kept = (pointer
+            && current.cursor().is_some()
+            && selection.cursor().is_some()
+            && current.head() == selection.head())
+        .then(|| state.stored_marks().map(<[Mark]>::to_vec))
+        .flatten();
         let mut tr = state.tr();
         tr.set_selection(selection);
+        if kept.is_some() {
+            tr.set_stored_marks(kept);
+        }
         if scroll {
             tr.scroll_into_view();
         }
@@ -2527,7 +2667,7 @@ impl Rv {
     /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
     /// copied along with them, which the app inserts if it wants; otherwise
     /// text and HTML go into the document.
-    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
+    pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) -> Option<RichEditorEvent> {
         if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
         {
             let files = p
@@ -2539,25 +2679,24 @@ impl Rv {
                     data: f.data.clone(),
                 })
                 .collect();
-            self.cx
-                .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
-                    files,
-                    too_large: p
-                        .too_large
-                        .iter()
-                        .map(|file| RichEditorUnreadFile {
-                            name: file.name.clone(),
-                            mime: file.mime.clone(),
-                            size: file.len,
-                        })
-                        .collect(),
-                    uris: p.uris.clone(),
-                    text: p.text.clone(),
-                    html: p.html.clone(),
-                }));
-            return;
+            return Some(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
+                files,
+                too_large: p
+                    .too_large
+                    .iter()
+                    .map(|file| RichEditorUnreadFile {
+                        name: file.name.clone(),
+                        mime: file.mime.clone(),
+                        size: file.len,
+                    })
+                    .collect(),
+                uris: p.uris.clone(),
+                text: p.text.clone(),
+                html: p.html.clone(),
+            }));
         }
         self.paste(&p.text, &p.html);
+        None
     }
 
     pub(crate) fn paste(&self, text: &str, html: &str) {
@@ -2584,6 +2723,7 @@ impl Rv {
             slice = plugin.transform_pasted(&state, slice);
         }
         if self.some_hook(&state, |p, d| p.handle_paste(&state, &slice, d)) {
+            self.sync_state();
             return;
         }
         self.insert_paste(&state, slice);
@@ -2611,6 +2751,7 @@ impl Rv {
     fn insert_paste(&self, state: &EditorState, slice: Slice) {
         self.dispatch(paste_transaction(state, slice));
         self.empty_sink();
+        self.sync_state();
     }
 
     /// Pastes the waiting pastes in order, each once its JS hooks answered.
@@ -2702,6 +2843,7 @@ impl Rv {
                     }
                 };
                 if handled {
+                    self.sync_state();
                     return;
                 }
             }
@@ -3719,6 +3861,28 @@ impl Rv {
         let state = self.st.borrow();
         let sel = state.selection();
         self.geo.borrow().caret_rect(sel.head(), sel.affinity())
+    }
+
+    /// Where the selection is drawn, for accessibility clients, in the
+    /// content box: the caret's box for an empty text selection, the
+    /// lines' rects of a text selection, else the selected node's or
+    /// cells' box (none without a layout).
+    pub(crate) fn accessible_selection_rects(&self) -> Vec<Bounds<Points>> {
+        if let Some(cells) = self.cells_box() {
+            return vec![cells];
+        }
+        if let Some(node) = self.node_selection_box() {
+            return vec![node];
+        }
+        let (from, to) = {
+            let state = self.st.borrow();
+            let sel = state.selection();
+            (sel.from(), sel.to())
+        };
+        if from == to {
+            return self.caret_rect().into_iter().collect();
+        }
+        self.geo.borrow().range_rects(from, to)
     }
 
     /// The caret as drawn: the glyphs' height of its line.
@@ -5083,6 +5247,29 @@ fn selection_rect_updates(
     out
 }
 
+/// Whether `state` leaves the text an input method composes into as `old`
+/// had it: the text of the caret's textblock before the caret still ends
+/// with what it was, and the text after it still starts with what it was.
+/// A remote edit further along the line, or in another block, leaves it; a
+/// clear or a new document replaces it.
+fn same_caret_text(old: &EditorState, state: &EditorState) -> bool {
+    let around = |s: &EditorState| {
+        let at = s.doc().resolve(s.selection().head()).ok()?;
+        let parent = at.parent();
+        let leaf = Some("\u{fffc}");
+        Some((
+            parent.text_between(0, at.parent_offset, None, leaf),
+            parent.text_between(at.parent_offset, parent.content().size(), None, leaf),
+        ))
+    };
+    match (around(old), around(state)) {
+        (Some((old_before, old_after)), Some((before, after))) => {
+            before.ends_with(&old_before) && after.starts_with(&old_after)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6373,6 +6560,257 @@ mod tests {
         let after_time = at.elapsed() / 5;
         assert_eq!(before, after);
         eprintln!("4,000 words: counted per word {before_time:?}, counted once {after_time:?}");
+    }
+    #[test]
+    #[ignore = "a benchmark"]
+    fn bench_cmd_a_active_blocks() {
+        use std::{hint::black_box, time::Instant};
+
+        use crate::rich_editor::extensions::starter;
+
+        let schema = starter::schema();
+        let para_blocks: Vec<Node> = (0..2000)
+            .map(|i| {
+                schema
+                    .node(
+                        "paragraph",
+                        None,
+                        Fragment::from(vec![
+                            schema.text(&format!("paragraph {i} content"), vec![]),
+                        ]),
+                        vec![],
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let doc = schema
+            .node("doc", None, Fragment::from(para_blocks), vec![])
+            .unwrap();
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        sync_blocks(&mut tree, &mut geo, &NodeViews::default(), &doc);
+        let size = doc.content().size();
+
+        let rounds = 30u32;
+        for mode in [Some("shallowest"), Some("deepest"), None] {
+            let start = Instant::now();
+            for _ in 0..rounds {
+                let mut out = FxHashSet::default();
+                focused_blocks_in(&doc, &tree, 0, size, mode, &mut out);
+                black_box(out);
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+            eprintln!("Cmd+A focused_blocks_in (2000 paragraphs, mode={mode:?}): {us:.1} us");
+        }
+    }
+
+    #[test]
+    fn focused_blocks_in_matches_nodes_between_reference() {
+        use crate::rich_editor::extensions::starter;
+
+        let schema = starter::schema();
+        let p = |s: &str| {
+            schema
+                .node(
+                    "paragraph",
+                    None,
+                    Fragment::from(vec![schema.text(s, vec![])]),
+                    vec![],
+                )
+                .unwrap()
+        };
+        let bq = |children: Vec<Node>| {
+            schema
+                .node("blockquote", None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let li = |children: Vec<Node>| {
+            schema
+                .node("listItem", None, Fragment::from(children), vec![])
+                .unwrap()
+        };
+        let ul = |items: Vec<Node>| {
+            schema
+                .node("bulletList", None, Fragment::from(items), vec![])
+                .unwrap()
+        };
+        let doc = schema
+            .node(
+                "doc",
+                None,
+                Fragment::from(vec![
+                    p("first"),
+                    bq(vec![p("quoted one"), bq(vec![p("deep")])]),
+                    ul(vec![li(vec![p("a")]), li(vec![p("b")])]),
+                    p("last"),
+                ]),
+                vec![],
+            )
+            .unwrap();
+        let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+        sync_blocks(&mut tree, &mut geo, &NodeViews::default(), &doc);
+        let size = doc.content().size();
+
+        let reference = |from: usize, to: usize, mode: Option<&str>| -> FxHashSet<u64> {
+            let mut out = FxHashSet::default();
+            let depth = |pos: usize| doc.resolve(pos).map(|r| r.depth).unwrap_or(0);
+            let from_depth = depth(from).max(1);
+            doc.nodes_between(from, to, &mut |n, pos, _, _| {
+                if n.is_inline() {
+                    return false;
+                }
+                if let Some(id) = tree.id_at(pos) {
+                    let keep = match mode {
+                        Some("shallowest") => depth(pos) == 0,
+                        Some("deepest") => depth(pos) + 1 == from_depth,
+                        _ => true,
+                    };
+                    if keep {
+                        out.insert(id);
+                    }
+                }
+                true
+            });
+            out
+        };
+
+        for mode in [None, Some("shallowest"), Some("deepest")] {
+            for from in (0..size).step_by(3) {
+                for to in ((from + 1)..=size).step_by(5) {
+                    let mut got = FxHashSet::default();
+                    focused_blocks_in(&doc, &tree, from, to, mode, &mut got);
+                    assert_eq!(got, reference(from, to, mode), "{from}..{to} mode={mode:?}");
+                }
+            }
+            let mut all = FxHashSet::default();
+            focused_blocks_in(&doc, &tree, 0, size, mode, &mut all);
+            assert_eq!(all, reference(0, size, mode), "all mode={mode:?}");
+        }
+    }
+}
+
+fn focused_blocks_in(
+    doc: &Node,
+    tree: &Tree,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    out: &mut FxHashSet<u64>,
+) {
+    if from == to {
+        if let Ok(rp) = doc.resolve(from) {
+            let deepest = rp.depth.max(1);
+            for d in 1..=rp.depth {
+                let keep = match mode {
+                    Some("shallowest") => d == 1,
+                    Some("deepest") => d == deepest,
+                    _ => true,
+                };
+                if keep && let Some(id) = tree.id_at(rp.before(d)) {
+                    out.insert(id);
+                }
+            }
+        }
+    } else {
+        let from_depth = if mode == Some("deepest") {
+            doc.resolve(from).map(|r| r.depth).unwrap_or(0).max(1)
+        } else {
+            1
+        };
+        let mut by_pos_idx = None;
+        collect_focused_blocks(
+            doc,
+            0,
+            0,
+            from,
+            to,
+            mode,
+            from_depth,
+            &tree.by_pos,
+            &mut by_pos_idx,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "recursive tree walk state")]
+fn collect_focused_blocks(
+    node: &Node,
+    node_start: usize,
+    depth: usize,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    from_depth: usize,
+    by_pos: &[(usize, u64)],
+    by_pos_idx: &mut Option<usize>,
+    out: &mut FxHashSet<u64>,
+) {
+    if node.is_leaf() || node.is_textblock() {
+        return;
+    }
+    let content = node.content();
+    let child_count = content.child_count();
+    if child_count == 0 {
+        return;
+    }
+    let rel_from = from.saturating_sub(node_start);
+    let (mut i, mut off) = if rel_from > 0 {
+        content.find_index(rel_from, -1)
+    } else {
+        (0, 0)
+    };
+    let keep_level = match mode {
+        Some("shallowest") => depth == 0,
+        Some("deepest") => depth + 1 == from_depth,
+        _ => true,
+    };
+    let descend = match mode {
+        Some("shallowest") => false,
+        Some("deepest") => depth + 1 < from_depth,
+        _ => true,
+    };
+    while i < child_count {
+        let child = content.child(i);
+        let pos = node_start + off;
+        if pos >= to {
+            break;
+        }
+        let size = child.node_size();
+        let end = pos + size;
+        if end > from && !child.is_inline() {
+            if keep_level {
+                let idx = match *by_pos_idx {
+                    Some(idx) if by_pos.get(idx).is_some_and(|&(p, _)| p <= pos) => idx,
+                    _ => by_pos.partition_point(|&(p, _)| p < pos),
+                };
+                let mut cur = idx;
+                while cur < by_pos.len() && by_pos[cur].0 < pos {
+                    cur += 1;
+                }
+                *by_pos_idx = Some(cur);
+                if let Some(&(p, id)) = by_pos.get(cur)
+                    && p == pos
+                {
+                    out.insert(id);
+                }
+            }
+            if descend {
+                collect_focused_blocks(
+                    child,
+                    pos + 1,
+                    depth + 1,
+                    from,
+                    to,
+                    mode,
+                    from_depth,
+                    by_pos,
+                    by_pos_idx,
+                    out,
+                );
+            }
+        }
+        off += size;
+        i += 1;
     }
 }
 

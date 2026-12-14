@@ -166,6 +166,9 @@ jobs:
       - name: Test svg() currentColor in a browser
         run: node --test crates/nsh-platform-web/web/svg-browser.test.mjs
 
+      - name: Test alert and action sheet button contrast in a browser
+        run: node --test crates/nsh-platform-web/web/dialog-contrast-browser.test.mjs
+
       - name: Test the reading order of scroll content in a browser
         run: node --test --test-name-pattern "reading order" crates/nsh-platform-web/web/scroll-browser.test.mjs
 

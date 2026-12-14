@@ -16,7 +16,9 @@ controls, so its background still reaches the window's edge under them.
 
 The overlap is measured where the bar is. A split view gives each pane a bar of its own: the sidebar's bar steps aside
 of the traffic lights at the left, the content pane's bar starts past them and gets none, and once the sidebar hides,
-the content pane's bar meets them and steps aside. Entering full screen (no controls) takes the padding away. The
+the content pane's bar meets them and steps aside. It steps aside in the same layout update that moves it there,
+whatever container moves it (a sidebar hiding, a split resized). Its place is its layout position: a pane moved with
+a `transform` counts where its layout puts it. Entering full screen (no controls) takes the padding away. The
 controls are those of the window the bar renders in: a `TitleBar` in a second `<Window>` follows that window's.
 
 ```tsx tabs

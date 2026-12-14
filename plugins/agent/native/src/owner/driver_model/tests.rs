@@ -397,116 +397,28 @@ async fn setup_connection(
     context_window: u64,
     code_mode: bool,
 ) -> String {
-    let root = Arc::new(
-        RootOwner::create(
-            &dir.join("root"),
-            &RootNamespaces {
-                ownership: dir.join("ownership"),
-                control: dir.join("control"),
-            },
-        )
-        .expect("create root"),
-    );
-    let config = Arc::new(ConfigurationStore::for_root(root).await.expect("open cfg"));
-    let provider = json!({
-        "packageId": "maka.providers",
-        "entryId": "maka.providers",
-        "scope": "profile",
-        "name": "openai-compatible"
-    });
-    let CatalogMutationResult::Committed {
-        connection: Some(connection),
-        ..
-    } = config
-        .create_connection(
-            serde_json::from_value(json!({
-                "expectedCatalogRevision": 0,
-                "connection": {
-                    "slug": "driver-model-test",
-                    "name": "Driver Model Test",
-                    "provider": provider,
-                    "configuration": {"baseUrl": base_url},
-                    "enabled": true,
-                    "enabledModelIds": ["fixture-default"],
-                    "modelOverrides": {
-                        "fixture-default": {
-                            "contextWindow": context_window,
-                            "codeMode": code_mode,
-                            "codeModeLanguage": "javascript",
-                            "apiProtocol": "openai-chat-completions"
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected committed connection");
-    };
-    let LoginPreparation::Ready(login) = config
-        .prepare_oauth_login(
-            serde_json::from_value(json!({
-                "expectedCredential": null,
-                "attemptId": Uuid::new_v4(),
-                "target": {
-                    "kind": "existing",
-                    "expected": {
-                        "connectionId": connection.connection_id,
-                        "revision": connection.revision,
-                        "provider": provider,
-                        "slug": "driver-model-test",
-                        "configuration": {"baseUrl": base_url}
-                    },
-                    "configuration": {"baseUrl": base_url}
-                },
-                "authentication": {
-                    "method": "api-key",
-                    "input": {"apiKey": "test-key"}
-                }
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected ready login");
-    };
-    assert!(login.claim().await.unwrap());
-    assert!(matches!(
-        login
-            .complete(
-                Credential {
-                    secret: "test-key".into(),
-                    refresh_at: None,
-                },
-                1,
-            )
-            .await
-            .unwrap(),
-        LoginCompletion::Committed(_)
-    ));
-    let rev = config.catalog().await.unwrap().revision;
-    assert!(matches!(
-        config
-            .set_default_target(
-                serde_json::from_value(json!({
-                    "expectedCatalogRevision": rev,
-                    "target": {
-                        "connectionId": connection.connection_id,
-                        "modelId": "fixture-default"
-                    }
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap(),
-        CatalogMutationResult::Committed { .. }
-    ));
-    let id = connection.connection_id;
-    config.shutdown().await.unwrap();
-    id
+    setup_protocol_connections(
+        dir,
+        base_url,
+        &[ProtocolConnectionSpec {
+            slug: "driver-model-test",
+            provider: "openai-compatible",
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({
+                    "contextWindow": context_window,
+                    "codeMode": code_mode,
+                    "codeModeLanguage": "javascript",
+                    "apiProtocol": "openai-chat-completions",
+                }),
+            )],
+        }],
+    )
+    .await
+    .into_iter()
+    .next()
+    .expect("connection id")
 }
 
 #[test]
@@ -1354,6 +1266,10 @@ async fn active_background_cell_and_compacted_baseline_prefix_match_cold_reopen(
         run2_stats.inherited_hits >= 1,
         "expected Run 2 to inherit the compacted baseline prefix, got {run2_stats:?}"
     );
+    assert!(
+        run2_stats.inherited_wire_hits >= 1,
+        "expected Run 2 to inherit the compacted wire prefix, got {run2_stats:?}"
+    );
 
     let OpenedHost {
         host,
@@ -1773,4 +1689,1140 @@ async fn parallel_tool_images_retain_chat_wire_prefix_end_to_end() {
     host.shutdown().await.unwrap();
     drop(host);
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}
+
+async fn wait_execution_run(services: &NativeServices, session_id: &str, run_id: &Value) {
+    let target = json!({"kind": "run", "runId": run_id});
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for run completion"
+        );
+        let work = query(
+            services,
+            "work",
+            json!({"sessionId": session_id, "target": target}),
+        )
+        .await;
+        if work["kind"] == "delivered" {
+            let state = work["execution"]["state"]["kind"].as_str().unwrap();
+            if state == "completed" {
+                break;
+            }
+            assert!(
+                matches!(state, "admitted" | "running" | "waiting"),
+                "unexpected run state: {work}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for run readiness"
+        );
+        let ready = query(
+            services,
+            "workReadiness",
+            json!({"sessionId": session_id, "target": target}),
+        )
+        .await;
+        if ready["kind"] == "ready" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct ProtocolConnectionSpec<'a> {
+    slug: &'a str,
+    provider: &'a str,
+    default_model: &'a str,
+    models: Vec<(&'a str, Value)>,
+}
+
+async fn setup_protocol_connections(
+    dir: &std::path::Path,
+    base_url: &str,
+    specs: &[ProtocolConnectionSpec<'_>],
+) -> Vec<String> {
+    let root = Arc::new(
+        RootOwner::create(
+            &dir.join("root"),
+            &RootNamespaces {
+                ownership: dir.join("ownership"),
+                control: dir.join("control"),
+            },
+        )
+        .expect("create root"),
+    );
+    let config = Arc::new(ConfigurationStore::for_root(root).await.expect("open cfg"));
+    let mut ids = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let ProtocolConnectionSpec {
+            slug,
+            provider: provider_name,
+            default_model,
+            models,
+        } = spec;
+        let rev = config.catalog().await.unwrap().revision;
+        let provider = json!({
+            "packageId": "maka.providers",
+            "entryId": "maka.providers",
+            "scope": "profile",
+            "name": provider_name
+        });
+        let enabled_ids: Vec<&str> = models.iter().map(|(id, _)| *id).collect();
+        let mut overrides = serde_json::Map::new();
+        for (id, ov) in models {
+            overrides.insert((*id).to_owned(), ov.clone());
+        }
+        let CatalogMutationResult::Committed {
+            connection: Some(connection),
+            ..
+        } = config
+            .create_connection(
+                serde_json::from_value(json!({
+                    "expectedCatalogRevision": rev,
+                    "connection": {
+                        "slug": slug,
+                        "name": slug,
+                        "provider": provider,
+                        "configuration": {"baseUrl": base_url},
+                        "enabled": true,
+                        "enabledModelIds": enabled_ids,
+                        "modelOverrides": overrides,
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected committed connection for {slug}");
+        };
+        let LoginPreparation::Ready(login) = config
+            .prepare_oauth_login(
+                serde_json::from_value(json!({
+                    "expectedCredential": null,
+                    "attemptId": Uuid::new_v4(),
+                    "target": {
+                        "kind": "existing",
+                        "expected": {
+                            "connectionId": connection.connection_id,
+                            "revision": connection.revision,
+                            "provider": provider,
+                            "slug": slug,
+                            "configuration": {"baseUrl": base_url}
+                        },
+                        "configuration": {"baseUrl": base_url}
+                    },
+                    "authentication": {
+                        "method": "api-key",
+                        "input": {"apiKey": "test-key"}
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected ready login for {slug}");
+        };
+        assert!(login.claim().await.unwrap());
+        assert!(matches!(
+            login
+                .complete(
+                    Credential {
+                        secret: "test-key".into(),
+                        refresh_at: None,
+                    },
+                    1,
+                )
+                .await
+                .unwrap(),
+            LoginCompletion::Committed(_)
+        ));
+        if idx == 0 {
+            let rev = config.catalog().await.unwrap().revision;
+            assert!(matches!(
+                config
+                    .set_default_target(
+                        serde_json::from_value(json!({
+                            "expectedCatalogRevision": rev,
+                            "target": {
+                                "connectionId": connection.connection_id,
+                                "modelId": default_model
+                            }
+                        }))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+                CatalogMutationResult::Committed { .. }
+            ));
+        }
+        ids.push(connection.connection_id);
+    }
+    config.shutdown().await.unwrap();
+    ids
+}
+
+async fn close_opened_host(opened: OpenedHost) {
+    let OpenedHost {
+        host,
+        services,
+        store,
+    } = opened;
+    drop(services);
+    host.shutdown().await.unwrap();
+    drop(host);
+    Arc::try_unwrap(store)
+        .ok()
+        .expect("unique store")
+        .close()
+        .await
+        .unwrap();
+}
+
+fn normalize_session_id_bytes(raw: &[u8], from_session_id: &str, to_session_id: &str) -> Vec<u8> {
+    let text = String::from_utf8(raw.to_vec()).expect("UTF-8 JSON wire payload");
+    text.replace(from_session_id, to_session_id).into_bytes()
+}
+
+#[tokio::test]
+async fn cross_run_wire_prefix_reuses_and_matches_cold_reopen_for_all_protocols() {
+    let protocols = [
+        (
+            "openai-chat",
+            "openai-compatible",
+            "openai-chat-completions",
+            maka_mock_ai::Protocol::OpenaiChatCompletions,
+        ),
+        (
+            "openai-responses",
+            "openai-responses-compatible",
+            "openai-responses",
+            maka_mock_ai::Protocol::OpenaiResponsesHttp,
+        ),
+        (
+            "anthropic",
+            "anthropic-compatible",
+            "anthropic-messages",
+            maka_mock_ai::Protocol::AnthropicMessages,
+        ),
+    ];
+
+    let turns = [
+        ("Turn 1 question about alpha", "Turn 1 answer alpha"),
+        ("Turn 2 follow-up about beta", "Turn 2 answer beta"),
+        ("Turn 3 final check about gamma", "Turn 3 answer gamma"),
+    ];
+
+    for (label, provider_name, api_protocol, expected_wire_protocol) in protocols {
+        let ws_dir = tempfile::tempdir().unwrap();
+
+        let run_scenario = |cold_between_turns: bool| {
+            let ws_path = ws_dir.path().to_path_buf();
+            async move {
+                let captured = Arc::new(StdMutex::new(
+                    Vec::<(maka_mock_ai::Protocol, Vec<u8>)>::new(),
+                ));
+                let captured_c = captured.clone();
+                let turn_idx = Arc::new(AtomicUsize::new(0));
+                let turn_idx_c = turn_idx.clone();
+                let mock: MockAiServer = MockAiBuilder::new()
+                    .control(ControlPlaneConfig {
+                        models: vec![ModelEntry::simple("fixture-default")],
+                        ..Default::default()
+                    })
+                    .handler_fn(move |req: &NormalizedRequest, _ctx| {
+                        captured_c
+                            .lock()
+                            .unwrap()
+                            .push((req.protocol, req.raw_wire_bytes.to_vec()));
+                        let idx = turn_idx_c.fetch_add(1, Ordering::SeqCst);
+                        let reply = turns
+                            .get(idx)
+                            .map(|(_, answer)| *answer)
+                            .unwrap_or("fallback");
+                        TurnPlan::new()
+                            .push_text(reply)
+                            .with_usage(Usage::new(100 + idx as u64 * 50, 20))
+                            .finish(FinishReason::Stop)
+                    })
+                    .start()
+                    .await
+                    .expect("start mock");
+
+                let dir = tempfile::tempdir().unwrap();
+                let conn_ids = setup_protocol_connections(
+                    dir.path(),
+                    &mock.base_url(),
+                    &[ProtocolConnectionSpec {
+                        slug: label,
+                        provider: provider_name,
+                        default_model: "fixture-default",
+                        models: vec![(
+                            "fixture-default",
+                            json!({
+                                "contextWindow": 128_000,
+                                "codeMode": false,
+                                "apiProtocol": api_protocol,
+                            }),
+                        )],
+                    }],
+                )
+                .await;
+                let conn_id = conn_ids[0].clone();
+
+                let (mut opened, deployment) = open_host(dir.path(), &ws_path, None).await;
+                let created = mutate(
+                    &opened.services,
+                    "create",
+                    json!({
+                        "title": format!("Cross-Run Wire {label}"),
+                        "automaticTitle": false,
+                        "labels": [],
+                        "tools": [],
+                        "workspace": { "kind": "directory", "path": ws_path.to_string_lossy() },
+                        "backend": {
+                            "kind": "model",
+                            "connectionId": conn_id,
+                            "modelId": "fixture-default"
+                        }
+                    }),
+                )
+                .await;
+                let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+                let mut per_turn_stats = Vec::new();
+
+                for (idx, (prompt_text, _)) in turns.iter().enumerate() {
+                    if cold_between_turns && idx > 0 {
+                        close_opened_host(opened).await;
+                        (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+                    }
+                    let sent = mutate(
+                        &opened.services,
+                        "send",
+                        json!({"sessionId": session_id, "message": prompt_text}),
+                    )
+                    .await;
+                    wait_run(
+                        &opened.services,
+                        &session_id,
+                        sent["messageId"].as_str().unwrap(),
+                    )
+                    .await;
+                    per_turn_stats.push(replay_cache::take_session_prefix_stats(&session_id));
+                }
+
+                close_opened_host(opened).await;
+                let requests = captured.lock().unwrap().clone();
+                (session_id, per_turn_stats, requests)
+            }
+        };
+
+        let (warm_session, warm_stats, warm_reqs) = run_scenario(false).await;
+        let (cold_session, cold_stats, cold_reqs) = run_scenario(true).await;
+
+        assert_eq!(warm_reqs.len(), 3, "{label}: expected 3 warm requests");
+        assert_eq!(cold_reqs.len(), 3, "{label}: expected 3 cold requests");
+
+        for (idx, (proto, _)) in warm_reqs.iter().enumerate() {
+            let matches_proto = match expected_wire_protocol {
+                maka_mock_ai::Protocol::OpenaiResponsesHttp => matches!(
+                    *proto,
+                    maka_mock_ai::Protocol::OpenaiResponsesHttp
+                        | maka_mock_ai::Protocol::OpenaiResponsesWs
+                ),
+                other => *proto == other,
+            };
+            assert!(
+                matches_proto,
+                "{label}: turn {idx} hit unexpected protocol {proto:?} (expected {expected_wire_protocol:?})"
+            );
+        }
+
+        assert_eq!(
+            (
+                warm_stats[0].inherited_wire_hits,
+                warm_stats[0].inherited_wire_reused_messages,
+            ),
+            (0, 0),
+            "{label}: turn 1 must encode cold from message 0"
+        );
+        for (idx, expected_reused) in [(1usize, 2usize), (2usize, 4usize)] {
+            assert_eq!(
+                warm_stats[idx].inherited_hits,
+                1,
+                "{label}: turn {} must hit inherited prompt prefix, got {:?}",
+                idx + 1,
+                warm_stats[idx]
+            );
+            assert_eq!(
+                (
+                    warm_stats[idx].inherited_wire_hits,
+                    warm_stats[idx].inherited_wire_reused_messages,
+                ),
+                (1, expected_reused),
+                "{label}: turn {} must reuse {expected_reused} already-encoded messages in ChatWirePrefix::prepare, got {:?}",
+                idx + 1,
+                warm_stats[idx]
+            );
+            assert_eq!(
+                (
+                    cold_stats[idx].inherited_wire_hits,
+                    cold_stats[idx].inherited_wire_reused_messages,
+                ),
+                (0, 0),
+                "{label}: cold turn {} must encode from prior = None, got {:?}",
+                idx + 1,
+                cold_stats[idx]
+            );
+            let normalized_cold =
+                normalize_session_id_bytes(&cold_reqs[idx].1, &cold_session, &warm_session);
+            assert_eq!(
+                warm_reqs[idx].1,
+                normalized_cold,
+                "{label}: warm cross-run wire bytes on turn {} must match cold prior=None byte-for-byte",
+                idx + 1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cross_run_wire_prefix_invalidates_and_matches_cold_on_model_system_compaction_and_rollback()
+ {
+    let ws_dir = tempfile::tempdir().unwrap();
+
+    let run_sequence = |cold_between_turns: bool| {
+        let ws_path = ws_dir.path().to_path_buf();
+        async move {
+            let captured = Arc::new(StdMutex::new(Vec::<(bool, Vec<u8>)>::new()));
+            let captured_c = captured.clone();
+            let step_counter = Arc::new(AtomicUsize::new(0));
+            let step_counter_c = step_counter.clone();
+            let mock: MockAiServer = MockAiBuilder::new()
+                .control(ControlPlaneConfig {
+                    models: vec![
+                        ModelEntry::simple("fixture-chat-a"),
+                        ModelEntry::simple("fixture-chat-b"),
+                        ModelEntry::simple("fixture-responses"),
+                    ],
+                    ..Default::default()
+                })
+                .handler_fn(move |req: &NormalizedRequest, _ctx| {
+                    let is_summary = req
+                        .raw_wire_bytes
+                        .windows(b"CUSTOM_COMPACT_MARKER".len())
+                        .any(|w| w == b"CUSTOM_COMPACT_MARKER");
+                    captured_c
+                        .lock()
+                        .unwrap()
+                        .push((is_summary, req.raw_wire_bytes.to_vec()));
+                    if is_summary {
+                        return TurnPlan::new()
+                            .push_text("MANUAL_COMPACT_SUMMARY_BODY")
+                            .with_usage(Usage::new(200, 30))
+                            .finish(FinishReason::Stop);
+                    }
+                    let n = step_counter_c.fetch_add(1, Ordering::SeqCst);
+                    TurnPlan::new()
+                        .push_text(format!("REPLY_{n}"))
+                        .with_usage(Usage::new(120 + n as u64 * 20, 20))
+                        .finish(FinishReason::Stop)
+                })
+                .start()
+                .await
+                .expect("start mock");
+
+            let dir = tempfile::tempdir().unwrap();
+            let conn_ids = setup_protocol_connections(
+                dir.path(),
+                &mock.base_url(),
+                &[
+                    ProtocolConnectionSpec {
+                        slug: "chat-conn",
+                        provider: "openai-compatible",
+                        default_model: "fixture-chat-a",
+                        models: vec![
+                            (
+                                "fixture-chat-a",
+                                json!({
+                                    "contextWindow": 128_000,
+                                    "codeMode": false,
+                                    "apiProtocol": "openai-chat-completions",
+                                }),
+                            ),
+                            (
+                                "fixture-chat-b",
+                                json!({
+                                    "contextWindow": 128_000,
+                                    "codeMode": false,
+                                    "apiProtocol": "openai-chat-completions",
+                                }),
+                            ),
+                        ],
+                    },
+                    ProtocolConnectionSpec {
+                        slug: "responses-conn",
+                        provider: "openai-responses-compatible",
+                        default_model: "fixture-responses",
+                        models: vec![(
+                            "fixture-responses",
+                            json!({
+                                "contextWindow": 128_000,
+                                "codeMode": false,
+                                "apiProtocol": "openai-responses",
+                            }),
+                        )],
+                    },
+                ],
+            )
+            .await;
+            let chat_conn = conn_ids[0].clone();
+            let responses_conn = conn_ids[1].clone();
+
+            let (mut opened, deployment) = open_host(dir.path(), &ws_path, None).await;
+            let created = mutate(
+                &opened.services,
+                "create",
+                json!({
+                    "title": "Invalidation Matrix",
+                    "automaticTitle": false,
+                    "labels": [],
+                    "tools": [],
+                    "workspace": { "kind": "directory", "path": ws_path.to_string_lossy() },
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": chat_conn,
+                        "modelId": "fixture-chat-a"
+                    }
+                }),
+            )
+            .await;
+            let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+            let mut stats = Vec::new();
+
+            async fn send_turn(
+                opened: &OpenedHost,
+                sid: &str,
+                msg: &str,
+            ) -> replay_cache::PrefixReuseStats {
+                let sent = mutate(
+                    &opened.services,
+                    "send",
+                    json!({"sessionId": sid, "message": msg}),
+                )
+                .await;
+                wait_run(&opened.services, sid, sent["messageId"].as_str().unwrap()).await;
+                replay_cache::take_session_prefix_stats(sid)
+            }
+
+            // Turn 1: cold Chat model A.
+            stats.push(send_turn(&opened, &session_id, "T1 initial chat-a").await);
+
+            // Turn 2: switch to Chat model B (same wire codec, different model ID ->
+            // StepPromptPrefix misses on target_digest, WirePrefixHandoff MUST still hit).
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            let _ = mutate(
+                &opened.services,
+                "selectBackend",
+                json!({
+                    "sessionId": session_id,
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": chat_conn,
+                        "modelId": "fixture-chat-b"
+                    }
+                }),
+            )
+            .await;
+            stats.push(send_turn(&opened, &session_id, "T2 same-codec chat-b").await);
+
+            // Turn 3: switch to Responses protocol (codec changes -> wire handoff must miss and re-seed).
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            let _ = mutate(
+                &opened.services,
+                "selectBackend",
+                json!({
+                    "sessionId": session_id,
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": responses_conn,
+                        "modelId": "fixture-responses"
+                    }
+                }),
+            )
+            .await;
+            stats.push(send_turn(&opened, &session_id, "T3 switched to responses").await);
+
+            // Turn 4: follow-up on Responses -> must reuse the freshly seeded Responses wire.
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            stats.push(send_turn(&opened, &session_id, "T4 responses reuse").await);
+
+            // Turn 5: change system prompt -> prefix_identity at index 0 changes -> wire must miss and re-seed.
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            let current_sys = query(
+                &opened.services,
+                "systemPrompt",
+                json!({"sessionId": session_id}),
+            )
+            .await;
+            let set_sys = mutate(
+                &opened.services,
+                "setSystemPrompt",
+                json!({
+                    "sessionId": session_id,
+                    "expectedRevision": current_sys["revision"],
+                    "prompt": "Updated system instruction for invalidation check."
+                }),
+            )
+            .await;
+            assert_eq!(
+                set_sys["kind"], "committed",
+                "setSystemPrompt failed: {set_sys}"
+            );
+            stats.push(send_turn(&opened, &session_id, "T5 after system prompt change").await);
+
+            // Turn 6: follow-up with updated system prompt -> must hit wire reuse again.
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            stats.push(send_turn(&opened, &session_id, "T6 reuse after system change").await);
+
+            // Manual compaction -> Turn 7 must miss pre-compaction wire and match cold byte-for-byte.
+            let compacted = mutate(
+                &opened.services,
+                "compact",
+                json!({
+                    "sessionId": session_id,
+                    "model": {
+                        "connectionId": responses_conn,
+                        "modelId": "fixture-responses"
+                    },
+                    "thinkingLevel": null,
+                    "prompt": "CUSTOM_COMPACT_MARKER"
+                }),
+            )
+            .await;
+            assert_eq!(compacted["kind"], "started", "compact failed: {compacted}");
+            wait_execution_run(
+                &opened.services,
+                &session_id,
+                &compacted["execution"]["runId"],
+            )
+            .await;
+            let _ = replay_cache::take_session_prefix_stats(&session_id);
+
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            stats.push(send_turn(&opened, &session_id, "T7 after manual compaction").await);
+
+            // Turn 8: follow-up after compaction -> must hit post-compaction wire reuse.
+            if cold_between_turns {
+                close_opened_host(opened).await;
+                (opened, _) = open_host(dir.path(), &ws_path, Some(deployment)).await;
+            }
+            stats.push(send_turn(&opened, &session_id, "T8 reuse after compaction").await);
+
+            close_opened_host(opened).await;
+            let main_reqs: Vec<Vec<u8>> = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(is_summary, _)| !*is_summary)
+                .map(|(_, bytes)| bytes.clone())
+                .collect();
+            (session_id, stats, main_reqs)
+        }
+    };
+
+    let (warm_session, warm_stats, warm_reqs) = run_sequence(false).await;
+    let (cold_session, cold_stats, cold_reqs) = run_sequence(true).await;
+
+    assert_eq!(warm_reqs.len(), 8, "expected 8 main warm requests");
+    assert_eq!(cold_reqs.len(), 8, "expected 8 main cold requests");
+
+    assert_eq!(
+        warm_stats[1].inherited_hits, 0,
+        "model switch must miss StepPromptPrefix, got {:?}",
+        warm_stats[1]
+    );
+    assert_eq!(
+        warm_stats[1].inherited_wire_hits, 1,
+        "StepPromptPrefix miss must not discard WirePrefixHandoff on same codec, got {:?}",
+        warm_stats[1]
+    );
+    assert_eq!(
+        warm_stats[2].inherited_wire_hits, 0,
+        "codec change must miss"
+    );
+    assert_eq!(
+        warm_stats[3].inherited_wire_hits, 1,
+        "turn after codec change must hit"
+    );
+    assert_eq!(
+        warm_stats[4].inherited_wire_hits, 0,
+        "system prompt change must miss"
+    );
+    assert_eq!(
+        warm_stats[5].inherited_wire_hits, 1,
+        "turn after system prompt change must hit"
+    );
+    assert_eq!(
+        warm_stats[6].inherited_wire_hits, 0,
+        "compaction must invalidate pre-compaction wire"
+    );
+    assert_eq!(
+        warm_stats[7].inherited_wire_hits, 1,
+        "turn after compaction must hit"
+    );
+
+    for idx in 0..8 {
+        assert_eq!(
+            cold_stats[idx].inherited_wire_hits,
+            0,
+            "cold turn {} must encode from prior=None",
+            idx + 1
+        );
+        let normalized_cold =
+            normalize_session_id_bytes(&cold_reqs[idx], &cold_session, &warm_session);
+        assert_eq!(
+            warm_reqs[idx],
+            normalized_cold,
+            "turn {} warm wire payload must match cold prior=None byte-for-byte",
+            idx + 1
+        );
+    }
+
+    // History rollback & diverged prefix boundary check on WirePrefixHandoff::extend:
+    let resources = ModelPreparationResources::new(
+        maka_capabilities::model_preparation::PreparationPolicy::default(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (prep_root, prep_lease, io) = test_preparation_io(dir.path()).await;
+    let provider = test_chat_provider_config();
+    let options = json!({});
+    let settings = maka_agent_engine::preparation::PromptSettings {
+        operation: maka_agent_facts::context::ModelOperation::Inference,
+        codex: None,
+        language: maka_agent_facts::language::Language::EN,
+        provider: &provider,
+        options: &options,
+        context_window: None,
+        tool_choice: maka_agent_facts::model::request::ToolChoiceMode::Auto,
+    };
+    let cancel = CancellationToken::new();
+    let settings_ref = &settings;
+    let make_snapshot = |msgs: Vec<maka_model::prompt::Message>| {
+        let io = io.clone();
+        let resources = resources.clone();
+        let cancel = cancel.clone();
+        async move {
+            let mut builder = preparation::PromptBuilder::new(io, resources, &cancel)
+                .await
+                .unwrap();
+            for m in msgs {
+                builder.append(m).await.unwrap();
+            }
+            let (prompt, snapshot) = preparation::prepare_dispatch_prompt(
+                builder,
+                settings_ref,
+                &cancel,
+                Arc::new("sys".into()),
+            )
+            .await
+            .unwrap();
+            (prompt, snapshot.expect("shared snapshot"))
+        }
+    };
+
+    let assistant_msg = |text: &str| maka_model::prompt::Message::Assistant {
+        content: vec![maka_model::prompt::AssistantPart::Text {
+            text: text.into(),
+            provider_options: None,
+        }],
+        provider_options: None,
+    };
+    let (mut p_base, snap_base) = make_snapshot(vec![
+        maka_model::prompt::Message::user("u1"),
+        assistant_msg("a1"),
+    ])
+    .await;
+    let base_wire = snap_base
+        .prepare_chat_wire(&mut p_base, &settings, &[], None, &cancel)
+        .await
+        .unwrap()
+        .expect("base wire");
+    let base_root = snap_base
+        .prefix_identity(base_wire.messages())
+        .await
+        .unwrap()
+        .expect("base root");
+    let owner = maka_agent_facts::durable::RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+    };
+    let encoding =
+        maka_model::WireEncoding::new(settings.language, settings.provider, settings.options, &[])
+            .unwrap();
+    let mk_handoff = |wire: maka_model::ChatWirePrefix| {
+        wire_prefix::WirePrefixHandoff::from_parts(
+            owner.clone(),
+            "sess-1".into(),
+            wire,
+            base_root.clone(),
+        )
+    };
+
+    drop(snap_base);
+    drop(base_wire);
+    p_base.close().await.unwrap();
+    drop(p_base);
+
+    let other_owner = maka_agent_facts::durable::RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: owner.namespace.clone(),
+    };
+    let cases = [
+        (
+            "rolled-back shorter history",
+            &owner,
+            "sess-1",
+            encoding.codec(),
+            vec![maka_model::prompt::Message::user("u1")],
+        ),
+        (
+            "diverged history prefix",
+            &owner,
+            "sess-1",
+            encoding.codec(),
+            vec![
+                maka_model::prompt::Message::user("u1-edited"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+        (
+            "owner mismatch",
+            &other_owner,
+            "sess-1",
+            encoding.codec(),
+            vec![
+                maka_model::prompt::Message::user("u1"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+        (
+            "session mismatch",
+            &owner,
+            "sess-other",
+            encoding.codec(),
+            vec![
+                maka_model::prompt::Message::user("u1"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+        (
+            "codec mismatch",
+            &owner,
+            "sess-1",
+            "different-codec",
+            vec![
+                maka_model::prompt::Message::user("u1"),
+                assistant_msg("a1"),
+                maka_model::prompt::Message::user("u2"),
+            ],
+        ),
+    ];
+    for (case_label, check_owner, check_session, check_codec, target_msgs) in cases {
+        let (mut p_tmp, snap_tmp) = make_snapshot(vec![
+            maka_model::prompt::Message::user("u1"),
+            assistant_msg("a1"),
+        ])
+        .await;
+        let tmp_wire = snap_tmp
+            .prepare_chat_wire(&mut p_tmp, &settings, &[], None, &cancel)
+            .await
+            .unwrap()
+            .expect("tmp wire");
+        drop(snap_tmp);
+        let (p_target, snap_target) = make_snapshot(target_msgs).await;
+        assert!(
+            mk_handoff(tmp_wire)
+                .extend(check_owner, check_session, check_codec, &snap_target)
+                .await
+                .unwrap()
+                .is_none(),
+            "{case_label} must reject wire handoff"
+        );
+        drop(snap_target);
+        p_target.close().await.unwrap();
+        drop(p_target);
+        p_tmp.close().await.unwrap();
+        drop(p_tmp);
+    }
+    drop(io);
+    prep_lease.finish();
+    Arc::try_unwrap(prep_root)
+        .ok()
+        .expect("unique prep root")
+        .close()
+        .await
+        .unwrap();
+}
+
+async fn test_preparation_io(
+    dir: &std::path::Path,
+) -> (
+    Arc<RootStore>,
+    maka_event_log::root_store::SessionWorkLease,
+    maka_agent_engine::preparation::PreparationIo,
+) {
+    let owner_root = Arc::new(
+        RootOwner::create(
+            &dir.join("prep-root"),
+            &RootNamespaces {
+                ownership: dir.join("prep-ownership"),
+                control: dir.join("prep-control"),
+            },
+        )
+        .expect("create prep root"),
+    );
+    let catalog: Vec<maka_event_log::migration::Migration> = ROOT_MIGRATIONS.to_vec();
+    let root = Arc::new(RootStore::open(owner_root, &catalog).await.unwrap());
+    let session = root
+        .create_session("wire-prefix-test", "fp-wire", &json!({}), 1)
+        .await
+        .unwrap();
+    let (work_lease, _effects) = session
+        .work_scope(None)
+        .await
+        .unwrap()
+        .accept(CancellationToken::new());
+    let io = maka_agent_engine::preparation::PreparationIo::new(&work_lease.store()).unwrap();
+    (root, work_lease, io)
+}
+
+fn test_chat_provider_config() -> maka_model::ProviderConfig {
+    maka_model::ProviderConfig {
+        adapter: None,
+        connection_id: None,
+        capabilities: Default::default(),
+        input_modalities: Default::default(),
+        media_transport: Default::default(),
+        image_input: None,
+        network: maka_network::Policy::default(),
+        kind: maka_model::ProviderKind::OpenaiChatCompletions,
+        model: "gpt-test".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        auth: maka_model::ProviderAuth::ApiKey("key".into()),
+        headers: Default::default(),
+        body_overlay: None,
+        request_compression: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
+    let resources = ModelPreparationResources::new(
+        maka_capabilities::model_preparation::PreparationPolicy::default(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (prep_root, prep_lease, io) = test_preparation_io(dir.path()).await;
+    let provider = test_chat_provider_config();
+    let options = json!({});
+    let settings = maka_agent_engine::preparation::PromptSettings {
+        operation: maka_agent_facts::context::ModelOperation::Inference,
+        codex: None,
+        language: maka_agent_facts::language::Language::EN,
+        provider: &provider,
+        options: &options,
+        context_window: None,
+        tool_choice: maka_agent_facts::model::request::ToolChoiceMode::Auto,
+    };
+    let cancel = CancellationToken::new();
+    let owner = maka_agent_facts::durable::RunOwner {
+        deployment: Uuid::new_v4(),
+        namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::new_v4()]),
+    };
+
+    let settings_ref = &settings;
+    let make_wire_handoff =
+        |session: String,
+         payload: &str,
+         res: &ModelPreparationResources,
+         io: &maka_agent_engine::preparation::PreparationIo| {
+            let owner = owner.clone();
+            let payload = payload.to_owned();
+            let res = res.clone();
+            let io = io.clone();
+            let cancel = cancel.clone();
+            async move {
+                let mut builder = preparation::PromptBuilder::new(io, res.clone(), &cancel)
+                    .await
+                    .unwrap();
+                builder
+                    .append(maka_model::prompt::Message::user(payload))
+                    .await
+                    .unwrap();
+                let (mut prompt, snapshot) = preparation::prepare_dispatch_prompt(
+                    builder,
+                    settings_ref,
+                    &cancel,
+                    Arc::new("sys".into()),
+                )
+                .await
+                .unwrap();
+                let snapshot = snapshot.expect("snapshot");
+                let wire = snapshot
+                    .prepare_chat_wire(&mut prompt, settings_ref, &[], None, &cancel)
+                    .await
+                    .unwrap()
+                    .expect("wire");
+                let root = snapshot
+                    .prefix_identity(wire.messages())
+                    .await
+                    .unwrap()
+                    .expect("root");
+                prompt.close().await.unwrap();
+                let handoff =
+                    wire_prefix::WirePrefixHandoff::from_parts(owner, session, wire, root);
+                let bytes = handoff.heap_bytes();
+                res.retain_idle(handoff, bytes)
+                    .expect("retain wire handoff")
+            }
+        };
+
+    // 1. Over 64 concurrent sessions (96) must all survive without a 64-entry cap.
+    let handoffs = replay_cache::PromptHandoffs::default();
+    for i in 0..96usize {
+        let cached = make_wire_handoff(format!("sess-{i}"), "hello", &resources, &io).await;
+        handoffs.put(None, Some(cached));
+    }
+    assert_eq!(
+        handoffs.len(),
+        96,
+        "all 96 concurrent sessions must remain indexed in PromptHandoffs"
+    );
+    for i in 0..96usize {
+        let taken = handoffs
+            .take(&owner, &format!("sess-{i}"))
+            .unwrap_or_else(|| panic!("session sess-{i} must not be evicted by a 64-entry cap"));
+        assert!(
+            taken.wire.and_then(|w| w.take()).is_some(),
+            "session sess-{i} wire handle must still be retained"
+        );
+    }
+    assert_eq!(handoffs.len(), 0);
+
+    // 2. Multi-round sweep after >= 64 live entries survive sweep #1:
+    //    real Resident::admit() partial FIFO eviction + continuous unique-session puts
+    //    must keep sweeping dead entries and converge map capacity instead of stalling.
+    let tight_res =
+        ModelPreparationResources::new(maka_capabilities::model_preparation::PreparationPolicy {
+            staging_bytes: 2 * 1024 * 1024,
+            resident_bytes: 2 * 1024 * 1024,
+            progress_bytes: 512 * 1024,
+            work_bytes: 256 * 1024,
+        })
+        .unwrap();
+    let payload_8k = "x".repeat(8 * 1024);
+    let sweep_handoffs = replay_cache::PromptHandoffs::default();
+
+    // Seed 80 distinct live sessions so sweep #1 (at put 64) leaves >= 64 live entries.
+    let mut next_id = 0usize;
+    for _ in 0..80 {
+        let cached =
+            make_wire_handoff(format!("sweep-{next_id}"), &payload_8k, &tight_res, &io).await;
+        sweep_handoffs.put(None, Some(cached));
+        next_id += 1;
+    }
+    assert_eq!(
+        sweep_handoffs.len(),
+        80,
+        "all 80 seeded sessions must survive sweep #1"
+    );
+
+    // Trigger real Resident::admit() partial FIFO eviction and keep inserting unique sessions
+    // across 4 subsequent sweep rounds (400 unique sessions total).
+    for _round in 0..4 {
+        let staged = tight_res.reserve_staging(64 * 1024).await.unwrap();
+        let active = staged.promote(1_600 * 1024).await.unwrap();
+        drop(active);
+        for _ in 0..80 {
+            let cached =
+                make_wire_handoff(format!("sweep-{next_id}"), &payload_8k, &tight_res, &io).await;
+            sweep_handoffs.put(None, Some(cached));
+            next_id += 1;
+        }
+    }
+    assert!(
+        sweep_handoffs.len() < 200,
+        "dead entries from 400 unique sessions must be reclaimed across subsequent sweeps, got len={}",
+        sweep_handoffs.len()
+    );
+    let latest_id = next_id - 1;
+    let latest = sweep_handoffs
+        .take(&owner, &format!("sweep-{latest_id}"))
+        .expect("most recent session must remain indexed");
+    assert!(
+        latest.wire.and_then(|w| w.take()).is_some(),
+        "most recent session wire must still be retained"
+    );
+
+    // Evict nearly everything and push one more sweep to verify HashMap capacity converges.
+    let staged = tight_res.reserve_staging(64 * 1024).await.unwrap();
+    let active = staged.promote(2 * 1024 * 1024 - 64 * 1024).await.unwrap();
+    drop(active);
+    let live_budget = sweep_handoffs.len().max(64);
+    for _ in 0..=live_budget {
+        let cached =
+            make_wire_handoff(format!("post-evict-{next_id}"), "hello", &resources, &io).await;
+        sweep_handoffs.put(None, Some(cached));
+        next_id += 1;
+    }
+    assert!(
+        sweep_handoffs.len() <= live_budget + 8,
+        "post-eviction sweep must clear evicted entries, got len={}",
+        sweep_handoffs.len()
+    );
+    assert!(
+        sweep_handoffs.capacity() <= 512,
+        "HashMap capacity must stay bounded after sweep shrink, got capacity={}",
+        sweep_handoffs.capacity()
+    );
+    drop(sweep_handoffs);
+    drop(handoffs);
+    drop(io);
+    prep_lease.finish();
+    Arc::try_unwrap(prep_root)
+        .ok()
+        .expect("unique prep root")
+        .close()
+        .await
+        .unwrap();
 }

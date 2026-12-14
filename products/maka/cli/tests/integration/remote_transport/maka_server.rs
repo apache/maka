@@ -33,7 +33,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use maka_host_runtime::application::host::{Client, PeerId};
+use maka_host_runtime::application::host::Client;
 use maka_remote_pairing::{DeviceIdentity, parse_peer_id};
 use maka_remote_transport::{
     PeerAccessRevoked, PeerConnection, PeerEndpoint, Relay, TlsTrust,
@@ -887,21 +887,6 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         let after = Client::status(&socket, Some(before.epoch)).await.unwrap();
         assert_eq!((after.pid, after.epoch), (before.pid, before.epoch));
         let live_peer = joined["peerId"].as_str().unwrap();
-        let local_membership: Value = serde_json::from_slice(
-            &tokio::fs::read(sandbox.root.join("maka-server.json"))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(local_membership["peerId"], live_peer);
-        assert_eq!(local_membership["serverUrl"], origin.as_str());
-        assert!(
-            local_membership["serverUrls"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(unreachable))
-        );
-        let live_token = local_membership["hostToken"].as_str().unwrap();
 
         let retired = DeviceIdentity::generate().unwrap();
         let retired_root: RegisteredRootId = "21".repeat(32).parse().unwrap();
@@ -973,6 +958,24 @@ async fn running_host_joins_and_disconnects_a_revoked_host() {
         wait_for_grant(&socket, local.epoch(), &retired_peer).await;
         wait_for_grant(&socket, local.epoch(), &device.public_key().to_string()).await;
         let device_connection = connect(&device_endpoint, live_peer).await;
+
+        // The running Host starts the peer transport only after applying its first heartbeat.
+        let local_membership: Value = serde_json::from_slice(
+            &tokio::fs::read(sandbox.root.join("maka-server.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(local_membership["peerId"], live_peer);
+        assert_eq!(local_membership["serverUrl"], origin.as_str());
+        assert!(
+            local_membership["serverUrls"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(unreachable))
+        );
+        let live_token = local_membership["hostToken"].as_str().unwrap();
+
         let retired_connection = retired_endpoint
             .connect(&parse_peer_id(live_peer).unwrap())
             .await

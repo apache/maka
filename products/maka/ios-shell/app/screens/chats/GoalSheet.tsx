@@ -23,6 +23,8 @@ import {
   effect,
   computed,
   fontScale,
+  Keyboard,
+  safeArea,
   signal,
   Text,
   token,
@@ -32,6 +34,7 @@ import {
   type ScrollRef,
 } from 'nsh';
 import { AlertDialog, Input } from 'nsh/base';
+import { InputAccessoryView } from 'nsh/mobile';
 import type { AgentGoalDetail } from '../../bridge';
 import { trimHostWhitespace } from '../../hostText';
 import { currentLocale, formatCount, tr } from '../../locale';
@@ -44,7 +47,7 @@ import {
 } from '../../state/goal';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton } from '../../ui';
+import { ActionButton, Button, Icon } from '../../ui';
 import { ChatSheet } from './ChatSheet';
 
 type Edit =
@@ -114,26 +117,40 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
     if (form() && current()) backToDetails();
     else props.onClose();
   };
-  const cancelGoal = async () => {
+  const finishGoal = async (command: 'complete' | 'cancel') => {
     const expected = current();
     if (!expected || disabled()) return;
+    const cancel = command === 'cancel';
     confirming.set(true);
     try {
       const { action } = await AlertDialog.show({
-        title: tr('Cancel this goal?'),
+        title: cancel ? tr('Cancel this goal?') : tr('Mark this goal complete?'),
         description: tr('The agent won’t start any more turns for this goal.'),
         actions: [
-          { id: 'keep', label: tr('Keep Goal'), role: 'cancel' },
-          { id: 'cancel-goal', label: tr('Cancel Goal'), role: 'destructive' },
+          { id: 'keep', label: cancel ? tr('Keep Goal') : tr('Cancel'), role: 'cancel' },
+          {
+            id: 'confirm',
+            label: cancel ? tr('Cancel Goal') : tr('Mark Complete'),
+            role: cancel ? 'destructive' : 'default',
+          },
         ],
       });
-      if (action === 'cancel-goal') await goal.change({ action: 'cancel', expected });
+      if (action === 'confirm') await goal.change({ action: command, expected });
     } finally {
       confirming.set(false);
     }
   };
 
   const parsed = () => parseGoalBudget(budget());
+  const submitTitle = () => {
+    const editing = form();
+    if (!editing || editing.kind === 'create') return tr('Start Goal');
+    if (editing.kind === 'resume')
+      return parsed() === null ? tr('Remove Limit & Resume') : tr('Resume Goal');
+    return editing.expected.tokenBudget != null && parsed() === null
+      ? tr('Remove Limit')
+      : tr('Save Budget');
+  };
   const sameRecord = () =>
     form()?.expected?.id === current()?.id && form()?.expected?.revision === current()?.revision;
   const valid = () => {
@@ -192,12 +209,18 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
     const message = goal.notice();
     if (message) announce(message);
   });
-  const applyToCurrent = (action: 'complete' | 'dismiss' | 'pause' | 'resume') => {
+  const applyToCurrent = (action: 'dismiss' | 'pause' | 'resume') => {
     const expected = current();
     if (expected && !disabled()) void goal.change({ action, expected });
   };
   const limited = () => current()?.status === 'budget_limited';
   const usageMissing = () => !!current()?.consumed.missing;
+  const resumeHint = () =>
+    usageMissing()
+      ? tr('Usage is incomplete. To resume now, remove the limit.')
+      : tr('Set a limit above {count} tokens used, or leave it blank for no limit.', {
+          count: current()!.consumed.known,
+        });
   const done = () => current() !== null && terminalGoal(current()!);
   const retryTime = () => {
     const record = current();
@@ -297,19 +320,36 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
               readonly={disabled()}
               onChange={editBudget}
             />
-            <If when={parsed() === undefined}>
+            <InputAccessoryView
+              nativeID={goalAccessory}
+              style={{
+                backgroundColor: token('grouped-bg'),
+                alignItems: 'flex-end',
+                paddingRight: Math.max(spacing.pageX, safeArea().right),
+              }}
+            >
+              <Button
+                testID="goal-dismiss-keyboard"
+                accessibilityLabel={tr('Dismiss keyboard')}
+                onPress={() => Keyboard.dismiss()}
+                style={{
+                  width: spacing.rowMinHeight,
+                  height: spacing.rowMinHeight,
+                  borderRadius: spacing.controlRadius,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                <Icon name="keyboardDown" color={token('foreground')} size={18} />
+              </Button>
+            </InputAccessoryView>
+            <If when={parsed() === undefined && !(form()?.kind === 'resume' && usageMissing())}>
               <GoalHint alert>
                 {tr('Enter a positive whole number, or leave it blank for no limit.')}
               </GoalHint>
             </If>
-            <If when={form()?.kind === 'resume'}>
-              <GoalHint>
-                {usageMissing()
-                  ? tr('Usage is incomplete. To resume now, remove the limit.')
-                  : tr('Set a limit above {count} tokens used, or leave it blank for no limit.', {
-                      count: current()!.consumed.known,
-                    })}
-              </GoalHint>
+            <If when={form()?.kind === 'resume' && sameRecord()}>
+              <GoalHint alert={parsed() === undefined}>{resumeHint()}</GoalHint>
             </If>
             <If when={creating()}>
               <GoalHint>
@@ -323,13 +363,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
             </If>
             <GoalAction
               id="save"
-              title={
-                creating()
-                  ? tr('Start Goal')
-                  : form()?.kind === 'resume'
-                    ? tr('Resume Goal')
-                    : tr('Save Budget')
-              }
+              title={submitTitle()}
               primary
               disabled={disabled() || !valid()}
               onPress={() => void submit()}
@@ -370,50 +404,31 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                   />
                 </If>
                 <If when={limited()}>
-                  <GoalHint>
-                    {usageMissing()
-                      ? tr('Usage is incomplete. To resume now, remove the limit.')
-                      : tr(
-                          'Set a limit above {count} tokens used, or leave it blank for no limit.',
-                          { count: current()!.consumed.known },
-                        )}
-                  </GoalHint>
-                  <If
-                    when={usageMissing()}
-                    else={
-                      <GoalAction
-                        id="adjust"
-                        title={tr('Adjust Budget & Resume')}
-                        primary
-                        disabled={disabled()}
-                        onPress={() => begin({ kind: 'resume', expected: current()! })}
-                      />
-                    }
-                  >
-                    <GoalAction
-                      id="remove-limit"
-                      title={tr('Remove Limit & Resume')}
-                      primary
-                      disabled={disabled()}
-                      onPress={() =>
-                        void goal.change({
-                          action: 'resume',
-                          expected: current()!,
-                          tokenBudget: null,
-                        })
-                      }
-                    />
-                  </If>
-                </If>
-                <If when={!done() && !limited()}>
+                  <GoalHint>{resumeHint()}</GoalHint>
                   <GoalAction
-                    id="toggle"
-                    title={current()!.status === 'active' ? tr('Pause Goal') : tr('Resume Goal')}
+                    id="adjust"
+                    title={tr('Adjust Budget & Resume')}
                     primary
                     disabled={disabled()}
-                    onPress={() =>
-                      applyToCurrent(current()?.status === 'active' ? 'pause' : 'resume')
-                    }
+                    onPress={() => begin({ kind: 'resume', expected: current()! })}
+                  />
+                </If>
+                <If when={current()!.status === 'active'}>
+                  <GoalAction
+                    id="toggle"
+                    title={tr('Pause Goal')}
+                    primary
+                    disabled={disabled()}
+                    onPress={() => applyToCurrent('pause')}
+                  />
+                </If>
+                <If when={!done() && !limited() && current()!.status !== 'active'}>
+                  <GoalAction
+                    id="toggle"
+                    title={tr('Resume Goal')}
+                    primary
+                    disabled={disabled()}
+                    onPress={() => applyToCurrent('resume')}
                   />
                 </If>
               </View>
@@ -455,7 +470,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                     id="complete"
                     title={tr('Mark Complete')}
                     disabled={disabled()}
-                    onPress={() => applyToCurrent('complete')}
+                    onPress={() => void finishGoal('complete')}
                   />
                 </If>
                 <If when={!done()}>
@@ -464,7 +479,7 @@ export function GoalSheet(props: { goal: GoalController; onClose: () => void }) 
                     title={tr('Cancel Goal')}
                     destructive
                     disabled={disabled()}
-                    onPress={() => void cancelGoal()}
+                    onPress={() => void finishGoal('cancel')}
                   />
                 </If>
                 <If when={done() && !current()!.pending && !current()!.dismissed}>
@@ -507,6 +522,8 @@ function GoalAction(props: {
   );
 }
 
+const goalAccessory = 'maka-goal-keyboard';
+
 function GoalField(props: {
   label: string;
   testID: string;
@@ -524,6 +541,8 @@ function GoalField(props: {
         accessibilityLabel={props.label}
         value={props.value}
         multiline={props.multiline}
+        ios={{ inputAccessoryViewID: goalAccessory }}
+        placeholder={props.multiline ? undefined : tr('Unlimited')}
         keyboardType={props.multiline ? 'default' : 'number-pad'}
         readonly={props.readonly}
         onChange={({ value }) => props.onChange(value)}

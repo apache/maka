@@ -58,10 +58,11 @@ impl ProbeSpec {
         config: &NativeCommand,
         cwd: &str,
     ) -> Self {
+        let args = resolved.args();
         Self {
             executable: resolved.executable,
             cwd: cwd.to_owned(),
-            args: config.args.clone(),
+            args,
             env: config.env.clone(),
         }
     }
@@ -689,6 +690,7 @@ pub(super) async fn discover(
                 "models": {"kind": "unavailable"},
             }));
         }
+        #[cfg(windows)]
         runtime::Resolution::UnsupportedBatch => {
             return Ok(json!({
                 "runtime": id,
@@ -1037,10 +1039,9 @@ fn parse_quota_window(window: &str) -> Option<UsagePeriod> {
         hours.saturating_mul(3600)
     } else if let Some(mins) = w.strip_suffix('m').and_then(|n| n.parse::<u32>().ok()) {
         mins.saturating_mul(60)
-    } else if let Some(days) = w.strip_suffix('d').and_then(|n| n.parse::<u32>().ok()) {
-        days.saturating_mul(24 * 3600)
     } else {
-        return None;
+        let days = w.strip_suffix('d').and_then(|n| n.parse::<u32>().ok())?;
+        days.saturating_mul(24 * 3600)
     };
     (seconds > 0).then_some(UsagePeriod::Duration { seconds })
 }
@@ -2182,33 +2183,33 @@ impl V2TurnProjection {
                     self.completed = false;
                     self.awaiting_steer_turn = false;
                 }
-                acp_v2::StateUpdate::Idle(idle) => {
-                    if self.running || self.prompt_submitted || !self.user_messages.is_empty() {
-                        if let Some(usage) = idle.usage {
-                            sink.emit(Output::TurnUsage {
-                                usage: TurnUsage {
-                                    tokens: ModelUsage {
-                                        input_tokens: Some(usage.input_tokens),
-                                        output_tokens: Some(usage.output_tokens),
-                                        cache_read_tokens: usage.cached_read_tokens,
-                                        cache_write_tokens: usage.cached_write_tokens,
-                                        reasoning_tokens: usage.thought_tokens,
-                                    },
-                                    total_tokens: Some(usage.total_tokens),
-                                    duration_ms: None,
+                acp_v2::StateUpdate::Idle(idle)
+                    if self.running || self.prompt_submitted || !self.user_messages.is_empty() =>
+                {
+                    if let Some(usage) = idle.usage {
+                        sink.emit(Output::TurnUsage {
+                            usage: TurnUsage {
+                                tokens: ModelUsage {
+                                    input_tokens: Some(usage.input_tokens),
+                                    output_tokens: Some(usage.output_tokens),
+                                    cache_read_tokens: usage.cached_read_tokens,
+                                    cache_write_tokens: usage.cached_write_tokens,
+                                    reasoning_tokens: usage.thought_tokens,
                                 },
-                            })
-                            .await?;
-                        }
-                        if self.pending_steers.pop_first().is_some() {
-                            self.completed = false;
-                            self.running = false;
-                            self.stop_reason = None;
-                            self.awaiting_steer_turn = true;
-                        } else {
-                            self.completed = true;
-                            self.stop_reason = idle.stop_reason;
-                        }
+                                total_tokens: Some(usage.total_tokens),
+                                duration_ms: None,
+                            },
+                        })
+                        .await?;
+                    }
+                    if self.pending_steers.pop_first().is_some() {
+                        self.completed = false;
+                        self.running = false;
+                        self.stop_reason = None;
+                        self.awaiting_steer_turn = true;
+                    } else {
+                        self.completed = true;
+                        self.stop_reason = idle.stop_reason;
                     }
                 }
                 _ => {}

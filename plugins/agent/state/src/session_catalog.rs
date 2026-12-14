@@ -138,6 +138,12 @@ pub struct Page {
     pub next_cursor: Option<String>,
     pub previous_cursor: Option<String>,
 }
+#[derive(Clone, Debug)]
+pub struct IdPage {
+    pub revision: String,
+    pub sessions: Vec<Record>,
+    pub next_after_id: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[expect(
@@ -229,6 +235,24 @@ impl SessionCatalog {
                 expected_revision: expected_revision.clone(),
                 position: position.clone(),
                 filter: filter.clone(),
+                limit,
+            })
+        })
+        .await
+    }
+    pub async fn page_by_id(
+        &self,
+        id_prefix: Option<String>,
+        expected_revision: Option<String>,
+        after_id: Option<String>,
+        limit: u32,
+    ) -> Result<IdPage, StoreError> {
+        crate::session_history::snapshot::run_with_snapshot_rebuild(self.stop.as_ref(), || {
+            self.data.query(ReadPageById {
+                catalog: self.clone(),
+                id_prefix: id_prefix.clone(),
+                expected_revision: expected_revision.clone(),
+                after_id: after_id.clone(),
                 limit,
             })
         })
@@ -337,6 +361,19 @@ impl Query for ReadPage {
     type Output = crate::session_history::snapshot::IndexedRead<Page>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         query::page(c, self)
+    }
+}
+struct ReadPageById {
+    catalog: SessionCatalog,
+    id_prefix: Option<String>,
+    expected_revision: Option<String>,
+    after_id: Option<String>,
+    limit: u32,
+}
+impl Query for ReadPageById {
+    type Output = crate::session_history::snapshot::IndexedRead<IdPage>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        query::page_by_id(c, self)
     }
 }
 pub struct ControlStatement(SessionCatalog, String, ControlCommand);

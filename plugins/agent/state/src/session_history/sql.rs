@@ -708,7 +708,7 @@ pub(super) fn validate_source_record(
             "canonical history header identity differs from its original fact",
         ));
     }
-    if admission_sequence(c, run)? != admission || fact_scope(c, record)? != *scope {
+    if admission_sequence(c, run)? != admission {
         return Err(invalid(
             "canonical history header scope differs from its original fact",
         ));
@@ -742,13 +742,26 @@ pub(super) fn validate_source_record(
                 ))
             },
         )?;
-    if owner != actual_owner
-        || session != actual_session
-        || kind != record.fact.kind()
-        || locator != tool_locator(record).map(|value| value.0)
+    if owner != actual_owner || session != actual_session {
+        return Err(invalid(
+            "canonical history namespace differs from its original fact",
+        ));
+    }
+    validate_source_fields(c, record, scope, &kind, locator.as_deref())
+}
+pub(super) fn validate_source_fields(
+    c: &Connection,
+    record: &RecordedFact,
+    scope: &HistoryScope,
+    kind: &str,
+    locator: Option<&str>,
+) -> Result<(), StoreError> {
+    if kind != record.fact.kind()
+        || locator != tool_locator(record).as_ref().map(|(id, _)| id.as_str())
+        || fact_scope(c, record)? != *scope
     {
         return Err(invalid(
-            "canonical history header kind/locator/namespace differs from its original fact",
+            "canonical history header fields differ from the original fact",
         ));
     }
     Ok(())

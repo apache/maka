@@ -308,9 +308,12 @@ impl WebLink {
     /// host, or under it for `*.`.
     fn has_host(&self, host: &str) -> bool {
         match self.host.strip_prefix("*.") {
+            // Every label before the parent is a name: `WHATWG` accepts empty
+            // labels (`a..example.com`), which no subdomain is.
             Some(parent) => host
                 .strip_suffix(parent)
-                .is_some_and(|sub| sub.len() > 1 && sub.ends_with('.')),
+                .and_then(|sub| sub.strip_suffix('.'))
+                .is_some_and(|sub| sub.split('.').all(|label| !label.is_empty())),
             None => self.host == host,
         }
     }
@@ -1070,6 +1073,9 @@ mod tests {
             "https://evilexample.com/orders/7",
             "https://shop.example/",
             "https://evilshop.example/",
+            // Every label under a `*.` host is a name.
+            "https://..shop.example/",
+            "https://a..shop.example/",
             "https://192.0.2.1/",
             // No port or user: the systems open neither.
             "https://example.com:8443/orders/7",

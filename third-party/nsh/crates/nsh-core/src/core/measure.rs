@@ -3,13 +3,13 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use std::cell::RefCell;
+use std::{cell::RefCell, cmp::Reverse};
 
-use super::{Core, Key, Kind, NO_KEY, list::ListState};
+use super::{Core, Key, Kind, NO_KEY, list::ListState, scroll_axis_range, scroll_end_offset};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
     chunked_slab::Slab,
-    geometry::{Bounds, Point, Points, point, rect},
+    geometry::{Bounds, Point, Points, Size, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
     props::EdgeInsets,
@@ -90,6 +90,19 @@ impl ListScrollPosition {
 /// Descendants reaching less than this far out of a view do not count
 /// (rounding).
 const OVERFLOW_EPSILON: f32 = 0.5;
+
+impl super::Node {
+    fn clips_hits(&self) -> bool {
+        self.view_style.overflow_hidden
+            || matches!(self.kind, Kind::Scroll | Kind::List | Kind::Stack)
+    }
+
+    fn hit_slop(&self) -> EdgeInsets {
+        self.props
+            .as_ref()
+            .map_or(EdgeInsets::default(), |p| p.hit_slop)
+    }
+}
 
 /// How a pointer meets a node ([`Core::pointer_hit`]).
 struct PointerHit {
@@ -240,9 +253,7 @@ impl<M: TextEngine> Core<M> {
         }
         let size = node.frame.size;
         let inside = p.x.0 >= 0.0 && p.y.0 >= 0.0 && p.x < size.width && p.y < size.height;
-        let clips = node.view_style.overflow_hidden
-            || matches!(node.kind, Kind::Scroll | Kind::List | Kind::Stack);
-        if !inside && (clips || pointer == PointerEvents::BoxOnly) {
+        if !inside && (node.clips_hits() || pointer == PointerEvents::BoxOnly) {
             return None;
         }
         // Outside its `clipPath`, neither the view nor anything in it.
@@ -522,6 +533,14 @@ impl<M: TextEngine> Core<M> {
     /// ([`Nodes`]); the first measurement after a change walks up to the
     /// first ancestor still remembered.
     pub fn measure(&self, id: NodeId) -> Option<Measurement> {
+        self.measure_in_root(id).map(|(m, _)| m)
+    }
+
+    /// [`Self::measure`], with the size of the root view its page position
+    /// is in (a window's content, a modal, the surface), from the same
+    /// layout: what a view placed by where it is in its window compares
+    /// its place with.
+    pub(super) fn measure_in_root(&self, id: NodeId) -> Option<(Measurement, Size<Points>)> {
         let key = self.key(id).ok()?;
         let node = &self.nodes[key as usize];
         if !(node.created || node.culled) || node.layout.is_none() || !valid(&node.frame) {
@@ -532,10 +551,47 @@ impl<M: TextEngine> Core<M> {
         if !origin.in_tree {
             return None;
         }
-        Some(Measurement {
-            frame: node.frame,
-            page: point(Points(origin.offset.0), Points(origin.offset.1)),
-        })
+        // The root view the page position is in: a root view of its own
+        // (a modal, a view UIKit places), an overlay's host (a window's
+        // content, else the surface), or the surface.
+        let mut k = key;
+        while k != NO_KEY {
+            if self.own_root_view(k) {
+                break;
+            }
+            let n = &self.nodes[k as usize];
+            if n.is_overlay() {
+                k = self
+                    .overlay(k)
+                    .and_then(|o| o.host)
+                    .and_then(|host| self.key(host).ok())
+                    .unwrap_or(self.root);
+                break;
+            }
+            if n.parent == NO_KEY {
+                break;
+            }
+            k = n.parent;
+        }
+        // The surface's root is the viewport; a modal's (a window's
+        // content) is as large as its layout made it.
+        let root = if k == self.root {
+            self.viewport
+        } else {
+            self.nodes[k as usize]
+                .layout
+                .map_or(Size::default(), |layout| {
+                    let s = self.rounded_layout(layout).size;
+                    Size::new(Points(s.width), Points(s.height))
+                })
+        };
+        Some((
+            Measurement {
+                frame: node.frame,
+                page: point(Points(origin.offset.0), Points(origin.offset.1)),
+            },
+            root,
+        ))
     }
 
     /// `key`'s [`PageOrigin`] for the nodes' current epoch, worked out
@@ -685,18 +741,25 @@ impl<M: TextEngine> Core<M> {
                 if parent.kind == Kind::Scroll && valid(&parent.frame) {
                     let viewport = parent.frame.size;
                     let inset = scroll.behavior.content_inset;
-                    // The range the platforms scroll over: the content and its insets.
-                    let range =
-                        |content: Option<Points>, viewport: Points, lead: Points, trail: Points| {
-                            let most = content.map_or(f32::INFINITY, |c| (c + trail - viewport).0);
-                            (-lead.0, most.max(-lead.0))
-                        };
+                    // The range the platforms scroll over: the zoomed content and its insets.
                     let content = (
                         scroll.content.map(|c| c.width),
                         scroll.content.map(|c| c.height),
                     );
-                    let x_range = range(content.0, viewport.width, inset.left, inset.right);
-                    let y_range = range(content.1, viewport.height, inset.top, inset.bottom);
+                    let x_range = scroll_axis_range(
+                        content.0,
+                        viewport.width,
+                        inset.left,
+                        inset.right,
+                        scroll.zoom,
+                    );
+                    let y_range = scroll_axis_range(
+                        content.1,
+                        viewport.height,
+                        inset.top,
+                        inset.bottom,
+                        scroll.zoom,
+                    );
                     let issued = projected
                         .iter()
                         .rfind(|(s, _)| *s == parent.id)
@@ -744,18 +807,10 @@ impl<M: TextEngine> Core<M> {
         if node.kind != Kind::Scroll {
             return None;
         }
-        let scroll = node.scroll.as_deref()?;
+        node.scroll.as_ref()?;
         match *command {
             Command::ScrollTo { x, y, .. } => Some((x.0, y.0)),
-            Command::ScrollToEnd { .. } => {
-                let content = scroll.content?;
-                let viewport = node.frame.size;
-                Some(if scroll.horizontal {
-                    ((content.width - viewport.width).0.max(0.0), 0.0)
-                } else {
-                    (0.0, (content.height - viewport.height).0.max(0.0))
-                })
-            }
+            Command::ScrollToEnd { .. } => scroll_end_offset(node),
             _ => None,
         }
     }
@@ -877,9 +932,7 @@ impl<M: TextEngine> Core<M> {
         if !node.created || key == self.root {
             return false;
         }
-        let clips = node.view_style.overflow_hidden
-            || matches!(node.kind, Kind::Scroll | Kind::List | Kind::Stack);
-        let extent = if clips || !valid(&node.frame) || node.children.is_empty() {
+        let extent = if node.clips_hits() || !valid(&node.frame) || node.children.is_empty() {
             None
         } else {
             let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
@@ -890,10 +943,7 @@ impl<M: TextEngine> Core<M> {
                     continue;
                 }
                 let f = c.frame;
-                let slop = c
-                    .props
-                    .as_ref()
-                    .map_or(EdgeInsets::default(), |p| p.hit_slop);
+                let slop = c.hit_slop();
                 let (sx0, sy0) = (f.origin.x.0 - slop.left.0, f.origin.y.0 - slop.top.0);
                 let sx1 = f.origin.x.0 + f.size.width.0 + slop.right.0;
                 let sy1 = f.origin.y.0 + f.size.height.0 + slop.bottom.0;
@@ -926,23 +976,50 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
-    /// Works out again the areas of the views around those whose hit slop
-    /// changed, after the round's layout: up from each, while an area
-    /// changes.
-    pub(super) fn update_slop_overflow(&mut self) {
-        let mut moved = std::mem::take(&mut self.slop_moved);
-        for &key in &moved {
-            if !self.nodes.contains(key as usize) || !self.nodes[key as usize].created {
-                continue;
-            }
-            let mut parent = self.nodes[key as usize].parent;
-            while parent != NO_KEY && self.update_overflow(parent) {
-                parent = self.nodes[parent as usize].parent;
+    /// A child was made, reclaimed or changed its hit slop. Avoid scanning
+    /// a whole column for each scroll step when its rows fit inside it.
+    pub(super) fn queue_parent_overflow(&mut self, key: Key) {
+        let child = &self.nodes[key as usize];
+        let parent = child.parent;
+        if !child.created || parent == NO_KEY || parent == self.root || child.is_layout_root() {
+            return;
+        }
+        let node = &self.nodes[parent as usize];
+        if !node.created || node.clips_hits() {
+            return;
+        }
+        // An existing area may need to shrink even if the child fits now.
+        if node.rare().overflow.is_none() {
+            let bounds = Bounds::new(Point::default(), node.frame.size);
+            if child
+                .frame
+                .extend(child.hit_slop())
+                .is_contained_within(&bounds)
+                && child.rare().overflow.is_none_or(|area| {
+                    Bounds::new(child.frame.origin + area.origin, area.size)
+                        .is_contained_within(&bounds)
+                })
+            {
+                return;
             }
         }
-        // The buffer, for the next round.
-        moved.clear();
-        self.slop_moved = moved;
+        self.pending_overflow
+            .push(Reverse((node.height, parent, node.id)));
+    }
+
+    /// Children before parents (each parent's height exceeds its children's).
+    /// Siblings then ask for one scan, and only a changed extent travels up.
+    pub(super) fn flush_overflow(&mut self) {
+        while let Some(entry @ Reverse((_, key, id))) = self.pending_overflow.pop() {
+            if self.pending_overflow.peek() == Some(&entry)
+                || self.nodes.get(key as usize).is_none_or(|n| n.id != id)
+            {
+                continue;
+            }
+            if self.update_overflow(key) {
+                self.queue_parent_overflow(key);
+            }
+        }
     }
 }
 

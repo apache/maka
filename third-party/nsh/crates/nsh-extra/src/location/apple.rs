@@ -165,7 +165,7 @@ pub(super) fn start(id: u64, request: LocationRequest, once: bool, sink: Sink) {
                 sink,
                 accuracy: request.accuracy,
                 once,
-                deadline: request.timeout.map(|timeout| Instant::now() + timeout),
+                deadline: super::deadline(Instant::now(), request.timeout),
                 since: started,
                 reported: None,
             });

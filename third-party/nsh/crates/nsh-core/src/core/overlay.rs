@@ -192,9 +192,9 @@ pub(super) struct OverlayState {
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
     pub(super) trigger: Option<Option<NodeId>>,
-    /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
-    /// open, so a secondary click outside it is not only its.
-    pub(super) stays_open: bool,
+    /// Internal (`OverlayProp::PassSecondaryPress`): a press outside leaves
+    /// it open, so a secondary click outside it is not only its.
+    pub(super) pass_secondary_press: bool,
     /// Internal (`OverlayProp::Closing`): on its way out, it takes no
     /// Escape, back or presses outside.
     pub(super) closing: bool,
@@ -370,7 +370,7 @@ impl<M: TextEngine> Core<M> {
                 platform_room: None,
                 tab_after: None,
                 trigger: None,
-                stays_open: false,
+                pass_secondary_press: false,
                 closing: false,
                 escape_only: false,
                 margin_set: false,
@@ -1106,8 +1106,10 @@ impl<M: TextEngine> Core<M> {
         }
         let mut stack = std::mem::take(&mut self.overlay_scratch);
         stack.clear();
+        // Only its own children: a deferred detach leaves released ones
+        // listed ([`Core::own_child`]).
         for &c in &self.nodes[key as usize].children {
-            if self.nodes[c as usize].subtree_overlays > 0 {
+            if self.own_child(key, c) && self.nodes[c as usize].subtree_overlays > 0 {
                 stack.push(c);
             }
         }
@@ -1117,7 +1119,7 @@ impl<M: TextEngine> Core<M> {
                 self.overlay_state.queued.push(k);
             } else if through_views || node.layout.is_none() {
                 for &c in &node.children {
-                    if self.nodes[c as usize].subtree_overlays > 0 {
+                    if self.own_child(k, c) && self.nodes[c as usize].subtree_overlays > 0 {
                         stack.push(c);
                     }
                 }
@@ -1238,6 +1240,7 @@ impl<M: TextEngine> Core<M> {
             }
             if is_hint {
                 self.dirty_overlay_hints();
+                self.set_hint_name(key, in_view);
             }
         }
     }
@@ -1363,7 +1366,7 @@ impl<M: TextEngine> Core<M> {
                 // tells where it is.
                 watched.push((key, node.id));
                 if node.events.contains(EventKind::PressOutside) && !state.closing {
-                    if !state.stays_open
+                    if !state.pass_secondary_press
                         && let Ok(k) = self.key(host)
                     {
                         hosts.push((k, host));
@@ -2007,6 +2010,7 @@ impl<M: TextEngine> Core<M> {
     /// Sets the `tooltip` of node `key`: a hint overlay the core makes
     /// inside it, showing the element JS made.
     pub(super) fn set_tooltip(&mut self, key: Key, content: TooltipContent) {
+        self.set_tooltip_name(key, content != TooltipContent::None);
         let id = self.nodes[key as usize].id;
         let mut made = self.overlay_state.tooltips.get(&id).copied();
         // The element was the hint overlay itself: anything else starts
@@ -2054,6 +2058,28 @@ impl<M: TextEngine> Core<M> {
             }
         };
         self.overlay_state.tooltips.insert(id, made);
+    }
+
+    /// The element element `id` shows as its `tooltip` (the hint overlay
+    /// itself for `nsh-base`'s `Tooltip`), while it has one: its `tooltip`
+    /// prop's, or else a hint overlay among its children (Rust's
+    /// `.tooltip(..)`).
+    pub(super) fn tooltip_content(&self, id: NodeId) -> Option<Key> {
+        if let Some(tooltip) = self.overlay_state.tooltips.get(&id) {
+            return self.key(tooltip.content?).ok();
+        }
+        let key = self.key(id).ok()?;
+        self.nodes[key as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| {
+                self.nodes[c as usize].is_overlay()
+                    && self.overlay(c).is_some_and(|s| {
+                        // An anchored hint is another element's.
+                        s.config.hint.is_some() && matches!(s.config.anchor, OverlayAnchor::None)
+                    })
+            })
     }
 
     /// A hint overlay inside element `id`, above it, for its `tooltip`.
@@ -2362,9 +2388,9 @@ impl<M: TextEngine> Core<M> {
 
     /// A press outside shown overlay `id` closes it: it hears
     /// `onPressOutside`, is not on its way out (`OverlayProp::Closing`)
-    /// and is no `Popover` a press outside leaves open
-    /// (`OverlayProp::StaysOpen`). A secondary click that only reached
-    /// such overlays still opens its menu.
+    /// and is no `Popover` or `Menu` a press outside leaves open
+    /// (`OverlayProp::PassSecondaryPress`). A secondary click that only
+    /// reached such overlays still opens its menu.
     #[doc(hidden)]
     pub fn closes_on_press_outside(&self, id: NodeId) -> bool {
         self.key(id).is_ok_and(|key| {
@@ -2373,7 +2399,7 @@ impl<M: TextEngine> Core<M> {
                 .contains(EventKind::PressOutside)
                 && self
                     .overlay(key)
-                    .is_some_and(|s| !s.stays_open && !s.closing)
+                    .is_some_and(|s| !s.pass_secondary_press && !s.closing)
         })
     }
 

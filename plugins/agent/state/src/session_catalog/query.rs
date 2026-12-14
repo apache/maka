@@ -914,6 +914,106 @@ pub(super) fn page(c: &Connection, read: ReadPage) -> Result<IndexedRead<Page>, 
     }))
 }
 
+pub(super) fn page_by_id(
+    c: &Connection,
+    read: ReadPageById,
+) -> Result<IndexedRead<IdPage>, StoreError> {
+    if !(1..=256).contains(&read.limit) {
+        return Err(invalid("catalog page size must be 1..=256"));
+    }
+    if read.after_id.is_some() && read.expected_revision.is_none() {
+        return Err(invalid("catalog continuation requires original revision"));
+    }
+    if let Some(after) = &read.after_id {
+        read.catalog.check_session(after)?;
+    }
+    let scope = match read.id_prefix {
+        Some(prefix) => CatalogScope::IdPrefix(prefix),
+        None => CatalogScope::Profile,
+    };
+    let filter = Filter {
+        base: CatalogFilter {
+            roots_only: false,
+            archived_only: false,
+            include_archived: true,
+        },
+        needs_you_only: false,
+        room: None,
+        side: SideQuestions::Any,
+        exclude_incognito: false,
+        grouped_only: false,
+    };
+    let selection = Selection::new(&read.catalog, &scope, &filter)?;
+    let revision = selection.revision(c, &scope, &filter)?;
+    if let Some(expected) = read.expected_revision
+        && expected != revision
+    {
+        return Err(StoreError::RevisionConflict {
+            expected,
+            actual: revision,
+        });
+    }
+    let effective_prefix = match &scope {
+        CatalogScope::IdPrefix(prefix) => prefix.as_str(),
+        CatalogScope::Profile => read.catalog.id_prefix.as_str(),
+        _ => unreachable!(),
+    };
+    let upper = format!("{effective_prefix}~");
+    let fetch_limit = i64::from(read.limit + 1);
+    let mut ids: Vec<String> = match read.after_id.as_deref() {
+        Some(after) if after >= effective_prefix => c
+            .prepare_cached(
+                "SELECT s.id
+                 FROM session_control s
+                 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+                 WHERE s.id>?1 AND s.id<?2 AND substr(s.id,1,length(?3))=?3
+                   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+                 ORDER BY s.id
+                 LIMIT ?4",
+            )?
+            .query_map(rusqlite::params![after, upper, effective_prefix, fetch_limit], |r| r.get(0))?
+            .collect::<Result<_, _>>()?,
+        _ => c
+            .prepare_cached(
+                "SELECT s.id
+                 FROM session_control s
+                 JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
+                 WHERE s.id>=?1 AND s.id<?2 AND substr(s.id,1,length(?1))=?1
+                   AND NOT EXISTS(SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
+                 ORDER BY s.id
+                 LIMIT ?3",
+            )?
+            .query_map(rusqlite::params![effective_prefix, upper, fetch_limit], |r| r.get(0))?
+            .collect::<Result<_, _>>()?,
+    };
+    let has_more = ids.len() > read.limit as usize;
+    if has_more {
+        ids.truncate(read.limit as usize);
+    }
+    let next_after_id = has_more.then(|| ids.last().cloned()).flatten();
+    let keys: Vec<Key> = ids
+        .into_iter()
+        .map(|id| Key {
+            unpinned: false,
+            recency: 0,
+            id,
+        })
+        .collect();
+    let mut sessions = match selection.records(c, &keys) {
+        Ok(sessions) => sessions,
+        Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+            return Ok(IndexedRead::NeedsRebuild(snapshots));
+        }
+        Err(IndexedReadError::Store(error)) => return Err(error),
+    };
+    sessions.sort_by(|a, b| a.metadata.id.cmp(&b.metadata.id));
+    Ok(IndexedRead::Ready(IdPage {
+        revision,
+        sessions,
+        next_after_id,
+    }))
+}
+
 pub(crate) fn records_in_snapshot(
     c: &Connection,
     catalog: &SessionCatalog,

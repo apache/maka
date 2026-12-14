@@ -3,7 +3,9 @@
 //! layouts. One JNI call per commit, no per-item crossings.
 //!
 //! Animation items (graph ops, bindings, drag and scroll values) are not
-//! encoded: they go to the UI-thread animator ([`crate::animation`]).
+//! encoded: they go to the UI-thread animator ([`crate::animation`]), as do
+//! GPU views' renderers and props ([`crate::gpu`]); Java only learns which
+//! boxes are GPU views (`GPU_VIEW`).
 //!
 //! The opcodes must match `Mounter.java`.
 //!
@@ -22,12 +24,13 @@ use nsh_core::{
     Checked, Color, Command, DialogButtonStyle, EditAction, HeaderTitleAlign, InputConfig,
     KeyCapture, KeyboardDismissMode, KeyboardTaps, KeyboardType, LayoutCurve, LayoutProperty,
     LayoutTransition, LiveRegion, ModalAnimation, ModalPresentation, MountBatch, MountItem,
-    NativeProps, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType, ScreenAnimation,
-    ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind, ViewProps, ViewStyle,
-    WebSource,
+    NativeProps, NodeId, PanDirection, PanEdge, PointerEvents, ResizeMode, ReturnKeyType,
+    ScreenAnimation, ScreenConfig, SnapAlignment, StatusBarStyle, SubmitBehavior, ViewKind,
+    ViewProps, ViewStyle, WebSource,
     audio::AudioCommand,
     geometry::{DefiniteLength, REM_SIZE},
 };
+use rustc_hash::FxHashSet;
 
 use crate::{
     animation::view_transform,
@@ -73,6 +76,7 @@ const SHADER: i32 = 35;
 const SHADER_TRANSITION: i32 = 36;
 const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
+const GPU_VIEW: i32 = 39;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
@@ -125,7 +129,13 @@ impl Encoded {
     }
 }
 
-pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
+/// `gpu_views` are the GPU views mounted so far (the engine thread's, kept
+/// across batches): their props go to the UI-thread renderer, not Java.
+pub(crate) fn encode(
+    batch: MountBatch,
+    web_generation: u64,
+    gpu_views: &mut FxHashSet<NodeId>,
+) -> Encoded {
     let mut e = Encoded {
         bytes: Vec::with_capacity(batch.items.len() * 16),
         ..Encoded::default()
@@ -172,6 +182,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
             MountItem::Delete { id } => {
                 e.int(DELETE);
                 e.int(id as i32);
+                gpu_views.remove(&id);
                 // The animator forgets the view too.
                 e.animation.push(MountItem::Delete { id });
             }
@@ -254,7 +265,10 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
-                let transient_flags = i32::from(
+                // Which of the source (1) and the placeholder (2) are pixel
+                // buffers, which `Images.java` copies into a bitmap rather
+                // than decodes (`Native.pixels`).
+                let pixel_flags = i32::from(
                     source
                         .as_ref()
                         .and_then(|s| s.data.as_ref())
@@ -293,7 +307,9 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
-                e.int(transient_flags);
+                e.int(pixel_flags);
+                // `imageRendering: "pixelated"`.
+                e.bool(options.rendering.is_pixelated());
             }
             MountItem::ScrollConfig {
                 id,
@@ -340,6 +356,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(c.cell as i32);
                     e.float(c.start.0);
                     e.float(c.end.0);
+                    e.bool(c.pinned);
                 }
                 // Animated offsets are the UI thread's graph's (`animation.rs`).
                 e.animation.push(MountItem::StickyCells { id, cells });
@@ -358,9 +375,15 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.int(id as i32);
                 canvas(&mut e, &drawing);
             }
-            // GPU views draw nothing on this backend yet
-            // (`docs/dev/gpu-views.md`).
-            MountItem::GpuView { .. } => {}
+            MountItem::GpuView { id, source } => {
+                // Java gives the box a texture to present to (`Box`); the
+                // renderer goes to the UI thread's GPU views (`crate::gpu`).
+                if gpu_views.insert(id) {
+                    e.int(GPU_VIEW);
+                    e.int(id as i32);
+                }
+                e.animation.push(MountItem::GpuView { id, source });
+            }
             MountItem::Shader { id, layer } => {
                 // Java learns what the view shows (whether a shader, its
                 // role, how far it overflows, which pictures it reads); the
@@ -559,6 +582,13 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 e.int(COMPONENT);
                 e.int(id as i32);
                 e.string(name.to_string());
+            }
+            MountItem::ComponentPropSlots { id, names } if gpu_views.contains(&id) => {
+                e.animation
+                    .push(MountItem::ComponentPropSlots { id, names });
+            }
+            MountItem::ComponentProps { id, props } if gpu_views.contains(&id) => {
+                e.animation.push(MountItem::ComponentProps { id, props });
             }
             MountItem::ComponentPropSlots { id, names } => {
                 e.int(COMPONENT_PROP_SLOTS);
@@ -1502,7 +1532,8 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
     e.bool(c.prevent_back);
     e.int(match c.animation {
         ScreenAnimation::Default => 0,
-        ScreenAnimation::Fade => 1,
+        // A page fades around its shared elements.
+        ScreenAnimation::Fade | ScreenAnimation::Shared => 1,
         ScreenAnimation::None => 2,
     });
     for id in [c.left, c.right, c.title_view] {
@@ -2277,6 +2308,67 @@ mod tests {
         }
     }
 
+    /// A GPU view's renderer and its props go to the UI thread's GPU views,
+    /// never to Java, which learns once that the box is one; a native
+    /// component's props still go to Java, and a deleted view's id is
+    /// forgotten.
+    #[test]
+    fn gpu_views_props_go_to_the_ui_thread() {
+        let words = |e: &Encoded| -> Vec<i32> {
+            e.bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect()
+        };
+        let props = || vec![(std::sync::Arc::<str>::from("red"), Some(1.into()))];
+        let mut gpu_views = FxHashSet::default();
+        let e = encode(
+            MountBatch {
+                items: vec![
+                    MountItem::GpuView {
+                        id: 4,
+                        source: None,
+                    },
+                    MountItem::ComponentProps {
+                        id: 4,
+                        props: props(),
+                    },
+                    MountItem::ComponentPropSlots {
+                        id: 4,
+                        names: vec!["red".into()],
+                    },
+                    MountItem::GpuView {
+                        id: 4,
+                        source: None,
+                    },
+                ],
+            },
+            0,
+            &mut gpu_views,
+        );
+        assert_eq!(words(&e), [GPU_VIEW, 4]);
+        assert_eq!(e.animation.len(), 4);
+        assert!(gpu_views.contains(&4));
+        // A native component's props, and the view deleted.
+        let e = encode(
+            MountBatch {
+                items: vec![
+                    MountItem::ComponentProps {
+                        id: 5,
+                        props: props(),
+                    },
+                    MountItem::Delete { id: 4 },
+                ],
+            },
+            0,
+            &mut gpu_views,
+        );
+        assert_eq!(words(&e)[..3], [COMPONENT_PROPS, 5, 1]);
+        assert!(gpu_views.is_empty());
+    }
+
     /// The ints a batch of one file request is encoded as.
     fn ints(request: FileRequest) -> Vec<i32> {
         let batch = MountBatch {
@@ -2288,7 +2380,7 @@ mod tests {
                 },
             }],
         };
-        encode(batch, 0)
+        encode(batch, 0, &mut Default::default())
             .bytes
             .as_chunks::<4>()
             .0
@@ -2354,7 +2446,7 @@ mod tests {
                 },
             }],
         };
-        let ints: Vec<i32> = encode(batch, 0)
+        let ints: Vec<i32> = encode(batch, 0, &mut Default::default())
             .bytes
             .as_chunks::<4>()
             .0
@@ -2399,6 +2491,7 @@ mod tests {
                 }],
             },
             19,
+            &mut Default::default(),
         );
         let ints: Vec<_> = encoded
             .bytes
@@ -2438,6 +2531,7 @@ mod tests {
                 }],
             },
             0,
+            &mut Default::default(),
         );
         let ints: Vec<_> = encoded
             .bytes
@@ -2476,6 +2570,7 @@ mod tests {
                     }],
                 },
                 0,
+                &mut Default::default(),
             );
             let ints: Vec<_> = encoded
                 .bytes
@@ -2500,6 +2595,7 @@ mod tests {
                 }],
             },
             0,
+            &mut Default::default(),
         );
         let ints: Vec<_> = encoded
             .bytes
@@ -2551,6 +2647,7 @@ mod tests {
                     }],
                 },
                 0,
+                &mut Default::default(),
             )
         };
         let ints_for = |cfg: InputConfig| {

@@ -28,6 +28,7 @@ function fakeNavigation() {
     bindProp: (el, name, read) => { el.props[name] = read(); },
     cond: (when, make) => (when() ? make() : null),
     insert: (el, children) => el.children.push(children),
+    each: (list, row) => list().map((value, index) => row(() => value, index)),
   };
   const listeners = new Map();
   const dom = { rt, listen: (el, event, fn) => listeners.set(`${el.tag}:${event}`, fn) };
@@ -60,4 +61,23 @@ test("a dialog is a dialog for assistive technologies unless the app gives it an
   const { nav } = fakeNavigation();
   assert.equal(nav.Dialog({ open: true, accessibilityLabel: "Search", children: null })().props.role, "dialog");
   assert.equal(nav.Dialog({ open: true, role: "alertdialog", accessibilityLabel: "Delete?", children: null })().props.role, "alertdialog");
+});
+
+test("a page in a context provider or a fragment (a list of it) is the stack's page, not a page around it", () => {
+  const { nav } = fakeNavigation();
+  const state = nav.createNavStack(["a", "b"]);
+  const made = [];
+  const stack = nav.NavStack({
+    state,
+    children: (route) => {
+      const page = nav.NavPage({ children: null });
+      made.push(page);
+      // A list of the page, as a provider's or a fragment's children render; "b" behind an accessor, as a provider gives it.
+      return route === "a" ? [page] : () => [page];
+    },
+  });
+  const [rows] = stack.children;
+  const [a, b] = rows.map((row) => (typeof row === "function" ? row() : row));
+  assert.equal(a, made[0]);
+  assert.equal(b, made[1]);
 });
