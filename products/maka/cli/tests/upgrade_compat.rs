@@ -5724,12 +5724,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 let conn = Connection::open(&db_path).unwrap();
                 conn.pragma_update(None, "foreign_keys", true).unwrap();
                 maka_event_log::content::register_sql_functions(&conn).unwrap();
+                let shared_blob: String = (0..24usize)
+                    .map(|chunk| {
+                        hex::encode(Sha256::digest(format!(
+                            "upgrade-compat-active-pack-chunk-{chunk}"
+                        )))
+                    })
+                    .collect();
                 let mut rows = Vec::new();
                 let tx = conn.unchecked_transaction().unwrap();
                 for i in 0..16usize {
                     let body = format!(
-                        r#"{{"compat":"v99","batch":"active","seq":{i},"pad":"{}"}}"#,
-                        "p".repeat(1500)
+                        r#"{{"compat":"v99","batch":"active","seq":{i},"pad":"{shared_blob}"}}"#
                     )
                     .into_bytes();
                     let sha = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
