@@ -108,8 +108,15 @@ async function render(rows: readonly HistoryRow[]) {
       ctx.fillRect(x, top, w, h);
     });
   };
-  const write = (lines: string[], font: string, x: number, top: number, w: number) => {
-    accessible.push(lines.join('\n'));
+  const write = (
+    lines: string[],
+    font: string,
+    x: number,
+    top: number,
+    w: number,
+    announce = true,
+  ) => {
+    if (announce) accessible.push(lines.join('\n'));
     draw.push((ctx) => {
       ctx.font = font;
       ctx.fillStyle = token('foreground');
@@ -154,8 +161,9 @@ async function render(rows: readonly HistoryRow[]) {
             hasText = true;
             measure.font = body;
             const label = block.alert.toUpperCase();
-            write(wrap(measure, label, w - 14), body, x + 14, y, w - 14);
-            advance(lineHeight + 10);
+            const lines = wrap(measure, label, w - 14);
+            write(lines, body, x + 14, y, w - 14);
+            advance(lines.length * lineHeight + 10);
           }
           layout(block.children, x + 14);
           if (y > top) rect(x, top, 3, y - top - 10, token('separator'));
@@ -174,8 +182,13 @@ async function render(rows: readonly HistoryRow[]) {
             measure.font = body;
             const indent = Math.ceil(measure.measureText(marker).width) + 10;
             const top = y;
+            const slot = accessible.length;
+            accessible.push('');
             layout(item.children, x + indent);
-            if (y > top) write([marker], body, x, top, indent);
+            if (y > top) {
+              accessible[slot] = marker;
+              write([marker], body, x, top, indent, false);
+            }
           });
           break;
         case 'table': {
