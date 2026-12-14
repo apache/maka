@@ -355,6 +355,7 @@ export function createSuggestions(options: {
     index,
     highlight,
     focused,
+    caret,
     selection,
     changed,
     select,

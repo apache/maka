@@ -40,14 +40,14 @@ import {
 } from '../../../../products/maka/workbench/app/quickQaSelection';
 import { afterKeyword, matchOf } from '../../../shared/quick-search';
 import { QuickQuestionPanel } from './panel';
+import {
+  createSelectionAutoSubmitRequest,
+  filterQuickQaHistoryItems,
+  triggerSelectionAutoSubmit,
+  type QuickQaPanelParams,
+} from './questionCore';
 import { QuickQaSettings, quickQaSettingsSearch } from './settings';
 import { createQuickQaStore, type QuickQaStore } from './store';
-
-interface PanelParams {
-  readonly fromHistory?: boolean;
-  readonly fromSelection?: boolean;
-  readonly quote?: QuickQaQuote;
-}
 
 const keywords = () =>
   localizedKeywords(
@@ -72,7 +72,10 @@ function QuickQaTool(props: {
 
   const openFromSelection = (quote: QuickQaQuote): boolean => {
     const opened = input.openPanel('question', {
-      params: { fromSelection: true, quote } satisfies PanelParams,
+      params: {
+        fromSelection: true,
+        selectionRequest: createSelectionAutoSubmitRequest(quote),
+      } satisfies QuickQaPanelParams,
     });
     return opened !== false;
   };
@@ -99,7 +102,9 @@ function QuickQaTool(props: {
       if (!store.syncQuestions()) {
         if (store.question.running()) return;
         const pending = store.question.ask(text, null);
-        input.openPanel('question', { params: { fromHistory: false } satisfies PanelParams });
+        input.openPanel('question', {
+          params: { fromHistory: false } satisfies QuickQaPanelParams,
+        });
         await pending;
         return;
       }
@@ -136,41 +141,39 @@ function QuickQaTool(props: {
     emptyMessage: () => (inHistory() ? store.libraryStatus() : ''),
     items(): readonly QuickItem[] {
       if (!inHistory()) return [];
-      const text = (afterKeyword(input.query(), keywords()) ?? '').trim();
-      return store.library().flatMap((item) => {
-        const match = text ? matchOf([item.title], text) : 0;
-        if (match === null) return [];
-        return [
-          {
-            id: 'history/' + item.id,
-            title: item.title,
-            ...(item.local?.turns[0]?.quote
-              ? {
-                  detail: previewQuickQaQuote(
-                    item.local.turns[0].quote.text,
-                    QUICK_QA_HISTORY_DETAIL_CHARS,
-                  ),
-                }
-              : {}),
-            icon: 'note' as const,
-            source: tr('Quick Q&A'),
-            action: tr('Open'),
-            match,
-            run: () => {
-              if (!item.local) {
-                void openHistorySession(item.id);
-                return;
-              }
-              if (store.question.running() && store.question.thread()?.id !== item.id) return;
-              if (!store.question.running()) {
-                store.question.thread.set(item.local);
-                store.question.error.set('');
-              }
-              input.openPanel('question', { params: { fromHistory: true } satisfies PanelParams });
-            },
-          },
-        ];
-      });
+      const text = afterKeyword(input.query(), keywords()) ?? '';
+      return filterQuickQaHistoryItems(store.library(), text, matchOf, (title) =>
+        previewQuickQaQuote(title, QUICK_QA_HISTORY_DETAIL_CHARS),
+      ).map(({ item, displayTitle, match }) => ({
+        id: 'history/' + item.id,
+        title: displayTitle,
+        ...(item.local?.turns[0]?.quote
+          ? {
+              detail: previewQuickQaQuote(
+                item.local.turns[0].quote.text,
+                QUICK_QA_HISTORY_DETAIL_CHARS,
+              ),
+            }
+          : {}),
+        icon: 'note' as const,
+        source: tr('Quick Q&A'),
+        action: tr('Open'),
+        match,
+        run: () => {
+          if (!item.local) {
+            void openHistorySession(item.id);
+            return;
+          }
+          if (store.question.running() && store.question.thread()?.id !== item.id) return;
+          if (!store.question.running()) {
+            store.question.thread.set(item.local);
+            store.question.error.set('');
+          }
+          input.openPanel('question', {
+            params: { fromHistory: true } satisfies QuickQaPanelParams,
+          });
+        },
+      }));
     },
   });
   return null;
@@ -182,11 +185,12 @@ function QuickQaPanelView(props: {
   host: ReturnType<typeof createHost>;
   panelOpen: Signal<boolean>;
 }) {
-  const params = props.input.params as PanelParams | undefined;
+  const params = props.input.params as QuickQaPanelParams | undefined;
   const fromHistory = params?.fromHistory === true;
   const fromSelection = params?.fromSelection === true;
-  // Reset only once the panel actually commits and mounts so a rejected openPanel leaves active runs intact.
-  if (fromSelection) props.store.question.reset();
+  // Consume on the request object itself once the panel commits and mounts so rejected openPanel
+  // calls leave active runs intact and hot-reloads with preserved panel.params never double-submit.
+  triggerSelectionAutoSubmit(params, props.store.question.askSelection);
   effect(() => {
     props.panelOpen.set(true);
     cleanup(() => props.panelOpen.set(false));
@@ -195,7 +199,6 @@ function QuickQaPanelView(props: {
     <HostProvider value={props.host}>
       <QuickQuestionPanel
         question={props.store.question}
-        initialQuote={fromSelection ? params?.quote : undefined}
         closeOnBack={fromSelection}
         promoting={props.store.promoting}
         promote={() =>

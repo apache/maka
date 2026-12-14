@@ -30,19 +30,22 @@ export type ContextPin = {
   detail: string;
 };
 
+export function contextPageHeight(folded: boolean) {
+  const lines = type.caption.lineHeight + (folded ? 0 : type.subheadline.lineHeight);
+  return Math.max(spacing.rowMinHeight, Math.ceil(lines * fontScale()) + 10);
+}
+
 export function ChatContext(props: {
   rootId: string;
   subtitle: string;
   pins: readonly ContextPin[];
+  folded: boolean;
+  status: string | null;
   selected?: ContextPin['id'];
   onSelect: (id: ContextPin['id']) => void;
   onOpen: (id: string) => void;
 }) {
-  const height = () =>
-    Math.max(
-      spacing.rowMinHeight,
-      Math.ceil((type.caption.lineHeight + type.subheadline.lineHeight) * fontScale()) + 10,
-    );
+  const height = () => contextPageHeight(props.folded);
   const multiple = () => props.pins.length > 1;
   const page = () =>
     Math.max(
@@ -101,6 +104,9 @@ export function ChatContext(props: {
                     accessibilityLabel={[
                       pin().title,
                       pin().detail,
+                      ...(props.status && props.status !== hostStatusText(props.rootId)
+                        ? [props.status]
+                        : []),
                       props.subtitle,
                       hostStatusText(props.rootId),
                     ].join(' · ')}
@@ -136,20 +142,22 @@ export function ChatContext(props: {
                           minWidth: 0,
                         }}
                       >
-                        {props.subtitle}
+                        {props.status ?? (props.folded ? pin().detail : props.subtitle)}
                       </Text>
                     </View>
-                    <Text
-                      testID={'chat-context-label-' + pin().id}
-                      style={{
-                        ...type.subheadline,
-                        color: token('glass-foreground'),
-                        numberOfLines: 1,
-                        textOverflow: 'ellipsis',
-                      }}
-                    >
-                      {pin().detail}
-                    </Text>
+                    <If when={!props.folded}>
+                      <Text
+                        testID={'chat-context-label-' + pin().id}
+                        style={{
+                          ...type.subheadline,
+                          color: token('glass-foreground'),
+                          numberOfLines: 1,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {pin().detail}
+                      </Text>
+                    </If>
                   </Button>
                 )}
               </Each>
