@@ -60,10 +60,236 @@ fn input(listener: &TcpListener) -> Value {
            "bearer":"fixture", "rootId":"root", "clientInstance":"test"})
 }
 
+async fn directory_fixture(
+    bridge: &Arc<Bridge>,
+    listener: &TcpListener,
+    method: &str,
+    input: Value,
+    status: u16,
+    directory: &Value,
+) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let serve = async {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            if socket.read_line(&mut request).await.unwrap() == 0 {
+                continue;
+            }
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            socket.read_exact(&mut vec![0; length]).await.unwrap();
+            let (code, body) = match request.split_whitespace().nth(1).unwrap() {
+                "/api/v1/devices/join" => (200, json!({"deviceToken": "device-secret"})),
+                "/api/v1/health" => (200, json!({"ok": true, "relayUrls": []})),
+                "/api/v1/directory" => (status, directory.clone()),
+                path => panic!("unexpected request: {path}"),
+            };
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 {code} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    };
+    tokio::select! {
+        result = bridge.dispatch(method, input) => result.unwrap(),
+        _ = serve => unreachable!(),
+    }
+}
+
+fn roster(bridge: &Bridge, root: &str, peer: &str, online: bool) -> Value {
+    json!({
+        "directoryRevision": 1,
+        "hosts": [{"rootId": root, "peerId": peer, "displayName": "Desktop",
+            "online": online, "relayUrls": [], "capabilities": [], "joinedAtMs": 1, "revision": 1}],
+        "devices": [{"peerId": bridge.peer_id, "role": "device", "displayName": "Phone",
+            "joinedAtMs": 1, "revision": 1}],
+        "revokedPeers": [], "revokedHosts": []
+    })
+}
+
 #[tokio::test]
-async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_pause() {
+async fn directory_membership_survives_failed_sync_and_replacement_retires_old_access() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let root = "a".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let join = json!({"serverUrl": origin, "inviteToken": "one-time", "deviceName": "Phone"});
+    let directory = roster(bridge, &root, &peer, false);
+    let joined = directory_fixture(
+        bridge,
+        &listener,
+        "ios.enrollServer",
+        join.clone(),
+        200,
+        &directory,
+    )
+    .await;
+    let generation = &joined["server"]["generation"];
+    assert!(generation.is_number());
+    assert_eq!(
+        joined["server"],
+        json!({"origin":origin,"generation":generation,"sync":"loading"})
+    );
+
+    // Restart before the first directory read. The original roster still names the enrolled device.
+    attached.close().await.unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let restored = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    assert_eq!(restored["server"]["origin"], origin);
+    assert_eq!(restored["server"]["sync"], "loading");
+    let call = async |method: &str, input: Value, status: u16| {
+        directory_fixture(bridge, &listener, method, input, status, &directory).await
+    };
+    let refresh = async |code| {
+        let snapshot = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+        call(
+            "ios.refreshServer",
+            json!({"generation": snapshot["server"]["generation"]}),
+            code,
+        )
+        .await
+    };
+    assert_eq!(refresh(503).await["server"]["sync"], "unavailable");
+    for code in [401, 403] {
+        let synced = refresh(200).await;
+        assert_eq!(synced["server"]["sync"], "ready");
+        assert_eq!(synced["hosts"][0]["rootId"], root);
+        let denied = refresh(code).await;
+        assert_eq!(denied["server"]["sync"], "accessDenied");
+        assert_eq!(denied["hosts"], json!([]));
+    }
+    let previous = refresh(200).await;
+    let generation = &previous["server"]["generation"];
+    let old_read = json!({"generation": generation, "request": {"kind": "projects"}});
+    let replace = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        assert!(
+            lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("GET /api/v1/mirror/projects ")
+        );
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        let replacement = call("ios.enrollServer", join, 200).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+            .await
+            .unwrap();
+        replacement
+    };
+    let (result, replacement) = tokio::join!(bridge.dispatch("ios.readMirror", old_read), replace);
+    assert!(result.is_err());
+    assert_eq!(replacement["hosts"], json!([]));
+    assert_eq!(replacement["connections"], json!({}));
+    assert_ne!(
+        replacement["server"]["generation"],
+        previous["server"]["generation"]
+    );
+    tokio::select! {
+        result = bridge.dispatch("ios.refreshServer", json!({"generation": generation})) => assert!(result.is_err()),
+        _ = listener.accept() => panic!("stale refresh reached the replacement server"),
+    }
+    let bootstrap = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    assert_eq!(bootstrap["server"], replacement["server"]);
+}
+
+#[tokio::test]
+async fn directory_replacement_does_not_wait_for_or_apply_a_stalled_refresh() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let join = json!({"serverUrl": origin, "inviteToken": "first", "deviceName": "Phone"});
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let directory = roster(bridge, &"a".repeat(64), &peer, false);
+    let call = async |method: &str, input: Value| {
+        directory_fixture(bridge, &listener, method, input, 200, &directory).await
+    };
+    let first = call("ios.enrollServer", join).await;
+    let refresh = bridge.dispatch(
+        "ios.refreshServer",
+        json!({"generation": first["server"]["generation"]}),
+    );
+    let replace = async {
+        let mut stalled = loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut lines = (&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            if request.starts_with("GET /api/v1/directory ") {
+                break socket;
+            }
+            assert!(request.starts_with("GET /api/v1/health "));
+            let health = r#"{"ok":true,"relayUrls":[]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{health}",
+                health.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        };
+        let next = call(
+            "ios.enrollServer",
+            json!({"serverUrl": origin, "inviteToken": "second", "deviceName": "Phone"}),
+        )
+        .await;
+        let ready = call(
+            "ios.refreshServer",
+            json!({"generation": next["server"]["generation"]}),
+        )
+        .await;
+        assert_eq!(ready["server"]["sync"], "ready");
+        stalled
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        ready
+    };
+    let (stale, ready) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(refresh, replace)
+    })
+    .await
+    .unwrap();
+    assert!(stale.is_err());
+    let snapshot = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    assert_eq!(snapshot["server"], ready["server"]);
+    assert_eq!(snapshot["hosts"], ready["hosts"]);
+}
+
+#[tokio::test]
+async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_pause() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     ServerConnection::save_membership(
@@ -84,35 +310,19 @@ async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_paus
     let root = "a".repeat(64);
     let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
     let directory_call = async |call: &str, revoked: bool| {
-        let serve = async {
-            let directory = json!({
-                "directoryRevision": 1,
-                "hosts": [{"rootId": root, "peerId": peer, "displayName": "Desktop",
-                    "online": true, "relayUrls": [], "capabilities": [], "joinedAtMs": 1, "revision": 1}],
-                "devices": [{"peerId": bridge.peer_id, "role": "device", "displayName": "Phone",
-                    "joinedAtMs": 1, "revision": 1}],
-                "revokedPeers": if revoked { vec![&bridge.peer_id] } else { vec![] },
-                "revokedHosts": []
-            });
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut lines = BufReader::new(&mut socket).lines();
-                let request = lines.next_line().await.unwrap().unwrap();
-                while !lines.next_line().await.unwrap().unwrap().is_empty() {}
-                let body = if request.contains("/health ") {
-                    json!({"ok": true, "relayUrls": []}).to_string()
-                } else {
-                    directory.to_string()
-                };
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(reply.as_bytes()).await.unwrap();
-            }
+        let mut directory = roster(bridge, &root, &peer, true);
+        if revoked {
+            directory["revokedPeers"] = json!([bridge.peer_id]);
+        }
+        let input = if call == "ios.refreshServer" {
+            let bootstrap = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+            json!({"generation": bootstrap["server"]["generation"]})
+        } else {
+            json!({"rootId": root})
         };
-        let (result, ()) = tokio::join!(bridge.dispatch(call, json!({"rootId": root})), serve);
-        result.unwrap()["connections"][&root].take()
+        directory_fixture(bridge, &listener, call, input, 200, &directory).await["connections"]
+            [&root]
+            .take()
     };
 
     let transient = directory_call("ios.refreshServer", false).await;
@@ -131,6 +341,219 @@ async fn directory_reconnect_distinguishes_missing_routes_denial_and_manual_paus
     assert_eq!(paused, json!({"status": "offline", "autoReconnect": false}));
     let resumed = directory_call("ios.connectHost", false).await;
     assert_eq!(resumed["autoReconnect"], true);
+}
+
+#[tokio::test]
+async fn directory_denial_fences_server_calls_and_mirror_even_across_recovery() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = "a".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let allowed = roster(bridge, &root, &peer, true);
+    let join = json!({"serverUrl": format!("http://{}", listener.local_addr().unwrap()),
+        "inviteToken":"one-time", "deviceName":"Phone"});
+    directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &allowed).await;
+    let refresh = async |directory: &Value, status| {
+        let current = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+        directory_fixture(
+            bridge,
+            &listener,
+            "ios.refreshServer",
+            json!({"generation": current["server"]["generation"]}),
+            status,
+            directory,
+        )
+        .await
+    };
+    let mirror = |snapshot: &Value| {
+        json!({
+            "generation":snapshot["server"]["generation"], "request":{"kind":"projects"}
+        })
+    };
+
+    for (status, missing, reason) in [
+        (200, false, "serverRevoked"),
+        (200, true, "serverNotAuthorized"),
+        (401, false, ""),
+        (403, false, ""),
+    ] {
+        let ready = refresh(&allowed, 200).await;
+        assert_eq!(ready["server"]["sync"], "ready");
+        // Substitute only the transport: install a live loopback anchor under a directory admission.
+        let generation = bridge.state.lock().await.start_admission(
+            &root,
+            CancellationToken::new(),
+            Authority::Server,
+        );
+        let session = Uuid::new_v4();
+        let endpoint = format!("ws://{}/runtime-host", host.local_addr().unwrap());
+        let (connection, mut anchor) = tokio::join!(
+            RemoteHostConnection::connect_websocket(
+                &endpoint,
+                TlsTrust::System,
+                "fixture".into(),
+                &root,
+                "test".into()
+            ),
+            admit_anchor(&host, &root, session)
+        );
+        let connected = bridge
+            .install(generation, connection.unwrap(), "quic", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            connected["connections"][&root]["connection"]["session"],
+            session.to_string()
+        );
+        let rpc = json!({"rootId":root, "generation":generation, "anchorSession":session,
+            "endpoint":"agent", "method":"send", "input":{}, "operationId":Uuid::new_v4()});
+        let revoke = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            assert!(
+                lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("GET /api/v1/mirror/projects ")
+            );
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let mut denied = allowed.clone();
+            if missing {
+                denied["devices"] = json!([]);
+            } else {
+                denied["revokedPeers"] = json!([bridge.peer_id]);
+            }
+            let snapshot = refresh(&denied, status).await;
+            assert_eq!(snapshot["server"]["sync"], "accessDenied");
+            assert_eq!(snapshot["hosts"], json!([]));
+            if status == 200 {
+                assert_eq!(
+                    snapshot["connections"][&root]["serverConnectFailure"],
+                    reason
+                );
+            }
+            tokio::select! {
+                result = bridge.mutate(rpc.clone(), None) => assert_eq!(message(result.unwrap_err()), format!("unknown Root '{root}'")),
+                _ = host.accept() => panic!("retired session sent a mutation"),
+            }
+            tokio::select! {
+                result = bridge.dispatch("ios.readMirror", mirror(&snapshot)) => assert_eq!(result.unwrap_err(), "Maka Server access changed"),
+                _ = listener.accept() => panic!("denied mirror read reached Server"),
+            }
+            let close = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut anchor))
+                .await
+                .unwrap();
+            assert_eq!(close["kind"], "close");
+            send_frame(&mut anchor, json!({"kind":"closed"})).await;
+            assert_eq!(refresh(&allowed, 200).await["server"]["sync"], "ready");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(bridge.dispatch("ios.readMirror", mirror(&ready)), revoke);
+        assert_eq!(result.unwrap_err(), "Maka Server access changed");
+    }
+}
+
+#[tokio::test]
+async fn directory_auth_failure_preserves_revoked_roots_and_independent_pairings() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let revoked = "b".repeat(64);
+    let independent = "a".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let other = DeviceIdentity::generate().unwrap().public_key().to_string();
+    for (root, host_peer) in [(&revoked, &other), (&independent, &peer)] {
+        let profile = serde_json::from_value(json!({
+            "rootId":root, "hostName":"Paired Host", "hostPeerId":host_peer, "relays":[], "directEndpoints":[]
+        })).unwrap();
+        bridge
+            .state
+            .lock()
+            .await
+            .profiles
+            .insert(root.clone(), profile);
+    }
+    let mut directory = roster(bridge, &independent, &peer, true);
+    directory["revokedHosts"] =
+        json!([{"rootId":revoked, "peerId":other, "revokedAtMs":2, "revision":2}]);
+    let join = json!({"serverUrl":format!("http://{}", listener.local_addr().unwrap()),
+        "inviteToken":"one-time","deviceName":"Phone"});
+    let mut snapshot =
+        directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &directory).await;
+    let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let session = Uuid::new_v4();
+    let mut args = input(&host);
+    args["rootId"] = json!(independent);
+    let (connected, _anchor) = tokio::join!(
+        bridge.dispatch("ios.connectWebSocket", args),
+        admit_anchor(&host, &independent, session)
+    );
+    connected.unwrap();
+    let mut denied = directory.clone();
+    denied["revokedHosts"] = json!([]);
+    denied["devices"] = json!([]);
+    for (status, body) in [
+        (200, &directory),
+        (401, &denied),
+        (403, &denied),
+        (503, &denied),
+        (200, &denied),
+    ] {
+        snapshot = directory_fixture(
+            bridge,
+            &listener,
+            "ios.refreshServer",
+            json!({"generation":snapshot["server"]["generation"]}),
+            status,
+            body,
+        )
+        .await;
+        assert_eq!(snapshot["hosts"].as_array().unwrap().len(), 1);
+        if body["devices"].as_array().unwrap().is_empty() {
+            assert_eq!(snapshot["server"]["sync"], "accessDenied");
+            assert!(snapshot["hosts"][0].get("mirrored").is_none());
+        }
+        assert_eq!(snapshot["hosts"][0]["rootId"], independent);
+        assert_eq!(
+            snapshot["connections"][&independent]["connection"]["session"],
+            session.to_string()
+        );
+        for automatic in [false, true] {
+            let result = bridge
+                .dispatch(
+                    "ios.connectHost",
+                    json!({"rootId":revoked,"automatic":automatic}),
+                )
+                .await;
+            assert_eq!(result.unwrap_err(), "Host membership was revoked");
+        }
+    }
+    let query = json!({"rootId":independent,"anchorSession":session,"endpoint":"agent","method":"read","input":{}});
+    let (result, ()) = tokio::join!(bridge.dispatch("ios.hostQuery", query), async {
+        let (method, mut rpc) = open_rpc(&host, session).await;
+        assert_eq!(method, "read");
+        send_frame(
+            &mut rpc,
+            json!({"kind":"finished","result":{"Ok":"paired"},"cleanup":{"Ok":null}}),
+        )
+        .await;
+    });
+    assert_eq!(result.unwrap()["value"], "paired");
 }
 
 #[tokio::test]
@@ -196,7 +619,7 @@ async fn a_redeemed_profile_waiting_to_save_survives_disconnect_but_not_remove()
         let cancel = CancellationToken::new();
         let id = {
             let mut state = bridge.state.lock().await;
-            let id = state.start_admission("root", cancel.clone());
+            let id = state.start_admission("root", cancel.clone(), Authority::Independent);
             state.redeeming.insert(
                 id,
                 Redeeming {

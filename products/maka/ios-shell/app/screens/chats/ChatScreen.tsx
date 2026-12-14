@@ -810,7 +810,8 @@ export function ChatScreen(
   );
   const isRunning = () => ctrl.runTarget() !== null;
   const hostOnline = () => isHostConnected(rootId);
-  const canReconnect = () => !hostOnline() && !hostConnectionProgress(rootId);
+  const canReconnect = () =>
+    !hostOnline() && !!hostById(rootId) && !hostConnectionProgress(rootId);
   const draft = () => getDraft(rootId, sessionId);
   const quotes = () => (sideDraft ? sideDraft.quotes() : draft().quotes);
   const links = () => (sideDraft ? [] : draft().links);
@@ -2221,7 +2222,7 @@ export function ChatScreen(
     );
 
     const primaryAction = computed(() => {
-      if (manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
+      if (canReconnect() && manualHostConnection(rootId)) return { kind: 'reconnect' } as const;
       const run = ctrl.runTarget();
       if (dictation.active())
         return { kind: 'finish', enabled: dictation.recording()?.phase === 'listening' } as const;
