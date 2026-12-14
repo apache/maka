@@ -144,6 +144,10 @@ impl ChatWirePrefix {
         self.messages
     }
 
+    pub fn codec(&self) -> &str {
+        self.store.codec.as_ref()
+    }
+
     /// The caller proves that the new text recipes begin with the identical
     /// logical prefix. Only the suffix opens recipes or visits the wire codec.
     pub async fn prepare(

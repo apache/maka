@@ -1230,6 +1230,21 @@ impl DriverModel {
             } else {
                 None
             };
+            let inherited_wire = if !summary && matches!(target, PrepareStepFor::Dispatch) {
+                self.replay_cache
+                    .inherited_wire
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .or_else(|| {
+                        (matches!(mode, Preparation::Initial) && view.run == self.execution.run_id)
+                            .then(|| self.handoffs.take(&view.spec.owner, &view.spec.session_id))
+                            .flatten()
+                            .and_then(|handoff| handoff.wire)
+                    })
+            } else {
+                None
+            };
             let reusable_wire = if let Some(snapshot) = &shared_snapshot
                 && !summary
                 && preflight.is_none()
@@ -1248,8 +1263,8 @@ impl DriverModel {
                     previous_checkpoint_id.as_deref(),
                     model,
                 )?;
-                let prior = match (&mode, cached_wire) {
-                    (Preparation::ToolContinuation { attempt }, Some(cached)) => {
+                let prior = match (&mode, cached_wire, inherited_wire) {
+                    (Preparation::ToolContinuation { attempt }, Some(cached), _) => {
                         match cached.take() {
                             Some((previous, _metadata)) => previous
                                 .extend(self, &scope, view, *attempt, &source_evidence, snapshot)
@@ -1257,6 +1272,25 @@ impl DriverModel {
                             None => None,
                         }
                     }
+                    (Preparation::Initial, _, Some(cached)) => match cached.take() {
+                        Some((previous, _metadata)) => {
+                            let encoding = maka_model::WireEncoding::new(
+                                settings.language,
+                                settings.provider,
+                                settings.options,
+                                &definitions,
+                            )?;
+                            previous
+                                .extend(
+                                    &view.spec.owner,
+                                    &view.spec.session_id,
+                                    encoding.codec(),
+                                    snapshot,
+                                )
+                                .await?
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
                 let had_prior = prior.is_some();
@@ -1285,25 +1319,45 @@ impl DriverModel {
                     None
                 };
                 #[cfg(test)]
-                if matches!(mode, Preparation::ToolContinuation { .. }) {
-                    let hit = had_prior && prepared.is_some();
-                    let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
-                    if hit {
-                        stats.wire_hits += 1;
-                    } else {
-                        stats.wire_misses += 1;
-                    }
-                    replay_cache::record_session_prefix_stat(&self.execution.session_id, |s| {
+                match mode {
+                    Preparation::ToolContinuation { .. } => {
+                        let hit = had_prior && prepared.is_some();
+                        let mut stats = self.replay_cache.prefix_stats.lock().unwrap();
                         if hit {
-                            s.wire_hits += 1;
+                            stats.wire_hits += 1;
                         } else {
-                            s.wire_misses += 1;
+                            stats.wire_misses += 1;
                         }
-                    });
+                        replay_cache::record_session_prefix_stat(
+                            &self.execution.session_id,
+                            |s| {
+                                if hit {
+                                    s.wire_hits += 1;
+                                } else {
+                                    s.wire_misses += 1;
+                                }
+                            },
+                        );
+                    }
+                    Preparation::Initial if had_prior && prepared.is_some() => {
+                        self.replay_cache
+                            .prefix_stats
+                            .lock()
+                            .unwrap()
+                            .inherited_wire_hits += 1;
+                        replay_cache::record_session_prefix_stat(
+                            &self.execution.session_id,
+                            |s| {
+                                s.inherited_wire_hits += 1;
+                            },
+                        );
+                    }
+                    _ => {}
                 }
                 prepared
             } else {
                 drop(cached_wire);
+                drop(inherited_wire);
                 None
             };
             let needs_responses_confirm = self
@@ -2446,11 +2500,23 @@ impl DriverModel {
         }
     }
 
-    /// Keep this Run's last prompt prefix for the next Run of the session.
+    /// Keep this Run's last prompt and wire prefixes for the next Run of the session.
     pub(super) fn hand_off_prompt_prefix(&self) {
-        if let Some(prefix) = self.replay_cache.prompt_prefix.lock().unwrap().take() {
-            self.handoffs.put(prefix);
-        }
+        let prompt = self.replay_cache.prompt_prefix.lock().unwrap().take();
+        let wire = self
+            .replay_cache
+            .wire
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|cached| {
+                let (step_wire, permit) = cached.take()?;
+                let handoff = step_wire.into_handoff();
+                let bytes = handoff.heap_bytes();
+                self.resources
+                    .retain_idle_with_permit(handoff, bytes, Some(permit))
+            });
+        self.handoffs.put(prompt, wire);
     }
 
     /// Rebuild the history before a new Run from the previous Run's last prompt
@@ -2465,8 +2531,13 @@ impl DriverModel {
         target_digest: &str,
         cut: &maka_agent_state::session_history::HistoryCut,
     ) -> Result<Option<InheritedHistory>, RunError> {
-        let Some((prev, permit)) = self.handoffs.take(&view.spec.owner, &view.spec.session_id)
-        else {
+        let Some(handoff) = self.handoffs.take(&view.spec.owner, &view.spec.session_id) else {
+            return Ok(None);
+        };
+        if let Some(wire) = handoff.wire {
+            *self.replay_cache.inherited_wire.lock().unwrap() = Some(wire);
+        }
+        let Some((prev, permit)) = handoff.prompt.and_then(|prefix| prefix.take()) else {
             return Ok(None);
         };
         if prev.run == view.run

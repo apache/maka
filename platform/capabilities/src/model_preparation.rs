@@ -27,7 +27,7 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -85,7 +85,11 @@ impl ModelPreparationResources {
             staging: Arc::new(Semaphore::new(policy.staging_bytes)),
             resident: Arc::new(Resident {
                 permits: Arc::new(Semaphore::new(policy.resident_bytes)),
-                idle: Mutex::new(Idle::default()),
+                idle: Mutex::new(Idle {
+                    next: 1,
+                    entries: BTreeMap::new(),
+                }),
+                evicted_through: AtomicU64::new(0),
                 waiting: AtomicUsize::new(0),
             }),
             progress: Arc::new(Semaphore::new(policy.progress_bytes)),
@@ -296,7 +300,13 @@ impl ModelPreparationResources {
     pub fn close(&self) {
         self.staging.close();
         self.resident.permits.close();
-        let entries = std::mem::take(&mut self.resident.idle.lock().unwrap().entries);
+        let entries = {
+            let mut idle = self.resident.idle.lock().unwrap();
+            self.resident
+                .evicted_through
+                .store(u64::MAX, Ordering::Release);
+            std::mem::take(&mut idle.entries)
+        };
         drop(entries);
         self.progress.close();
     }
@@ -306,10 +316,10 @@ impl ModelPreparationResources {
 struct Resident {
     permits: Arc<Semaphore>,
     idle: Mutex<Idle>,
+    evicted_through: AtomicU64,
     waiting: AtomicUsize,
 }
 
-#[derive(Default)]
 struct Idle {
     next: u64,
     entries: BTreeMap<u64, IdleEntry>,
@@ -379,16 +389,14 @@ impl<T: Send + 'static> IdleReservation<T> {
 
 impl<T: Send + 'static> ResidentCache<T> {
     pub fn is_retained(&self) -> bool {
-        self.resident
-            .idle
-            .lock()
-            .unwrap()
-            .entries
-            .contains_key(&self.key)
+        self.key > self.resident.evicted_through.load(Ordering::Acquire)
     }
 
     /// Read the retained value while it remains idle without changing its charge.
     pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        if !self.is_retained() {
+            return None;
+        }
         let idle = self.resident.idle.lock().unwrap();
         let entry = idle.entries.get(&self.key)?;
         let value = entry
@@ -400,6 +408,9 @@ impl<T: Send + 'static> ResidentCache<T> {
 
     /// Transfer the cache value and its metadata charge to the active caller.
     pub fn take(self) -> Option<(T, OwnedSemaphorePermit)> {
+        if !self.is_retained() {
+            return None;
+        }
         let entry = self.resident.remove(self.key)?;
         let value = *entry.value.downcast().expect("typed resident cache owner");
         Some((value, entry.permit))
@@ -408,7 +419,9 @@ impl<T: Send + 'static> ResidentCache<T> {
 
 impl<T> Drop for ResidentCache<T> {
     fn drop(&mut self) {
-        drop(self.resident.remove(self.key));
+        if self.key > self.resident.evicted_through.load(Ordering::Acquire) {
+            drop(self.resident.remove(self.key));
+        }
     }
 }
 
@@ -446,7 +459,14 @@ impl Resident {
                 Err(TryAcquireError::NoPermits) => {}
                 Err(error) => return Err(closed(error)),
             }
-            let entry = self.idle.lock().unwrap().entries.pop_first();
+            let entry = {
+                let mut idle = self.idle.lock().unwrap();
+                let entry = idle.entries.pop_first();
+                if let Some((key, _)) = &entry {
+                    self.evicted_through.store(*key, Ordering::Release);
+                }
+                entry
+            };
             let Some((_, entry)) = entry else { break };
             // Releasing a prefix can free shared allocations and wake waiters.
             drop(entry);
