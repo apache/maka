@@ -2655,38 +2655,38 @@ export function createConversationController(
       let needsObserve = false;
       let needsCatalog = false;
       const obs = observation();
+      const observedThrough = obs?.through ?? 0;
       for (const ev of page.events) {
         accumulator.event(ev, obs);
-        // Seed replay reconstructs live display, not a new reason to refresh the Host.
-        if (ev.sequence <= historyThrough) continue;
-        const fact = ev.fact;
-        if (fact.kind === 'step_ended') needsObserve = true;
+        const { fact, sequence } = ev;
         if (
-          fact.kind === 'part_committed' ||
-          fact.kind === 'transcript_changed' ||
-          fact.kind === 'tool_settled' ||
-          fact.kind === 'executor_tool_result' ||
+          sequence > historyThrough &&
           [
+            'part_committed',
+            'transcript_changed',
+            'tool_settled',
+            'executor_tool_result',
             'step_ended',
             'executor_text_changed',
             'executor_tool_start',
             'tool_dispatched',
+            'ended',
           ].includes(fact.kind)
         ) {
           needsHistory = true;
-        } else if (['opened', 'executor_started'].includes(fact.kind)) {
-          needsObserve = true;
-          needsCatalog = true;
-        } else if (fact.kind === 'ended') {
-          completedEventTurn.set(fact.failed ? null : ev.turnId);
-          needsHistory = true;
+          if (!obs?.run && sequence > observedThrough) needsObserve = true;
+        }
+        if (sequence <= observedThrough) continue;
+        if (fact.kind === 'step_ended') needsObserve = true;
+        if (fact.kind === 'opened' || fact.kind === 'executor_started' || fact.kind === 'ended') {
+          if (fact.kind === 'ended') completedEventTurn.set(fact.failed ? null : ev.turnId);
           needsObserve = true;
           needsCatalog = true;
         }
       }
       livePreview.set(accumulator.publish());
       if (needsHistory) void loadHistory();
-      if (needsObserve || (!observation()?.run && needsHistory)) {
+      if (needsObserve) {
         watchObserveTip.set({ generation, through: page.through });
         void loadObserve();
       }

@@ -362,7 +362,7 @@ type ActivityRead = {
 
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
-  live?: boolean;
+  live?: { waiting: boolean; runningTools: number };
   history?: {
     summary?: ActivitySummary;
     expanded: boolean;
@@ -380,7 +380,9 @@ function CollapsibleActivity(props: {
 
   const summaryText = () => {
     const counts = summary();
-    const toolCount = counts?.tools ?? 0;
+    if (props.live?.waiting) return tr('Waiting for your response');
+    const toolCount = props.live?.runningTools ?? counts?.tools ?? 0;
+    if (!toolCount && counts?.tools) return tr('Preparing…');
     const hasThink = (counts?.thoughts ?? 0) > 0;
     if (toolCount > 0 && hasThink) {
       return props.live
@@ -2524,7 +2526,15 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <CollapsibleActivity activity={liveActivity()} live />
+                  <CollapsibleActivity
+                    activity={liveActivity()}
+                    live={{
+                      waiting:
+                        ctrl.observation()?.run?.state === 'waiting_for_user' ||
+                        ctrl.pendingInteractions().length > 0,
+                      runningTools: ctrl.livePreview().tools.filter((tool) => tool.running).length,
+                    }}
+                  />
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}

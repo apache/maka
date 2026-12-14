@@ -17,7 +17,6 @@
  * under the License.
  */
 
-import { replayStartCursor } from '../../workbench/app/history';
 import type {
   AgentDeliveryPage,
   AgentHistoryChunk,
@@ -36,6 +35,7 @@ export interface LiveToolPreview {
   toolUseId: string;
   name: string;
   inputPreview: string;
+  running: boolean;
 }
 
 type LiveActivityEntry =
@@ -57,7 +57,7 @@ interface BytePart {
   closedAt?: number;
   messageId?: string;
   sequence?: number;
-  kind: 'thinking' | 'body' | 'tool_input' | 'tool_ready' | 'tool_running';
+  kind: 'thinking' | 'body' | 'tool_input' | 'tool_ready' | 'provider_running' | 'tool_running';
   ordinal: number | null;
   startedAt: number;
   arrival: number;
@@ -68,7 +68,8 @@ interface BytePart {
   endBytes: number;
 }
 
-const isPreview = (part: BytePart) => part.ordinal !== null || part.kind === 'tool_input';
+const isPreview = (part: BytePart) =>
+  part.ordinal !== null || part.kind === 'tool_input' || part.kind === 'provider_running';
 
 export class LivePreviewAccumulator {
   private parts = new Map<string, BytePart>();
@@ -94,9 +95,12 @@ export class LivePreviewAccumulator {
   }
 
   replayAfter(historyThrough: number, obs: AgentObservation | null) {
-    const after = obs
-      ? replayStartCursor(Math.min(historyThrough, obs.through), obs.parts, obs.toolSeeds)
-      : historyThrough;
+    let after = historyThrough;
+    if (obs) {
+      after = Math.min(after, obs.through);
+      for (const part of obs.parts) after = Math.min(after, part.startSequence - 1);
+      for (const tool of obs.toolSeeds) after = Math.min(after, tool.startSequence - 1);
+    }
     // Observation has no model parts. A missed interruption may be the only close
     // evidence for a preview that survived a generation change.
     if (!this.producer) return after;
@@ -117,7 +121,13 @@ export class LivePreviewAccumulator {
     this.through = through ?? -1;
     this.canonical.clear();
     for (const row of rows) {
-      if (row.position.kind !== 'live' || !row.runId || row.role !== 'assistant' || row.tool)
+      if (
+        row.position.kind !== 'live' ||
+        !row.runId ||
+        row.role !== 'assistant' ||
+        row.tool ||
+        row.work
+      )
         continue;
       // Tail reads may start mid-row. Only the bytes up to the published end are covered.
       const end = row.offset + Buffer.byteLength(row.text);
@@ -181,7 +191,11 @@ export class LivePreviewAccumulator {
           key,
           runId,
           attempt: ready ? attemptKey(runId, fact) : (prev?.attempt ?? key),
-          kind: ready ? (fact.providerExecuted ? 'tool_input' : 'tool_ready') : 'tool_running',
+          kind: ready
+            ? fact.providerExecuted
+              ? 'provider_running'
+              : 'tool_ready'
+            : 'tool_running',
           ordinal: null,
           startedAt: prev?.startedAt ?? sequence,
           arrival: prev?.arrival ?? this.parts.size,
@@ -299,6 +313,7 @@ export class LivePreviewAccumulator {
       if (
         prev?.closedAt !== undefined ||
         prev?.kind === 'tool_ready' ||
+        prev?.kind === 'provider_running' ||
         prev?.kind === 'tool_running' ||
         (!prev && part.ordinal != null && part.ordinal < accepted)
       )
@@ -414,6 +429,7 @@ export class LivePreviewAccumulator {
             toolUseId: part.toolUseId,
             name: part.toolName,
             inputPreview: part.text.slice(-160),
+            running: part.kind === 'tool_running' || part.kind === 'provider_running',
           };
           tools.push(tool);
           activity.push({ kind: 'tool', key: part.key, tool });
