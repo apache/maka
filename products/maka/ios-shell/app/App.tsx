@@ -128,7 +128,7 @@ import {
   startSessionsStore,
   type ScopedSession,
 } from './state/sessions';
-import { motion, type } from './theme/tokens';
+import { motion, spacing, type } from './theme/tokens';
 import { BannerNotice, ScreenHeader } from './ui';
 
 type OnboardingRoute =
@@ -303,13 +303,23 @@ function MainTabShell() {
     if (remaining.length !== routes.length) chatsNav.setRoutes(remaining);
   });
 
+  const insets = safeAreaInsets();
   const tabHeight = signal(0);
+  const accessoryHeight = signal<number>(spacing.rowMinHeight);
   const atRoot = () =>
     (activeTab() === 0 && chatsNav.routes().length === 1) ||
     (activeTab() === 1 && inboxNav.routes().length === 1) ||
     (activeTab() === 2 && settingsNav.routes().length === 1);
   const showAccessory = () =>
     atRoot() && !keyboardFrame().height && !isPairingModalOpen() && tabHeight() > 0;
+
+  const accessoryVisible = () => isAvailable && showAccessory() && runningChats().length > 0;
+  const rootBottomPadding = () => {
+    const clearance = insets().bottom + spacing.tabBarClearance;
+    return accessoryVisible()
+      ? Math.max(clearance, tabHeight() + accessoryHeight() + 8)
+      : clearance;
+  };
 
   const tabItems = (): TabBarItem[] => {
     const pending = totalPendingCount();
@@ -718,6 +728,7 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
+                bottomPadding={rootBottomPadding()}
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -761,7 +772,12 @@ function MainTabShell() {
                 />
               );
             }
-            return <InboxScreen onOpenItem={(item) => inboxNav.push({ name: 'review', item })} />;
+            return (
+              <InboxScreen
+                bottomPadding={rootBottomPadding()}
+                onOpenItem={(item) => inboxNav.push({ name: 'review', item })}
+              />
+            );
           }}
         </NavStack>
       </View>
@@ -1043,6 +1059,7 @@ function MainTabShell() {
             }
             return (
               <SettingsRootScreen
+                bottomPadding={rootBottomPadding()}
                 modelSettingsRevision={modelSettingsRevision()}
                 onOpenServer={() =>
                   settingsNav.push(joinedServer() ? { name: 'serverSettings' } : { name: 'server' })
@@ -1058,9 +1075,10 @@ function MainTabShell() {
         </NavStack>
       </View>
 
-      <If when={isAvailable && showAccessory() && runningChats().length > 0}>
+      <If when={accessoryVisible()}>
         <RunningChats
           bottom={tabHeight()}
+          onHeight={accessoryHeight.set}
           onOpen={(item) => {
             if (currentDeepLink()?.target === 'session') clearDeepLink();
             openConversation(item.rootId, item.session.id, item.hostName, item, {

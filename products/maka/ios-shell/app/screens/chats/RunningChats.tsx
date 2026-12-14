@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { safeAreaInsets, Scroll, signal, Text, token, View, windowSize } from 'nsh';
+import { fontScale, safeAreaInsets, Scroll, signal, Text, token, View, windowSize } from 'nsh';
 import { Sheet } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import { runningChats, type ScopedSession } from '../../state/sessions';
@@ -25,7 +25,11 @@ import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, GroupRow, Icon, InsetGroup, StatusDot } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
-export function RunningChats(props: { bottom: number; onOpen: (item: ScopedSession) => void }) {
+export function RunningChats(props: {
+  bottom: number;
+  onHeight: (height: number) => void;
+  onOpen: (item: ScopedSession) => void;
+}) {
   const insets = safeAreaInsets();
   const layout = sheetInsets();
   const open = signal(false);
@@ -36,6 +40,7 @@ export function RunningChats(props: { bottom: number; onOpen: (item: ScopedSessi
 
   return (
     <View
+      onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
       style={{
         position: 'absolute',
         bottom: props.bottom,
@@ -45,7 +50,7 @@ export function RunningChats(props: { bottom: number; onOpen: (item: ScopedSessi
     >
       <Button
         testID="running-chats"
-        accessibilityLabel={[title(), count(), first()].join(' · ')}
+        accessibilityLabel={[first(), title(), count()].join(' · ')}
         onPress={() => open.set(true)}
         activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
         style={{
@@ -61,28 +66,32 @@ export function RunningChats(props: { bottom: number; onOpen: (item: ScopedSessi
         <Text
           style={{
             ...type.subheadlineMedium,
-            flexShrink: 1,
-            textOverflow: 'ellipsis',
-            color: token('glass-foreground'),
-            numberOfLines: 1,
-          }}
-        >
-          {title()}
-        </Text>
-        <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
-          {count()}
-        </Text>
-        <Text
-          style={{
-            ...type.subheadline,
             flex: 1,
             minWidth: 0,
-            color: token('glass-muted'),
+            color: token('glass-foreground'),
             numberOfLines: 1,
             textOverflow: 'ellipsis',
           }}
         >
           {first()}
+        </Text>
+        <If when={windowSize().width >= 360 * fontScale()}>
+          <Text
+            style={{
+              ...type.footnote,
+              maxWidth: '30%',
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+              color: token('glass-muted'),
+            }}
+          >
+            {tr('Running')}
+          </Text>
+        </If>
+        <Text
+          style={{ ...type.subheadlineMedium, numberOfLines: 1, color: token('glass-foreground') }}
+        >
+          {count()}
         </Text>
         <Icon name="more" size={18} color={token('glass-foreground')} />
       </Button>
