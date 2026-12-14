@@ -39,10 +39,12 @@ export function foldedReplySegment(
   while (start > 0 && !boundary(rows[start - 1])) start--;
   let end = index + 1;
   while (end < rows.length && !boundary(rows[end])) end++;
-  return rows.slice(start, end).filter(
-    ({ first, text }) =>
-      text && !first.work && !first.tool && first.role !== 'user' && first.field === 'body',
-  );
+  return rows
+    .slice(start, end)
+    .filter(
+      ({ first, text }) =>
+        text && !first.work && !first.tool && first.role !== 'user' && first.field === 'body',
+    );
 }
 
 export function exceedsQuoteLimit(

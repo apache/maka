@@ -56,7 +56,7 @@ export async function shareBodyMenu(
     else if (action === 'share') return (await Share.show({ text })).action === 'shared';
     else return await iosAttachments.exportText(action, text);
   } catch {
-    if (current()) showToast(tr('Could not share the reply.'));
+    if (current()) showToast(tr('Could not share text.'));
   }
   return false;
 }
@@ -108,7 +108,7 @@ export function projectReply(rows: readonly HistoryRow[], format: BodyFormat) {
 
 export function replyShare(
   reply: ExportMessage,
-  current: () => boolean,
+  begin: () => () => boolean,
   preview: (rows: readonly HistoryRow[]) => void,
 ) {
   return {
@@ -116,14 +116,14 @@ export function replyShare(
     async onSelect() {
       await shareBodyMenu(
         tr('Share or export full reply…'),
-        current,
+        begin(),
         (format) => projectReply(reply.rows, format),
         () => preview(reply.rows),
       );
     },
     onSelection(text: string) {
       if (text.trim())
-        return shareBodyMenu(tr('Share or export selection…'), current, (format) =>
+        return shareBodyMenu(tr('Share or export selection…'), begin(), (format) =>
           literalText(text, format),
         );
     },

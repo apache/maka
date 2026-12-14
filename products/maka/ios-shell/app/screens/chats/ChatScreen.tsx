@@ -178,7 +178,7 @@ import {
   type SelectionTurn,
 } from './messageSelection';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
-import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
+import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -1521,6 +1521,10 @@ export function ChatScreen(
   const replyImage = signal<readonly HistoryRow[] | null>(null);
   const previewImage = (rows: readonly HistoryRow[]) => {
     if (replyImage()) return;
+    if (!withinPreviewBudget(rows)) {
+      showToast(tr('This reply is too large for one image.'));
+      return;
+    }
     inputRef?.blur();
     replyImage.set(rows);
   };
@@ -1849,6 +1853,9 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
+  const selectionPositions = computed(
+    () => new Map(turns().map((turn, index) => [turn.key, index + 1])),
+  );
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
     const candidate = computed(() => selection.candidate(props.turn));
     let mounted = true;
@@ -1856,17 +1863,20 @@ export function ChatScreen(
       mounted = false;
     });
     const share = computed(() => {
-      const scope = shareScope();
-      if (!scope || selection.active() || props.turn.role !== 'assistant') return;
+      if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
       const reply = candidate()?.exportable;
       if (!reply) return;
       return replyShare(
         reply,
-        () =>
-          mounted &&
-          scope === shareScope() &&
-          !selection.active() &&
-          unchanged(reply, candidate()?.exportable),
+        () => {
+          const scope = shareScope();
+          return () =>
+            mounted &&
+            !!scope &&
+            scope === shareScope() &&
+            !selection.active() &&
+            unchanged(reply, candidate()?.exportable);
+        },
         previewImage,
       );
     });
@@ -1876,7 +1886,8 @@ export function ChatScreen(
         <If when={selection.active() ? candidate() : undefined}>
           {(message) => (
             <MessageCheckbox
-              excerpt={message().rows[0].text.slice(0, 80)}
+              sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
+              position={selectionPositions().get(props.turn.key)!}
               selected={selection.selected(message())}
               disabled={selection.busy()}
               onPress={() => selection.toggle(message())}
@@ -1934,7 +1945,9 @@ export function ChatScreen(
                 share={props.share}
                 bodies={props.turn.bodies}
                 loadBodies={
-                  props.turn.folded ? () => fullReply(props.turn.folded!, props.turn.bodies) : undefined
+                  props.turn.folded
+                    ? () => fullReply(props.turn.folded!, props.turn.bodies)
+                    : undefined
                 }
                 limitReached={quoteLimitReached()}
                 onQuote={quoteMessage}

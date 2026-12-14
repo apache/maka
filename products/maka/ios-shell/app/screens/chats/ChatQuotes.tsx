@@ -242,7 +242,12 @@ export function MessageBody(props: {
                       {
                         label: tr('Share or export selection…'),
                         symbol: 'square.and.arrow.up',
-                        onSelect: () => void props.share?.onSelection(selectedExcerpt()),
+                        onSelect: () => {
+                          const text = selectedExcerpt();
+                          selection.set(null);
+                          area?.clearSelection();
+                          void props.share?.onSelection(text);
+                        },
                       },
                     ]
                   : []),

@@ -39,7 +39,13 @@ test('a folded reply only includes the selected side of a steer', () => {
 test('quote budget counts only distinct trimmed additions', () => {
   const quote = (sourceKey: string, text: string) => ({ sourceKey, reference: { text } });
   const existing = [quote('one', 'text')];
-  assert.equal(exceedsQuoteLimit(existing, [quote('one', ' text '), quote('two', 'new')], 2), false);
-  assert.equal(exceedsQuoteLimit(existing, [quote('two', 'new'), quote('three', 'other')], 2), true);
+  assert.equal(
+    exceedsQuoteLimit(existing, [quote('one', ' text '), quote('two', 'new')], 2),
+    false,
+  );
+  assert.equal(
+    exceedsQuoteLimit(existing, [quote('two', 'new'), quote('three', 'other')], 2),
+    true,
+  );
   assert.equal(exceedsQuoteLimit(existing, [quote('one', 'text')], 1), false);
 });

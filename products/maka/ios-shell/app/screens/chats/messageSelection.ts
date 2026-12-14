@@ -32,6 +32,7 @@ import {
   withinPreviewBudget,
   type ExportMessage as Message,
 } from './replyShare';
+import { retainAvailable } from './selectionSnapshot';
 
 export interface SelectionTurn {
   folded?: HistoryRow['first'];
@@ -82,7 +83,7 @@ async function copySelection(
     const text = content('txt');
     if (text === undefined) return false;
     if (!text.trim()) {
-      showToast(tr('No text to share.'));
+      showToast(tr('No text to copy.'));
       return false;
     }
     await Clipboard.writeText(text);
@@ -116,7 +117,28 @@ export function createMessageSelection(source: {
   cleanup(reset);
   effect(() => {
     const current = state();
-    if (current && current.generation !== source.generation()) reset();
+    if (!current) return;
+    if (current.generation !== source.generation()) {
+      reset();
+      return;
+    }
+    if (current.pending || !current.picked.size) return;
+    const available = source
+      .turns()
+      .map(candidate)
+      .filter((message) => message !== undefined);
+    const picked = retainAvailable(
+      current.picked,
+      available,
+      (previous, next) =>
+        unchanged(previous, next) &&
+        (!previous.quotable || next.quotable) &&
+        (!previous.exportable || unchanged(previous.exportable, next.exportable)),
+    );
+    if (picked.size !== current.picked.size) {
+      state.set({ ...current, picked });
+      showToast(tr('Source unavailable'));
+    }
   });
 
   function candidate(turn: SelectionTurn): Pick | undefined {
@@ -225,6 +247,7 @@ export function createMessageSelection(source: {
     const content = (format: BodyFormat) =>
       resolve()
         ?.map((turn) => project(picked.get(turn.key)!.exportable!, format))
+        .filter((text) => text.trim())
         .join('\n\n');
     let completed = false;
     try {

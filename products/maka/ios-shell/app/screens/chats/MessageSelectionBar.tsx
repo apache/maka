@@ -25,10 +25,16 @@ import type { createMessageSelection } from './messageSelection';
 
 type Selection = ReturnType<typeof createMessageSelection>;
 
-const target = { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' } as const;
+const target = {
+  width: 44,
+  height: 44,
+  alignItems: 'center',
+  justifyContent: 'center',
+} as const;
 
 export function MessageCheckbox(props: {
-  excerpt: string;
+  sender: string;
+  position: number;
   selected: boolean;
   disabled: boolean;
   onPress: () => void;
@@ -37,7 +43,11 @@ export function MessageCheckbox(props: {
     <Button
       style={target}
       accessibilityLabel={
-        (props.selected ? tr('Deselect message') : tr('Select message')) + ': ' + props.excerpt
+        (props.selected ? tr('Deselect message') : tr('Select message')) +
+        ': ' +
+        props.sender +
+        ' ' +
+        props.position
       }
       accessibilityState={{ selected: props.selected }}
       disabled={props.disabled}
@@ -71,13 +81,20 @@ export function MessageSelectionBar(props: { selection: Selection }) {
   return (
     <View
       style={{
-        ...glassSurfaceStyle(spacing.pillRadius),
+        ...glassSurfaceStyle(stacked() ? spacing.panelRadius : spacing.pillRadius),
         paddingHorizontal: 6,
         paddingVertical: 4,
       }}
     >
       <If when={stacked()}>
-        <Text style={{ ...type.body, color: token('glass-foreground'), textAlign: 'center' }}>
+        <Text
+          style={{
+            ...type.body,
+            color: token('glass-foreground'),
+            textAlign: 'center',
+            paddingHorizontal: 12,
+          }}
+        >
           {label()}
         </Text>
       </If>
@@ -97,12 +114,15 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             {label()}
           </Text>
         </If>
+        <If when={stacked()}>
+          <View style={{ flex: 1 }} />
+        </If>
         <Button
           accessibilityLabel={tr('Clear')}
           onPress={clear}
           disabled={busy() || !count()}
           style={{
-            flex: stacked() ? 1 : undefined,
+            flexShrink: 1,
             minHeight: 44,
             minWidth: 44,
             justifyContent: 'center',
@@ -110,7 +130,14 @@ export function MessageSelectionBar(props: { selection: Selection }) {
             paddingHorizontal: 6,
           }}
         >
-          <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              color: token('glass-accent'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
             {tr('Clear')}
           </Text>
         </Button>
