@@ -25,7 +25,7 @@ use nsh_core::{
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
     ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, same_buttons},
+    element::header::{KeptContent, MenuLifetime, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -1578,7 +1578,7 @@ define_class!(
             if let Ok(mut m) = ivars.mounter.get(self.mtm()).try_borrow_mut()
                 && let Some(m) = m.as_mut()
             {
-                m.menu_id_event(press_id);
+                m.menu_id_event(press_id, None);
             }
         }
     }
@@ -1669,14 +1669,19 @@ fn system_image(name: &str) -> Option<Retained<UIImage>> {
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(mounter: &SharedMounter, mtm: MainThreadMarker, id: u32) {
+fn menu_select(
+    mounter: &SharedMounter,
+    mtm: MainThreadMarker,
+    id: u32,
+    lifetime: Option<Arc<MenuLifetime>>,
+) {
     if id == 0 {
         return;
     }
     if let Ok(mut m) = mounter.get(mtm).try_borrow_mut()
         && let Some(m) = m.as_mut()
     {
-        m.menu_id_event(id);
+        m.menu_id_event(id, lifetime);
     }
 }
 
@@ -1685,13 +1690,14 @@ fn make_menu_action(
     mtm: MainThreadMarker,
     action: &MenuAction,
     mounter: SharedMounter,
+    lifetime: Option<Arc<MenuLifetime>>,
 ) -> Retained<UIAction> {
     let title = NSString::from_str(&action.label);
     // Prefer an SF Symbol; `icon` (an image source) is for desktop menus.
     let image = action.symbol.as_deref().and_then(system_image);
     let id = action.id;
     let handler = RcBlock::new(move |_: NonNull<UIAction>| {
-        menu_select(&mounter, mtm, id);
+        menu_select(&mounter, mtm, id, lifetime.clone());
     });
     // No UIKit identifier: the API lets an app reuse an action id in two
     // menus, and UIKit may drop or merge elements that share one. The
@@ -1727,8 +1733,9 @@ fn make_menu(
     mtm: MainThreadMarker,
     items: &[MenuItem],
     mounter: &SharedMounter,
+    lifetime: Option<&Arc<MenuLifetime>>,
 ) -> Retained<UIMenu> {
-    let children = menu_children(mtm, items, mounter, true);
+    let children = menu_children(mtm, items, mounter, lifetime, true);
     UIMenu::menuWithTitle_children(&NSString::from_str(""), &children, mtm)
 }
 
@@ -1737,6 +1744,7 @@ fn menu_element(
     mtm: MainThreadMarker,
     entry: &MenuItem,
     mounter: &SharedMounter,
+    lifetime: Option<&Arc<MenuLifetime>>,
     enabled: bool,
 ) -> Option<Retained<UIMenuElement>> {
     match entry {
@@ -1750,6 +1758,7 @@ fn menu_element(
                 mtm,
                 &action,
                 mounter.clone(),
+                lifetime.cloned(),
             )))
         }
         MenuItem::Submenu {
@@ -1761,7 +1770,7 @@ fn menu_element(
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;
-            let nested = menu_children(mtm, items, mounter, child_enabled);
+            let nested = menu_children(mtm, items, mounter, lifetime, child_enabled);
             let image = symbol.as_deref().and_then(system_image);
             let options = if *inline {
                 UIMenuOptions::DisplayInline
@@ -1789,13 +1798,14 @@ fn menu_children(
     mtm: MainThreadMarker,
     entries: &[MenuItem],
     mounter: &SharedMounter,
+    lifetime: Option<&Arc<MenuLifetime>>,
     enabled: bool,
 ) -> Retained<NSArray<UIMenuElement>> {
     let has_separator = entries.iter().any(|e| matches!(e, MenuItem::Separator));
     if !has_separator {
         let children: Vec<_> = entries
             .iter()
-            .filter_map(|entry| menu_element(mtm, entry, mounter, enabled))
+            .filter_map(|entry| menu_element(mtm, entry, mounter, lifetime, enabled))
             .collect();
         return NSArray::from_retained_slice(&children);
     }
@@ -1822,7 +1832,7 @@ fn menu_children(
         match entry {
             MenuItem::Separator => flush(&mut group, &mut children),
             other => {
-                if let Some(el) = menu_element(mtm, other, mounter, enabled) {
+                if let Some(el) = menu_element(mtm, other, mounter, lifetime, enabled) {
                     group.push(el);
                 }
             }
@@ -1977,7 +1987,10 @@ fn update_header_item(
         }
         KeptContent::Unchanged => {}
     }
-    let menu = item.menu.as_ref().map(|menu| make_menu(mtm, menu, mounter));
+    let menu = item
+        .menu
+        .as_ref()
+        .map(|menu| make_menu(mtm, menu, mounter, item.menu_lifetime.as_ref()));
     match custom_button(button) {
         Some(custom) => {
             custom.setShowsMenuAsPrimaryAction(menu.is_some());
@@ -2144,7 +2157,7 @@ fn make_header_item(
         keep_item_order(custom);
     }
     if let Some(menu) = &item.menu {
-        let menu = make_menu(mtm, menu, &mounter);
+        let menu = make_menu(mtm, menu, &mounter, item.menu_lifetime.as_ref());
         match &custom {
             Some(custom) => {
                 custom.setMenu(Some(&menu));
