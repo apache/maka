@@ -15,6 +15,13 @@
 //! signs it with `signtool` on Windows or `osslsigncode` elsewhere (its
 //! password from `NSH_WINDOWS_CERT_PASSWORD`), and the certificate's
 //! subject must be the package's publisher (`windows.publisher`).
+//!
+//! A packaged app's registry writes under `HKEY_CURRENT_USER` stay in the
+//! package, so the runner's registration of `nsh.json` `"schemes"` and
+//! `"fileTypes"` (`nsh-platform-windows`'s `linking.rs`) never reaches the
+//! system: the manifest declares them instead (`windows.protocol` and
+//! `windows.fileTypeAssociation`). Windows then starts the app with the URL
+//! or the file as its argument, as the registration would.
 
 use std::{
     fs,
@@ -75,6 +82,10 @@ pub(crate) struct Identity {
     /// `x64` or `arm64`.
     pub(crate) arch: &'static str,
     pub(crate) executable: String,
+    /// The URL schemes the app claims (`"schemes"`, checked, lower case).
+    pub(crate) schemes: Vec<String>,
+    /// The file types the app opens (`"fileTypes"`, checked).
+    pub(crate) file_types: Vec<nsh_core::file_type::FileType>,
 }
 
 impl Identity {
@@ -110,8 +121,84 @@ impl Identity {
             version: package_version(config.version.as_deref().unwrap_or("1.0.0"))?,
             arch,
             executable,
+            schemes: protocols(config.app_links().schemes())?,
+            file_types: associations(config.file_types(), ui::warn),
         })
     }
+}
+
+/// The schemes as protocols a manifest declares: a protocol's name has
+/// 2 to 39 characters, so a one-letter scheme (a drive letter's form on
+/// Windows) or a longer one cannot be declared, and the package would not
+/// open its links.
+fn protocols(schemes: &[String]) -> anyhow::Result<Vec<String>> {
+    if let Some(scheme) = schemes.iter().find(|s| !(2..=39).contains(&s.len())) {
+        bail!(
+            "the URL scheme `{scheme}` cannot be declared in an MSIX package, whose protocols have 2 to 39 characters"
+        );
+    }
+    Ok(schemes.to_vec())
+}
+
+/// The file types as the manifest can declare them. A file type extension
+/// in a manifest is a dot and up to 63 characters, none of them a dot, and
+/// belongs to one association in the package: an extension of more parts
+/// (`tar.gz`), a longer one, or one an earlier type has, is left out with a
+/// warning, and a type left with no extensions declares none.
+fn associations(
+    file_types: Vec<nsh_core::file_type::FileType>,
+    mut warn: impl FnMut(String),
+) -> Vec<nsh_core::file_type::FileType> {
+    let mut declared: Vec<String> = Vec::new();
+    file_types
+        .into_iter()
+        .map(|mut file_type| {
+            file_type.extensions.retain(|extension| {
+                let reason = if extension.contains('.') || extension.len() > 63 {
+                    "an MSIX package declares extensions of one part, at most 63 characters"
+                } else if declared.contains(extension) {
+                    "an earlier file type declares it, and an MSIX package declares an extension once"
+                } else {
+                    declared.push(extension.clone());
+                    return true;
+                };
+                warn(format!(
+                    "the file type `{}`: `.{extension}` is left out of the MSIX package: {reason}",
+                    file_type.name
+                ));
+                false
+            });
+            file_type
+        })
+        .collect()
+}
+
+/// The names of the file types' associations: lower case without spaces,
+/// at most 64 characters and unique in the package. Each comes from its
+/// type's name rather than its place in the list, so the user's choice of
+/// default app for the type survives an update that reorders them.
+fn association_names(file_types: &[nsh_core::file_type::FileType]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(file_types.len());
+    for file_type in file_types {
+        let mut base: String = file_type
+            .name
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .take(60)
+            .collect();
+        if base.is_empty() {
+            base.push_str("files");
+        }
+        let mut name = base.clone();
+        let mut n = 2;
+        while names.contains(&name) {
+            name = format!("{base}{n}");
+            n += 1;
+        }
+        names.push(name);
+    }
+    names
 }
 
 /// An app id as an identity name: letters, digits, `.` and `-`.
@@ -207,7 +294,10 @@ pub(crate) fn manifest(identity: &Identity) -> String {
         version,
         arch,
         executable,
+        schemes,
+        file_types,
     } = identity;
+    let extensions = extensions(display_name, schemes, file_types);
     let (name, publisher, publisher_display_name, display_name, executable) = (
         xml(name),
         xml(publisher),
@@ -232,7 +322,7 @@ pub(crate) fn manifest(identity: &Identity) -> String {
   </Resources>
   <Applications>
     <Application Id="App" Executable="{executable}" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="{display_name}" Description="{display_name}" BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"/>
+      <uap:VisualElements DisplayName="{display_name}" Description="{display_name}" BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"/>{extensions}
     </Application>
   </Applications>
   <Capabilities>
@@ -241,6 +331,61 @@ pub(crate) fn manifest(identity: &Identity) -> String {
 </Package>
 "#
     )
+}
+
+/// The application's `<Extensions>`: a protocol per scheme and a file type
+/// association per file type with extensions (one known only by its Apple
+/// content types names no files on Windows); empty without either.
+fn extensions(
+    display_name: &str,
+    schemes: &[String],
+    file_types: &[nsh_core::file_type::FileType],
+) -> String {
+    let file_types: Vec<_> = file_types
+        .iter()
+        .filter(|t| !t.extensions.is_empty())
+        .cloned()
+        .collect();
+    if schemes.is_empty() && file_types.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n      <Extensions>");
+    for scheme in schemes {
+        out.push_str(&format!(
+            r#"
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="{}">
+            <uap:DisplayName>{}</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>"#,
+            xml(scheme),
+            xml(display_name)
+        ));
+    }
+    for (file_type, name) in file_types.iter().zip(association_names(&file_types)) {
+        out.push_str(&format!(
+            r#"
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="{name}">
+            <uap:DisplayName>{}</uap:DisplayName>
+            <uap:SupportedFileTypes>"#,
+            xml(&file_type.name)
+        ));
+        for extension in &file_type.extensions {
+            out.push_str(&format!(
+                "\n              <uap:FileType>.{}</uap:FileType>",
+                xml(extension)
+            ));
+        }
+        out.push_str(
+            r#"
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>"#,
+        );
+    }
+    out.push_str("\n      </Extensions>");
+    out
 }
 
 /// The logos, made from the app's icon.
@@ -586,10 +731,94 @@ mod tests {
             version: "1.0.0.0".into(),
             arch: "x64",
             executable: "App.exe".into(),
+            schemes: Vec::new(),
+            file_types: Vec::new(),
         });
         assert!(manifest.contains(r#"Publisher="CN=A &amp; B""#));
         assert!(
             manifest.contains(r#"Executable="App.exe" EntryPoint="Windows.FullTrustApplication""#)
+        );
+        assert!(!manifest.contains("<Extensions>"));
+    }
+
+    #[test]
+    fn the_manifest_declares_the_schemes_and_file_types() {
+        let file_types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
+            { "name": "Video & Audio", "extensions": ["mp4", "mov"] },
+            { "name": "video-audio", "extensions": ["mkv"] },
+            { "name": "Markdown", "contentTypes": ["net.daringfireball.markdown"] },
+        ]));
+        let manifest = manifest(&Identity {
+            name: "com.example.app".into(),
+            publisher: "CN=Example".into(),
+            publisher_display_name: "Example".into(),
+            display_name: "My App".into(),
+            version: "1.0.0.0".into(),
+            arch: "x64",
+            executable: "App.exe".into(),
+            schemes: protocols(&["myapp".into(), "my-app.x".into()]).unwrap(),
+            file_types,
+        });
+        let app = manifest
+            .split("<Application ")
+            .nth(1)
+            .and_then(|a| a.split("</Application>").next())
+            .unwrap();
+        assert!(app.contains(
+            r#"<uap:Protocol Name="myapp">
+            <uap:DisplayName>My App</uap:DisplayName>"#
+        ));
+        assert!(app.contains(r#"<uap:Protocol Name="my-app.x">"#));
+        assert!(app.contains(
+            r#"<uap:FileTypeAssociation Name="videoaudio">
+            <uap:DisplayName>Video &amp; Audio</uap:DisplayName>
+            <uap:SupportedFileTypes>
+              <uap:FileType>.mp4</uap:FileType>
+              <uap:FileType>.mov</uap:FileType>
+            </uap:SupportedFileTypes>"#
+        ));
+        assert!(app.contains(r#"<uap:FileTypeAssociation Name="videoaudio2">"#));
+        // A type known only by its Apple content types names no files here.
+        assert!(!app.contains("Markdown"));
+        // `<Extensions>` follows `<uap:VisualElements>`.
+        assert!(app.find("<uap:VisualElements").unwrap() < app.find("<Extensions>").unwrap());
+        assert!(protocols(&["x".into()]).is_err());
+        assert!(protocols(&["a".repeat(39)]).is_ok());
+        assert!(protocols(&["a".repeat(40)]).is_err());
+    }
+
+    #[test]
+    fn extensions_a_manifest_cannot_declare_are_left_out() {
+        let file_types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
+            { "name": "Markdown", "extensions": ["md", "txt"] },
+            { "name": "Plain Text", "extensions": ["txt"] },
+            { "name": "Archive", "extensions": ["tar.gz", "tgz"] },
+        ]));
+        let mut warnings = Vec::new();
+        let types = associations(file_types, |w| warnings.push(w));
+        let extensions: Vec<_> = types.iter().map(|t| t.extensions.clone()).collect();
+        assert_eq!(extensions, [vec!["md", "txt"], vec![], vec!["tgz"]]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("`Plain Text`: `.txt`"));
+        assert!(warnings[1].contains("`Archive`: `.tar.gz`"));
+        // The type left with no extensions declares no association.
+        let manifest = manifest(&Identity {
+            name: "com.example.app".into(),
+            publisher: "CN=Example".into(),
+            publisher_display_name: "Example".into(),
+            display_name: "My App".into(),
+            version: "1.0.0.0".into(),
+            arch: "x64",
+            executable: "App.exe".into(),
+            schemes: Vec::new(),
+            file_types: types,
+        });
+        assert!(!manifest.contains("Plain Text"));
+        assert_eq!(
+            manifest
+                .matches("<uap:FileType>.txt</uap:FileType>")
+                .count(),
+            1
         );
     }
 }

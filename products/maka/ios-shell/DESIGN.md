@@ -20,8 +20,9 @@
 # iOS conversations
 
 Follow the iOS section of the repository design specification. Keep the transcript
-readable while addressing people, revisiting a turn or changing a Room. The list owns
-its scrolling context header. Pins take a separate lane, never an overlay. Use the
+readable while addressing people, revisiting a turn or changing a Room. Keep the
+floating context switcher above the transcript and reserve its measured height for
+jumps. Room pins take a separate lane below it, never an overlay. Use the
 shell's SF type scale, 16 pt page inset, inset groups, opaque message actions and
 44 pt minimum touch targets. Pair sender colors with names and role labels.
 
@@ -47,3 +48,5 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
+| Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
+| Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |

@@ -283,7 +283,8 @@ fn place_cells(
 ) -> (FxHashMap<u64, Rect>, CellPlacements) {
     #[cfg(test)]
     PLACED.with(|n| n.set(n.get() + 1));
-    let pos_rects: FxHashMap<usize, Rect> = map.cells().into_iter().collect();
+    let map_cells = map.cells_slice();
+    let mut rect_idx = 0usize;
     let line = |n: usize| i16::try_from(n + 1).unwrap_or(i16::MAX);
     let mut placed = FxHashMap::with_capacity_and_hasher(cells.len(), Default::default());
     let mut rects = FxHashMap::with_capacity_and_hasher(cells.len(), Default::default());
@@ -296,11 +297,15 @@ fn place_cells(
             let Some(block) = blocks.next() else {
                 break;
             };
+            while rect_idx < map_cells.len() && map_cells[rect_idx].0 < cell_pos {
+                rect_idx += 1;
+            }
             // A tree synced to a newer document than the node the
             // table's block holds yet has other cells: the block is
             // given the new node next, which runs this again.
             if block.node.ptr_eq(cell)
-                && let Some(&rect) = pos_rects.get(&cell_pos)
+                && let Some(&(p, rect)) = map_cells.get(rect_idx)
+                && p == cell_pos
             {
                 rects.insert(block.id, rect);
                 placed.insert(

@@ -7,7 +7,9 @@ pub fn app_dir_name(id: Option<&str>) -> &str {
 
 /// Whether app id `id` names a directory of its own: not empty, no path
 /// separator, not `.` or `..`, so an app's storage stays in the directory
-/// its id names.
+/// its id names. A `:` is refused as in a package's app id: on Windows
+/// `Path::join("C:x")` replaces the base directory with a drive-relative
+/// path and `name:stream` addresses an NTFS alternate data stream.
 fn is_app_dir_name(id: &str) -> bool {
-    !id.is_empty() && !id.contains(['/', '\\', '\0']) && id != "." && id != ".."
+    !id.is_empty() && !id.contains(['/', '\\', ':', '\0']) && id != "." && id != ".."
 }

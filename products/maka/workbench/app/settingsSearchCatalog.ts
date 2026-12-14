@@ -39,6 +39,12 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['appearance', 'Appearance', '外观 亮色 深色'],
     ['theme', 'Theme', '主题 配色'],
     ['app-icon', 'appIcon.title', 'Dock taskbar icon 应用图标'],
+    ['tray-icon', 'Menu bar icon', 'tray status bar 菜单栏图标 托盘图标'],
+    [
+      'tray-menu',
+      'Menu bar menu',
+      'tray status bar menu customize 菜单栏菜单 自定义菜单栏 托盘菜单',
+    ],
     ['text-size', 'Text size', 'font font-size 字体 字号'],
     ['text-weight', 'Text weight', 'font font-weight weight bold light 字体 字重 粗细'],
     ['chat-line-spacing', 'Chat body line spacing', 'line height 行高 行距'],
@@ -69,6 +75,10 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['recommend-skills', 'Recommend skills', '推荐 Skill decision model'],
     ['connections', 'Connections', '模型连接 providers'],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
+  ],
+  memory: [
+    ['pinned-memories', 'Pinned memories', '常驻记忆 固定记忆 personal project 个人 项目'],
+    ['automatic-memories', 'Automatic memories', '自动记忆 提取 recall'],
   ],
   roles: [],
   skills: [['skills', 'Skills', '技能']],

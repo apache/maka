@@ -6,7 +6,7 @@
 //! only steps aside on the pane at the window's edge.
 
 use nsh_core::{
-    element::{LayoutCurve, LayoutTransition, desktop::current_window},
+    element::{LayoutCurve, LayoutTransition, desktop::current_window, watch_measure},
     geometry::{Edges, Points},
     prelude::*,
 };
@@ -22,22 +22,6 @@ const MAKE_ROOM: LayoutTransition = LayoutTransition::new(LayoutCurve::EaseOut, 
 pub struct TitleBarProps {
     /// What the bar holds (a title, a sidebar toggle, the app's buttons).
     pub children: Prop<Children>,
-}
-
-/// Something that moves bars without changing their frame in their
-/// parent (a split's panel resized, a dock opened or closed) happened:
-/// every [`TitleBar`] measures where it is again.
-#[derive(Clone, Copy, Default)]
-struct BarsMoved(u32);
-
-/// Tells every [`TitleBar`] that it may have moved inside its window
-/// while its own frame in its parent stayed the same: a container whose
-/// children move with it (a resizable panel) calls it when it is laid
-/// out again.
-pub(crate) fn bars_may_have_moved() {
-    if let Some(moved) = try_global::<BarsMoved>() {
-        moved.update(|m| m.0 = m.0.wrapping_add(1));
-    }
 }
 
 /// Whether a bar `top` points below the top of the window's content and
@@ -81,53 +65,39 @@ pub fn title_bar_insets(
 #[component]
 pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let me = element_ref();
-    // Where the bar is in the window: left edge, width, top and height.
-    let place = signal((Points::ZERO, Points::ZERO, Points::ZERO, Points::ZERO));
+    // Where the bar is in its window (left edge, width, top and height)
+    // and that window's content width, from one layout.
+    let place = signal((
+        Points::ZERO,
+        Points::ZERO,
+        Points::ZERO,
+        Points::ZERO,
+        Points::ZERO,
+    ));
     let window = current_window();
-    let area = {
-        let window = window.clone();
-        computed(move || window.title_bar())
-    };
-    // The width of the window the bar is in: its own content, not the
-    // surface's (which follows the app's primary window).
-    let content_width = computed(move || {
-        window
-            .state()
-            .map(|state| state.content_bounds.size.width)
-            .unwrap_or_else(|| nsh_core::prelude::window().width)
-    });
-    let measure = move || {
-        spawn(async move {
-            if let Some(m) = me.measure().await {
-                place.set((m.page.x, m.frame.size.width, m.page.y, m.frame.size.height));
-            }
-        });
-    };
-    // A change of the window's width or of its controls moves the bar.
-    // A platform may report the window's new state (Windows: maximize,
-    // restore) before the surface's new size is laid out, so the bar is
-    // measured again when the laid out size changes and once more on the
-    // next frame: a bar in a fixed-width pane keeps its frame in its
-    // parent, so no `on_layout` of its own corrects a stale place.
-    effect(move || {
-        let _ = (
-            content_width.get(),
-            area.get(),
-            nsh_core::prelude::window().width,
-        );
-        untracked(measure);
-        spawn(async move {
-            next_frame().await;
-            measure();
-        });
-    });
-    // A container around it moved it without changing its frame in its
-    // parent (a split resized, a dock opened or closed).
-    let moved = global::<BarsMoved>();
-    effect(move || {
-        moved.with(|m| m.0);
-        untracked(measure);
-    });
+    let area = computed(move || window.title_bar());
+    // Where it is, in the batch that moves it: when it is laid out, when
+    // the window's size changes and when a container around it moves it
+    // without changing its frame in its parent (a sidebar hidden, a split
+    // resized). The window's width is the laid out width of the root view
+    // the bar is in (its window's content), not the window's reported
+    // state, which a platform may report before or after the layout of a
+    // new size (Windows reports a maximize first, and none during a resize
+    // drag). A `measure()` started from `on_layout` would answer after the
+    // batch went out, and the platform could draw a frame of its content
+    // under the controls.
+    watch_measure(
+        move || me.node(),
+        move |m: &Measurement, root: Size<Points>| {
+            place.set((
+                m.page.x,
+                m.frame.size.width,
+                m.page.y,
+                m.frame.size.height,
+                root.width,
+            ));
+        },
+    );
     // The controls coming into or out of a bar of the same height move
     // its content: in the commit that moves it.
     let last = stored(untracked(|| area.get()));
@@ -141,14 +111,14 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         });
     });
     let insets = computed(move || {
-        let (left, width, top, height) = place.get();
+        let (left, width, top, height, window) = place.get();
         let area = area.get();
         // A bar below the controls (the lower group of a split) keeps
         // clear of nothing, wherever it is across the window.
         if !meets_controls(area, top, height) {
             return (Points::ZERO, Points::ZERO);
         }
-        title_bar_insets(area, left, width, content_width.get())
+        title_bar_insets(area, left, width, window)
     });
     view()
         .element_ref(&me)
@@ -159,7 +129,6 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         .pl(move || Length::from(insets.get().0))
         .pr(move || Length::from(insets.get().1))
         .window_drag(true)
-        .on_layout(move |_: &Bounds<Points>| measure())
         .child(props.children)
 }
 

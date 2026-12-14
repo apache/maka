@@ -81,6 +81,7 @@ use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
 
 use crate::{
+    geometry::{Points, Size},
     list_diff::ListDiff,
     ops::{CellSlot, ListAlignment, ListContentStyle, Viewability},
     text_source::{SourcePoint, SourcePosition},
@@ -91,6 +92,11 @@ const DELTA_BLOCK_MAX: usize = 64;
 /// Target entries per [`DeltaBlock`] when bulk-rebuilding, leaving headroom
 /// before a split.
 const DELTA_BLOCK_FILL: usize = 48;
+
+/// Largest estimate whose rows' deltas are shifted in place. A delta is the
+/// `f64` difference of two `f32`s, exact for sizes of this order; past it a
+/// small row's size could lose bits that shifting back does not restore.
+const SHIFTED_ESTIMATE_MAX: f32 = 1_048_576.0;
 
 /// One sorted chunk of overridden row deltas (`row_size(r) - estimated`).
 #[derive(Debug, Clone)]
@@ -123,6 +129,11 @@ impl SparseRowDeltas {
 
     fn total_delta(&self) -> f64 {
         self.block_prefix.last().copied().unwrap_or(0.0)
+    }
+
+    /// How many rows are overridden.
+    fn len(&self) -> usize {
+        self.blocks.iter().map(|b| b.entries.len()).sum()
     }
 
     /// Sum of deltas for all overridden rows `< row`.
@@ -282,6 +293,22 @@ impl SparseRowDeltas {
         }
     }
 
+    /// Adds `by` to the delta of every overridden row, in place. A row it
+    /// brings to `0.0` is no longer overridden.
+    fn shift(&mut self, by: f64) {
+        self.blocks.retain_mut(|block| {
+            let mut sum = 0.0;
+            block.entries.retain_mut(|(_, delta)| {
+                *delta += by;
+                sum += *delta;
+                *delta != 0.0
+            });
+            block.sum = sum;
+            !block.entries.is_empty()
+        });
+        self.recompute_block_prefix(0);
+    }
+
     /// Largest row `r` in `0..row_count` with `prefix(r) <= y`, or `0` when
     /// `row_count == 0` or `!(y >= 0.0)`.
     fn find(&self, y: f64, row_count: u32, base: f64) -> u32 {
@@ -386,6 +413,13 @@ impl SparseSizes {
 
 /// How far beyond the viewport cells are kept rendered, in viewports.
 const OVERSCAN: f32 = 1.0;
+/// The most overscan on each side, in points. A tall desktop list (a 4K
+/// window, a zoomed-out table) would otherwise keep two more full
+/// viewports of rows mounted, tripling the native layers of a dense table
+/// (#5523), while a fling's next frames only reach [`URGENT_STEPS`] steps
+/// ahead. Phone and ordinary window lists are shorter and keep a full
+/// viewport.
+const MAX_OVERSCAN: f32 = 1000.0;
 /// How many of the scroll's recent steps ahead of the viewport bind with
 /// the window, not paced: the rows a commit binds show a frame after the
 /// report at best (the engine's turn, then the main thread's), two or three
@@ -402,6 +436,8 @@ const LEAD_DECAY: f32 = 0.75;
 const END_THRESHOLD: f32 = 1.0;
 /// Default `loadMoreAtStartThreshold`, in viewports.
 const START_THRESHOLD: f32 = 1.0;
+/// How many rows past the render window `onPrefetch` reports.
+const PREFETCH_LOOKAHEAD: u32 = 6;
 /// With `maintainVisibleContentPosition={{ animated }}`: how far the end
 /// must move away at once, in viewports, for the list to animate there
 /// rather than jump. Text streaming into the last row moves it a line or
@@ -702,6 +738,8 @@ pub(super) struct StickyRange {
     pub(super) end: f32,
     /// An animated value it sticks further from the viewport's start by.
     pub(super) offset: Option<crate::animation::NodeId>,
+    /// Pinned to the viewport on both axes (a built-in scroll bar).
+    pub(super) pinned: bool,
 }
 
 #[derive(Debug)]
@@ -738,6 +776,9 @@ pub(super) struct ListState {
     /// [`ListState::anchor_end`] left a large step of the end to an
     /// animated scroll the core sends ([`ListState::take_animated_end`]).
     animated_end: bool,
+    /// The list's own size changed since [`ListState::anchor_end`] last ran:
+    /// its rows reflowed, so the end it moved to is not content growing.
+    pub(super) resized: bool,
     /// Where the list rests ([`ListAlignment`]; an inverted list ignores it).
     pub(super) alignment: ListAlignment,
     /// `stickyHeaderIndices`, sorted.
@@ -764,6 +805,10 @@ pub(super) struct ListState {
     pub(super) revealing: bool,
     /// `loadMoreAtStartThreshold`, in viewports.
     pub(super) start_threshold: f32,
+    /// The lookahead `onPrefetch` last covered (items `first..=last`); `None`
+    /// after a change of the items that moves or replaces rows, which starts
+    /// over.
+    prefetched: Option<(u32, u32)>,
     /// Main-axis offset the list's window is at, in content coordinates:
     /// the platform's reports, the jumps the core sent at once, and the
     /// targets its pending scrolls replay over reports that predate them.
@@ -840,11 +885,9 @@ pub(super) struct ListState {
     pub(super) automatic: bool,
     /// A direct native snapshot, unknown until the initial TrackStates report.
     interaction: Option<u16>,
-    /// The animated `scrollToEnd`s the End key queued for the list that
-    /// the next update resolves (`Core::key_scrolled`), by their place among
-    /// the list's queued commands: another scroll key before that takes
-    /// them back.
-    pub(super) key_ends: Vec<u32>,
+    /// The list's queued document keys, by their place among its commands.
+    /// A relative key before the next update takes them back.
+    pub(super) key_scrolls: Vec<u32>,
     /// The item the last change of columns kept at the top: while its row
     /// is still the first visible one, the next change keeps it rather than
     /// the row's first item, so resizing back and forth does not drift.
@@ -867,6 +910,10 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
+    /// Last laid-out content size computed for `onContentSizeChange`.
+    pub(super) content_size: Option<Size<Points>>,
+    /// Last size `onContentSizeChange` reported.
+    pub(super) reported_content_size: Option<Size<Points>>,
 }
 
 impl ListState {
@@ -899,7 +946,9 @@ impl ListState {
             viewable: None,
             end_threshold: END_THRESHOLD,
             revealing: false,
+            resized: false,
             start_threshold: START_THRESHOLD,
+            prefetched: None,
             offset: 0.0,
             viewport: 0.0,
             inset: (0.0, 0.0),
@@ -925,7 +974,7 @@ impl ListState {
             parent_offsets_changed: false,
             automatic: false,
             interaction: None,
-            key_ends: Vec::new(),
+            key_scrolls: Vec::new(),
             columns_anchor: None,
             parent: false,
             outer: None,
@@ -935,6 +984,8 @@ impl ListState {
             set_aside: None,
             ignored: 0,
             warned: 0,
+            content_size: None,
+            reported_content_size: None,
         }
     }
 
@@ -1070,6 +1121,11 @@ impl ListState {
             .map(|(index, from_top)| (index - removed + inserted, from_top));
         let natural_before = self.natural_offset();
         let old_count = self.count;
+        // Rows replaced or moved: the lookahead starts over. A pure append
+        // leaves the rows it named where they were.
+        if removed != 0 || at != old_count {
+            self.prefetched = None;
+        }
         self.count = self.count - removed + inserted;
         if !self.sizes.items.is_empty() {
             if at == 0 && removed == old_count {
@@ -1138,6 +1194,7 @@ impl ListState {
             return;
         }
         self.items_changed = true;
+        self.prefetched = None;
         let keep_end_pin = self.follow_end.is_some()
             && matches!(
                 self.pin,
@@ -1351,7 +1408,7 @@ impl ListState {
             if self.inverted {
                 // `anchor_end` restores the natural offset the list had;
                 // the visible rows need it moved by as much as they did.
-                let delta = (self.item_at(moved_to) - from_top).max(0.0) - natural_before;
+                let delta = (self.item_at(moved_to) - from_top).max(-self.inset.1) - natural_before;
                 self.offset -= delta;
                 self.splice_anchor -= delta;
             } else {
@@ -1473,8 +1530,12 @@ impl ListState {
 
     /// [`ListState::keeps_visible_rows`] with the viewport at `natural`.
     fn keeps_visible_rows_at(&self, natural: f32) -> bool {
+        // At rest, an inverted list's viewport starts the trailing inset
+        // before item 0 (under a composer floating over it).
         !self.inverted
-            || (self.loads_at_start && !self.anchored_end.is_nan() && natural > PIN_SLACK)
+            || (self.loads_at_start
+                && !self.anchored_end.is_nan()
+                && natural + self.inset.1 > PIN_SLACK)
     }
 
     /// Where the viewport starts in natural coordinates while a layout
@@ -1489,7 +1550,9 @@ impl ListState {
     /// scroll view clamps it (#3925).
     fn measuring_natural_offset(&self) -> f32 {
         if self.inverted && !self.anchored_end.is_nan() {
-            self.anchored_end - self.offset - self.measured_scroll
+            // The end it anchored to rests the content's end the trailing
+            // inset above the viewport's end.
+            self.anchored_end - self.inset.1 - self.offset - self.measured_scroll
         } else if self.inverted {
             self.natural_offset()
         } else if self.parent {
@@ -1986,6 +2049,15 @@ impl ListState {
         self.items_in(start, start + self.viewport)
     }
 
+    /// Whether every item overlapping the viewport has its measured size.
+    pub(super) fn viewport_measured(&self) -> bool {
+        let start = self.natural_offset();
+        self.items_in(start, start + self.viewport)
+            .is_none_or(|(first, last)| {
+                self.sizes.items.range(first..=last).count() == (last - first + 1) as usize
+            })
+    }
+
     /// Whether item `i` currently has a measured main-axis size.
     pub(super) fn item_measured(&self, i: u32) -> bool {
         self.sizes.items.contains_key(&i)
@@ -1996,14 +2068,6 @@ impl ListState {
         let slot = *self.by_index.get(&i)?;
         let slot = self.slots.get(slot as usize)?;
         (slot.ready() == Some(i)).then_some(slot.cell)
-    }
-
-    /// Whether every item overlapping the viewport has its measured size.
-    #[cfg(test)]
-    fn viewport_measured(&self) -> bool {
-        self.viewport_items().is_none_or(|(first, last)| {
-            self.sizes.items.range(first..=last).count() == (last - first + 1) as usize
-        })
     }
 
     // --- Geometry ----------------------------------------------------------
@@ -2118,6 +2182,26 @@ impl ListState {
         self.dirty = true;
     }
 
+    /// Moves the offsets from the estimate `from` to [`Self::estimated`].
+    ///
+    /// Rows not measured follow [`Self::row_stride_base`]. A measured row of
+    /// a list of one column keeps its size, so its delta changes by as much
+    /// as the estimate did. A row measured at `from` itself has no delta to
+    /// change, and a partly measured row of several columns is as long as
+    /// the estimate at least: those lists are rebuilt.
+    fn estimate_changed(&mut self, from: f32) {
+        let to = self.estimated;
+        if self.columns == 1
+            && from.max(to) <= SHIFTED_ESTIMATE_MAX
+            && self.sizes.row_deltas.len() == self.sizes.items.len()
+        {
+            self.sizes.row_deltas.shift(from as f64 - to as f64);
+            self.dirty = true;
+        } else {
+            self.rebuild_offsets();
+        }
+    }
+
     fn rebuild_offsets(&mut self) {
         self.parent_offsets_changed |= self.parent;
         if self.sizes.items.is_empty() || self.count == 0 {
@@ -2223,7 +2307,12 @@ impl ListState {
     /// scrolls).
     pub(super) fn content_len(&self) -> f32 {
         let total = self.blocks().total;
-        if self.inverted || self.bottom() {
+        if self.inverted {
+            // What the content insets leave of the viewport: short content
+            // lies between them, where the platforms rest a scroll view too
+            // short to scroll.
+            total.max((self.viewport - self.inset.0 - self.inset.1).max(0.0))
+        } else if self.bottom() {
             total.max(self.viewport)
         } else {
             total
@@ -2339,6 +2428,10 @@ impl ListState {
                 s.placed = None;
             }
         }
+        if count < old {
+            // Rows past the new end went: the lookahead starts over.
+            self.prefetched = None;
+        }
         if count < old && !self.sizes.items.is_empty() {
             self.sizes.items.split_off(&count);
             self.sizes.row_deltas.truncate(self.row_count());
@@ -2358,8 +2451,8 @@ impl ListState {
             // Rows not measured above the viewport change length: what is
             // visible stays where it is.
             let anchor = self.visible_anchor().filter(|_| !self.inverted);
-            self.estimated = estimated;
-            self.rebuild_offsets();
+            let from = std::mem::replace(&mut self.estimated, estimated);
+            self.estimate_changed(from);
             if let Some((index, from_top)) = anchor {
                 self.keep_in_place(index, from_top);
             }
@@ -2386,6 +2479,8 @@ impl ListState {
             self.columns = columns;
             // Cells change width: their sizes are measured again.
             self.sizes.clear();
+            // Items regroup into other rows: the lookahead starts over.
+            self.prefetched = None;
             self.cells_cross = f32::NAN;
             self.rows_changed();
             if let Some((index, from_top)) = anchor {
@@ -2625,7 +2720,7 @@ impl ListState {
         match (keep, self.inverted) {
             (false, _) => 0.0,
             (true, false) => delta,
-            (true, true) => -delta.max(-natural),
+            (true, true) => -delta.max(-(natural + self.inset.1)),
         }
     }
 
@@ -2769,11 +2864,13 @@ impl ListState {
     /// With `follow_end_animated`, a step of [`ANIMATED_FOLLOW_STEP`] or more
     /// is left to an animated scroll to the end
     /// ([`ListState::take_animated_end`]), and while that scroll is in flight
-    /// its pin follows the end, not this.
+    /// its pin follows the end, not this. A step the list's own resize made
+    /// (its rows reflowed) is not content growing: it is followed at once.
     pub(super) fn anchor_end(&mut self, kept: f32) -> f32 {
         self.measured_scroll = 0.0;
         self.animated_end = false;
         let revealing = std::mem::take(&mut self.revealing);
+        let resized = std::mem::take(&mut self.resized);
         if self.viewport <= 0.0 {
             return 0.0;
         }
@@ -2827,7 +2924,7 @@ impl ListState {
                     // would cut it short.
                     return 0.0;
                 }
-                if delta >= self.viewport * ANIMATED_FOLLOW_STEP {
+                if !resized && delta >= self.viewport * ANIMATED_FOLLOW_STEP {
                     // The platform animates there from where the list is.
                     self.animated_end = true;
                     return 0.0;
@@ -2836,7 +2933,7 @@ impl ListState {
             self.offset = end;
             return delta;
         }
-        let end = (self.content_len() - self.viewport).max(0.0);
+        let end = self.own_end();
         let delta = if self.anchored_end.is_nan() {
             end - self.offset
         } else {
@@ -2872,7 +2969,7 @@ impl ListState {
             return false;
         };
         !self.sizes.items.contains_key(&last)
-            && self.item_at(last) < self.natural_offset() + self.viewport * (1.0 + OVERSCAN)
+            && self.item_at(last) < self.natural_offset() + self.viewport + self.overscan()
     }
 
     /// The platform is about to scroll to `offset` (a command): the window
@@ -2880,7 +2977,7 @@ impl ListState {
     pub(super) fn jump(&mut self, offset: f32) {
         self.offset = offset;
         if self.inverted {
-            self.anchored_end = (self.content_len() - self.viewport).max(0.0);
+            self.anchored_end = self.own_end();
         }
         self.dirty = true;
     }
@@ -2905,7 +3002,8 @@ impl ListState {
 
     pub(super) fn end_offset(&self) -> f32 {
         if self.inverted {
-            0.0
+            // Its end is at the top, under the leading inset.
+            -self.inset.0
         } else if self.parent {
             // The list's end at the end of the viewport.
             let (min, max) = self.limits;
@@ -3005,7 +3103,13 @@ impl ListState {
         if end < body || start > body + self.items_len() {
             return None;
         }
-        let first_row = self.find_row((start - body).max(0.0) as f64);
+        let mut first_row = self.find_row((start - body).max(0.0) as f64);
+        // Rows of no stride share their offset, and the largest row found
+        // at one can sit after a row of no height that the window still
+        // covers: the walk goes back to the first of them (#5905).
+        while first_row > 0 && self.row_prefix(first_row - 1) == self.row_prefix(first_row) {
+            first_row -= 1;
+        }
         let last_row = self
             .find_row((end - body).max(0.0) as f64)
             .min(self.row_count() - 1);
@@ -3014,10 +3118,15 @@ impl ListState {
         Some((first, last))
     }
 
+    /// How far beyond the viewport, on each side, items stay rendered.
+    fn overscan(&self) -> f32 {
+        (self.viewport * OVERSCAN).min(MAX_OVERSCAN)
+    }
+
     /// The span of content (main axis, content coordinates) whose items
     /// are rendered: the viewport and the overscan around it.
     pub(super) fn render_window(&self) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         (
             self.offset - overscan,
             self.offset + self.viewport + overscan,
@@ -3032,7 +3141,7 @@ impl ListState {
     /// an end binds cells made in the idle frames before it rather than
     /// making new ones as it goes.
     fn item_window(&self, at: f32) -> (f32, f32) {
-        let overscan = self.viewport * OVERSCAN;
+        let overscan = self.overscan();
         let (start, end) = (at - overscan, at + self.viewport + overscan);
         // In a page, the window is where the page's viewport meets the
         // list: what lies outside the list is the page's, not empty.
@@ -3103,6 +3212,7 @@ impl ListState {
                 start: at + start,
                 end: at + end,
                 offset: self.sticky_node,
+                pinned: false,
             };
         }
         StickyRange {
@@ -3110,6 +3220,7 @@ impl ListState {
             start,
             end,
             offset: self.sticky_node,
+            pinned: false,
         }
     }
 
@@ -3296,7 +3407,7 @@ impl ListState {
     fn urgent_span(&self, at: f32) -> (f32, f32) {
         let step = self.lead.abs();
         let ahead = if step <= self.viewport {
-            (URGENT_STEPS * step).min(self.viewport * OVERSCAN)
+            (URGENT_STEPS * step).min(self.overscan())
         } else {
             0.0
         };
@@ -3374,6 +3485,51 @@ impl ListState {
             self.by_index.remove(&i);
             self.free.push(slot);
         }
+    }
+
+    /// The items `onPrefetch` reports after a window update: the
+    /// [`PREFETCH_LOOKAHEAD`] rows just past the render window in the
+    /// direction of travel (towards the end until the user scrolls back),
+    /// less those the lookahead of the report before already held, as
+    /// items `first..=last`. Two ranges when the lookahead grew on both
+    /// sides of the last one; none while it stays (an idle list reports
+    /// nothing) or at an end. A change of the items starts over, as indices
+    /// may name other items now; rows added at the end do not.
+    pub(super) fn prefetch(&mut self) -> [Option<(u32, u32)>; 2] {
+        let lookahead = self.lookahead();
+        let before = std::mem::replace(&mut self.prefetched, lookahead);
+        let Some((first, last)) = lookahead else {
+            return [None, None];
+        };
+        match before {
+            Some((f, l)) if f <= last && first <= l => [
+                (first < f).then(|| (first, f - 1)),
+                (last > l).then(|| (l + 1, last)),
+            ],
+            _ => [Some((first, last)), None],
+        }
+    }
+
+    /// The rows `onPrefetch` looks ahead to now, as items (`prefetch`).
+    fn lookahead(&self) -> Option<(u32, u32)> {
+        if self.count == 0 || self.viewport <= 0.0 {
+            return None;
+        }
+        let (start, end) = self.item_window(self.natural_offset());
+        let (first, last) = self.items_in(start, end)?;
+        let (first_row, last_row) = (self.row_of(first), self.row_of(last));
+        let rows = self.row_of(self.count - 1) + 1;
+        let ahead = PREFETCH_LOOKAHEAD;
+        let (from, to) = if self.lead < 0.0 {
+            (first_row > 0).then(|| (first_row.saturating_sub(ahead), first_row - 1))?
+        } else {
+            (last_row + 1 < rows)
+                .then(|| (last_row + 1, last_row.saturating_add(ahead).min(rows - 1)))?
+        };
+        Some((
+            from * self.columns,
+            (to.saturating_add(1).saturating_mul(self.columns) - 1).min(self.count - 1),
+        ))
     }
 
     /// The viewable items under the list's viewability rules (React
@@ -3499,6 +3655,49 @@ mod tests {
         assert_eq!(indices.first(), Some(&976));
         assert_eq!(indices.last(), Some(&999));
         assert_eq!(l.slots.len(), 25);
+    }
+
+    /// A tall desktop list (#5523: a 4K window, a table zoomed out to a
+    /// 3300 pt list of 26 pt rows) keeps at most [`MAX_OVERSCAN`] on each
+    /// side, not two more viewports: at the end it binds the viewport and
+    /// the capped overscan folded before it, not all 300 rows.
+    #[test]
+    fn tall_viewport_caps_overscan() {
+        let mut l = list(300, 26.0, 3300.0);
+        l.offset = 300.0 * 26.0 - 3300.0;
+        let mut binds = Vec::new();
+        l.update_window(&mut binds, None);
+        // 3300 + 2 * 1000 = 5300 pt -> about 204 rows, not 300.
+        let n = binds.len();
+        assert!((200..=210).contains(&n), "{n} rows bound");
+        assert_eq!(binds.iter().map(|b| b.1).max(), Some(299));
+        // Every visible row is bound.
+        let first_visible = (l.offset / 26.0) as u32;
+        assert!(binds.iter().any(|b| b.1 == first_visible));
+
+        // A phone-sized list keeps a full viewport each side.
+        let l = list(1000, 50.0, 800.0);
+        assert_eq!(l.render_window(), (-800.0, 1600.0));
+    }
+
+    #[test]
+    fn a_row_of_no_height_at_the_start_stays_in_the_window() {
+        // A heading measured at no height (its content has not arrived): the
+        // row after it shares its offset, and the largest row found at that
+        // offset is the later one (#5905). The window still covers the
+        // heading, and its cell is there to grow when content arrives.
+        let mut l = list(4, 32.0, 400.0);
+        l.set_columns(1);
+        l.measured(0, 0.0);
+        let window = |l: &ListState| {
+            let (start, end) = l.item_window(l.natural_offset());
+            l.items_in(start, end).unwrap()
+        };
+        assert_eq!(window(&l).0, 0);
+        // Content arrives: the heading grows and pushes the rows below it.
+        l.measured(0, 32.0);
+        assert_eq!(window(&l).0, 0);
+        assert!((l.rows_total() - (32.0 * 4.0 + 3.0 * l.main_gap() as f64)).abs() < 1e-6);
     }
 
     /// Content shrunk under the offset (a terminal's rows going from 24 to
@@ -3887,6 +4086,27 @@ mod tests {
         assert_eq!(l.offset, up + kept);
     }
 
+    /// An animated follow of the end is for content growing; rows that
+    /// reflow because the list's own size changed move the end too, and
+    /// the list follows that at once, not with a scroll that drifts on after
+    /// the layout settled.
+    #[test]
+    fn animated_follow_end_skips_the_step_of_the_lists_own_resize() {
+        for (resized, animated) in [(false, true), (true, false)] {
+            let mut l = list(100, 50.0, 400.0);
+            l.set_follow_end(Some(40.0), true);
+            l.offset = l.content_len() - 400.0;
+            l.anchor_end(0.0);
+            // The last row grows by more than a quarter of the viewport.
+            assert_eq!(l.measured(99, 250.0), 0.0);
+            l.resized = resized;
+            let scroll = l.anchor_end(0.0);
+            assert_eq!(l.take_animated_end(), animated, "{resized}");
+            assert_eq!(scroll, if resized { 200.0 } else { 0.0 }, "{resized}");
+            assert!(!l.resized);
+        }
+    }
+
     #[test]
     fn bottom_aligned_lists_rest_at_their_end() {
         let on_screen = |l: &ListState, i: u32| l.to_content(l.item_at(i), 50.0) - l.offset;
@@ -4000,6 +4220,91 @@ mod tests {
         l.reported(-116.0, 0);
         l.measured(1, 500.0);
         assert_eq!(l.anchor_end(0.0), 0.0);
+    }
+
+    #[test]
+    fn inverted_lists_rest_with_their_first_item_above_the_trailing_inset() {
+        // A chat: a card floats over the list's top and a composer over its
+        // bottom, each with a content inset to keep the rows clear of it.
+        let mut l = list(40, 50.0, 800.0);
+        l.set_inverted(true);
+        l.inset = (120.0, 100.0);
+        l.anchor_end(0.0);
+        // Item 0 ends where the composer starts, not under it, and the list
+        // is at its start.
+        let item_0_end = l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset;
+        assert_eq!(item_0_end, 700.0);
+        assert_eq!(l.offset, l.offset_limits().1);
+        // The viewport itself starts under the composer: the rows it shows
+        // are the ones between the card and the composer, not the ones
+        // above the screen.
+        assert_eq!(l.natural_offset(), -100.0);
+        assert_eq!(l.viewable_items(), Some((0, 13)));
+        // A chat that loads at its start is at its start: a new message
+        // shows, until the user scrolls away from item 0.
+        l.loads_at_start = true;
+        assert!(!l.keeps_visible_rows());
+        l.offset -= 2.0 * PIN_SLACK;
+        assert!(l.keeps_visible_rows());
+        l.offset += 2.0 * PIN_SLACK;
+        // Its end (the oldest rows) is at the top, under the card.
+        assert_eq!(l.end_offset(), -120.0);
+        // The composer grows a line: the list keeps item 0 above it, and
+        // back when it shrinks.
+        l.inset = (120.0, 140.0);
+        assert_eq!(l.anchor_end(0.0), 40.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 660.0);
+        l.inset = (120.0, 100.0);
+        assert_eq!(l.anchor_end(0.0), -40.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 700.0);
+        // A thread shorter than the screen lies between the insets, where
+        // the platforms rest a scroll view too short to scroll.
+        let mut l = list(3, 50.0, 800.0);
+        l.set_inverted(true);
+        l.inset = (120.0, 100.0);
+        l.anchor_end(0.0);
+        assert_eq!(l.offset_limits(), (-120.0, -120.0));
+        assert_eq!(l.offset, -120.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 700.0);
+        assert_eq!(l.to_content(l.item_at(2), 50.0) - l.offset, 550.0);
+        assert_eq!(l.viewable_items(), Some((0, 2)));
+        // The composer grows: the rows move up with it, the list still at
+        // its start under the card.
+        l.inset = (120.0, 140.0);
+        assert_eq!(l.anchor_end(0.0), 0.0);
+        assert_eq!(l.offset, -120.0);
+        assert_eq!(l.to_content(l.item_at(0), 50.0) + 50.0 - l.offset, 660.0);
+    }
+
+    #[test]
+    fn inverted_lists_scrolled_within_their_trailing_inset_keep_the_visible_rows() {
+        // A chat scrolled up less than its composer's inset is away from
+        // its start: changes around item 0 keep what shows in place, as
+        // they do further up.
+        let on_screen = |l: &ListState, i: u32| l.to_content(l.item_at(i), 50.0) - l.offset;
+        let mut l = list(100, 50.0, 400.0);
+        l.set_inverted(true);
+        l.loads_at_start = true;
+        l.inset = (0.0, 100.0);
+        l.anchor_end(0.0);
+        assert_eq!(l.offset, 4700.0);
+        l.measured(0, 50.0);
+        l.anchor_end(0.0);
+        l.reported(4650.0, 0);
+        assert_eq!(l.natural_offset(), -50.0);
+        // Item 0 grows (a reaction): it grows down, under the composer,
+        // the rows above it stay.
+        let before = on_screen(&l, 1);
+        let scroll = l.measured(0, 60.0);
+        l.offset += scroll;
+        l.anchor_end(0.0);
+        assert_eq!(on_screen(&l, 1), before);
+        // A new message arrives before item 0: the rows on screen stay.
+        let before = on_screen(&l, 1);
+        l.splice(0, 0, 1);
+        l.take_splice_anchor();
+        l.anchor_end(0.0);
+        assert_eq!(on_screen(&l, 2), before);
     }
 
     #[test]
@@ -4313,6 +4618,7 @@ mod tests {
                 start: -20.0,
                 end: 1430.0,
                 offset: None,
+                pinned: false,
             }
         );
         assert_eq!(l.sticky_range(30, 2, 50.0).start, 1480.0);
@@ -4346,6 +4652,7 @@ mod tests {
                 start: 0.0,
                 end: 1450.0,
                 offset: None,
+                pinned: false,
             }
         );
         assert_eq!(l.sticky_range(30, 1, 50.0).end, f32::INFINITY);
@@ -4371,6 +4678,58 @@ mod tests {
         l.update_window(&mut binds, None);
         assert!(bound(&l, 30) && bound(&l, 0), "{binds:?}");
         assert!(!bound(&l, 60));
+    }
+
+    #[test]
+    fn prefetch_reports_the_rows_ahead_in_the_direction_of_travel_once() {
+        let window = |l: &ListState| {
+            let (start, end) = l.item_window(l.natural_offset());
+            l.items_in(start, end).unwrap()
+        };
+        let reported = |l: &mut ListState| l.prefetch().into_iter().flatten().collect::<Vec<_>>();
+        let mut l = list(200, 50.0, 400.0);
+        let mut binds = Vec::new();
+        l.update_window(&mut binds, None);
+        // At rest where it opens: the rows past the window, towards the end.
+        let (_, last) = window(&l);
+        assert_eq!(reported(&mut l), [(last + 1, last + 6)]);
+        // Idle: nothing more.
+        assert_eq!(reported(&mut l), []);
+        // Scrolled down: only the rows that came into the lookahead.
+        l.reported(500.0, 0);
+        l.update_window(&mut binds, None);
+        let (_, next) = window(&l);
+        assert!(next > last);
+        assert_eq!(reported(&mut l), [(last + 7, next + 6)]);
+        // Far down, then back up: the rows before the window.
+        l.reported(3000.0, 0);
+        l.update_window(&mut binds, None);
+        reported(&mut l);
+        l.reported(2800.0, 0);
+        l.update_window(&mut binds, None);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // A change of the items starts over.
+        l.set_count(150);
+        l.update_window(&mut binds, None);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // Rows replaced at the start: the lookahead is reported again, from the
+        // window after the update, still in the direction of travel (back).
+        l.splice(0, 5, 5);
+        l.update_window(&mut binds, None);
+        let (first, _) = window(&l);
+        assert_eq!(reported(&mut l), [(first - 6, first - 1)]);
+        // Rows appended at the end: nothing; the lookahead holds.
+        l.splice(l.count, 0, 10);
+        l.update_window(&mut binds, None);
+        assert_eq!(reported(&mut l), []);
+        // In whole rows of columns.
+        let mut l = list(200, 50.0, 400.0);
+        l.set_columns(3);
+        l.update_window(&mut binds, None);
+        let (_, last) = window(&l);
+        assert_eq!(reported(&mut l), [(last + 1, last + 18)]);
     }
 
     #[test]
@@ -5166,6 +5525,7 @@ mod tests {
                 start: 80.0,
                 end: 100.0 + 1500.0 - 50.0 - 20.0,
                 offset: None,
+                pinned: false,
             }
         );
         // The last one stops with its bottom at the list's end (5100).
@@ -5799,6 +6159,149 @@ mod tests {
     }
 
     #[test]
+    fn offsets_match_brute_force_through_random_estimates_and_measurements() {
+        // A small LCG: the sequence is fixed, so a failure reproduces.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u32| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n as u64) as u32
+        };
+        const ESTIMATES: [f32; 5] = [12.5, 27.5, 40.0, 64.25, 101.0];
+        // Rows measured at most estimates, at none (every change shifts the
+        // deltas), and at one (a change to it drops deltas, one from it
+        // rebuilds them).
+        const SIZES: [[f32; 5]; 3] = [
+            [0.0, 12.5, 27.5, 64.25, 120.0],
+            [0.0, 8.0, 33.0, 55.75, 120.0],
+            [0.0, -4.0, 33.0, 101.0, 120.0],
+        ];
+        for columns in [1u32, 2, 3, 5] {
+            for sizes in SIZES {
+                let mut l = list(0, 40.0, 400.0);
+                l.set_columns(columns);
+                l.set_count(400);
+                let mut raw = vec![f32::NAN; 400];
+                let mut gap = 0.0f32;
+                for step in 0..3_000 {
+                    match next(10) {
+                        0 => l.set_estimated(ESTIMATES[next(5) as usize]),
+                        1 => {
+                            let i = next(l.count);
+                            l.measured(i, f32::NAN);
+                            raw[i as usize] = f32::NAN;
+                        }
+                        2 if step % 50 == 0 => {
+                            let at = next(l.count + 1);
+                            let removed = next(8).min(l.count - at);
+                            let inserted = next(8);
+                            l.splice(at, removed, inserted);
+                            raw.splice(
+                                at as usize..(at + removed) as usize,
+                                std::iter::repeat_n(f32::NAN, inserted as usize),
+                            );
+                        }
+                        2 if step % 50 == 1 => {
+                            // Grows and shrinks, through partly filled last rows.
+                            let count = 300 + next(200);
+                            l.set_count(count);
+                            raw.resize(count as usize, f32::NAN);
+                        }
+                        2 if step % 50 == 2 => {
+                            gap = [0.0f32, 2.25, 6.5][next(3) as usize];
+                            l.set_content(ListContentStyle {
+                                row_gap: px(gap),
+                                ..ListContentStyle::default()
+                            });
+                        }
+                        _ => {
+                            let i = next(l.count);
+                            let size = sizes[next(5) as usize];
+                            l.measured(i, size);
+                            raw[i as usize] = size;
+                        }
+                    }
+                    if step % 97 != 0 && step != 2_999 {
+                        continue;
+                    }
+                    let tag = format!("{columns} columns, sizes {sizes:?}, step {step}");
+                    let expected = brute_force_prefixes(&raw, l.estimated, columns, gap);
+                    let total = expected.last().unwrap();
+                    assert!((l.rows_total() - total).abs() < 1e-6, "{tag}: total");
+                    for (r, &exp) in expected.iter().enumerate() {
+                        let got = l.row_prefix(r as u32);
+                        assert!(
+                            (got - exp).abs() < 1e-6,
+                            "{tag}: prefix({r}) {got} != {exp}"
+                        );
+                        for y in [exp - 0.125, exp, exp + 0.5] {
+                            assert_eq!(
+                                l.find_row(y),
+                                brute_force_find(&expected, y),
+                                "{tag}: find({y})"
+                            );
+                        }
+                    }
+                    // The index holds what a rebuild would, without taking
+                    // the rebuilt one: it would hide what later steps leave.
+                    let kept = l.sizes.row_deltas.clone();
+                    l.rebuild_offsets();
+                    let rebuilt = std::mem::replace(&mut l.sizes.row_deltas, kept);
+                    let entries = |d: &SparseRowDeltas| -> Vec<(u32, f64)> {
+                        d.blocks.iter().flat_map(|b| b.entries.clone()).collect()
+                    };
+                    assert_eq!(entries(&l.sizes.row_deltas), entries(&rebuilt), "{tag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_estimate_change_shifts_measured_rows_in_place() {
+        let mut l = list(1_000, 40.0, 400.0);
+        // In reverse, so blocks split: a rebuild would fill them differently.
+        for i in (0..600).rev() {
+            l.measured(i, if i % 2 == 0 { 30.0 } else { 52.0 });
+        }
+        let block_lens = |l: &ListState| -> Vec<usize> {
+            let blocks = &l.sizes.row_deltas.blocks;
+            blocks.iter().map(|b| b.entries.len()).collect()
+        };
+        let before = block_lens(&l);
+        assert!(before.iter().any(|&n| n != DELTA_BLOCK_FILL));
+        l.dirty = false;
+        l.set_estimated(25.0);
+        assert!(l.dirty);
+        assert_eq!(block_lens(&l), before);
+        let measured = 300.0 * 30.0 + 300.0 * 52.0;
+        assert_eq!(l.row_prefix(600), measured);
+        assert_eq!(l.row_prefix(1_000), measured + 400.0 * 25.0);
+        assert_eq!(l.find_row(measured + 30.0), 601);
+        // A rebuild is told apart from a shift by its blocks.
+        l.rebuild_offsets();
+        assert_ne!(block_lens(&l), before);
+    }
+
+    #[test]
+    fn rows_measured_at_the_estimate_do_not_follow_the_next_one() {
+        let mut l = list(200, 40.0, 400.0);
+        for i in 0..100 {
+            l.measured(i, 40.0);
+        }
+        // A list measured at its estimate stores nothing.
+        assert_eq!(l.sizes.row_deltas.heap_bytes(), 0);
+        l.set_estimated(25.0);
+        assert_eq!(l.row_prefix(200), 100.0 * 40.0 + 100.0 * 25.0);
+        // Back at their size, the rows' deltas are dropped, and come back.
+        l.set_estimated(40.0);
+        assert!(l.sizes.row_deltas.blocks.is_empty());
+        assert_eq!(l.row_prefix(200), 200.0 * 40.0);
+        l.set_estimated(64.0);
+        assert_eq!(l.row_prefix(200), 100.0 * 40.0 + 100.0 * 64.0);
+    }
+
+    #[test]
     fn sparse_sizes_handles_one_million_rows_with_tiny_footprint() {
         const N: u32 = 1_000_000;
         let mut l = list(N, 50.0, 800.0);
@@ -5899,6 +6402,96 @@ mod perf {
                     "list offsets {rows} rows {columns} columns: min / median {} / {} ns per rebuild",
                     samples[0].as_nanos(),
                     samples[3].as_nanos(),
+                );
+            }
+        }
+    }
+
+    /// `cargo test -p nsh-core --release bench_list_set_estimated -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_list_set_estimated() {
+        use std::{hint::black_box, time::Duration};
+
+        // `some at it`: rows measured at the estimate, which have no delta.
+        for (case, shift) in [("none at it", 0.125f32), ("some at it", 0.0)] {
+            for rows in [1024u32, 65_536] {
+                for columns in [1u32, 3] {
+                    let mut l = ListState::new();
+                    l.set_estimated(25.5);
+                    l.set_columns(columns);
+                    l.viewport = 800.0;
+                    l.set_count(rows * columns);
+                    for i in 0..l.count {
+                        if i % 11 != 0 {
+                            l.sizes.items.insert(i, (i % 113) as f32 * 0.25 + shift);
+                        }
+                    }
+                    l.rebuild_offsets();
+                    l.offset = l.content_len() / 2.0;
+                    let estimates = [25.5f32, 26.5];
+                    let iterations = (2_000_000 / rows).clamp(16, 100_000);
+                    let mut samples = [Duration::ZERO; 7];
+                    let mut n = 0usize;
+                    for sample in &mut samples {
+                        let start = Instant::now();
+                        for _ in 0..iterations {
+                            n += 1;
+                            black_box(&mut l).set_estimated(estimates[n % 2]);
+                        }
+                        *sample = start.elapsed() / iterations;
+                    }
+                    samples.sort_unstable();
+                    eprintln!(
+                        "list set_estimated {rows} rows {columns} columns, {case}: \
+                         min / median {} / {} ns",
+                        samples[0].as_nanos(),
+                        samples[3].as_nanos(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `cargo test -p nsh-core --release bench_list_offset_queries -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_list_offset_queries() {
+        use std::hint::black_box;
+
+        for (case, fixed) in [("measured", false), ("measured at the estimate", true)] {
+            for columns in [1u32, 3] {
+                let mut l = ListState::new();
+                l.set_estimated(25.5);
+                l.set_columns(columns);
+                l.set_count(65_536 * columns);
+                for i in 0..l.count {
+                    if i % 11 != 0 {
+                        let size = if fixed { 25.5 } else { (i % 113) as f32 * 0.25 };
+                        l.sizes.items.insert(i, size);
+                    }
+                }
+                l.rebuild_offsets();
+                let rows = l.row_count();
+                let total = l.rows_total();
+                let mut samples = [0u128; 9];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    let mut acc = 0.0f64;
+                    for q in 0..1_000_000u32 {
+                        let row = q.wrapping_mul(2_654_435_761) % rows;
+                        acc += black_box(&l).row_prefix(row);
+                        acc += black_box(&l).find_row(acc % total) as f64;
+                    }
+                    black_box(acc);
+                    *sample = start.elapsed().as_nanos();
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "list offset queries 65536 rows {columns} columns, {case}: \
+                     min / median {:.1} / {:.1} ns per prefix + find",
+                    samples[0] as f64 / 1_000_000.0,
+                    samples[4] as f64 / 1_000_000.0,
                 );
             }
         }

@@ -352,6 +352,21 @@ fn step(pager: Pager, previous: bool, cx: Scope<PaginationEvent>) -> AnyElement 
         .into_element()
 }
 
+fn place_view(props: PaginationProps, shown: Memo<bool>) -> View {
+    view()
+        .when(!is_terminal(), |v| {
+            v.app_class(move || shown.get().then(|| props.item_class.get()).flatten())
+                .state_inline_style(move || {
+                    if shown.get() {
+                        props.item_style.get().into()
+                    } else {
+                        Default::default()
+                    }
+                })
+        })
+        .style_when(move || !shown.get(), |s| s.hidden())
+}
+
 /// Place `at` of the row: a page view and (past the first place, which
 /// always holds page 1) an ellipsis view, which show the item the place
 /// holds, if any.
@@ -389,7 +404,7 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             }
         });
     });
-    let page = view()
+    let page = place_view(props, page_shown)
         .role(AccessibilityRole::Button)
         .disabled(props.disabled)
         .accessibility_state(move || {
@@ -400,11 +415,6 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
                 ..AccessibilityState::default()
             }
         })
-        .when(!is_terminal(), |v| {
-            v.app_class(props.item_class)
-                .inline_style(move || props.item_style.get())
-        })
-        .style_when(move || !page_shown.get(), |s| s.hidden())
         .element_ref(&me)
         .on_focus(move || pager.focus(Focus::Place(at), true))
         .on_blur(move || pager.focus(Focus::Place(at), false))
@@ -445,11 +455,10 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             ..PaginationItemState::default()
         }
     });
-    let ellipsis = view()
-        .when(!is_terminal(), |v| {
-            v.app_class(props.item_class)
-                .inline_style(move || props.item_style.get())
-        })
+    let ellipsis = place_view(props, ellipsis_shown)
+        // Ellipsis is not an interactive button, so project `disabled:`
+        // styling without adding button/accessibility disabled semantics.
+        .project_disabled(props.disabled)
         // Its `…` a word of the row in a terminal: a blank Cell on each
         // side besides the row's gap (what the app draws there is the
         // app's).
@@ -459,7 +468,6 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
                 |s| s.px(px(8.0)),
             )
         })
-        .style_when(move || !ellipsis_shown.get(), |s| s.hidden())
         .child(content(
             pager,
             format!("ellipsis-{at}").into(),

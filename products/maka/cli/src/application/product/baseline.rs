@@ -95,7 +95,7 @@ pub(super) async fn generate(
     .await?;
     configuration["keys"] = serde_json::to_value(keys)?;
     configuration["hostDeployment"] = serde_json::to_value(deployment)?;
-    let (mut sources, authored, _) = author_with_source(configuration, packages, source).await?;
+    let (mut sources, authored) = author_with_source(configuration, packages, source).await?;
     if sources.host.base.is_some() {
         return Err("product authoring must return a flat composition".into());
     }
@@ -320,10 +320,10 @@ mod tests {
         assert_eq!(instance.package.id, package_id);
         assert_eq!(instance.use_package, PackageUse::Ui);
         assert!(
-            !instance
+            instance
                 .bindings
                 .get(expected_binding)
-                .map_or(true, Vec::is_empty),
+                .is_some_and(|bindings| !bindings.is_empty()),
             "{child_slot} must bind the {expected_binding} service"
         );
         let ui = instance
@@ -430,10 +430,7 @@ mod tests {
             .find(|inst| inst.path == ["quick-notes-ui"])
             .expect("quick-notes-ui must remain active when core notes is disabled");
         assert!(
-            quick_notes
-                .bindings
-                .get("notes")
-                .map_or(true, Vec::is_empty),
+            quick_notes.bindings.get("notes").is_none_or(Vec::is_empty),
             "quick-notes-ui must drop its optional notes binding while core notes is disabled"
         );
 
@@ -453,10 +450,10 @@ mod tests {
             .find(|inst| inst.path == ["quick-notes-ui"])
             .expect("quick-notes-ui must remain active after re-enabling notes");
         assert!(
-            !quick_notes_restored
+            quick_notes_restored
                 .bindings
                 .get("notes")
-                .map_or(true, Vec::is_empty),
+                .is_some_and(|bindings| !bindings.is_empty()),
             "quick-notes-ui must restore its notes binding when core notes is re-enabled"
         );
     }

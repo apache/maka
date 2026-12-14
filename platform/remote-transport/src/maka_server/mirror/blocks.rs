@@ -105,6 +105,10 @@ fn encode_block(parts: &[StoredPart]) -> DbResult<(i64, Option<i64>, Vec<u8>)> {
     ))
 }
 
+const FIRST_OVERLAPPING_BLOCK_SQL: &str = "SELECT first_seq FROM mirror_message_blocks
+             WHERE session_row_id=?1 AND last_seq>=?2
+             ORDER BY last_seq LIMIT 1";
+
 pub(super) fn upsert_history_parts(
     db: &Connection,
     session_row_id: i64,
@@ -124,11 +128,7 @@ pub(super) fn upsert_history_parts(
         .map_err(|_| Error::Invalid("mirror message sequence out of range"))?;
 
     let mut start_first_seq: Option<i64> = db
-        .prepare_cached(
-            "SELECT first_seq FROM mirror_message_blocks
-             WHERE session_row_id=?1 AND last_seq>=?2
-             ORDER BY first_seq LIMIT 1",
-        )?
+        .prepare_cached(FIRST_OVERLAPPING_BLOCK_SQL)?
         .query_row(params![session_row_id, min_touched_i64], |r| r.get(0))
         .optional()?;
 
@@ -342,7 +342,7 @@ fn insert_block(db: &Connection, session_row_id: i64, parts: &[StoredPart]) -> D
 
     let mut fts_body = String::with_capacity(body_bytes as usize + parts.len());
     for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && parts[idx - 1].source_message_id() != part.source_message_id() {
             fts_body.push('\n');
         }
         fts_body.push_str(part.body_text());
@@ -459,16 +459,15 @@ fn find_first_unicode61_match(
     }
     MATCHER.with(|cell| {
         let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            if let Ok(conn) = Connection::open_in_memory()
-                && conn
-                    .execute_batch(
-                        "CREATE VIRTUAL TABLE msg_match USING fts5(body, tokenize='unicode61');",
-                    )
-                    .is_ok()
-            {
-                *guard = Some(conn);
-            }
+        if guard.is_none()
+            && let Ok(conn) = Connection::open_in_memory()
+            && conn
+                .execute_batch(
+                    "CREATE VIRTUAL TABLE msg_match USING fts5(body, tokenize='unicode61');",
+                )
+                .is_ok()
+        {
+            *guard = Some(conn);
         }
         let conn = guard.as_mut()?;
         let tx = conn.transaction().ok()?;
@@ -627,7 +626,7 @@ fn token_spans(text: &str) -> Vec<(usize, usize)> {
 
 fn token_matches(token: &str, terms: &[String]) -> bool {
     let lower = token.to_lowercase();
-    terms.iter().any(|t| lower == *t)
+    terms.contains(&lower)
 }
 
 pub(super) fn build_snippet(text: &str, terms: &[String]) -> String {
@@ -832,5 +831,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!(old_hits, 0);
+    }
+
+    #[test]
+    fn fts_joins_same_message_parts_without_breaking_tokens_and_queries_avoid_temp_btree() {
+        let (db, sid) = test_db();
+        let parts = vec![
+            MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "m-split".into(),
+                    sequence: 1,
+                    role: "assistant".into(),
+                    body_text: "prefix splitword".into(),
+                    created_at_ms: Some(100),
+                },
+                offset: 0,
+            },
+            MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "m-split".into(),
+                    sequence: 2,
+                    role: "assistant".into(),
+                    body_text: "boundary suffix".into(),
+                    created_at_ms: Some(100),
+                },
+                offset: 16,
+            },
+            MirrorMessagePart {
+                message: MirrorMessage {
+                    message_id: "m-next".into(),
+                    sequence: 3,
+                    role: "user".into(),
+                    body_text: "separate".into(),
+                    created_at_ms: Some(200),
+                },
+                offset: 0,
+            },
+        ];
+        assert!(upsert_history_parts(&db, sid, parts, Some(3)).unwrap());
+
+        let joined_hit: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'splitwordboundary'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(joined_hit, 1);
+
+        let cross_message_hit: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM mirror_messages_fts WHERE mirror_messages_fts MATCH 'suffixseparate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cross_message_hit, 0);
+
+        for query in [
+            super::super::transcript::TRANSCRIPT_BLOCKS_SQL,
+            FIRST_OVERLAPPING_BLOCK_SQL,
+        ] {
+            let sql = format!("EXPLAIN QUERY PLAN {query}");
+            let mut stmt = db.prepare(&sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map(params![sid, 0i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let plan = details.join(" | ");
+            assert!(
+                plan.contains("mirror_message_blocks_session_last"),
+                "expected last_seq index in plan: {plan}"
+            );
+            assert!(
+                !plan.contains("TEMP B-TREE"),
+                "unexpected temp B-tree sort in plan: {plan}"
+            );
+        }
     }
 }

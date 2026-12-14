@@ -117,22 +117,26 @@ pub(crate) fn observe_memory(images: &SurfaceImages) {
 }
 
 /// Lets go of what is kept only to draw faster once the app is in the
-/// background: each surface's decoded images, then the decoded images and
-/// drawings no view holds (L4). Clearing the budget last hands the freed
-/// memory back to the system (`Budget::clear`) with the surfaces' included.
+/// background: each surface's decoded images, cached canvas shadows, then
+/// the decoded images and drawings no view holds (L4). Clearing the budget
+/// last hands the freed memory back to the system (`Budget::clear`) with
+/// the surfaces' included.
 fn trim_background_caches() {
     trim_surface_images(Trim::Background);
+    nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
 }
 
 /// Lets go of every rebuildable image cache under memory pressure: each
 /// surface's decoded images and fetched bytes, the encoded bytes and
-/// remembered failures (L3), then the decoded images and drawings no view
-/// holds (L4). The budget clears last, as in the background, so the memory
-/// it hands back includes everything freed before it.
+/// remembered failures (L3), cached canvas shadows, then the decoded
+/// images and drawings no view holds (L4). The budget clears last, as in
+/// the background, so the memory it hands back includes everything freed
+/// before it.
 fn trim_on_memory_pressure() {
     trim_surface_images(Trim::Pressure);
     nsh_core::image::loader::loader().clear();
+    nsh_platform_apple::canvas_shadow::trim();
     nsh_core::image::budget().clear();
 }
 
@@ -1422,6 +1426,8 @@ mod tests {
             None,
             std::sync::Arc::new(|_| {}),
             std::sync::Arc::new(nsh_engine::Access::default()),
+            Default::default(),
+            None,
         )
         .caches();
         surface.fill("ios-system-surface");

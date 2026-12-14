@@ -4,7 +4,7 @@
 
 use super::{DocFormat, FormatError};
 use crate::rich_editor::{
-    model::{Fragment, Node, ResolvedPos, Schema, Slice},
+    model::{Fragment, Mark, Node, ResolvedPos, Schema, Slice},
     tables::{TableRole, table_role},
 };
 
@@ -142,9 +142,19 @@ pub fn slice_to_text(slice: &Slice) -> String {
 /// type (or the schema's `paragraph`), so the first and last join the
 /// blocks around the paste.
 pub fn slice_from_text(schema: &Schema, text: &str, context: &ResolvedPos) -> Slice {
+    slice_from_text_with_marks(schema, text, context, context.marks())
+}
+
+/// [`slice_from_text`] with `marks` on the text in place of the marks at
+/// `context` (in a code block, still none).
+pub(crate) fn slice_from_text_with_marks(
+    schema: &Schema,
+    text: &str,
+    context: &ResolvedPos,
+    marks: Vec<Mark>,
+) -> Slice {
     let text = text.replace("\r\n", "\n");
     let parent = context.parent();
-    let marks = context.marks().to_vec();
     if parent.ty().spec().code || !text.contains('\n') {
         if text.is_empty() {
             return Slice::empty();

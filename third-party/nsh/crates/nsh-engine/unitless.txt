@@ -1,6 +1,7 @@
 # Public API of nsh-engine with bare floats that have no unit (docs/dev/geometry.md,
 # "Typed API"): one item path per line, then the reason.
 
+EnvironmentPins.font_scale                                       # a font scale factor
 EngineControl::zoom(scale)                                       # a zoom scale factor
 perf::PerfSnapshot.commits                                       # a rate (commits per second)
 perf::PerfSnapshot.dropped                                       # a share of frames, 0..1

@@ -25,6 +25,16 @@ export type SearchDestination = {
   keywords: readonly string[];
 };
 
+/** Resolves an exact contribution route first, then falls back to matching by page id across plugins. */
+export function resolveSettingsPage<T extends { readonly id: string }>(
+  pages: readonly T[],
+  requested: { readonly id: string } | null | undefined,
+  matches: (page: T) => boolean,
+): T | undefined {
+  if (!requested) return undefined;
+  return pages.find(matches) ?? pages.find((item) => item.id === requested.id);
+}
+
 export function filterSettings<
   T extends { title: string; group?: string; keywords: readonly string[] },
 >(rows: readonly T[], query: string) {

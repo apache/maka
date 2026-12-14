@@ -36,16 +36,24 @@ import type { Host } from '../../../../products/maka/workbench/app/host';
 import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   extractDocumentTitle,
+  extractFrontmatterStatus,
   extractWikiLinks,
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
+import {
+  createWorkspaceMarkdownCache,
+  normalizeNoteStatus,
+  upsertWorkspaceMarkdownEntry,
+} from './noteFilters.ts';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
 export interface PersonalNote {
   id: string;
   title: string;
   uri: string;
+  status?: string;
+  priority?: string;
   tags: string[];
   links: string[];
   revision: string;
@@ -65,10 +73,13 @@ export interface CollectionDocSummary {
 }
 
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
+  const normalizedStatus = normalizeNoteStatus(s.status);
   return {
     id: s.id,
     title: s.title,
     uri: s.uri,
+    ...(normalizedStatus ? { status: normalizedStatus } : {}),
+    ...(s.priority ? { priority: s.priority } : {}),
     tags: [...s.tags],
     links: [...s.links],
     revision: s.revision,
@@ -79,10 +90,14 @@ function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote
 
 function docToPersonal(doc: NoteDocument): PersonalNote {
   const meta = parseFrontmatterMeta(doc.content);
+  const rawStatus = extractFrontmatterStatus(doc.content);
+  const normalizedStatus = normalizeNoteStatus(rawStatus);
   return {
     id: doc.id,
     title: doc.title,
     uri: doc.uri,
+    ...(normalizedStatus ? { status: normalizedStatus } : {}),
+    ...(meta.priority ? { priority: meta.priority } : {}),
     tags: meta.tags,
     links: extractWikiLinks(doc.content),
     revision: doc.revision,
@@ -700,29 +715,56 @@ export interface WorkspaceMarkdownFile {
   label: string;
   title: string;
   meta: NoteFrontmatterMeta;
+  rawStatus?: string | null;
   links: string[];
 }
 
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
 const WORKSPACE_CACHE_TTL_MS = 15_000;
 
-interface WorkspaceCacheEntry {
-  fetchedAt: number;
-  files: WorkspaceMarkdownFile[];
-  inflight?: Promise<WorkspaceMarkdownFile[]>;
-}
-
-const workspaceMarkdownCache = new Map<string, WorkspaceCacheEntry>();
+const workspaceMarkdownCache =
+  createWorkspaceMarkdownCache<WorkspaceMarkdownFile>(WORKSPACE_CACHE_TTL_MS);
 
 export function invalidateWorkspaceMarkdownCache(sessionId?: string | null) {
-  if (sessionId) workspaceMarkdownCache.delete(sessionId);
-  else workspaceMarkdownCache.clear();
+  workspaceMarkdownCache.invalidate(sessionId);
 }
 
 function titleFromMarkdownPath(label: string): string {
   const filename = label.split(/[\\/]/).at(-1) || label;
   return filename.replace(MD_EXT_RE, '') || filename;
 }
+
+export function buildWorkspaceMarkdownFile(
+  path: WorkspacePath,
+  label: string,
+  rawContent: string,
+): WorkspaceMarkdownFile {
+  return {
+    path,
+    label,
+    title: extractDocumentTitle(rawContent, titleFromMarkdownPath(label)),
+    meta: parseFrontmatterMeta(rawContent),
+    rawStatus: normalizeNoteStatus(extractFrontmatterStatus(rawContent)),
+    links: extractWikiLinks(rawContent),
+  };
+}
+
+/**
+ * Incrementally update one saved workspace Markdown file in the session cache
+ * without triggering a full-repository rescan or racing against in-flight scans.
+ */
+export function updateWorkspaceMarkdownCacheEntry(
+  sessionId: string,
+  path: WorkspacePath,
+  label: string,
+  rawContent: string,
+): WorkspaceMarkdownFile {
+  const updated = buildWorkspaceMarkdownFile(path, label, rawContent);
+  workspaceMarkdownCache.applyIncrementalUpdate(sessionId, updated);
+  return updated;
+}
+
+export { upsertWorkspaceMarkdownEntry };
 
 /**
  * Stream the entire workspace's Markdown files via `agent.fileCandidates`
@@ -806,6 +848,7 @@ async function scanWorkspaceMarkdownFiles(
       const [label, path] = fileList[i]!;
       let title = titleFromMarkdownPath(label);
       let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
+      let rawStatus: string | null = null;
       let links: string[] = [];
       try {
         const sub = await host.readFile({ sessionId, path });
@@ -815,6 +858,7 @@ async function scanWorkspaceMarkdownFiles(
             const raw = view.rows.originalText();
             title = extractDocumentTitle(raw, title);
             meta = parseFrontmatterMeta(raw);
+            rawStatus = normalizeNoteStatus(extractFrontmatterStatus(raw));
             links = extractWikiLinks(raw);
           }
         } finally {
@@ -823,7 +867,7 @@ async function scanWorkspaceMarkdownFiles(
       } catch {
         // Keep filename fallback if an individual file is unreadable.
       }
-      results[i] = { path, label, title, meta, links };
+      results[i] = { path, label, title, meta, rawStatus, links };
     }
   };
   await Promise.all(
@@ -841,29 +885,9 @@ export async function listWorkspaceMarkdownFiles(
   sessionId: string,
   query = '',
 ): Promise<WorkspaceMarkdownFile[]> {
-  const now = Date.now();
-  let entry = workspaceMarkdownCache.get(sessionId);
-  let files: WorkspaceMarkdownFile[];
-
-  if (entry && now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS && !entry.inflight) {
-    files = entry.files;
-  } else if (entry?.inflight) {
-    files = await entry.inflight;
-  } else {
-    const inflight = scanWorkspaceMarkdownFiles(host, sessionId).then(
-      (scanned) => {
-        workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files: scanned });
-        return scanned;
-      },
-      (err) => {
-        workspaceMarkdownCache.delete(sessionId);
-        throw err;
-      },
-    );
-    entry = { fetchedAt: now, files: entry?.files ?? [], inflight };
-    workspaceMarkdownCache.set(sessionId, entry);
-    files = await inflight;
-  }
+  const files = await workspaceMarkdownCache.getOrScan(sessionId, () =>
+    scanWorkspaceMarkdownFiles(host, sessionId),
+  );
 
   const q = query.trim().toLowerCase();
   if (!q) return files;

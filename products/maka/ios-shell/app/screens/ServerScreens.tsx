@@ -36,11 +36,13 @@ import { tr } from '../locale';
 import {
   configureServer,
   connectSavedHost,
+  directoryStatus,
+  joinedServer,
   hostById,
   manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, Icon, ScreenHeader } from '../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -78,6 +80,45 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
       />
     ),
   };
+}
+
+export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
+  const insets = safeAreaInsets();
+  return (
+    <NavPage
+      style={{ flex: 1 }}
+      title={tr('Maka Server')}
+      hidesBottomBarWhenPushed
+      headerShadowVisible={false}
+      header={
+        <ScreenHeader title={tr('Maka Server')} backLabel={tr('Settings')} onBack={props.back} />
+      }
+    >
+      <Scroll
+        style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        contentStyle={{
+          paddingTop: 16,
+          paddingBottom: Math.max(insets().bottom, 16) + 16,
+          paddingLeft: insets().left,
+          paddingRight: insets().right,
+        }}
+      >
+        <InsetGroup header={tr('Joined server')}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 4 }}>
+            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+              {joinedServer()!.origin}
+            </Text>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {directoryStatus() ?? tr('Computers up to date')}
+            </Text>
+          </View>
+        </InsetGroup>
+        <InsetGroup>
+          <GroupRow title={tr('Use a new invitation')} chevron onPress={props.replace} />
+        </InsetGroup>
+      </Scroll>
+    </NavPage>
+  );
 }
 
 export function ServerEnrollmentScreen(props: {
@@ -133,7 +174,7 @@ export function ServerEnrollmentScreen(props: {
             invite: tr('Server invite token'),
             pin: tr('Certificate SHA-256 (optional)'),
             fingerprint: tr('Certificate fingerprint'),
-            join: tr('Join Maka Server'),
+            join: joinedServer() ? tr('Replace Maka Server') : tr('Join Maka Server'),
             joining: tr('Connecting…'),
             joinFailed: tr('Could not join Maka Server.'),
           })}
@@ -159,6 +200,12 @@ export function ServerEnrollmentScreen(props: {
 type CompactMirrorRow =
   | { kind: 'message'; key: string; message: MirrorMessage }
   | { kind: 'activity'; key: string; count: number; createdAtMs: number | null };
+
+function activityLabel(row: CompactMirrorRow) {
+  if (row.kind !== 'activity') return;
+  const label = tr('Used {count, plural, one {# tool} other {# tools}}', { count: row.count });
+  return row.createdAtMs == null ? label : `${label} · ${formatCompactTime(row.createdAtMs)}`;
+}
 
 function compactMirrorMessages(messages: readonly MirrorMessage[]): CompactMirrorRow[] {
   const out: CompactMirrorRow[] = [];
@@ -270,10 +317,6 @@ function MirrorMessageView(props: { message(): MirrorMessage }) {
   );
 }
 
-function mirrorActivity(row: CompactMirrorRow) {
-  return row.kind === 'activity' ? row : undefined;
-}
-
 function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
   const insets = safeAreaInsets();
   const rows = () => compactMirrorMessages(props.ctx.messages());
@@ -377,7 +420,7 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
         <Each of={[item()]} key={(entry) => entry.key}>
           {(entry) => (
             <If
-              when={mirrorActivity(entry())}
+              when={entry().kind === 'activity'}
               else={
                 <MirrorMessageView
                   message={() =>
@@ -386,27 +429,20 @@ function MirrorTranscriptList(props: { ctx: MirrorTranscriptContext }) {
                 />
               }
             >
-              {(activity) => (
-                <View
-                  style={{
-                    alignSelf: 'flex-start',
-                    paddingHorizontal: 10,
-                    paddingVertical: 6,
-                    borderRadius: 10,
-                    borderCurve: 'continuous',
-                    backgroundColor: token('inline-card'),
-                  }}
-                >
-                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-                    {tr('Used {count, plural, one {# tool} other {# tools}}', {
-                      count: activity().count,
-                    })}
-                    {activity().createdAtMs != null
-                      ? ` · ${formatCompactTime(activity().createdAtMs!)}`
-                      : ''}
-                  </Text>
-                </View>
-              )}
+              <View
+                style={{
+                  alignSelf: 'flex-start',
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 10,
+                  borderCurve: 'continuous',
+                  backgroundColor: token('inline-card'),
+                }}
+              >
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+                  {activityLabel(entry())}
+                </Text>
+              </View>
             </If>
           )}
         </Each>
@@ -421,6 +457,7 @@ export function ServerMirror(props: {
   open(ref: SessionRef): void;
   onTitle?(title: string): void;
 }) {
+  const generation = joinedServer()!.generation;
   const needsConnect = () => {
     const id = props.session()?.rootId ?? props.rootId;
     return id && manualHostConnection(id);
@@ -437,7 +474,7 @@ export function ServerMirror(props: {
       }}
     >
       <MirrorBrowser
-        read={readMirror}
+        read={(request) => readMirror(generation, request)}
         session={props.session}
         rootId={props.rootId}
         open={props.open}
@@ -453,12 +490,13 @@ export function ServerMirror(props: {
         }
         hostName={(id) => hostById(id)?.hostName ?? id}
         labels={() => ({
-          title: mirrorTitle(),
+          title: mirrorTitle,
           offline: tr('Offline mirror · Read only'),
           synced: (timestamp: number) =>
             tr('Synced {time}', { time: formatCompactTime(timestamp) }),
           readOnly: (computer: string) => tr('{computer} is offline', { computer }),
           pendingApprovals: tr('Pending approvals'),
+          user: tr('You'),
           assistant: tr('Assistant'),
           connect: tr('Connect'),
           projects: tr('Projects'),

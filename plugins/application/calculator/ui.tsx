@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { Clipboard, computed, type JSX } from 'nsh';
+import { Clipboard, cleanup, computed, effect, signal, Storage, type JSX } from 'nsh';
+import type { ApplicationHost } from 'maka/host';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -25,30 +26,112 @@ import {
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { calculate, calculatorQuery } from './calculate';
+import { convertCurrency, formatCurrencyDetail, parseCurrencyQuery } from './currency';
+import { createExchangeRatesStore, type ExchangeRatesStore } from './rates';
 
 const calcKeywords = () =>
   localizedKeywords(['calc', 'calculator'], 'launcher.keywords.calculator');
 
-function Calculator(props: { input: QuickToolInput }) {
-  const { input } = props;
+function Calculator(props: { input: QuickToolInput; rates: ExchangeRatesStore }) {
+  const { input, rates } = props;
   const expression = computed(() =>
     calculatorQuery(input.query(), input.activeEntry(), calcKeywords()),
   );
   const result = computed(() => calculate(expression()));
+  const currency = computed(() => (result() === null ? parseCurrencyQuery(expression()) : null));
+  const rateState = signal(rates.getState());
+
+  cleanup(rates.subscribe((next) => rateState.set(next)));
+
+  // Strictly lazy: only hydrate storage or fetch rates when the query is a cross-currency conversion.
+  effect(() => {
+    const query = currency();
+    if (query !== null && query.from !== query.to) {
+      void rates.ensureLoaded();
+    }
+  });
+
   input.attach({
     items() {
       const value = result();
-      if (value === null) return [];
+      if (value !== null) {
+        return [
+          {
+            id: 'result',
+            title: value,
+            detail: expression(),
+            icon: 'calculator',
+            source: tr('Calculator'),
+            action: tr('Copy and close'),
+            match: 0,
+            run: () => void Clipboard.writeText(value).then(input.close, input.report),
+          },
+        ];
+      }
+
+      const query = currency();
+      if (query === null) return [];
+
+      if (query.from === query.to) {
+        const sameCurrency = convertCurrency(query, null);
+        if (sameCurrency === null) return [];
+        return [
+          {
+            id: 'result',
+            title: sameCurrency.formatted,
+            detail: sameCurrency.detail,
+            icon: 'calculator',
+            source: tr('Calculator'),
+            action: tr('Copy and close'),
+            match: 0,
+            run: () =>
+              void Clipboard.writeText(sameCurrency.formatted).then(input.close, input.report),
+          },
+        ];
+      }
+
+      const state = rateState();
+      if (state.snapshot !== null) {
+        const converted = convertCurrency(query, state.snapshot);
+        if (converted === null) return [];
+        return [
+          {
+            id: 'result',
+            title: converted.formatted,
+            detail: converted.detail,
+            icon: 'calculator',
+            source: tr('Calculator'),
+            action: tr('Copy and close'),
+            match: 0,
+            run: () =>
+              void Clipboard.writeText(converted.formatted).then(input.close, input.report),
+          },
+        ];
+      }
+
+      if (state.status === 'error') {
+        return [
+          {
+            id: 'currency-error',
+            title: tr('Exchange rates unavailable'),
+            detail: formatCurrencyDetail(query),
+            icon: 'calculator',
+            source: tr('Calculator'),
+            action: tr('Retry'),
+            match: 0,
+            run: () => void rates.retry(),
+          },
+        ];
+      }
+
       return [
         {
-          id: 'result',
-          title: value,
-          detail: expression(),
+          id: 'currency-loading',
+          title: tr('Fetching exchange rates…'),
+          detail: formatCurrencyDetail(query),
           icon: 'calculator',
           source: tr('Calculator'),
-          action: tr('Copy and close'),
           match: 0,
-          run: () => void Clipboard.writeText(value).then(input.close, input.report),
         },
       ];
     },
@@ -69,14 +152,24 @@ function Calculator(props: { input: QuickToolInput }) {
   return null;
 }
 
-export const activate: UiModule<JSX.Element>['activate'] = () => {
+export const activate: UiModule<JSX.Element>['activate'] = (context) => {
+  const host = context.application as ApplicationHost | undefined;
+  const rates = createExchangeRatesStore({
+    storage: Storage,
+    fetcher: () => {
+      if (typeof host?.exchangeRates !== 'function') {
+        return Promise.reject(new Error('Exchange rate service is unavailable in this host.'));
+      }
+      return host.exchangeRates();
+    },
+  });
   return {
     exports: {
       tool: {
         kind: 'view',
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) => (
-          <Calculator input={input} />
+          <Calculator input={input} rates={rates} />
         ),
       },
     },

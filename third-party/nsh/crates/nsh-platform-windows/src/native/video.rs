@@ -341,16 +341,12 @@ impl VideoItem {
                 ])
             });
         };
+        let _ = time;
         let Some(engine) = self.engine.borrow().clone() else {
             emit_err("video player is not ready");
             return;
         };
-        if let Some(secs) = time {
-            // SAFETY: live media engine.
-            let _ = unsafe { engine.SetCurrentTime(secs.max(0.0)) };
-        }
-        let needs_transfer = self.frame.borrow().as_ref().is_none_or(|f| !f.filled);
-        if needs_transfer || time.is_some() {
+        if self.frame.borrow().as_ref().is_none_or(|f| !f.filled) {
             let _ = self.transfer(&engine);
         }
         let Some((bitmap, (w, h))) = self

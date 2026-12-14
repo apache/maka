@@ -340,3 +340,35 @@ fn a_press_selects_with_the_pointer_meta_and_a_key_without() {
     see(&mut app, "Sel 6-6");
     assert_eq!(noted.lock().unwrap().last(), Some(&false));
 }
+
+#[test]
+fn line_edge_from_non_text_selections_moves_to_line_edge() {
+    let mut app = start(json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "before"}]},
+        {"type": "stock", "attrs": {"symbol": "AAPL"}},
+        {"type": "paragraph", "content": [{"type": "text", "text": "after"}]}
+    ]}));
+    app.type_text("id:editor", "").unwrap();
+
+    // 1. AllSelection (Ctrl/Cmd+A): Home goes to start of first line, End to end of last line.
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-16");
+    keys(&mut app, &["home"]);
+    see(&mut app, "Sel 1-1");
+    keys(&mut app, &["mod+a"]);
+    see(&mut app, "Sel 0-16");
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 15-15");
+
+    // 2. Block NodeSelection on `stock` (8..9): Home moves to preceding line start,
+    //    End moves to following line end.
+    keys(&mut app, &["home", "left"]);
+    see(&mut app, "Sel 8-9");
+    keys(&mut app, &["home"]);
+    see(&mut app, "Sel 1-1");
+
+    keys(&mut app, &["end", "right"]);
+    see(&mut app, "Sel 8-9");
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 15-15");
+}

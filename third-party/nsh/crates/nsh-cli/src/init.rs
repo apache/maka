@@ -138,7 +138,7 @@ pub(crate) fn init(
         "build": 1,
     });
     let slug = slug(&name);
-    let specifier = format!("{slug}/native");
+    let specifier = rust_specifier(&slug);
     let fill = |text: &str| {
         text.replace("__SPECIFIER__", &specifier)
             .replace("__APP_NAME__", &name)
@@ -346,6 +346,17 @@ fn slug(name: &str) -> String {
         "app".to_owned()
     } else {
         slug
+    }
+}
+
+/// The import specifier of a Rust app's set (`My App` → `my-app/native`).
+/// An app named `nsh` gets `app-nsh/native`: `nsh` and `nsh/...` are nsh's
+/// own specifiers, which `#[native_module]` refuses.
+fn rust_specifier(slug: &str) -> String {
+    if slug == "nsh" {
+        "app-nsh/native".to_owned()
+    } else {
+        format!("{slug}/native")
     }
 }
 
@@ -698,6 +709,19 @@ mod tests {
         assert!(read(&dir, "App.test.tsx").contains("open(\".\")"));
         assert_eq!(read(&dir, "tsconfig.json"), nsh_bundler::TSCONFIG);
         assert!(dir.join(".nsh/types/nsh/test.d.ts").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rust_app_named_nsh_gets_a_specifier_of_its_own() {
+        let dir = directory("rust-nsh");
+        init(&dir, Some("nsh".into()), Template::Rust, None).unwrap();
+        let lib = read(&dir, "src/lib.rs");
+        assert!(
+            lib.contains("#[native_module(\"app-nsh/native\")]"),
+            "nsh's own `nsh/...` would not compile: {lib}"
+        );
+        assert!(read(&dir, "README.md").contains("from \"app-nsh/native\""));
         fs::remove_dir_all(dir).unwrap();
     }
 

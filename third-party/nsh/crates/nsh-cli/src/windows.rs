@@ -6,16 +6,16 @@
 //! `nsh\icon.ico`, which the runner shows on its windows when the
 //! executable has none (packaged off Windows) and registers for its
 //! notifications; the development host gets one made the same way
-//! ([`host_args`]). An installer, `<name>-setup.exe`, is compiled from the
+//! ([`host_args`]). An installer, `<stem>-setup.exe`, is compiled from the
 //! directory with Inno Setup (`ISCC.exe`) when it is installed, as
-//! Longbridge's desktop apps are; its script, `<name>.iss`, is written
+//! Longbridge's desktop apps are; its script, `<stem>.iss`, is written
 //! either way ([`installer`]).
 
 use std::{
     ffi::OsString,
     fs,
     io::Write as _,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -36,10 +36,21 @@ const ICON_ID: u16 = 1;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
 
 /// The id of the version resource: Explorer's Details tab, Task Manager's
 /// description and `(Get-Item app.exe).VersionInfo` read the first one.
 const VERSION_ID: u16 = 1;
+
+/// The id of the manifest resource (`CREATEPROCESS_MANIFEST_RESOURCE_ID`),
+/// the one the loader reads for the process.
+const MANIFEST_ID: u16 = 1;
+
+/// The manifest of a packaged runner: the Common-Controls 6.0 dependency
+/// and per-monitor v2 DPI awareness, which the runner asks for in code too
+/// (`SetProcessDpiAwarenessContext`), so the two agree. The development
+/// host links the same file (`crates/nsh-windows-host/windows.manifest`).
+const MANIFEST: &str = include_str!("windows.manifest");
 
 /// The sizes of the icon's images: the small and large icons at 100% to
 /// 200% scaling, and Explorer's largest view.
@@ -92,11 +103,39 @@ fn shader_compiler(
     found
 }
 
-/// A directory `<out>/<name>`: the release runner as `<name>.exe` (the
+/// The output paths of a package under `out`, all named by its
+/// Windows-safe stem.
+struct OutputPaths {
+    stem: String,
+    dir: PathBuf,
+    exe: PathBuf,
+    zip: PathBuf,
+    zip_root: String,
+    installer_script: PathBuf,
+    installer: PathBuf,
+    msix: PathBuf,
+}
+
+fn output_paths(out: &Path, name: &str) -> OutputPaths {
+    let stem = crate::package::output_stem(name);
+    let dir = out.join(&stem);
+    OutputPaths {
+        exe: dir.join(format!("{stem}.exe")),
+        zip: out.join(format!("{stem}.zip")),
+        zip_root: stem.clone(),
+        installer_script: out.join(format!("{stem}.iss")),
+        installer: out.join(format!("{stem}-setup.exe")),
+        msix: out.join(format!("{stem}.msix")),
+        stem,
+        dir,
+    }
+}
+
+/// A directory `<out>/<stem>`: the release runner as `<stem>.exe` (the
 /// app's icon embedded), the bundle and assets in `nsh\` (where the runner
 /// looks, next to itself), `nsh\app.json` (the window's title, the app's
 /// id and appearance, which the window opens in, and the main window's
-/// options); then the same as `<name>.zip`.
+/// options); then the same as `<stem>.zip`.
 pub(crate) fn package(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -112,8 +151,12 @@ pub(crate) fn package(
         && let Some(uses) = built.native_use.as_ref()
         && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
-        let gates =
-            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        let gates = crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+            crate::package::PackageTarget::Windows,
+        );
         if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Windows, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
@@ -144,16 +187,17 @@ pub(crate) fn package(
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic))
         .is_ok_and(|()| magic == *b"MZ");
     anyhow::ensure!(is_pe, "{} is not a Windows executable", ui::path(&runner));
-    let dir = options.out.join(name);
-    let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
+    let paths = output_paths(options.out, name);
+    let dir = &paths.dir;
+    let exe = &paths.exe;
+    let step = ui::Step::start(format!("packaging {}", ui::path(dir)));
     if dir.exists() {
-        fs::remove_dir_all(&dir)
-            .with_context(|| format!("remove {} (is the app still running?)", ui::path(&dir)))?;
+        fs::remove_dir_all(dir)
+            .with_context(|| format!("remove {} (is the app still running?)", ui::path(dir)))?;
     }
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
-    let exe = dir.join(format!("{}.exe", file_stem(name)));
-    fs::copy(&runner, &exe).with_context(|| format!("copy {}", runner.display()))?;
+    fs::copy(&runner, exe).with_context(|| format!("copy {}", runner.display()))?;
     if runner.starts_with(options.out) {
         let _ = fs::remove_file(&runner);
     }
@@ -188,11 +232,19 @@ pub(crate) fn package(
         VERSION_ID,
         version_info(
             name,
-            &exe_file_name(&exe),
+            &exe_file_name(exe),
             version,
             config.build.unwrap_or(1),
         ),
     )];
+    // A manifest the app linked (a `build.rs` resource script) stays.
+    let has_manifest = fs::read(exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .is_some_and(|types| types.contains(&RT_MANIFEST));
+    if !has_manifest {
+        embedded.push((RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec()));
+    }
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
@@ -204,40 +256,41 @@ pub(crate) fn package(
         );
         embedded.push((RT_GROUP_ICON, ICON_ID, icon_group(&images)));
     }
-    set_resources(&exe, &embedded)
+    set_resources(exe, &embedded)
         .with_context(|| format!("embed the icon and version in {}", exe.display()))?;
-    let archive = options.out.join(format!("{name}.zip"));
-    zip_dir(&dir, name, &archive).with_context(|| format!("create {}", archive.display()))?;
-    crate::updater::copy_archive(config, name, &update_platform(), &archive, options.out)?;
+    let archive = &paths.zip;
+    zip_dir(dir, &paths.zip_root, archive)
+        .with_context(|| format!("create {}", archive.display()))?;
+    crate::updater::copy_archive(config, name, &update_platform(), archive, options.out)?;
     step.done(format!(
         "packaged {} and {}",
-        ui::path(&dir),
-        ui::path(&archive)
+        ui::path(dir),
+        ui::path(archive)
     ));
-    installer(options.out, name, id, version, &dir, &exe)?;
+    installer(options.out, name, id, version, &paths)?;
     if options.format == crate::android::Format::Msix {
-        let msix = options.out.join(format!("{name}.msix"));
-        let step = ui::Step::start(format!("packaging {}", ui::path(&msix)));
+        let msix = &paths.msix;
+        let step = ui::Step::start(format!("packaging {}", ui::path(msix)));
         let executable = exe.file_name().unwrap().to_string_lossy().into_owned();
         let identity =
-            crate::msix::Identity::new(config, name, id, executable, crate::msix::arch(&exe)?)?;
+            crate::msix::Identity::new(config, name, id, executable, crate::msix::arch(exe)?)?;
         crate::msix::write(
-            &dir,
+            dir,
             &identity,
             config.icon(crate::package::PackageTarget::Windows),
-            &msix,
+            msix,
             options.sign.map(Path::new),
         )?;
         step.done(format!(
             "packaged {} ({} {})",
-            ui::path(&msix),
+            ui::path(msix),
             identity.name,
             identity.version
         ));
     }
     if options.run {
-        Command::new(&exe)
-            .current_dir(&dir)
+        Command::new(exe)
+            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -248,12 +301,12 @@ pub(crate) fn package(
     Ok(())
 }
 
-/// Writes `<out>/<name>.iss`, an Inno Setup script installing `dir`, and
-/// compiles it to `<out>/<name>-setup.exe` with `ISCC.exe` when Inno Setup
+/// Writes `<out>/<stem>.iss`, an Inno Setup script installing `dir`, and
+/// compiles it to `<out>/<stem>-setup.exe` with `ISCC.exe` when Inno Setup
 /// is installed (a warning says how otherwise).
 ///
 /// The installer installs for the current user, without elevation, in
-/// `%LOCALAPPDATA%\Programs\<name>`, with a Start menu shortcut (carrying
+/// `%LOCALAPPDATA%\Programs\<stem>`, with a Start menu shortcut (carrying
 /// the app id as its AppUserModelID, which the taskbar and notifications
 /// use) and an entry in Installed apps that uninstalls it. Its AppId is the
 /// app's id, so a newer version installs over the older one: the upgrade
@@ -268,19 +321,13 @@ fn installer(
     name: &str,
     id: &str,
     version: &str,
-    dir: &Path,
-    exe: &Path,
+    paths: &OutputPaths,
 ) -> anyhow::Result<()> {
-    let stem = file_stem(name);
-    let script_path = out.join(format!("{stem}.iss"));
-    let exe_name = exe
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{stem}.exe"));
-    let icon = dir.join("nsh").join("icon.ico");
-    let icon_rel = Path::new(dir.file_name().unwrap_or_default())
-        .join("nsh")
-        .join("icon.ico");
+    let stem = &paths.stem;
+    let script_path = &paths.installer_script;
+    let exe_name = exe_file_name(&paths.exe);
+    let icon = paths.dir.join("nsh").join("icon.ico");
+    let icon_rel = Path::new(stem.as_str()).join("nsh").join("icon.ico");
     let script = inno_script(&InnoApp {
         name,
         id,
@@ -288,30 +335,27 @@ fn installer(
         // Relative to the script, which Inno Setup resolves from its own
         // directory: the script also compiles where the package was copied,
         // packaged off Windows.
-        source: &dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| name.to_owned()),
+        source: stem,
         exe: &exe_name,
         setup: &format!("{stem}-setup"),
         icon: icon
             .is_file()
             .then(|| icon_rel.to_string_lossy().replace('/', "\\")),
     });
-    fs::write(&script_path, script).with_context(|| format!("write {}", script_path.display()))?;
+    fs::write(script_path, script).with_context(|| format!("write {}", script_path.display()))?;
     let Some(iscc) = find_iscc() else {
         ui::warn(format!(
             "wrote {} but not the installer: install Inno Setup 6 (https://jrsoftware.org/isinfo.php, or `winget install JRSoftware.InnoSetup`) and package again, or run ISCC.exe on it",
-            ui::path(&script_path)
+            ui::path(script_path)
         ));
         return Ok(());
     };
-    let setup = out.join(format!("{stem}-setup.exe"));
-    let step = ui::Step::start(format!("compiling {}", ui::path(&setup)));
+    let setup = &paths.installer;
+    let step = ui::Step::start(format!("compiling {}", ui::path(setup)));
     let output = Command::new(&iscc)
         .arg("/Q")
         .arg(format!("/O{}", out.display()))
-        .arg(&script_path)
+        .arg(script_path)
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("run {}", iscc.display()))?;
@@ -322,7 +366,7 @@ fn installer(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    step.done(format!("built the installer {}", ui::path(&setup)));
+    step.done(format!("built the installer {}", ui::path(setup)));
     Ok(())
 }
 
@@ -375,7 +419,7 @@ fn inno_script(app: &InnoApp<'_>) -> String {
         value.replace('{', "{{").replace('"', "\"\"")
     }
     let name = esc(app.name);
-    let dir_name = esc(&file_stem(app.name));
+    let dir_name = esc(&crate::package::output_stem(app.name));
     let id = esc(app.id);
     let exe = esc(app.exe);
     let mut s = String::new();
@@ -386,7 +430,7 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s.push_str(&format!("AppVersion={}\n", esc(app.version)));
     s.push_str(&format!("AppVerName={name} {}\n", esc(app.version)));
     s.push_str(&format!("DefaultDirName={{autopf}}\\{dir_name}\n"));
-    s.push_str(&format!("DefaultGroupName={name}\n"));
+    s.push_str(&format!("DefaultGroupName={dir_name}\n"));
     s.push_str("DisableProgramGroupPage=yes\n");
     s.push_str("DisableDirPage=auto\n");
     s.push_str("PrivilegesRequired=lowest\n");
@@ -514,29 +558,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     s
 }
 
-/// `name` without what Windows does not allow in file names.
-fn file_stem(name: &str) -> String {
-    let stem: String = name
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        })
-        .collect();
-    // Nor may a name end in a dot or a space.
-    let stem = stem.trim_end_matches(['.', ' ']).trim_start();
-    if stem.is_empty() {
-        "App".to_owned()
-    } else {
-        stem.to_owned()
-    }
-}
-
 /// The development host's arguments for the app `entry`: its name
 /// (`--name`) and its icon (`--icon`), `nsh.json` `"icon"` made an `.ico`
 /// in `work` (`.nsh`). A broken icon
 /// warns and leaves the host's.
-pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
-    let config = crate::package::read_config(entry).unwrap_or_default();
+pub(crate) fn host_args(entry: &Path, work: &Path) -> anyhow::Result<Vec<OsString>> {
+    let config = crate::package::read_config_or_default_on_parse_error(entry)?;
     let (name, _) = crate::package::name_and_id(entry, &config);
     let mut args = vec!["--name".into(), name.into()];
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
@@ -546,7 +573,7 @@ pub(crate) fn host_args(entry: &Path, work: &Path) -> Vec<OsString> {
             Err(err) => ui::warn(format!("the app's icon: {err:#}")),
         }
     }
-    args
+    Ok(args)
 }
 
 /// Writes the currently selected `icon` as the `.ico` file `ico`.
@@ -862,7 +889,6 @@ fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Resul
 
 /// The resource types in the root resource directory of the PE image `bytes`,
 /// or `None` when it is not a PE image nsh can read.
-#[cfg_attr(windows, allow(dead_code))]
 fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
     let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
     let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -949,6 +975,22 @@ fn update_platform() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn invalid_json_syntax_gives_the_host_default_arguments() {
+        let dir = std::env::temp_dir().join(format!("nsh-windows-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(dir.join("nsh.json"), "{ broken").unwrap();
+        let args = host_args(&entry, &dir.join(".nsh")).unwrap();
+        assert_eq!(args.first().and_then(|a| a.to_str()), Some("--name"));
+        std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
+        let error = host_args(&entry, &dir.join(".nsh")).unwrap_err();
+        assert!(format!("{error:#}").contains("nsh.json"), "{error:#}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A minimal PE32+ image with one `.rsrc` section whose root directory
     /// lists `types`.
     fn pe_with_resources(types: &[u16]) -> Vec<u8> {
@@ -990,6 +1032,15 @@ mod tests {
         assert_eq!(resource_types(b"not an executable"), None);
     }
 
+    /// The runner's manifest asks for the themed common controls and the
+    /// DPI awareness the runner sets in code.
+    #[test]
+    fn the_manifest_asks_for_common_controls_and_per_monitor_dpi() {
+        assert!(MANIFEST.contains("Microsoft.Windows.Common-Controls"));
+        assert!(MANIFEST.contains("6.0.0.0"));
+        assert!(MANIFEST.contains(">PerMonitorV2</dpiAwareness>"));
+    }
+
     /// A package cross-built on Linux or macOS is the update of Windows, not
     /// of the machine that built it.
     #[test]
@@ -999,6 +1050,41 @@ mod tests {
             "{}",
             update_platform()
         );
+    }
+
+    fn assert_output_paths(name: &str, stem: &str) {
+        let out = Path::new("out");
+        let paths = output_paths(out, name);
+        let dir = out.join(stem);
+        assert_eq!(paths.stem, stem);
+        assert_eq!(paths.dir, dir);
+        assert_eq!(paths.exe, dir.join(format!("{stem}.exe")));
+        assert_eq!(paths.zip, out.join(format!("{stem}.zip")));
+        assert_eq!(paths.zip_root, stem);
+        assert_eq!(paths.installer_script, out.join(format!("{stem}.iss")));
+        assert_eq!(paths.installer, out.join(format!("{stem}-setup.exe")));
+        assert_eq!(paths.msix, out.join(format!("{stem}.msix")));
+    }
+
+    #[test]
+    fn package_paths_use_the_output_stem() {
+        for (name, stem) in [
+            ("NUL", "_NUL"),
+            ("NUL.txt", "_NUL.txt"),
+            ("CON", "_CON"),
+            ("My?App", "MyApp"),
+            ("App.", "App"),
+            ("App ", "App"),
+            ("C:escape", "Cescape"),
+            ("foo<bar>", "foobar"),
+        ] {
+            assert_output_paths(name, stem);
+        }
+    }
+
+    #[test]
+    fn package_paths_keep_an_ordinary_name() {
+        assert_output_paths("My App", "My App");
     }
 
     #[test]
@@ -1021,6 +1107,25 @@ mod tests {
         assert!(script.contains(r#"Type: filesandordirs; Name: "{app}\nsh""#));
         assert!(script.contains("{cm:LaunchProgram,Hopper %7bLab%7d}"));
         assert!(!script.contains("SetupIconFile"));
+    }
+
+    #[test]
+    fn installer_scripts_keep_the_display_name_and_use_the_output_stem() {
+        let script = inno_script(&InnoApp {
+            name: "My?App",
+            id: "com.example.myapp",
+            version: "1.0.0",
+            source: "MyApp",
+            exe: "MyApp.exe",
+            setup: "MyApp-setup",
+            icon: None,
+        });
+        assert!(script.contains("AppName=My?App\n"));
+        assert!(script.contains("UninstallDisplayName=My?App\n"));
+        assert!(script.contains("DefaultGroupName=MyApp\n"));
+        assert!(script.contains(r"DefaultDirName={autopf}\MyApp"));
+        assert!(script.contains(r#"Source: "MyApp\*""#));
+        assert!(script.contains("OutputBaseFilename=MyApp-setup\n"));
     }
 
     #[test]
@@ -1090,14 +1195,6 @@ mod tests {
         assert!(code.contains(&format!(
             "RegDeleteValue(HKEY_CURRENT_USER, '{run}', 'com.example.o''hare');"
         )));
-    }
-
-    #[test]
-    fn file_names_drop_what_windows_forbids() {
-        assert_eq!(file_stem("Hopper Lab"), "Hopper Lab");
-        assert_eq!(file_stem("A/B: C?"), "AB C");
-        assert_eq!(file_stem("Dots..."), "Dots");
-        assert_eq!(file_stem("<>"), "App");
     }
 
     #[test]

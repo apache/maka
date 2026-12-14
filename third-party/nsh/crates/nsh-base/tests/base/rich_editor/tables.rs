@@ -1000,3 +1000,51 @@ fn a_long_document_of_tables_mounts_the_blocks_scrolled_to() {
     app.wait_for_gone("text:p0.0", Duration::from_secs(5))
         .unwrap();
 }
+
+/// Backspace in an empty cell leaves the table alone: a cell is isolating,
+/// as `details` is, and an empty one is no fold to delete.
+#[test]
+fn backspace_in_an_empty_cell_leaves_the_table_alone() {
+    use nsh_base::rich_editor::state::TextSelection;
+
+    let manager = ExtensionManager::with_core(vec![
+        kit::starter_kit(),
+        kit::table_kit(),
+        kit::details_kit(),
+    ])
+    .expect("the kits resolve");
+    let schema = manager.schema().clone();
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [table(&[&["", "b1"]])]}))
+        .expect("a table with an empty first cell");
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(manager.plugins()),
+    )
+    .expect("a state");
+    // The start of the empty cell's paragraph: table, row, cell, paragraph.
+    let mut tr = state.tr();
+    tr.set_selection(TextSelection::create(state.doc(), 4, None));
+    let state = state.apply(tr).expect("the caret goes in the cell");
+
+    let mut applied = None;
+    for (name, command) in manager.keymap() {
+        if name != "Backspace" {
+            continue;
+        }
+        let mut out = None;
+        if command(&state, Some(&mut |tr| out = Some(tr))) {
+            applied = Some(out);
+            break;
+        }
+    }
+    assert!(
+        applied.is_none(),
+        "Backspace in an empty cell applies nothing: {applied:?}"
+    );
+    assert!(
+        state.doc().text_content().contains("b1"),
+        "the table still holds its other cell"
+    );
+}

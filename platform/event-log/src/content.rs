@@ -275,6 +275,7 @@ pub struct EncodedContent<'a> {
 /// - `256 B..=64 KiB`: single zstd frame (`ENCODING_ZSTD`) if strictly smaller, else raw.
 /// - `> 64 KiB`: independent `64 KiB` zstd frames + standard Zstd Seekable Format footer
 ///   (`ENCODING_ZSTD_SEEKABLE`) if strictly smaller, else raw.
+///
 /// Compress bytes into a single solid zstd frame at the requested level without 64 KiB
 /// frame resets, preserving raw bytes when below COMPRESS_THRESHOLD_BYTES or incompressible.
 pub fn encode_solid(bytes: &[u8], level: i32) -> Result<EncodedContent<'_>, StoreError> {

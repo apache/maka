@@ -2900,6 +2900,11 @@ export type MemoryScope =
   | {
       kind: 'project';
       sessionId: string;
+    }
+  | {
+      kind: 'registered_project';
+      projectId: string;
+      path: string;
     };
 export type RecallFactSource =
   | {
@@ -5460,6 +5465,9 @@ export type HostRequest =
         [k: string]: string | undefined;
       };
       body?: string | null;
+      bodyBinary?: boolean;
+      responseBinary?: boolean;
+      maxResponseBytes?: number | null;
       timeoutMs?: number | null;
     }
   | {

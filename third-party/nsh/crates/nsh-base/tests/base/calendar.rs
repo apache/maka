@@ -838,6 +838,51 @@ fn a_month_picked_with_the_keyboard_takes_the_months_keys_away() {
 }
 
 #[test]
+fn leaving_the_day_view_takes_the_days_keys_away() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 31).into(),
+        ..props()
+    });
+    // Previous, the toggles, Next, then the selected day (2026-10-31).
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+    // Activate the month toggle without moving focus off the day cell first
+    // (as a macOS click or assistive-technology `AXPress` does): the days are
+    // torn down without firing `on_blur`, and their keys must unbind with them.
+    let month_toggle = app.screen().press_target("text:M10/2026").unwrap().unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(month_toggle, EventKind::Press, EventPayload::None);
+    see(&mut app, "m10*");
+    app.press_key("space").unwrap();
+    app.press_key("right").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "", "the days' Space picked a hidden day");
+    see(&mut app, "M10/2026*");
+    see(&mut app, "m10*");
+    // Same when entering the year view from a focused day.
+    app.press("text:M10/2026").unwrap();
+    see(&mut app, "10-31*");
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+    let year_toggle = app.screen().press_target("text:Y2026").unwrap().unwrap();
+    app.engine()
+        .control()
+        .dispatch_event(year_toggle, EventKind::Press, EventPayload::None);
+    see(&mut app, "y2026*");
+    app.press_key("enter").unwrap();
+    app.press_key("right").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "", "the days' Enter picked a hidden day");
+    see(&mut app, "M10/2026");
+    see(&mut app, "y2026*");
+}
+
+#[test]
 fn a_year_picked_with_the_keyboard_leaves_the_months_their_stop() {
     let mut app = start(HarnessProps {
         value: d(2026, 10, 30).into(),
@@ -1361,22 +1406,26 @@ fn DynamicCalendar(props: DynamicCalendarProps) -> impl IntoElement {
     let value = signal(props.value);
     let months = signal(props.months);
     let matcher = signal(None::<Matcher>);
+    let log = signal(Vec::<String>::new());
     // Keys update reactive props without moving keyboard focus off the days grid.
     on_key("f5", move |_| value.set(d(2026, 12, 15).into()));
     on_key("f6", move |_| {
         matcher.set(Some(Matcher::interval(None, Some(d(2026, 10, 29)))));
     });
     on_key("f7", move |_| months.set(1));
-    view().child(
-        calendar()
-            .value(move || value.get())
-            .number_of_months(move || months.get())
-            .disabled_matcher(move || matcher.get())
-            .previous_accessibility_label("Previous month")
-            .next_accessibility_label("Next month")
-            .item_class(ITEM_CLASS)
-            .render_item(|e: &CalendarEntry| text(item(e))),
-    )
+    view()
+        .child(
+            calendar()
+                .value(move || value.get())
+                .number_of_months(move || months.get())
+                .disabled_matcher(move || matcher.get())
+                .previous_accessibility_label("Previous month")
+                .next_accessibility_label("Next month")
+                .item_class(ITEM_CLASS)
+                .on_change(move |v: &Date| log.update(|l| l.push(show(v))))
+                .render_item(|e: &CalendarEntry| text(item(e))),
+        )
+        .child(text(move || format!("Log: {}", log.get().join(" "))))
 }
 
 #[test]
@@ -1472,4 +1521,61 @@ fn disabling_the_focused_day_moves_the_tab_stop_to_an_enabled_day() {
         app.press_key("tab").unwrap();
     }
     see(&mut app, "10-29^");
+}
+
+#[test]
+fn shrinking_number_of_months_takes_the_dropped_months_keys_away() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 2,
+            value: d(2026, 10, 31).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    // With two months, the header titles are labels: Previous, Next, then the days.
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+    // Move focus into the second shown month (November).
+    app.press_key("right").unwrap();
+    see(&mut app, "11-1^");
+
+    // Shrinking `number_of_months` drops November without blurring its focused
+    // day cell, so the day shortcuts must unbind.
+    app.press_key("f7").unwrap();
+    see(&mut app, "Y2026");
+    see(&mut app, "10-31*");
+
+    app.press_key("space").unwrap();
+    app.press_key("right").unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert_eq!(log(&app), "", "the days' Space picked after month drop");
+    see(&mut app, "M10/2026");
+    see(&mut app, "10-31*");
+}
+
+#[test]
+fn shrinking_number_of_months_keeps_focus_on_a_kept_month() {
+    let mut app = launch(nsh_testing::windowed_root_with::<DynamicCalendar>(|| {
+        DynamicCalendarProps {
+            months: 2,
+            value: d(2026, 10, 31).into(),
+        }
+    }));
+    app.wait_for("text:prev").unwrap();
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "10-31*^");
+
+    // Shrinking from 2 to 1 keeps the first month's reconciled nodes and
+    // focus: arrow navigation must still work without re-tabbing.
+    app.press_key("f7").unwrap();
+    see(&mut app, "Y2026");
+    see(&mut app, "10-31*^");
+
+    app.press_key("right").unwrap();
+    see(&mut app, "M11/2026");
+    see(&mut app, "11-1^");
 }
