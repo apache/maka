@@ -30,7 +30,10 @@ import {
   moveTrayMenuItem,
   normalizeTrayMenuItems,
   removeTrayMenuItem,
+  resolveEffectiveTrayClickMode,
+  resolveTrayOnClick,
   sanitizeTrayMenuShortcut,
+  toggleTrayMainWindow,
   TRAY_MENU_CONFIG_VERSION,
 } from '../app/trayMenuCore.ts';
 import { resolveSettingsPage } from '../app/settingsSearch.ts';
@@ -424,4 +427,85 @@ test('sanitizeTrayMenuShortcut matches Shortcut::parse and buildNativeTrayMenu s
   const menu = buildNativeTrayMenu(items, ctx);
   assert.equal(menu[0].shortcut, undefined);
   assert.equal(menu[1].shortcut, undefined);
+});
+
+test('resolveEffectiveTrayClickMode and resolveTrayOnClick separate left-click actions from native menu mode', () => {
+  assert.equal(
+    resolveEffectiveTrayClickMode('menu', { appReady: true, quickToolsEnabled: true }),
+    'menu',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('focus', { appReady: false, quickToolsEnabled: false }),
+    'focus',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('quick-launcher', { appReady: true, quickToolsEnabled: true }),
+    'quick-launcher',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('quick-launcher', { appReady: false, quickToolsEnabled: true }),
+    'menu',
+  );
+  assert.equal(
+    resolveEffectiveTrayClickMode('quick-launcher', { appReady: true, quickToolsEnabled: false }),
+    'menu',
+  );
+
+  let windowClicks = 0;
+  let launcherClicks = 0;
+  const makeOnClick = (mode, overrides = {}) =>
+    resolveTrayOnClick(mode, {
+      appReady: true,
+      quickToolsEnabled: true,
+      toggleWindow: () => {
+        windowClicks += 1;
+      },
+      toggleLauncher: () => {
+        launcherClicks += 1;
+      },
+      ...overrides,
+    });
+
+  // menu mode omits onClick so macOS NSStatusItem keeps native press-drag-release menu tracking
+  assert.equal(makeOnClick('menu'), undefined);
+
+  // focus mode binds toggleWindow on primary click
+  const focusClick = makeOnClick('focus');
+  assert.equal(typeof focusClick, 'function');
+  focusClick();
+  assert.equal(windowClicks, 1);
+  assert.equal(launcherClicks, 0);
+
+  // quick-launcher mode binds toggleLauncher when ready and enabled
+  const launcherClick = makeOnClick('quick-launcher');
+  assert.equal(typeof launcherClick, 'function');
+  launcherClick();
+  assert.equal(windowClicks, 1);
+  assert.equal(launcherClicks, 1);
+
+  // quick-launcher falls back to omitting onClick (native menu) when unavailable
+  assert.equal(makeOnClick('quick-launcher', { quickToolsEnabled: false }), undefined);
+  assert.equal(makeOnClick('quick-launcher', { appReady: false }), undefined);
+});
+
+test('toggleTrayMainWindow hides only when visible, unminimized, and focused; focuses otherwise', () => {
+  const cases = [
+    { state: null, expected: 'focus' },
+    { state: { visible: false, minimized: false, focused: false }, expected: 'focus' },
+    { state: { visible: false, minimized: true, focused: false }, expected: 'focus' },
+    { state: { visible: true, minimized: false, focused: false }, expected: 'focus' },
+    { state: { visible: true, minimized: true, focused: true }, expected: 'focus' },
+    { state: { visible: true, minimized: false, focused: true }, expected: 'hide' },
+  ];
+
+  for (const { state, expected } of cases) {
+    const calls = [];
+    const result = toggleTrayMainWindow({
+      state: () => state,
+      focus: () => calls.push('focus'),
+      hide: () => calls.push('hide'),
+    });
+    assert.equal(result, expected);
+    assert.deepEqual(calls, [expected]);
+  }
 });

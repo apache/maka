@@ -43,7 +43,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     [
       'tray-menu',
       'Menu bar menu',
-      'tray status bar menu customize 菜单栏菜单 自定义菜单栏 托盘菜单',
+      'tray status bar menu customize left click right click quick launcher 菜单栏菜单 自定义菜单栏 托盘菜单 左键 右键',
     ],
     ['text-size', 'Text size', 'font font-size 字体 字号'],
     ['text-weight', 'Text weight', 'font font-weight weight bold light 字体 字重 粗细'],

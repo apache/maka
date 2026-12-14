@@ -17,13 +17,15 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, host, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform, untracked } from 'nsh';
 import { Application, currentWindow, isAvailable, Tray, type MenuItem } from 'nsh/desktop';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
 import { currentLocale, tr } from './locale';
 import {
   buildNativeTrayMenu,
+  resolveTrayOnClick,
+  toggleTrayMainWindow,
   type TraySystemActionId,
   type TrayUpdateMenuState,
 } from './trayMenuCore';
@@ -168,11 +170,26 @@ export function nativeDesktop() {
       runTool: (key) => actions?.launchQuickTool(key),
     });
 
+    const onClick = resolveTrayOnClick(config.clickMode, {
+      appReady: actions !== null,
+      quickToolsEnabled,
+      toggleWindow: () => {
+        toggleTrayMainWindow({
+          state: () => untracked(() => main.state()),
+          focus: () => main.focus(),
+          hide: () => main.hide(),
+        });
+      },
+      toggleLauncher: () => {
+        actions?.toggleLauncher();
+      },
+    });
+
     // Omitting onClick binds NSMenu directly to NSStatusItem on macOS, enabling native press-drag-release.
     Tray.set({
       icon: `asset:/maka/tray-${icon}.svg`,
       tooltip: 'Maka',
-      ...(config.clickMode === 'focus' ? { onClick: () => main.focus() } : {}),
+      ...(onClick ? { onClick } : {}),
       menu,
     });
   });

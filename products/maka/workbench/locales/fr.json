@@ -4654,5 +4654,10 @@
   "All available quick tools are in the menu.": "Tous les outils rapides disponibles sont déjà dans le menu.",
   "Shown when icon is visible": "Actif lorsque l’icône est visible",
   "{count} items": "{count} éléments",
-  "Hidden while updates are unavailable": "Masqué tant que les mises à jour sont indisponibles"
+  "Hidden while updates are unavailable": "Masqué tant que les mises à jour sont indisponibles",
+  "Toggle window": "Afficher ou masquer",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Affiche ou masque la fenêtre Maka au clic principal. Clic droit ou Contrôle-clic pour ouvrir le menu ci-dessous.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Affiche ou masque le Lanceur rapide au clic principal. Clic droit ou Contrôle-clic pour ouvrir le menu ci-dessous.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Affiche ou masque le Lanceur rapide au clic principal et ouvre le menu au clic secondaire.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Les outils rapides sont désactivés : un clic ouvre donc le menu ci-dessous jusqu’à leur réactivation."
 }

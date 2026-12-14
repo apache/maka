@@ -4654,5 +4654,10 @@
   "All available quick tools are in the menu.": "Все доступные быстрые инструменты уже добавлены в меню.",
   "Shown when icon is visible": "Доступно при видимом значке",
   "{count} items": "{count} пунктов",
-  "Hidden while updates are unavailable": "Скрыто, пока обновления недоступны"
+  "Hidden while updates are unavailable": "Скрыто, пока обновления недоступны",
+  "Toggle window": "Показать или скрыть окно",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Показывает или скрывает окно Maka по основному нажатию. Нажмите правой кнопкой или с Control, чтобы открыть меню ниже.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Открывает или закрывает Быстрый запуск по основному нажатию. Нажмите правой кнопкой или с Control, чтобы открыть меню ниже.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Открывает или закрывает Быстрый запуск по основному нажатию и открывает меню по дополнительному.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Быстрые инструменты выключены, поэтому нажатие открывает меню ниже, пока вы снова не включите их."
 }

@@ -4654,5 +4654,10 @@
   "All available quick tools are in the menu.": "所有可用的快速工具都已加入選單。",
   "Shown when icon is visible": "圖示可見時生效",
   "{count} items": "{count} 個項目",
-  "Hidden while updates are unavailable": "更新無法使用時自動隱藏"
+  "Hidden while updates are unavailable": "更新無法使用時自動隱藏",
+  "Toggle window": "切換視窗",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "左鍵點擊顯示或隱藏 Maka 視窗，右鍵或按住 Control 點擊開啟下方選單。",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "左鍵點擊開啟或關閉快速面板，右鍵或按住 Control 點擊開啟下方選單。",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "左鍵點擊開啟或關閉快速面板，右鍵點擊開啟下方選單。",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "快速工具已關閉，重新開啟前點擊將直接開啟下方選單。"
 }

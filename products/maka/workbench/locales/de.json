@@ -4654,5 +4654,10 @@
   "All available quick tools are in the menu.": "Alle verfügbaren Schnelltools befinden sich bereits im Menü.",
   "Shown when icon is visible": "Aktiv, wenn das Symbol sichtbar ist",
   "{count} items": "{count} Einträge",
-  "Hidden while updates are unavailable": "Ausgeblendet, solange Updates nicht verfügbar sind"
+  "Hidden while updates are unavailable": "Ausgeblendet, solange Updates nicht verfügbar sind",
+  "Toggle window": "Fenster ein-/ausblenden",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Zeigt oder verbirgt das Maka-Fenster beim Primärklick. Rechtsklick oder Ctrl-Klick öffnet das Menü unten.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Öffnet oder schließt den Schnellstarter beim Primärklick. Rechtsklick oder Ctrl-Klick öffnet das Menü unten.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Öffnet oder schließt den Schnellstarter beim Primärklick und öffnet das Menü beim Sekundärklick.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Schnelltools sind deaktiviert, daher öffnet ein Klick das Menü unten, bis du sie wieder aktivierst."
 }
