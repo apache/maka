@@ -5893,15 +5893,23 @@ fn bottom_aligned_follow_end_tracks_a_replacement_tail_across_one_frame() {
     c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
     c.commit();
 
-    // The replacement starts at the 50 pt estimate. No platform report
-    // separates the shrink from the commit that measures the new tail.
-    c.apply(Op::SetProp {
-        id: 2,
-        prop: Prop::Splice(99, 1, 1),
-    })
-    .unwrap();
+    // Replace the 200 pt tail with two rows totaling 220 pt. The first
+    // reuses its cell; only the new last row waits for a bind at 50 pt.
+    let reused = cell_showing(&c, 2, 99);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Splice(99, 1, 2),
+            },
+            style_op(reused, &[("height", StyleValue::Number(50.0))]),
+        ],
+    );
     at = scrolled(&c.commit().unwrap(), at);
-    let height = |index| if index == 99 { 220.0 } else { 50.0 };
+
+    // No platform scroll report between the shrink and the measurement.
+    let height = |index| if index == 100 { 170.0 } else { 50.0 };
     render_sized_binds(&mut c, &mut next_id, &mut cells, &height, usize::MAX);
     at = scrolled(&c.commit().unwrap(), at);
     assert_eq!(at, 99.0 * 50.0 + 220.0 - 400.0);
