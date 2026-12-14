@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { computed, inputAction, List, Text, token, View } from 'nsh';
+import { computed, List, Text, token, View } from 'nsh';
 import { Sheet } from 'nsh/base';
 import type { AgentSession } from '../../bridge';
 import { formatCount, tr } from '../../locale';
@@ -41,7 +41,6 @@ type Destination = {
   session: AgentSession;
   title: string;
   relation: string;
-  disabled: boolean;
 };
 type FamilyItem = Section | Destination;
 
@@ -93,7 +92,6 @@ function familyList(children: Catalog, siblings: Catalog | undefined, currentId:
           relation: title,
           session,
           title: name,
-          disabled: !!error,
         });
       }
     }
@@ -116,9 +114,6 @@ function FamilyDestination(props: {
       : activity() === 'waiting'
         ? tr('Waiting for your response')
         : tr('Idle');
-  const open = (id: string) => {
-    if (session().id === id && !props.item.disabled) props.onSelect(session());
-  };
   return (
     <View style={{ backgroundColor: token('surface') }}>
       <Button
@@ -130,8 +125,7 @@ function FamilyDestination(props: {
         ]
           .filter(Boolean)
           .join(' · ')}
-        disabled={props.item.disabled}
-        onPress={inputAction(open, session().id)}
+        onPress={() => props.onSelect(session())}
         style={{
           minHeight: spacing.rowMinHeight,
           paddingHorizontal: spacing.pageX,
@@ -173,9 +167,7 @@ function FamilyDestination(props: {
         <If when={activity() === 'working'}>
           <StatusDot kind="working" />
         </If>
-        <If when={!props.item.disabled}>
-          <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
-        </If>
+        <Icon name="chevronRight" size={16} color={token('tertiary-foreground')} />
       </Button>
       <GroupDivider />
     </View>
@@ -245,7 +237,7 @@ export function ChatFamily(props: {
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
         header={
-          <View>
+          <View style={{ gap: 8 }}>
             <If when={parent}>
               {(id) => (
                 <View style={{ backgroundColor: token('surface') }}>
