@@ -59,6 +59,7 @@ import {
   settingsViewContract,
   type ConversationCompact,
   type SideQuestionRequest,
+  quickToolsSettings,
   type SettingsPageInput,
   type SettingsViewHandle,
   type ConversationShell,
@@ -474,12 +475,11 @@ function App(
       settingsPage.set(undefined);
     });
   };
+  const isLocalOnlySettingsPage = (page?: string) =>
+    platform.os !== 'web' &&
+    (page === 'system-permissions' || page === 'tray-menu' || page === quickToolsSettings);
   const activeSettingsRootId = computed<string | null>(() => {
-    if (
-      (settingsPage() === 'system-permissions' || settingsPage() === 'tray-menu') &&
-      platform.os !== 'web'
-    )
-      return localRootId;
+    if (isLocalOnlySettingsPage(settingsPage())) return localRootId;
     const explicit = settingsRootId();
     if (explicit) return explicit;
     const cur = currentRoot();
@@ -2122,18 +2122,14 @@ function App(
       }),
   };
   const defaultSettingsRootId = (page?: string): string | null => {
-    if ((page === 'system-permissions' || page === 'tray-menu') && platform.os !== 'web')
-      return localRootId;
+    if (isLocalOnlySettingsPage(page)) return localRootId;
     if (currentRoot()?.connected) return rootId();
     if (platform.os !== 'web') return localRootId;
     return roots().find((r) => r.connected)?.rootId ?? null;
   };
   const openSettingsFor = (targetId: string | null, model?: ModelSelection, page?: string) => {
     if (!alive || blocked()) return;
-    const resolvedTarget =
-      (page === 'system-permissions' || page === 'tray-menu') && platform.os !== 'web'
-        ? localRootId
-        : targetId;
+    const resolvedTarget = isLocalOnlySettingsPage(page) ? localRootId : targetId;
     if (
       settingsOpened() &&
       resolvedTarget === activeSettingsRootId() &&
@@ -2302,18 +2298,35 @@ function App(
     }),
   );
   let trayLauncherControls: { toggle(): void; launch(key: string): void } | null = null;
+  const runTrayActionLeavingSettings = (action: () => void) => {
+    if (!alive || blocked()) return;
+    if (!settingsOpened()) {
+      action();
+      return;
+    }
+    const guard = settingsHandle();
+    if (guard?.busy()) return;
+    const proceed = () => {
+      if (!alive || blocked()) return;
+      if (settingsOpened()) closeSettings();
+      action();
+    };
+    if (guard) {
+      guard.leave(proceed);
+      return;
+    }
+    proceed();
+  };
   cleanup(
     registerTrayActions({
       newConversation: () => {
-        if (settingsOpened()) closeSettings();
-        newConversationOn(localRootId);
+        runTrayActionLeavingSettings(() => newConversationOn(localRootId));
       },
       toggleLauncher: () => {
         trayLauncherControls?.toggle();
       },
       openMakaBot: () => {
-        if (settingsOpened()) closeSettings();
-        openBotOn(localRootId);
+        runTrayActionLeavingSettings(() => openBotOn(localRootId));
       },
       openSettings: (page) => {
         shell.openSettings(undefined, page);

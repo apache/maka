@@ -30,9 +30,11 @@ import {
 } from './SettingsPage';
 import {
   ALL_TRAY_SYSTEM_ACTIONS,
+  canMoveTrayMenuItem,
   hasTraySystemAction,
   hasTrayToolAction,
   isProtectedTrayMenuEntry,
+  sanitizeTrayMenuShortcut,
   trayMenuEntryKey,
   type TrayClickMode,
   type TrayMenuEntry,
@@ -122,12 +124,14 @@ export function TrayMenuSettings() {
     return tr('Focus the Maka window on primary click and open the menu on secondary click.');
   };
 
+  const formatShortcut = (raw: string | undefined): string | undefined => {
+    const valid = sanitizeTrayMenuShortcut(raw, platform.os);
+    return valid ? keymap.label(valid) : undefined;
+  };
+
   const systemShortcut = (id: TraySystemActionId): string | undefined => {
     if (id === 'settings') return keymap.label('mod+,');
-    if (id === 'quick-launcher') {
-      const shortcut = trayActions()?.launcherShortcut();
-      return shortcut ? keymap.label(shortcut) : undefined;
-    }
+    if (id === 'quick-launcher') return formatShortcut(trayActions()?.launcherShortcut());
     return undefined;
   };
 
@@ -145,7 +149,7 @@ export function TrayMenuSettings() {
           icon="up"
           label={tr('Move {name} up', { name: label() })}
           tooltip={tr('Move up')}
-          disabled={index() === 0}
+          disabled={!canMoveTrayMenuItem(items(), index(), -1)}
           onPress={() => trayMenuPreferences.moveItem(index(), -1)}
         />
         <IconButton
@@ -153,7 +157,7 @@ export function TrayMenuSettings() {
           icon="down"
           label={tr('Move {name} down', { name: label() })}
           tooltip={tr('Move down')}
-          disabled={index() === items().length - 1}
+          disabled={!canMoveTrayMenuItem(items(), index(), 1)}
           onPress={() => trayMenuPreferences.moveItem(index(), 1)}
         />
         <IconButton
@@ -269,7 +273,7 @@ export function TrayMenuSettings() {
               if (!tool) return tr('Hidden while tool is unavailable');
               const parts = [
                 tool.pluginTitle && tool.pluginTitle !== tool.title ? tool.pluginTitle : '',
-                tool.shortcut ? keymap.label(tool.shortcut) : '',
+                formatShortcut(tool.shortcut) ?? '',
               ].filter(Boolean);
               return parts.length > 0 ? parts.join(' · ') : tr('Quick tools');
             };
@@ -340,7 +344,7 @@ export function TrayMenuSettings() {
                     tool().pluginTitle && tool().pluginTitle !== tool().title
                       ? tool().pluginTitle
                       : '',
-                    tool().shortcut ? keymap.label(tool().shortcut) : '',
+                    formatShortcut(tool().shortcut) ?? '',
                   ].filter(Boolean);
                   return parts.length > 0 ? parts.join(' · ') : undefined;
                 };

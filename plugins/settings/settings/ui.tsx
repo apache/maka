@@ -445,8 +445,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
           effect(() => {
-            if (!input.opened()) return;
-            input.navigation?.();
+            if (!input.opened()) {
+              openTrayMenu.set(false);
+              return;
+            }
             untracked(() => {
               if (input.page === 'external-agents') {
                 route.set(connectionsRoute);
@@ -486,29 +488,36 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       general: {
         kind: 'settings',
         search: () => [
-          ...settingsItems('general').filter((item) => {
-            if (item.id === 'app-icon') return supportsAppIcon;
-            if (item.id === 'tray-icon' || item.id === 'tray-menu')
-              return trayMenuPreferences.supported;
-            if (item.id === 'interface-scale')
-              return uiScale.supported || platform.idiom === 'terminal';
-            if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-            if (
-              item.id === 'dictation' ||
-              item.id === 'enable-dictation' ||
-              item.id === 'microphone'
-            )
-              return supportsDictation();
-            if (
-              ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
-                item.id,
+          ...settingsItems('general')
+            .filter((item) => {
+              if (item.id === 'app-icon') return supportsAppIcon;
+              if (item.id === 'tray-icon' || item.id === 'tray-menu')
+                return trayMenuPreferences.supported;
+              if (item.id === 'interface-scale')
+                return uiScale.supported || platform.idiom === 'terminal';
+              if (item.id === 'bash-tool-shell') return platform.os === 'windows';
+              if (
+                item.id === 'dictation' ||
+                item.id === 'enable-dictation' ||
+                item.id === 'microphone'
               )
-            )
-              return appearance.supported;
-            if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
-              return composerToolbar.supported;
-            return true;
-          }),
+                return supportsDictation();
+              if (
+                ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
+                  item.id,
+                )
+              )
+                return appearance.supported;
+              if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
+                return composerToolbar.supported;
+              return true;
+            })
+            .map((item) => {
+              if (platform.os === 'macos') return item;
+              if (item.id === 'tray-icon') return { ...item, title: tr('System tray icon') };
+              if (item.id === 'tray-menu') return { ...item, title: tr('System tray menu') };
+              return item;
+            }),
           ...promptTemplates.templates(host.rootId).map((template) => ({
             id: `prompt-template:${template.id}`,
             title: template.title ? `/${template.name} · ${template.title}` : `/${template.name}`,
@@ -552,7 +561,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             });
           });
           effect(() => {
-            if (!openTrayMenu() || !active('general')()) return;
+            if (!openTrayMenu() || adding() || !active('general')()) return;
             const request = general.action();
             untracked(() => {
               if (request.kind === 'trayMenu') {
@@ -634,6 +643,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back,
               leave: (next) => {
                 openPromptTemplates.set(false);
+                openTrayMenu.set(false);
                 return adding() ? form.leave(next) : general.leave(next);
               },
               revealTarget(id) {
@@ -641,11 +651,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 openPromptTemplates.set(
                   id === 'prompt-templates' || id.startsWith('prompt-template:'),
                 );
-                if (id === 'tray-menu') openTrayMenu.set(true);
+                openTrayMenu.set(id === 'tray-menu');
                 return id;
               },
               returnToRoot: () => {
                 openPromptTemplates.set(false);
+                openTrayMenu.set(false);
                 if (adding()) finish();
                 if (general.editor() !== null) general.back();
               },

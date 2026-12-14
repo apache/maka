@@ -415,11 +415,28 @@ export function ModelSettings(props: {
         pages().find((item) => item.id === requestedPage);
       if (!target) return;
       const from = contributed()?.key ?? null;
+      if (requestedPage === 'tray-menu') {
+        const targetRow: SearchDestination = {
+          page: target.key,
+          id: 'tray-menu',
+          title: '',
+          group: '',
+          keywords: [],
+        };
+        leave(() => {
+          if (!alive || busy() || (contributed()?.key ?? null) !== from) return;
+          if (!operations.pending().length) {
+            operations.error.set('');
+            operations.notice.set('');
+          }
+          anchor.set(null);
+          props.route.set({ instance: target.instance.instance, id: target.id });
+          pending.set(targetRow);
+        });
+        return;
+      }
       if (from === target.key) {
         const current = page();
-        if (requestedPage === 'tray-menu' && current?.navigation().includes('"trayMenu"')) {
-          return;
-        }
         if (current?.nested() && current.returnToRoot) {
           leave(() => {
             if (!alive || busy() || (contributed()?.key ?? null) !== target.key) return;

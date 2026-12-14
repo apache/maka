@@ -35,7 +35,7 @@ export const ALL_TRAY_SYSTEM_ACTIONS = [
 
 export type TraySystemActionId = (typeof ALL_TRAY_SYSTEM_ACTIONS)[number];
 
-export const PROTECTED_TRAY_SYSTEM_ACTION: TraySystemActionId = 'quit';
+const PROTECTED_TRAY_SYSTEM_ACTION: TraySystemActionId = 'quit';
 
 export type TrayMenuEntry =
   | { readonly kind: 'system'; readonly id: TraySystemActionId }
@@ -63,7 +63,7 @@ export interface TrayQuickToolDescriptor {
   readonly shortcut?: string;
 }
 
-export type NativeTrayMenuItem =
+type NativeTrayMenuItem =
   | { readonly type: 'separator' }
   | {
       readonly label: string;
@@ -72,7 +72,8 @@ export type NativeTrayMenuItem =
       readonly onSelect?: () => void;
     };
 
-export interface TrayMenuBuildContext {
+interface TrayMenuBuildContext {
+  readonly os?: string;
   readonly appReady: boolean;
   readonly quickToolsEnabled: boolean;
   readonly launcherShortcut?: string;
@@ -87,11 +88,83 @@ export interface TrayMenuBuildContext {
 const VALID_SYSTEM_ACTIONS = new Set<string>(ALL_TRAY_SYSTEM_ACTIONS);
 const VALID_CLICK_MODES = new Set<string>(['menu', 'focus']);
 
+// Mirrors nsh-core::desktop::Shortcut::parse so Tray.set never throws on damaged shortcuts.
+const NAMED_SHORTCUT_KEYS = new Set([
+  'enter',
+  'return',
+  'escape',
+  'esc',
+  'tab',
+  'space',
+  'backspace',
+  'delete',
+  'del',
+  'insert',
+  'up',
+  'arrowup',
+  'down',
+  'arrowdown',
+  'left',
+  'arrowleft',
+  'right',
+  'arrowright',
+  'home',
+  'end',
+  'pageup',
+  'pagedown',
+  'plus',
+  'minus',
+]);
+const SHIFTED_US_CHARS = new Set('~!@#$%^&*()_+{}|:"<>?');
+
+export function sanitizeTrayMenuShortcut(
+  shortcut: string | undefined,
+  os = 'macos',
+): string | undefined {
+  if (typeof shortcut !== 'string' || shortcut.length === 0) return undefined;
+  if (/\s/.test(shortcut)) return undefined;
+  const lower = shortcut.toLowerCase();
+  if (lower === '+' || lower.endsWith('++')) return undefined;
+  const lastPlus = lower.lastIndexOf('+');
+  const mods = lastPlus === -1 ? [] : lower.slice(0, lastPlus).split('+');
+  const key = lastPlus === -1 ? lower : lower.slice(lastPlus + 1);
+  if (key.length === 0) return undefined;
+
+  const modIsMeta = os === 'macos';
+  const seen = new Set<'ctrl' | 'alt' | 'shift' | 'meta'>();
+  for (const mod of mods) {
+    let flag: 'ctrl' | 'alt' | 'shift' | 'meta' | null = null;
+    if (mod === 'ctrl' || mod === 'control') flag = 'ctrl';
+    else if (mod === 'alt' || mod === 'option' || mod === 'opt') flag = 'alt';
+    else if (mod === 'shift') flag = 'shift';
+    else if (
+      mod === 'cmd' ||
+      mod === 'command' ||
+      mod === 'meta' ||
+      mod === 'super' ||
+      mod === 'win'
+    )
+      flag = 'meta';
+    else if (mod === 'mod' || mod === 'cmdorctrl' || mod === 'commandorcontrol')
+      flag = modIsMeta ? 'meta' : 'ctrl';
+    if (!flag || seen.has(flag)) return undefined;
+    seen.add(flag);
+  }
+
+  if (NAMED_SHORTCUT_KEYS.has(key)) return shortcut;
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(key)) return shortcut;
+  if (key.length === 1) {
+    const code = key.charCodeAt(0);
+    if (code >= 0x21 && code <= 0x7e && !SHIFTED_US_CHARS.has(key)) return shortcut;
+  }
+  return undefined;
+}
+
 export function defaultTrayClickMode(os: string): TrayClickMode {
   return os === 'macos' ? 'menu' : 'focus';
 }
 
-export function defaultTrayMenuItems(): TrayMenuEntry[] {
+function defaultTrayMenuItems(): TrayMenuEntry[] {
   return [
     { kind: 'system', id: 'open-maka' },
     { kind: 'system', id: 'new-conversation' },
@@ -130,7 +203,7 @@ export function isProtectedTrayMenuEntry(entry: TrayMenuEntry): boolean {
   return entry.kind === 'system' && entry.id === PROTECTED_TRAY_SYSTEM_ACTION;
 }
 
-export function nextTraySeparatorId(items: readonly TrayMenuEntry[]): string {
+function nextTraySeparatorId(items: readonly TrayMenuEntry[]): string {
   const used = new Set<string>();
   for (const item of items) {
     if (item.kind === 'separator') used.add(item.id);
@@ -140,7 +213,7 @@ export function nextTraySeparatorId(items: readonly TrayMenuEntry[]): string {
   return `sep-${index}`;
 }
 
-export function collapseTraySeparators(items: readonly TrayMenuEntry[]): TrayMenuEntry[] {
+function collapseTraySeparators(items: readonly TrayMenuEntry[]): TrayMenuEntry[] {
   const result: TrayMenuEntry[] = [];
   for (const item of items) {
     if (item.kind === 'separator') {
@@ -156,7 +229,20 @@ export function collapseTraySeparators(items: readonly TrayMenuEntry[]): TrayMen
   return result;
 }
 
-export function normalizeTrayClickMode(raw: unknown, os: string): TrayClickMode {
+function hasValidSeparatorPlacement(items: readonly TrayMenuEntry[]): boolean {
+  if (items.length === 0) return true;
+  if (items[0]?.kind === 'separator' || items[items.length - 1]?.kind === 'separator') {
+    return false;
+  }
+  for (let i = 1; i < items.length; i += 1) {
+    if (items[i]?.kind === 'separator' && items[i - 1]?.kind === 'separator') {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeTrayClickMode(raw: unknown, os: string): TrayClickMode {
   return typeof raw === 'string' && VALID_CLICK_MODES.has(raw)
     ? (raw as TrayClickMode)
     : defaultTrayClickMode(os);
@@ -241,7 +327,7 @@ export function serializeTrayMenuConfig(config: TrayMenuConfig): string {
   });
 }
 
-export function sameTrayMenuEntry(left: TrayMenuEntry, right: TrayMenuEntry): boolean {
+function sameTrayMenuEntry(left: TrayMenuEntry, right: TrayMenuEntry): boolean {
   if (left.kind !== right.kind) return false;
   if (left.kind === 'system' && right.kind === 'system') return left.id === right.id;
   if (left.kind === 'tool' && right.kind === 'tool') return left.key === right.key;
@@ -249,12 +335,21 @@ export function sameTrayMenuEntry(left: TrayMenuEntry, right: TrayMenuEntry): bo
   return false;
 }
 
-export function sameTrayMenuConfig(left: TrayMenuConfig, right: TrayMenuConfig): boolean {
+function sameTrayMenuItems(
+  left: readonly TrayMenuEntry[],
+  right: readonly TrayMenuEntry[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((entry, index) => sameTrayMenuEntry(entry, right[index]!))
+  );
+}
+
+function sameTrayMenuConfig(left: TrayMenuConfig, right: TrayMenuConfig): boolean {
   return (
     left.version === right.version &&
     left.clickMode === right.clickMode &&
-    left.items.length === right.items.length &&
-    left.items.every((entry, index) => sameTrayMenuEntry(entry, right.items[index]!))
+    sameTrayMenuItems(left.items, right.items)
   );
 }
 
@@ -322,11 +417,49 @@ export function moveTrayMenuItem(
   if (index < 0 || index >= items.length || target < 0 || target >= items.length) {
     return [...items];
   }
-  const next = [...items];
-  const [moved] = next.splice(index, 1);
+  const current = items[index];
+  if (!current) return [...items];
+
+  const adjacent = [...items];
+  const [moved] = adjacent.splice(index, 1);
   if (!moved) return [...items];
-  next.splice(target, 0, moved);
-  return next;
+  adjacent.splice(target, 0, moved);
+  if (hasValidSeparatorPlacement(adjacent)) {
+    return adjacent;
+  }
+
+  // Separators cannot move to leading, trailing, or adjacent-separator positions.
+  if (current.kind === 'separator') {
+    return [...items];
+  }
+
+  // For non-separators blocked by a single-item group boundary, swap with the next non-separator
+  // in the requested direction so items stay freely reorderable without producing invalid dividers.
+  for (
+    let swapIndex = target + delta;
+    swapIndex >= 0 && swapIndex < items.length;
+    swapIndex += delta
+  ) {
+    if (items[swapIndex]?.kind === 'separator') continue;
+    const swapped = [...items];
+    const other = swapped[swapIndex]!;
+    swapped[swapIndex] = current;
+    swapped[index] = other;
+    if (hasValidSeparatorPlacement(swapped)) {
+      return swapped;
+    }
+    break;
+  }
+
+  return [...items];
+}
+
+export function canMoveTrayMenuItem(
+  items: readonly TrayMenuEntry[],
+  index: number,
+  delta: -1 | 1,
+): boolean {
+  return !sameTrayMenuItems(items, moveTrayMenuItem(items, index, delta));
 }
 
 function findSeparatorInsertIndex(items: readonly TrayMenuEntry[]): number {
@@ -371,6 +504,7 @@ export function buildNativeTrayMenu(
   items: readonly TrayMenuEntry[],
   context: TrayMenuBuildContext,
 ): NativeTrayMenuItem[] {
+  const os = context.os ?? 'macos';
   const toolsByKey = new Map<string, TrayQuickToolDescriptor>();
   for (const tool of context.tools) {
     if (!toolsByKey.has(tool.key)) toolsByKey.set(tool.key, tool);
@@ -398,12 +532,13 @@ export function buildNativeTrayMenu(
         });
         continue;
       }
-      const shortcut =
+      const rawShortcut =
         entry.id === 'settings'
           ? 'mod+,'
           : entry.id === 'quick-launcher'
-            ? context.launcherShortcut || undefined
+            ? context.launcherShortcut
             : undefined;
+      const shortcut = sanitizeTrayMenuShortcut(rawShortcut, os);
       raw.push({
         label: context.systemLabel(entry.id),
         ...(shortcut ? { shortcut } : {}),
@@ -414,9 +549,10 @@ export function buildNativeTrayMenu(
     if (!context.appReady || !context.quickToolsEnabled) continue;
     const tool = toolsByKey.get(entry.key);
     if (!tool) continue;
+    const shortcut = sanitizeTrayMenuShortcut(tool.shortcut, os);
     raw.push({
       label: tool.title,
-      ...(tool.shortcut ? { shortcut: tool.shortcut } : {}),
+      ...(shortcut ? { shortcut } : {}),
       onSelect: () => context.runTool(tool.key),
     });
   }
@@ -453,7 +589,7 @@ export function buildNativeTrayMenu(
   return collapsed;
 }
 
-export interface TrayStorageLike {
+interface TrayStorageLike {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
 }

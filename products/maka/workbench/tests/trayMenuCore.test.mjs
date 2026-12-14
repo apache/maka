@@ -23,6 +23,7 @@ import {
   addTrayMenuItem,
   buildNativeTrayMenu,
   canInsertTraySeparator,
+  canMoveTrayMenuItem,
   defaultTrayClickMode,
   defaultTrayMenuConfig,
   insertTraySeparator,
@@ -32,6 +33,7 @@ import {
   normalizeTrayMenuItems,
   parseTrayMenuConfig,
   removeTrayMenuItem,
+  sanitizeTrayMenuShortcut,
   serializeTrayMenuConfig,
   TRAY_MENU_CONFIG_VERSION,
 } from '../app/trayMenuCore.ts';
@@ -299,4 +301,108 @@ test('buildNativeTrayMenu reflects update states including disabled installing s
   assert.equal(installing[0].label, 'update:installing');
   assert.equal(installing[0].disabled, true);
   assert.equal(installing[0].onSelect, undefined);
+});
+
+test('moveTrayMenuItem preserves separator invariants and keeps items reorderable across dividers', () => {
+  const singleGroups = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'system', id: 'quit' },
+  ];
+  // Separator cannot move to leading or trailing positions
+  assert.equal(canMoveTrayMenuItem(singleGroups, 1, -1), false);
+  assert.equal(canMoveTrayMenuItem(singleGroups, 1, 1), false);
+  assert.deepEqual(moveTrayMenuItem(singleGroups, 1, -1), singleGroups);
+  assert.deepEqual(moveTrayMenuItem(singleGroups, 1, 1), singleGroups);
+
+  // Non-separator items can still reorder across a single-item group boundary
+  assert.equal(canMoveTrayMenuItem(singleGroups, 0, 1), true);
+  assert.deepEqual(moveTrayMenuItem(singleGroups, 0, 1), [
+    { kind: 'system', id: 'quit' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'system', id: 'open-maka' },
+  ]);
+
+  // Separator cannot become adjacent to another separator, but can move into a valid slot
+  const multiGroups = [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'system', id: 'maka-bot' },
+    { kind: 'separator', id: 'sep-2' },
+    { kind: 'system', id: 'quit' },
+  ];
+  assert.equal(canMoveTrayMenuItem(multiGroups, 1, -1), false);
+  assert.equal(canMoveTrayMenuItem(multiGroups, 1, 1), true);
+  const movedSep = moveTrayMenuItem(multiGroups, 1, 1);
+  assert.deepEqual(movedSep, [
+    { kind: 'system', id: 'open-maka' },
+    { kind: 'system', id: 'settings' },
+    { kind: 'separator', id: 'sep-1' },
+    { kind: 'system', id: 'maka-bot' },
+    { kind: 'separator', id: 'sep-2' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  // Now sep-1 cannot move down next to sep-2, and sep-2 cannot move up next to sep-1
+  assert.equal(canMoveTrayMenuItem(movedSep, 2, 1), false);
+  assert.equal(canMoveTrayMenuItem(movedSep, 4, -1), false);
+
+  // Invariant: every possible move keeps normalizeTrayMenuItems(next) === next
+  for (const list of [singleGroups, multiGroups, movedSep, defaultTrayMenuConfig('macos').items]) {
+    for (let i = 0; i < list.length; i += 1) {
+      for (const delta of [-1, 1]) {
+        const next = moveTrayMenuItem(list, i, delta);
+        assert.deepEqual(normalizeTrayMenuItems(next), next);
+      }
+    }
+  }
+});
+
+test('sanitizeTrayMenuShortcut matches Shortcut::parse and buildNativeTrayMenu strips invalid shortcuts', () => {
+  assert.equal(sanitizeTrayMenuShortcut('mod+,', 'macos'), 'mod+,');
+  assert.equal(sanitizeTrayMenuShortcut('alt+space', 'macos'), 'alt+space');
+  assert.equal(sanitizeTrayMenuShortcut('ctrl+shift+f12', 'windows'), 'ctrl+shift+f12');
+  assert.equal(sanitizeTrayMenuShortcut('option+plus', 'macos'), 'option+plus');
+
+  // Platform-sensitive duplicate modifier checks (mod === meta on macOS, ctrl on Windows/Linux)
+  assert.equal(sanitizeTrayMenuShortcut('mod+cmd+a', 'macos'), undefined);
+  assert.equal(sanitizeTrayMenuShortcut('mod+cmd+a', 'windows'), 'mod+cmd+a');
+  assert.equal(sanitizeTrayMenuShortcut('mod+ctrl+a', 'windows'), undefined);
+  assert.equal(sanitizeTrayMenuShortcut('mod+ctrl+a', 'macos'), 'mod+ctrl+a');
+
+  // Invalid syntax / shifted / non-ASCII / out-of-range function keys
+  for (const bad of [
+    '',
+    'mod+k mod+s',
+    '+',
+    'mod++',
+    'mod+',
+    'unknown+a',
+    'shift+!',
+    'cmd+f0',
+    'cmd+f25',
+    'cmd+中',
+  ]) {
+    assert.equal(sanitizeTrayMenuShortcut(bad, 'macos'), undefined, `expected ${bad} rejected`);
+  }
+
+  const items = [
+    { kind: 'system', id: 'quick-launcher' },
+    { kind: 'tool', key: 'screenshot-ui/tool/capture' },
+    { kind: 'system', id: 'quit' },
+  ];
+  const { ctx } = makeContext({
+    os: 'macos',
+    launcherShortcut: 'mod+k mod+s',
+    tools: [
+      {
+        key: 'screenshot-ui/tool/capture',
+        title: 'Capture a screen region',
+        shortcut: 'shift+!',
+      },
+    ],
+  });
+  const menu = buildNativeTrayMenu(items, ctx);
+  assert.equal(menu[0].shortcut, undefined);
+  assert.equal(menu[1].shortcut, undefined);
 });

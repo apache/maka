@@ -25,7 +25,7 @@ import {
   type TrayStateCell,
 } from './trayMenuCore';
 
-export interface TrayActionsProvider {
+interface TrayActionsProvider {
   newConversation(): void;
   toggleLauncher(): void;
   openMakaBot(): void;

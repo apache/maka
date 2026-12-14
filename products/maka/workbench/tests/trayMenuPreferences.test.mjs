@@ -244,3 +244,33 @@ test('unsupported environments skip storage I/O completely', async () => {
   await store.whenIdle();
   assert.equal(touched, false);
 });
+
+test('invalid separator move is a no-op with zero storage writes and preserves restart parity', async () => {
+  const initial = serializeTrayMenuConfig({
+    version: TRAY_MENU_CONFIG_VERSION,
+    clickMode: 'menu',
+    items: [
+      { kind: 'system', id: 'open-maka' },
+      { kind: 'separator', id: 'sep-1' },
+      { kind: 'system', id: 'quit' },
+    ],
+  });
+  const storage = createMemoryStorage({ [TRAY_MENU_STORAGE_KEY]: initial });
+  const store = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await store.initialize();
+
+  // Attempt invalid separator moves to index 0 and index 2
+  store.moveItem(1, -1);
+  store.moveItem(1, 1);
+  await store.whenIdle();
+  assert.equal(storage.writes.length, 0);
+
+  // Valid swap across divider persists and survives restart intact
+  store.moveItem(0, 1);
+  await store.whenIdle();
+  assert.equal(storage.writes.length, 1);
+
+  const restarted = createTrayMenuStore({ storage, os: 'macos', supported: true });
+  await restarted.initialize();
+  assert.deepEqual(restarted.items(), store.items());
+});

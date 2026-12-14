@@ -1074,7 +1074,6 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTra
                   })
             }
             opens
-            disabled={appearance.trayIcon() === 'none'}
             onPress={props.openTrayMenu}
           />
         </SettingsAnchor>

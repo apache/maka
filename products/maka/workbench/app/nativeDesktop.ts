@@ -145,6 +145,7 @@ export function nativeDesktop() {
             main.focus();
             actions?.openUpdates();
           } else {
+            main.focus();
             actions?.checkForUpdates();
           }
           return;
@@ -155,6 +156,7 @@ export function nativeDesktop() {
     };
 
     const menu: MenuItem[] = buildNativeTrayMenu(config.items, {
+      os: platform.os,
       appReady: actions !== null,
       quickToolsEnabled,
       launcherShortcut,
