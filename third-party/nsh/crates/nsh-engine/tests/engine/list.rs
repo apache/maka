@@ -1619,6 +1619,82 @@ mount(App);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn scroll_deltas_do_not_cross_observed_phase_boundaries() {
+    use nsh_core::{EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Scroll, Text, View, mount, signal } from "nsh";
+const log = signal("");
+const note = (value: string) => log.update(s => s + value + " ");
+const rows = Array.from({ length: 50 }, (_, i) => i);
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <List testID="reader" each={rows} estimatedItemSize={40} style={{ height: 180 }}
+          scrollEventThrottle={60000}
+          onScroll={e => note(e.delta.y + "@" + e.offset.y)}
+          onScrollDragStart={() => note("start")} onScrollDragEnd={() => note("release")}
+          onMomentumStart={() => note("glide")} onMomentumEnd={() => note("stop")}
+          onScrollEnd={() => note("rest")}>
+      {() => <View style={{ height: 40 }} />}
+    </List>
+    <Scroll testID="peer" style={{ height: 100 }} onScroll={e => note("peer:" + e.delta.y)}>
+      <View style={{ height: 1000 }} />
+    </Scroll>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    app.settle(|_, _| {});
+    let id = |name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let reader = id("reader");
+    let peer = id("peer");
+    let control = app.engine.control();
+    let at = |y| point(px(0.0), px(y));
+    let phase = |event, y| control.dispatch_event(reader, event, EventPayload::Scroll(at(y)));
+    control.scroll(peer, at(5.0), u32::MAX);
+    control.scroll(reader, at(60.0), u32::MAX);
+    phase(EventKind::ScrollDragStart, 60.0);
+    control.scroll(reader, at(100.0), u32::MAX);
+    control.scroll(reader, at(108.0), u32::MAX);
+    phase(EventKind::ScrollDragEnd, 108.0);
+    phase(EventKind::MomentumStart, 108.0);
+    control.scroll(peer, at(12.0), u32::MAX);
+    control.scroll(reader, at(128.0), u32::MAX);
+    app.settle(|_, _| {});
+    let first = "60@60 start 48@108 release glide peer:12";
+    assert!(
+        app.texts.values().any(|s| s.trim() == first),
+        "{:?}",
+        app.texts
+    );
+
+    phase(EventKind::MomentumEnd, 128.0);
+    phase(EventKind::ScrollEnd, 128.0);
+    control.scroll(reader, at(110.0), u32::MAX);
+    phase(EventKind::ScrollEnd, 110.0);
+    app.settle(|_, _| {});
+    let expected = format!("{first} 20@128 stop rest -18@110 rest");
+    assert!(
+        app.texts.values().any(|s| s.trim() == expected),
+        "{:?}",
+        app.texts
+    );
+}
+
 /// A `<List>` growing in small increments reports committed measured content
 /// sizes through `onContentSizeChange({ size })` without scrolling, skips
 /// transient `estimatedItemSize` values while new visible rows bind, and

@@ -30,7 +30,10 @@ mod path;
 mod policy;
 pub mod workspace;
 pub use network::{Destination, Network};
-pub use path::{canonical_policy_path, policy_path_from_resolved};
+pub use path::{
+    canonical_policy_path, compare as compare_paths, policy_path_from_resolved,
+    within as path_within,
+};
 pub use policy::{Approval, ApprovalKind, Mode, Permissions, Sandbox};
 pub mod launch;
 

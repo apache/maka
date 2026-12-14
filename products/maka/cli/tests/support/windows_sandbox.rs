@@ -32,7 +32,7 @@ pub struct WindowsSandboxGuard {
 
 impl WindowsSandboxGuard {
     pub async fn setup(state_root: &Path) -> io::Result<Self> {
-        if maka_sandbox::windows::mxc::is_available() {
+        if maka_sandbox::windows::mxc::is_ready() {
             return Ok(Self { state_root: None });
         }
         if std::env::var_os("CI").is_none()

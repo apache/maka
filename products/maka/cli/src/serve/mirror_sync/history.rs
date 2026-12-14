@@ -772,7 +772,7 @@ fn hex_digest(bytes: [u8; 32]) -> String {
 fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, HostError> {
     let owner = serde_json::to_string(&cut.owner)?;
     let mut hasher = Sha256::new();
-    hasher.update(b"agent ");
+    hasher.update(b"agent\0");
     hasher.update(MIRROR_AGENT_PROJECTION_VERSION.to_le_bytes());
     hasher.update((session_id.len() as u64).to_le_bytes());
     hasher.update(session_id.as_bytes());
@@ -786,7 +786,7 @@ fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, Hos
 
 fn room_source_digest(session_id: &str, cut: &RoomCut) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"room ");
+    hasher.update(b"room\0");
     hasher.update(MIRROR_ROOM_PROJECTION_VERSION.to_le_bytes());
     hasher.update((session_id.len() as u64).to_le_bytes());
     hasher.update(session_id.as_bytes());

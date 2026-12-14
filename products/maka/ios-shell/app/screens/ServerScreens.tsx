@@ -36,11 +36,13 @@ import { tr } from '../locale';
 import {
   configureServer,
   connectSavedHost,
+  directoryStatus,
+  joinedServer,
   hostById,
   manualHostConnection,
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
-import { ActionButton, Icon, ScreenHeader } from '../ui';
+import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -78,6 +80,45 @@ function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiThem
       />
     ),
   };
+}
+
+export function ServerSettingsScreen(props: { back(): void; replace(): void }) {
+  const insets = safeAreaInsets();
+  return (
+    <NavPage
+      style={{ flex: 1 }}
+      title={tr('Maka Server')}
+      hidesBottomBarWhenPushed
+      headerShadowVisible={false}
+      header={
+        <ScreenHeader title={tr('Maka Server')} backLabel={tr('Settings')} onBack={props.back} />
+      }
+    >
+      <Scroll
+        style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+        contentStyle={{
+          paddingTop: 16,
+          paddingBottom: Math.max(insets().bottom, 16) + 16,
+          paddingLeft: insets().left,
+          paddingRight: insets().right,
+        }}
+      >
+        <InsetGroup header={tr('Joined server')}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 4 }}>
+            <Text style={{ ...type.body, color: token('foreground'), userSelect: 'text' }}>
+              {joinedServer()!.origin}
+            </Text>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {directoryStatus() ?? tr('Computers up to date')}
+            </Text>
+          </View>
+        </InsetGroup>
+        <InsetGroup>
+          <GroupRow title={tr('Use a new invitation')} chevron onPress={props.replace} />
+        </InsetGroup>
+      </Scroll>
+    </NavPage>
+  );
 }
 
 export function ServerEnrollmentScreen(props: {
@@ -133,7 +174,7 @@ export function ServerEnrollmentScreen(props: {
             invite: tr('Server invite token'),
             pin: tr('Certificate SHA-256 (optional)'),
             fingerprint: tr('Certificate fingerprint'),
-            join: tr('Join Maka Server'),
+            join: joinedServer() ? tr('Replace Maka Server') : tr('Join Maka Server'),
             joining: tr('Connecting…'),
             joinFailed: tr('Could not join Maka Server.'),
           })}
@@ -416,6 +457,7 @@ export function ServerMirror(props: {
   open(ref: SessionRef): void;
   onTitle?(title: string): void;
 }) {
+  const generation = joinedServer()!.generation;
   const needsConnect = () => {
     const id = props.session()?.rootId ?? props.rootId;
     return id && manualHostConnection(id);
@@ -432,7 +474,7 @@ export function ServerMirror(props: {
       }}
     >
       <MirrorBrowser
-        read={readMirror}
+        read={(request) => readMirror(generation, request)}
         session={props.session}
         rootId={props.rootId}
         open={props.open}

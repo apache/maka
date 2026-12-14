@@ -77,6 +77,7 @@ const CONTROL_METHODS: &[&str] = &[
     "setSystemPrompt",
     "markRead",
     "markBotRead",
+    "respondBotChoice",
     "roomManage",
     "stop",
     "stopComputerApp",

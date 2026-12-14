@@ -38,3 +38,8 @@ pub fn is_available() -> bool {
 pub fn supports_deny_paths() -> bool {
     capabilities().is_some_and(|facts| facts.base_container_supports_deny_paths)
 }
+
+/// True when native MXC isolation is available and can enforce deny-path policies.
+pub fn is_ready() -> bool {
+    supports_deny_paths()
+}
