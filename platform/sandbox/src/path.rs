@@ -185,12 +185,12 @@ pub(crate) fn validate(path: &Path) -> Result<(), Error> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
+pub fn compare(a: &Path, b: &Path) -> Ordering {
     a.cmp(b)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
+pub fn compare(a: &Path, b: &Path) -> Ordering {
     use unicode_normalization::UnicodeNormalization;
     if a.as_os_str().as_encoded_bytes().is_ascii() && b.as_os_str().as_encoded_bytes().is_ascii() {
         return a.cmp(b);
@@ -203,7 +203,7 @@ pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
 }
 
 #[cfg(windows)]
-pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
+pub fn compare(a: &Path, b: &Path) -> Ordering {
     let mut a = a.components();
     let mut b = b.components();
     loop {
@@ -220,12 +220,12 @@ pub(crate) fn compare(a: &Path, b: &Path) -> Ordering {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn within(path: &Path, root: &Path) -> bool {
+pub fn within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn within(path: &Path, root: &Path) -> bool {
+pub fn within(path: &Path, root: &Path) -> bool {
     let mut components = path.components();
     root.components().all(|root| {
         components.next().is_some_and(|part| {
@@ -235,7 +235,7 @@ pub(crate) fn within(path: &Path, root: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn within(path: &Path, root: &Path) -> bool {
+pub fn within(path: &Path, root: &Path) -> bool {
     let mut components = path.components();
     root.components().all(|root| {
         components

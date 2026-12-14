@@ -49,11 +49,18 @@ pub enum Status {
     Busy,
 }
 
-/// Preferred Windows isolation needs no installation on MXC-capable systems.
-/// Individual commands still check whether MXC can enforce their whole policy;
-/// unsupported policies require the explicitly configured account sandbox.
+/// Preferred Windows isolation needs no installation on MXC-capable systems
+/// whose OS build also supports native deny-path enforcement.
 pub fn status(state_root: &Path) -> io::Result<Status> {
-    if maka_sandbox::windows::mxc::is_available() {
+    status_with_native(
+        state_root,
+        maka_sandbox::windows::mxc::is_available()
+            && maka_sandbox::windows::mxc::supports_deny_paths(),
+    )
+}
+
+fn status_with_native(state_root: &Path, native_ready: bool) -> io::Result<Status> {
+    if native_ready {
         Ok(Status::NotRequired)
     } else {
         Installation::new(state_root).status()
@@ -615,5 +622,23 @@ impl RemovalRequest {
         ReadGroup::new(self.namespace, &self.owner)?.remove()?;
         NetworkRules::new(self.namespace).remove()?;
         Ok(Removed(self.namespace))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_falls_back_to_installation_when_native_isolation_is_unready() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            status_with_native(root.path(), true).unwrap(),
+            Status::NotRequired
+        );
+        assert_eq!(
+            status_with_native(root.path(), false).unwrap(),
+            Status::NotConfigured
+        );
     }
 }
