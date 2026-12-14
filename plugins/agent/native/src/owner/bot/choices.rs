@@ -559,26 +559,6 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
     BotChoiceImSelection::NotAChoiceReply
 }
 
-pub(in crate::owner) fn format_bot_choice_im_confirmation(
-    sequence: u64,
-    resolution: &BotChoiceResolution,
-) -> String {
-    let mut parts = Vec::new();
-    if !resolution.selected_labels.is_empty() {
-        parts.push(resolution.selected_labels.join(", "));
-    }
-    if let Some(note) = resolution.note.as_deref().map(str::trim)
-        && !note.is_empty()
-    {
-        parts.push(format!("Note: {note}"));
-    }
-    if parts.is_empty() {
-        format!("Recorded decision D{sequence}.")
-    } else {
-        format!("Recorded decision D{sequence}: {}", parts.join(" — "))
-    }
-}
-
 pub(in crate::owner) fn format_bot_choice_im_already_resolved(
     sequence: u64,
     resolution: &BotChoiceResolution,

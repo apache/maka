@@ -194,12 +194,9 @@ export function createBotTranscriptCore(
       const page = await host.query('agent', 'botOutbox', { after, sessionId });
       if (!alive || !page.isBot || page.messages.length === 0) return false;
       // Start from the latest `byTurn` on incremental catchUp so patches applied while awaiting
-      // the page fetch are never overwritten by a stale local `turns` reference.
-      const base = rebuild ? turns : byTurn;
-      const next = new Map<string, BotTranscriptMessage[]>();
-      for (const [turnId, list] of base) {
-        next.set(turnId, list.map(preserveKnownResolution));
-      }
+      // the page fetch are never overwritten by a stale local `turns` reference, without
+      // rebuilding untouched historical turn arrays on every page.
+      const next = new Map<string, BotTranscriptMessage[]>(rebuild ? turns : byTurn);
       for (const rawMessage of page.messages) {
         const message = preserveKnownResolution(rawMessage);
         after = message.sequence;
@@ -213,6 +210,17 @@ export function createBotTranscriptCore(
           next.set(message.turnId, replaced);
         } else {
           next.set(message.turnId, [...existing, message]);
+        }
+      }
+      if (rebuild && (after >= through || page.nextAfter == null) && knownResolutions.size > 0) {
+        for (const [turnId, list] of next) {
+          let patched = false;
+          const updated = list.map((item) => {
+            const preserved = preserveKnownResolution(item);
+            if (preserved !== item) patched = true;
+            return preserved;
+          });
+          if (patched) next.set(turnId, updated);
         }
       }
       turns = next;

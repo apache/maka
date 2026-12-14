@@ -335,6 +335,13 @@ pub struct PendingInbox {
     pub updated_at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlierInboxMessage {
+    pub sequence: i64,
+    pub agent_message_id: String,
+    pub completed: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProactiveTargets {
     pub unanchored: usize,
@@ -2097,6 +2104,109 @@ impl ConfigurationStore {
                     outbox_cursor: crate::database::unsigned(r.get::<_, i64>(9)?)?,
                     feedback_stage: FeedbackStage::parse(&r.get::<_, String>(10)?)?,
                     updated_at: crate::database::unsigned(r.get::<_, i64>(11)?)?,
+                });
+            }
+            Ok(items)
+        })
+        .await
+    }
+
+    pub async fn channel_dispatched_inboxes(
+        &self,
+        deployment: Uuid,
+        id: Uuid,
+        generation: u64,
+        after_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<PendingInbox>> {
+        let limit = limit.clamp(1, 64) as i64;
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            if !is_active(tx, deployment, id, generation)? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare_cached(
+                "SELECT sequence, conversation_id, sender_id, text, attachments_json, reply_target, operation_id,
+                        session_id, agent_message_id, outbox_cursor, feedback_stage, updated_at
+                 FROM channel_inbox
+                 WHERE account_id = ?
+                   AND status = 'dispatched'
+                   AND agent_message_id IS NOT NULL
+                   AND sequence > ?
+                 ORDER BY sequence ASC LIMIT ?",
+            )?;
+            let mut rows = stmt.query(params![id.to_string(), after_sequence, limit])?;
+            let mut items = Vec::new();
+            while let Some(r) = rows.next()? {
+                let session_id: Option<String> = r.get(7)?;
+                let agent_message_id: Option<String> = r.get(8)?;
+                items.push(PendingInbox {
+                    sequence: r.get(0)?,
+                    account_id: id,
+                    generation,
+                    conversation_id: r.get(1)?,
+                    sender_id: r.get(2)?,
+                    text: r.get(3)?,
+                    attachments: parse_attachments_json(&r.get::<_, String>(4)?)?,
+                    reply_target: serde_json::from_str(&r.get::<_, String>(5)?)?,
+                    operation_id: Uuid::parse_str(&r.get::<_, String>(6)?)
+                        .map_err(|_| invalid())?,
+                    submitted: session_id.clone().zip(agent_message_id),
+                    session_id,
+                    outbox_cursor: crate::database::unsigned(r.get::<_, i64>(9)?)?,
+                    feedback_stage: FeedbackStage::parse(&r.get::<_, String>(10)?)?,
+                    updated_at: crate::database::unsigned(r.get::<_, i64>(11)?)?,
+                });
+            }
+            Ok(items)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn channel_earlier_recipient_messages(
+        &self,
+        deployment: Uuid,
+        id: Uuid,
+        generation: u64,
+        before_sequence: i64,
+        conversation_id: String,
+        sender_id: String,
+        session_id: String,
+        limit: usize,
+    ) -> Result<Vec<EarlierInboxMessage>> {
+        let limit = limit.clamp(1, 64) as i64;
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            if !is_active(tx, deployment, id, generation)? {
+                return Ok(Vec::new());
+            }
+            let mut stmt = tx.prepare_cached(
+                "SELECT sequence, agent_message_id, status
+                 FROM channel_inbox
+                 WHERE account_id = ?
+                   AND conversation_id = ?
+                   AND sender_id = ?
+                   AND session_id = ?
+                   AND sequence < ?
+                   AND agent_message_id IS NOT NULL
+                   AND status IN ('dispatched', 'completed')
+                 ORDER BY sequence DESC
+                 LIMIT ?",
+            )?;
+            let mut rows = stmt.query(params![
+                id.to_string(),
+                conversation_id,
+                sender_id,
+                session_id,
+                before_sequence,
+                limit,
+            ])?;
+            let mut items = Vec::new();
+            while let Some(r) = rows.next()? {
+                let status: String = r.get(2)?;
+                items.push(EarlierInboxMessage {
+                    sequence: r.get(0)?,
+                    agent_message_id: r.get(1)?,
+                    completed: status == "completed",
                 });
             }
             Ok(items)
