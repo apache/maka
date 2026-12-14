@@ -284,7 +284,7 @@ pub(crate) struct Destination {
     pub(crate) pending: Option<Arc<Pending>>,
 }
 
-pub(crate) fn external_count(session: &AnyObject, limit: usize) -> Option<usize> {
+pub(crate) fn external_count(session: &AnyObject, _limit: usize) -> Option<usize> {
     // SAFETY: UIDropSession.localDragSession is nil for inter-app drags.
     let local: Option<Retained<AnyObject>> = unsafe { msg_send![session, localDragSession] };
     if local.is_some() {
@@ -292,7 +292,9 @@ pub(crate) fn external_count(session: &AnyObject, limit: usize) -> Option<usize>
     }
     let items = items(session);
     let count = items.len();
-    (count > limit || providers(&items).all(|p| file_type(&p).is_some())).then_some(count)
+    providers(&items)
+        .all(|p| file_type(&p).is_some())
+        .then_some(count)
 }
 
 fn read_file(
@@ -330,6 +332,7 @@ fn read_file(
     }
     let mut picked = PickedFile::default();
     picked.name = name;
+    picked.last_modified = meta.modified().ok();
     picked.data = ImageData::new(bytes);
     Ok(picked)
 }
@@ -433,7 +436,15 @@ pub(crate) fn read(session: &AnyObject, done: impl FnOnce(Vec<String>) + Send + 
             std::fs::create_dir_all(&item_dir)?;
             std::fs::copy(written, &to)?;
             let path = NSString::from_str(&to.to_string_lossy());
-            Ok(NSURL::fileURLWithPath(&path).absoluteString().to_string())
+            NSURL::fileURLWithPath(&path)
+                .absoluteString()
+                .map(|url| url.to_string())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file URL has no absolute string",
+                    )
+                })
         },
         move |index, file| {
             let mut state = reading.lock().expect("drop copies");
