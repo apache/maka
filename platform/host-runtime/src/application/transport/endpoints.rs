@@ -53,7 +53,7 @@ pub struct Endpoints {
 }
 #[derive(Clone)]
 enum Entry {
-    Ready(Endpoint),
+    Ready(Box<Endpoint>),
     Unavailable {
         description: Description,
         allowed_methods: Option<std::sync::Arc<BTreeSet<String>>>,
@@ -64,7 +64,7 @@ impl From<BTreeMap<String, Endpoint>> for Endpoints {
         Self {
             entries: endpoints
                 .into_iter()
-                .map(|(name, endpoint)| (name, Entry::Ready(endpoint)))
+                .map(|(name, endpoint)| (name, Entry::Ready(Box::new(endpoint))))
                 .collect(),
             startup_error: None,
         }
@@ -117,7 +117,9 @@ impl Endpoints {
     }
     fn insert(&mut self, name: String, import: CapturedImport, grant: Grant) -> Result<()> {
         let entry = match import {
-            CapturedImport::Ready(binding) => Entry::Ready(Endpoint::new(binding, grant)?),
+            CapturedImport::Ready(binding) => {
+                Entry::Ready(Box::new(Endpoint::new(binding, grant)?))
+            }
             CapturedImport::Unavailable {
                 provider,
                 export,

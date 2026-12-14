@@ -60,6 +60,12 @@ scoop install https://github.com/longbridge/nsh/releases/latest/download/nsh.jso
 mise use -g github:longbridge/nsh
 ```
 
+**GitHub Actions** (Linux, macOS and Windows, with caching; [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh), [below](#github-actions)):
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+```
+
 The archives (`nsh-macos-arm64.tar.gz`, `nsh-macos-x86_64.tar.gz`, `nsh-linux-x86_64.tar.gz`, `nsh-linux-arm64.tar.gz`, `nsh-windows-x86_64.zip`, `nsh-windows-arm64.zip`, each with a `.sha256`) carry no version in their names, so `https://github.com/longbridge/nsh/releases/latest/download/<archive>` always fetches the latest. Each holds the CLI and the runtime of its own platform; the runtimes of the other platforms are [components](#components), added when they are first needed. The embedding SDKs are released alone, for native apps that embed NSH: `nsh-embed-ios.zip` and `nsh-embed-android.zip`.
 
 > [!NOTE]
@@ -90,6 +96,26 @@ nsh component remove gpui
 | `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
 A component always comes from the same build as the CLI. `nsh upgrade` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh upgrade` first.
+
+## GitHub Actions
+
+The [native-shell/setup-nsh](https://github.com/native-shell/setup-nsh) action installs `nsh` on Linux, macOS and Windows runners and adds it to `PATH`. With no inputs, `native-shell/setup-nsh@v1` installs the latest `stable` release:
+
+```yaml
+- uses: native-shell/setup-nsh@v1
+  with:
+    version: "0.9"
+    components: android, web
+```
+
+| Input | Default | Description |
+|---|---|---|
+| `version` | `stable` | `stable` (latest release), `nightly` ([nightly build](#installing-the-nightly-build)), a partial version (`0.8`), or an exact release (`v0.9.0` or `0.9.0`). Using `@nightly` selects `nightly` without setting `version`. |
+| `components` | empty | Comma- or space-separated [components](#components) to install via `nsh component add` (e.g. `android, web`, `ios`), cached together with the distribution. |
+| `cache` | `true` | Cache the distribution and requested components via `RUNNER_TOOL_CACHE` and `actions/cache`. |
+| `token` | `github.token` | GitHub token used to resolve partial versions through the GitHub API. |
+
+Outputs: `version` (installed version, e.g. `0.9.0`), `nsh-version` (full `nsh --version` string), `tag` (resolved release tag, e.g. `v0.9.0` or `nightly`), `channel` (`stable` or `nightly`), `cachekey` (short build identifier for custom cache keys) and `cache-hit` (`true` or `false`).
 
 ## For apps written in Rust
 

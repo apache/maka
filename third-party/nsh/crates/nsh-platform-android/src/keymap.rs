@@ -304,7 +304,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyDown(
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { crate::host::host(handle) };
-    note_key(host, code);
+    // A shortcut (held with Control, Alt or Meta, not AltGr typing) is
+    // no keyboard input for `focus-visible:`.
+    let held = typed_text(unicode, text, meta).map_or(modifiers(meta), |(_, m)| m);
+    note_key(host, code, held.holds_shortcut());
     if shortcut(
         host,
         window,
@@ -433,7 +436,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyShortcut(
 ) -> jboolean {
     // SAFETY: Java passes its live handle.
     let host = unsafe { crate::host::host(handle) };
-    note_key(host, code);
+    note_key(host, code, modifiers(meta).holds_shortcut());
     if shortcut(
         host,
         window,
@@ -452,9 +455,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_keyShortcut(
 }
 
 /// Every key down passes here before it acts: the focus it moves shows
-/// (`focus-visible:`) when it is a keyboard's ([`keyboard_key`]).
-fn note_key(host: &crate::host::Host, code: i32) {
-    if keyboard_key(code) {
+/// (`focus-visible:`) when it is a keyboard's ([`keyboard_key`]) and no
+/// `shortcut` ([`Modifiers::holds_shortcut`]).
+fn note_key(host: &crate::host::Host, code: i32, shortcut: bool) {
+    if keyboard_key(code) && !shortcut {
         host.input_with(nsh_core::platform::InputModality::Keyboard);
     }
 }

@@ -298,6 +298,11 @@ impl Host {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub async fn wait_exit(&mut self) -> Result<ExitStatus> {
+        self.wait_and_eof().await
+    }
+
     pub async fn quit(&mut self, client: &mut Client) -> Result<()> {
         client.quit().await?;
         let status = self.wait_and_eof().await?;

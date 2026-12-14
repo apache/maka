@@ -1543,7 +1543,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         }
                     }
                 }
-                for missing in expected_former.difference(&existing_former) {
+                if let Some(missing) = expected_former.difference(&existing_former).next() {
                     panic!(
                         "migration 87 left Bot identity without former/ marker {missing} on {rel}"
                     );

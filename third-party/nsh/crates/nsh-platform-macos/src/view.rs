@@ -1071,11 +1071,11 @@ define_class!(
         fn become_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
-            if accepted && let Some(surface) = self.keyboard_surface() {
+            if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID && !crate::popup::refocusing() {
+                if view.id() != ROOT_ID {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     crate::text_input::maybe_disarm(&surface);
                     // A stop the keyboard or the app focuses scrolls into
@@ -1093,7 +1093,7 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             // SAFETY: NSView's standard responder transition.
             let accepted: bool = unsafe { msg_send![super(self), resignFirstResponder] };
-            if accepted && let Some(surface) = self.keyboard_surface() {
+            if accepted && !crate::popup::refocusing() && let Some(surface) = self.keyboard_surface() {
                 let view = NshView(self.retain());
                 // Not when leaving the tree: its focus went unannounced
                 // (`input::removed`).
@@ -1226,7 +1226,7 @@ define_class!(
         /// the key (a table's cells), else the selected text.
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface()
+            if let Some(surface) = self.keyboard_surface()
                 && !self.menu_binding(&surface, MenuRole::Copy, true)
             {
                 crate::text::copy(&surface);
@@ -1237,7 +1237,7 @@ define_class!(
         /// to the key, else a selectable text's or a selectable view's.
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface()
+            if let Some(surface) = self.keyboard_surface()
                 && !self.menu_binding(&surface, MenuRole::SelectAll, true)
             {
                 crate::text::select_all(&surface);
@@ -1248,7 +1248,7 @@ define_class!(
         /// key (an editor's selection); nothing else cuts here.
         #[unsafe(method(cut:))]
         fn cut(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.keyboard_surface() {
                 self.menu_binding(&surface, MenuRole::Cut, true);
             }
         }
@@ -1257,7 +1257,7 @@ define_class!(
         /// key; nothing else pastes here.
         #[unsafe(method(paste:))]
         fn paste(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.keyboard_surface() {
                 self.menu_binding(&surface, MenuRole::Paste, true);
             }
         }
@@ -1295,13 +1295,13 @@ define_class!(
                 // A binding where the focus is, else what the responders
                 // above say (a text field's undo manager).
                 let bound = self
-                    .content_surface()
+                    .menu_surface()
                     .is_some_and(|surface| self.menu_binding(&surface, role, false));
                 return objc2::runtime::Bool::new(bound || self.next_validates(item, action));
             } else {
                 return objc2::runtime::Bool::YES;
             };
-            let Some(surface) = self.content_surface()
+            let Some(surface) = self.menu_surface()
             else {
                 return objc2::runtime::Bool::NO;
             };
@@ -1324,7 +1324,7 @@ define_class!(
             let legacy = objc2_foundation::ns_string!("NSStringPboardType");
             if ret.is_none()
                 && send.is_some_and(|t| t.isEqualToString(text) || t.isEqualToString(legacy))
-                && self.content_surface().is_some_and(|s| crate::text::can_copy(&s))
+                && self.menu_surface().is_some_and(|s| crate::text::can_copy(&s))
             {
                 return self as *const Self as *mut AnyObject;
             }
@@ -1336,7 +1336,7 @@ define_class!(
         /// knowledge panel for the selected text, at the mouse.
         #[unsafe(method(nshLookUp:))]
         fn look_up(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.menu_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1361,7 +1361,7 @@ define_class!(
             board: &objc2_app_kit::NSPasteboard,
             _types: &NSArray<NSString>,
         ) -> bool {
-            self.content_surface()
+            self.menu_surface()
                 .is_some_and(|s| crate::text::write_selection(&s, board))
         }
 
@@ -1369,7 +1369,7 @@ define_class!(
         /// system voice, as `NSTextView`'s item does.
         #[unsafe(method(startSpeaking:))]
         fn start_speaking(&self, _sender: Option<&AnyObject>) {
-            if let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) {
+            if let Some(text) = self.menu_surface().and_then(|s| crate::text::selection_text(&s)) {
                 crate::text::start_speaking(&text);
             }
         }
@@ -1384,7 +1384,7 @@ define_class!(
         /// for the selected text, at the mouse.
         #[unsafe(method(nshShare:))]
         fn share(&self, _sender: Option<&AnyObject>) {
-            let Some(text) = self.content_surface().and_then(|s| crate::text::selection_text(&s)) else {
+            let Some(text) = self.menu_surface().and_then(|s| crate::text::selection_text(&s)) else {
                 return;
             };
             let Some(window) = self.window() else {
@@ -1403,8 +1403,7 @@ define_class!(
                     // monitor reports a key it already saw this way once
                     // ([`crate::keyboard`]).
                     let handled = crate::keyboard::key_down(&surface, event)
-                        || crate::input::key(&surface, event, true)
-;
+                        || crate::input::key(&surface, event, true);
                     // Keys scroll too.
                     surface.revisit_if_moved();
                     handled
@@ -1901,13 +1900,23 @@ impl ViewObj {
     // Only the root stores a surface. A focused child (a Tab stop) uses its
     // ancestors for keyboard handling; drawing and pointer hooks stay root-only.
     fn keyboard_surface(&self) -> Option<std::rc::Rc<Surface>> {
-        if let Some(surface) = self.input_surface() {
+        self.root_surface(Self::input_surface)
+    }
+
+    /// `of` for this view, else for its nearest root: an ancestor, or the
+    /// logical parent of an overlay shown in a panel of its own
+    /// ([`crate::popup`]).
+    fn root_surface(
+        &self,
+        of: impl Fn(&Self) -> Option<std::rc::Rc<Surface>>,
+    ) -> Option<std::rc::Rc<Surface>> {
+        if let Some(surface) = of(self) {
             return Some(surface);
         }
         let mut parent = superview(self);
         while let Some(view) = parent {
             if let Some(root) = view.downcast_ref::<ViewObj>()
-                && let Some(surface) = root.input_surface()
+                && let Some(surface) = of(root)
             {
                 return Some(surface);
             }
@@ -1918,7 +1927,7 @@ impl ViewObj {
         if crate::popup::any_open() {
             let mut parent = NshView::from_ns(self).and_then(|v| v.parent_view());
             while let Some(view) = parent {
-                if let Some(surface) = view.0.input_surface() {
+                if let Some(surface) = of(&view.0) {
                     return Some(surface);
                 }
                 parent = view.parent_view();
@@ -1932,10 +1941,17 @@ impl ViewObj {
     }
 
     /// The surface whose content this root view shows: its own, or that of
-    /// the app whose window it is ([`NshView::set_window_of`]). The
-    /// selection's menu items and Services read the selection from it.
+    /// the app whose window it is ([`NshView::set_window_of`]). `None` for
+    /// a view that is no root.
     fn content_surface(&self) -> Option<std::rc::Rc<Surface>> {
         self.surface().or_else(|| self.ivars().upgrade_window())
+    }
+
+    /// [`Self::content_surface`] of this view's root: the selection's menu
+    /// items and Services read the selection from it, also when the first
+    /// responder is a focused child (a Tab stop).
+    fn menu_surface(&self) -> Option<std::rc::Rc<Surface>> {
+        self.root_surface(Self::content_surface)
     }
 
     /// The surface an event reaching this view goes to, when it is a root:
@@ -1966,7 +1982,7 @@ impl ViewObj {
     /// focus is, else the next responder that answers `action` (the
     /// window's undo manager, which a focused text field's edits use).
     fn history_command(&self, role: MenuRole, action: Sel, sender: Option<&AnyObject>) {
-        if let Some(surface) = self.input_surface()
+        if let Some(surface) = self.keyboard_surface()
             && self.menu_binding(&surface, role, true)
         {
             return;
@@ -4953,6 +4969,46 @@ impl NshView {
             }
             parent.materialize_leaves();
         }
+    }
+
+    /// Detaches parent bookkeeping without calling `removeFromSuperview` or
+    /// blurring inputs when `self` holds inputs and moves to another parent
+    /// in the same `NSWindow`. AppKit's `addSubview:` then transfers the view
+    /// directly so first responder, field editors, and active IME compositions
+    /// stay intact. Returns `true` when detached in place.
+    pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
+        if self.is_leaf_layer()
+            || self.state().input_count == 0
+            || self.parent_view().as_ref() == Some(parent)
+        {
+            return false;
+        }
+        let Some(from_window) = self.ns().window() else {
+            return false;
+        };
+        let Some(target) = std::iter::successors(Some(parent.clone()), NshView::parent_view)
+            .find(|v| !v.is_leaf_layer())
+        else {
+            return false;
+        };
+        let target_container = target.container();
+        let Some(to_window) = target_container.window() else {
+            return false;
+        };
+        if !std::ptr::eq(&*from_window, &*to_window)
+            || target_container.isHiddenOrHasHiddenAncestor()
+            || parent.state().style().hidden
+        {
+            return false;
+        }
+        if let Some(old_parent) = self.parent_view() {
+            old_parent.forget_order(self);
+            old_parent.track_inputs(self.state().input_count, false);
+            old_parent.adjust_waiting(self.ivars().waiting.get(), false);
+        }
+        self.ivars().parent.borrow_mut().take();
+        self.ivars().parent_id.set(None);
+        true
     }
 
     /// Takes it out of its parent.

@@ -523,12 +523,63 @@ pub(crate) fn reveal() {
     }
 }
 
-/// Draws `texture` over the box and `overflow` points around it.
-fn append(snapshot: &gtk::Snapshot, texture: &gdk::MemoryTexture, frame: Size<Points>, o: f32) {
-    snapshot.append_texture(
-        texture,
-        &graphene::Rect::new(-o, -o, frame.width.0 + 2.0 * o, frame.height.0 + 2.0 * o),
+/// Where the box and `overflow` points around it fall on the device's
+/// pixels: `rect` is the aligned area in points, in the view's coordinates,
+/// and `viewport` the same area in device pixels of the children's node
+/// ([`children_node`]). `origin` is the view's own origin in its window's
+/// points and `frame` its size. The area keeps the size of the box in
+/// device pixels (what a shader renders at) but starts on a whole device
+/// pixel, so the texture drawn at `rect` maps pixel for pixel.
+fn align(
+    origin: (f32, f32),
+    frame: (f32, f32),
+    overflow: f32,
+    scale: f32,
+) -> (graphene::Rect, graphene::Rect) {
+    let (w, h) = (frame.0 + 2.0 * overflow, frame.1 + 2.0 * overflow);
+    // The aligned top-left, in device pixels of the window.
+    let left = ((origin.0 - overflow) * scale).round();
+    let top = ((origin.1 - overflow) * scale).round();
+    let (width, height) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
+    let rect = graphene::Rect::new(
+        left / scale - origin.0,
+        top / scale - origin.1,
+        width / scale,
+        height / scale,
     );
+    let viewport = graphene::Rect::new(
+        left - (origin.0 - overflow) * scale,
+        top - (origin.1 - overflow) * scale,
+        width,
+        height,
+    );
+    (rect, viewport)
+}
+
+/// [`align`] for `view`: its origin is read in its window.
+fn aligned(
+    view: &NshView,
+    frame: Size<Points>,
+    overflow: f32,
+    scale: f32,
+) -> Option<(graphene::Rect, graphene::Rect)> {
+    if frame.width.0 + 2.0 * overflow <= 0.0 || frame.height.0 + 2.0 * overflow <= 0.0 {
+        return None;
+    }
+    let origin = view
+        .native()
+        .and_then(|native| {
+            let p = view.compute_point(&native, &graphene::Point::new(0.0, 0.0))?;
+            let (tx, ty) = native.surface_transform();
+            Some((p.x() + tx as f32, p.y() + ty as f32))
+        })
+        .unwrap_or((0.0, 0.0));
+    Some(align(
+        origin,
+        (frame.width.0, frame.height.0),
+        overflow,
+        scale,
+    ))
 }
 
 /// Draws a fill's last frame over the view's box, inside its rounded
@@ -548,7 +599,9 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState) {
         return;
     }
     crate::decor::push_clip(snapshot, state);
-    append(snapshot, texture, size, shader.view.overflow().0);
+    let o = shader.view.overflow().0;
+    let rect = graphene::Rect::new(-o, -o, size.width.0 + 2.0 * o, size.height.0 + 2.0 * o);
+    snapshot.append_texture(texture, &rect);
     snapshot.pop();
 }
 
@@ -623,7 +676,10 @@ pub(crate) fn draw_effect(snapshot: &gtk::Snapshot, view: &NshView) -> bool {
     let Some(texture) = s.shader.as_ref().and_then(|s| s.texture.as_ref()) else {
         return false;
     };
-    append(snapshot, texture, frame, overflow);
+    let Some((rect, _)) = aligned(view, frame, overflow, scale) else {
+        return false;
+    };
+    snapshot.append_texture(texture, &rect);
     true
 }
 
@@ -647,7 +703,8 @@ fn children_node(view: &NshView, overflow: f32, scale: f32) -> gsk::RenderNode {
 }
 
 /// `node` ([`children_node`]) rendered over `view`'s box and `overflow`
-/// points around it at `scale`.
+/// points around it at `scale`, from the device pixel its origin falls on
+/// ([`align`]).
 fn render_children(
     view: &NshView,
     node: gsk::RenderNode,
@@ -656,19 +713,7 @@ fn render_children(
     scale: f32,
 ) -> Option<Pixels> {
     let renderer = view.native()?.renderer()?;
-    let (w, h) = (
-        frame.width.0 + 2.0 * overflow,
-        frame.height.0 + 2.0 * overflow,
-    );
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
-    let viewport = graphene::Rect::new(
-        0.0,
-        0.0,
-        (w * scale).round().max(1.0),
-        (h * scale).round().max(1.0),
-    );
+    let (_, viewport) = aligned(view, frame, overflow, scale)?;
     let pixels = Pixels::of(&renderer.render_texture(&node, Some(&viewport)));
     #[cfg(test)]
     RENDERED.set(RENDERED.get() + 1);
@@ -1350,6 +1395,26 @@ mod tests {
             );
             assert_eq!(listed(), 0);
         });
+    }
+
+    /// The area an effect renders and draws starts on a whole device pixel
+    /// of the window and keeps its size in device pixels, at an origin that
+    /// falls inside one.
+    #[test]
+    fn an_effect_is_aligned_to_device_pixels() {
+        let scale = 1.5;
+        let origin = (10.3, 4.1);
+        let (rect, viewport) = align(origin, (20.0, 20.0), 2.0, scale);
+        let device = |v: f32| (v - v.round()).abs() < 1e-3;
+        assert!(device((origin.0 + rect.x()) * scale));
+        assert!(device((origin.1 + rect.y()) * scale));
+        assert_eq!((viewport.width(), viewport.height()), (36.0, 36.0));
+        assert!((rect.width() * scale - 36.0).abs() < 1e-3);
+        assert!((rect.height() * scale - 36.0).abs() < 1e-3);
+        // The children's node starts at the view's box minus its overflow,
+        // so the viewport is the sub-pixel step from it to the aligned pixel.
+        assert!((viewport.x() - rect.x() * scale - 2.0 * scale).abs() < 1e-3);
+        assert!(viewport.x().abs() <= 0.5 && viewport.y().abs() <= 0.5);
     }
 
     /// An effect that reads `nsh.time` draws itself on every frame (its

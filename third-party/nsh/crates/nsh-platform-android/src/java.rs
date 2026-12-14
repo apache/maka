@@ -82,6 +82,10 @@ pub(crate) struct Java {
     /// `shadersInSight(int[])`: which of these shader views can be seen
     /// (UI thread).
     pub(crate) view_shaders_in_sight: JMethodID,
+    /// `gpuReady()`: asks for a frame on the UI thread, for a GPU view's
+    /// renderer that has frames or events while none is asked for (any
+    /// thread; [`crate::gpu`]).
+    pub(crate) view_gpu_ready: JMethodID,
     pub(crate) view_app_stopped: JMethodID,
     pub(crate) view_host_message: JMethodID,
     pub(crate) view_open_url_message: JMethodID,
@@ -161,7 +165,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         text_register_font: env.get_static_method_id(
             text_class,
             "registerFont",
-            "(Ljava/lang/String;[BIZ)Ljava/lang/String;",
+            "(Ljava/lang/String;[BIIZ)Ljava/lang/String;",
         )?,
         net_fetch: env.get_static_method_id(
             net_class,
@@ -241,6 +245,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "(ILjava/nio/ByteBuffer;IIZF)V",
         )?,
         view_shaders_in_sight: env.get_method_id(view_class, "shadersInSight", "([I)[Z")?,
+        view_gpu_ready: env.get_method_id(view_class, "gpuReady", "()V")?,
         view_app_stopped: env.get_method_id(view_class, "appStopped", "()V")?,
         view_host_message: env.get_method_id(
             view_class,

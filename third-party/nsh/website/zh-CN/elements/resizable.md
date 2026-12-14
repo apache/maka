@@ -19,7 +19,7 @@ function App() {
   return (
     <ResizablePanelGroup
       axis="horizontal"
-      handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+      handleClass="bg-border group-hover:bg-ring group-focus-visible:bg-ring group-active:bg-primary"
       handleAccessibilityLabel="Resize the sidebar"
     >
       <ResizablePanel size={sidebar()} minSize={160} maxSize={480} onResize={({ size }) => sidebar.set(size)} class="p-4">
@@ -75,7 +75,9 @@ fn workspace() -> impl IntoElement {
 - 把它缩到 `minSize` 以下，会从它前面的面板取得空间。
 - 任何面板都不会超过它的 `maxSize`，所有面板加起来也不会超过分组。
 
-拖动结束且尺寸发生了变化时，分组按布局顺序报告每个可见面板的尺寸（分组上的 `onResize`），尺寸有变化的面板报告自己的尺寸（面板上的 `onResize`）。被拖动过的面板保持用户给出的尺寸，直到应用传入新的 `size`；应用把报告的尺寸作为 `size` 传回，就能在分组的生命周期之外保留它们，于是从[存储](../modules/nsh.md#storage)恢复的布局会以用户离开时的尺寸打开。只有拖动和屏幕阅读器的调整才会报告：窗口调整大小、显示或隐藏面板本身不会报告（若主轴方向上的尺寸变化打断了正在进行的拖动，拖动会提前结束并报告最后一次应用的尺寸）。
+拖动结束、按方向键或用屏幕阅读器调整手柄后，如果尺寸发生变化，分组通过 `onResize` 按布局顺序报告各个可见面板的尺寸。尺寸有变化的面板也通过自己的 `onResize` 报告。窗口大小变化或面板显隐本身不会发出报告。主轴尺寸变化若打断了拖动，分组会报告拖动结束时已应用的尺寸。
+
+双击手柄，两侧的面板会恢复到当前 `size` 指定的尺寸。未设置 `size` 的面板重新平分剩余空间。如果应用把报告的尺寸作为 `size` 传回，这个值就成了新的默认尺寸。应用可以把这些尺寸保存到[存储](../modules/nsh.md#storage)，下次打开时恢复布局。
 
 分组变大或变小时（窗口调整大小），有尺寸的面板保持尺寸，没有尺寸的面板承担差值。分组小到放不下这些尺寸时，面板会缩小（`fixed` 面板，如侧边栏、检查器，除外），空间恢复后再回到各自的尺寸。`visible={false}` 的面板不占空间：其他面板分摊它的空间，它重新显示时回到自己的尺寸。
 
@@ -152,8 +154,8 @@ fn workspace() -> impl IntoElement {
 
 | 事件 | Rust | 说明 |
 |---|---|---|
-| `onResize`（`ResizablePanelGroup`） | `.on_resize(\|sizes: &Vec<Points>\| ..)` | 一次拖动结束并移动了手柄，或屏幕阅读器调整了手柄：`sizes` 按布局顺序（从左到右、从上到下）给出每个可见面板的尺寸。 |
-| `onResize`（`ResizablePanel`） | `.on_resize(\|size: &Points\| ..)` | 一次拖动结束并改变了这个面板的尺寸：`size` 是新的尺寸，作为它的 `size` 传回。 |
+| `onResize`（`ResizablePanelGroup`） | `.on_resize(\|sizes: &Vec<Points>\| ..)` | 拖动、按键或屏幕阅读器操作移动了手柄。`sizes` 按布局顺序（从左到右、从上到下）给出每个可见面板的尺寸。 |
+| `onResize`（`ResizablePanel`） | `.on_resize(\|size: &Points\| ..)` | 拖动、按键或屏幕阅读器操作改变了面板尺寸。把新的 `size` 传回即可保留尺寸。 |
 
 <a id="parts"></a>
 
@@ -172,6 +174,8 @@ fn workspace() -> impl IntoElement {
 
 - 每个手柄对屏幕阅读器来说是一个可调节的元素，`handleAccessibilityLabel` 是它的标签。它的值是它前面那个面板的尺寸，范围是那个面板的 `minSize` 到 `maxSize`。
 - 用 VoiceOver 在手柄上向上或向下轻扫，或使用 TalkBack 的音量键，会让它移动 10 点，与拖动效果相同；分组通过 `onResize` 报告。`disabled` 分组的手柄保持不动。
+- 在 Windows、Linux 和桌面浏览器中，Tab 可聚焦启用的手柄。拖动手柄也可能使其获得键盘焦点。左右键移动竖直分隔条，上下键移动水平分隔条。每次最多移动 10 点，并遵守面板的尺寸限制。长按方向键会重复调整，`onResize` 报告每一次实际尺寸变化。可以在 `handleClass` 中使用 `group-focus-visible:` 来显示键盘焦点。
+- 在原生 macOS 上，Tab 在分隔条两侧的控件之间移动。可通过拖动分隔条或使用 VoiceOver 调整面板尺寸。
 - 面板的内容属于应用，和其他地方一样被读出。
 
 标签、角色和播报的一般用法见[无障碍](../docs/accessibility.md)。

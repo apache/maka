@@ -176,7 +176,7 @@ fn format_utc_date_from_unix_secs(unix_secs: i64) -> Option<String> {
 }
 
 fn is_leap_year(year: u32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {
@@ -533,7 +533,7 @@ mod tests {
         raw.insert("NIF".to_string(), f64::NEG_INFINITY);
         raw.insert("ZRO".to_string(), 0.0);
         raw.insert("NZR".to_string(), -0.0);
-        raw.insert("NEG".to_string(), -3.14);
+        raw.insert("NEG".to_string(), -2.5);
         raw.insert("eur".to_string(), 0.95);
         raw.insert("123".to_string(), 1.5);
 

@@ -402,7 +402,13 @@ pub(crate) fn transition<I: HostInput>(
         curve,
         property,
         duration_ms,
-        delay_ms: field(part, "delay", cx).unwrap_or(0.0),
+        delay_ms: field::<f32, _>(part, "delay", cx).map_or(0.0, |delay| {
+            if delay.is_finite() {
+                delay.max(0.0)
+            } else {
+                0.0
+            }
+        }),
     }
 }
 

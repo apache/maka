@@ -152,6 +152,14 @@ impl OpenState {
     pub(crate) fn take_closed_by(self) -> Option<OpenChangeReason> {
         self.closed_by.replace(None)
     }
+
+    /// Clears its own open state when the app does not control it (so a
+    /// control disabled while open does not reopen when enabled again).
+    pub(crate) fn reset_own(self) {
+        if self.controlled.get_untracked().is_none() && self.own.get_untracked() {
+            self.own.set(false);
+        }
+    }
 }
 
 /// A popup's lifecycle, the same for every one (as `Dialog`'s): `open` once

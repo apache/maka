@@ -207,6 +207,8 @@ shader 也可以绘制其他视图绘制的内容。此时它的 WGSL 通过四�
 
 `nsh.progress` 是效果的 `progress`，或过渡进行到的程度（0 到 1）；`nsh.overflow` 是 shader 超出区域绘制的距离（点）。
 
+在 macOS、iOS 和 Web 上，彼此相邻的多个玻璃视图（一排标签栏按钮、一行卡片）共用一张背后内容的画面。
+
 **`ShaderEffect`** 让子元素经过 shader 绘制：子元素保留点按、焦点和无障碍，显示的是 shader 的结果。`progress` 是一个数或一个动画值，动画值在原生侧驱动效果。`maxSampleOffset` 让 shader 超出区域绘制这么多点（光晕、模糊的边缘），此时 `uv` 会小于 0、大于 1。没有 `source` 时子元素按原样绘制。
 
 ```tsx

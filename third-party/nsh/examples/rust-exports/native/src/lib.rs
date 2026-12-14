@@ -5,7 +5,8 @@
 //! their TypeScript declarations are generated from these types into
 //! `.nsh/types/rust-exports/native.d.ts`. On the desktops and Android the
 //! crate also registers a native component (`meter.rs`), which `App.tsx`
-//! declares with `nativeComponent`.
+//! declares with `nativeComponent`, and the set a GPU renderer (`pulse.rs`),
+//! which it draws with `gpuView`.
 
 mod account;
 mod gauge;
@@ -17,8 +18,10 @@ mod ledger;
     target_os = "android"
 ))]
 mod meter;
+mod pulse;
 
 use nsh_core::prelude::*;
+use nsh_gpu::GpuRegistry;
 
 pub use crate::{
     account::Account,
@@ -46,7 +49,8 @@ fn native(registry: &mut Registry) {
         .register::<Gauge>()
         .register::<TextChild>()
         .module::<Ledger>()
-        .class::<Account>();
+        .class::<Account>()
+        .gpu_renderer("rust-exports.pulse", pulse::Pulse::default);
 }
 
 /// The crate's native components on Windows, which the hosts nsh builds for

@@ -41,8 +41,12 @@ use crate::{
 
 /// What the engine thread sends the main thread.
 enum Message {
-    Batch(MountBatch),
-    Error(String),
+    // The app's text size travels with the batch that uses it. Never
+    // write it into the environment reported back to the engine.
+    Batch(MountBatch, Option<f32>),
+    /// An app error, as text, and whether the app did not start
+    /// ([`nsh_engine::AppErrorKind::Load`]).
+    Error(String, bool),
     Frame,
     HotUpdateFailed,
     /// The engine laid a root out at this size ([`MountSink::resized`],
@@ -110,11 +114,25 @@ impl Sink {
 
 impl MountSink for Sink {
     fn submit(&self, batch: MountBatch) {
-        self.send(Message::Batch(batch));
+        self.send(Message::Batch(batch, None));
+    }
+
+    fn submit_with_app_environment(
+        &self,
+        batch: MountBatch,
+        app: &nsh_engine::HostEnvironment,
+        _height: Option<Option<Points>>,
+    ) {
+        self.send(Message::Batch(batch, app.font_scale));
     }
 
     fn report_error(&self, message: &str) {
-        self.send(Message::Error(message.to_owned()));
+        self.send(Message::Error(message.to_owned(), false));
+    }
+
+    fn report(&self, error: &nsh_engine::AppError) {
+        let load = error.kind == nsh_engine::AppErrorKind::Load;
+        self.send(Message::Error(error.to_string(), load));
     }
 
     fn request_frame(&self) {
@@ -249,6 +267,63 @@ pub(crate) fn retry_exhausted(attempts: &Cell<u8>) -> bool {
     attempts.get() as usize >= RETRY_DELAYS_MS.len()
 }
 
+/// New damage: a window not waiting on a retry gets its whole budget again.
+/// Device loss on another window does not come this way
+/// ([`Surface::invalidate_after_device_lost`], `app_window::device_lost`), or
+/// windows invalidating each other would refill each other's budget forever.
+pub(crate) fn refill_retry_budget(attempts: &Cell<u8>, armed: &Cell<bool>) {
+    if armed.get() {
+        return;
+    }
+    #[cfg(test)]
+    if attempts.get() > 0 {
+        BUDGETS_REFILLED.with(|n| n.set(n.get() + 1));
+        if HANDLING_DEVICE_LOSS.with(Cell::get) > 0 {
+            REFILLED_BY_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        }
+    }
+    attempts.set(0);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Spent retry budgets [`refill_retry_budget`] gave back on this thread.
+    static BUDGETS_REFILLED: Cell<u32> = const { Cell::new(0) };
+    /// Those of them given back while a device loss was handled.
+    static REFILLED_BY_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+    /// How many device losses this thread is handling ([`HandlingDeviceLoss`]).
+    static HANDLING_DEVICE_LOSS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The spent retry budgets given back on this thread so far, and how many of
+/// them while a device loss was handled.
+#[cfg(test)]
+pub(crate) fn budgets_refilled() -> (u32, u32) {
+    (
+        BUDGETS_REFILLED.with(Cell::get),
+        REFILLED_BY_DEVICE_LOSS.with(Cell::get),
+    )
+}
+
+/// A device loss is being handled on this thread until it is dropped.
+#[cfg(test)]
+pub(crate) struct HandlingDeviceLoss(());
+
+#[cfg(test)]
+impl HandlingDeviceLoss {
+    pub(crate) fn enter() -> Self {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandlingDeviceLoss {
+    fn drop(&mut self) {
+        HANDLING_DEVICE_LOSS.with(|n| n.set(n.get() - 1));
+    }
+}
+
 /// Kills any armed [`RETRY_TIMER`] on `hwnd` without resetting the retry counter.
 pub(crate) fn disarm_retry(hwnd: HWND, armed: &Cell<bool>) {
     if armed.replace(false) && !hwnd.is_invalid() {
@@ -341,6 +416,8 @@ pub(crate) struct Surface {
     whole_change: Cell<u64>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
+    /// The app's override for platform-drawn labels in this batch.
+    app_font_scale: Cell<Option<f32>>,
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
@@ -380,14 +457,22 @@ pub(crate) struct Surface {
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
+    /// The frame running now is a display frame, not a deadline's step
+    /// without one ([`Surface::display_frame`]).
+    drawn: Cell<bool>,
     /// The last key's time ([`Surface::event_time`]): keys never go back.
     key_time: Cell<f64>,
     epoch: std::time::Instant,
     on_error: RefCell<Option<ErrorHandler>>,
+    /// What a packaged app does when its bundle fails to load
+    /// ([`Surface::set_load_failed`]).
+    on_load_failed: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted. Only the current request's receiver can deliver.
     shader_device: RefCell<ShaderDevice>,
+    /// The GPU views' renderers and their frame client ([`crate::gpu_view`]).
+    pub(crate) gpu: RefCell<crate::gpu_view::SurfaceGpu>,
     /// A one-shot retry of a published open that found a busy view.
     shader_retry: Cell<bool>,
     /// The views whose shader or backdrop filter reads what is behind them
@@ -395,6 +480,9 @@ pub(crate) struct Surface {
     /// per-root queries prune dead readers without depending on `NodeId` reuse
     /// ([`crate::shader::backdrop_areas_in`]).
     pub(crate) backdrop_readers: RefCell<Vec<WeakView>>,
+    /// The buffer a see-through window's frame collects its backdrops'
+    /// placements in, kept between frames ([`Surface::keep_backdrops`]).
+    backdrop_places: RefCell<Vec<crate::compose::Placement>>,
     /// Where `asset:/` image URIs resolve ([`crate::image::set_asset_base`]).
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     pub(crate) on_activation: RefCell<Option<ActivationHandler>>,
@@ -505,6 +593,7 @@ impl Surface {
             damage: Damage::new_full(ROOT_ID),
             whole_change: Cell::new(0),
             environment: Cell::new(environment),
+            app_font_scale: Cell::default(),
             appearance: Cell::default(),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -519,13 +608,17 @@ impl Surface {
             #[cfg(feature = "dev")]
             held_by: Cell::new(0.0),
             now: Cell::new(0.0),
+            drawn: Cell::new(false),
             key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
+            on_load_failed: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
             shader_device: RefCell::default(),
+            gpu: RefCell::default(),
             shader_retry: Cell::new(false),
             backdrop_readers: RefCell::default(),
+            backdrop_places: RefCell::default(),
             asset_base: RefCell::new(None),
             image_assets: RefCell::new(None),
             on_activation: RefCell::new(None),
@@ -648,6 +741,14 @@ impl Surface {
         }
     }
 
+    /// Wakes the window from any thread (`WM_NSH_SHADER_READY`): the GPU
+    /// views' render thread has events or frames for it
+    /// ([`crate::gpu_view::ready`]).
+    pub(crate) fn gpu_waker(&self) -> impl Fn() + Send + Sync + 'static {
+        let hwnd = self.hwnd.clone();
+        move || crate::window::wake_shader(hwnd.load(Ordering::Acquire))
+    }
+
     /// A worker wake never changes the engine's wake flag. A nested message
     /// during a batch or resize drain leaves delivery to its outer drain.
     pub(crate) fn shader_ready(&self) {
@@ -711,6 +812,19 @@ impl Surface {
         self.key
     }
 
+    /// The empty buffer for the next see-through frame's backdrop
+    /// placements.
+    pub(crate) fn take_backdrops(&self) -> Vec<crate::compose::Placement> {
+        std::mem::take(&mut *self.backdrop_places.borrow_mut())
+    }
+
+    /// Keeps the buffer of a frame's backdrop placements, emptied, so the
+    /// next frame fills it again without allocating.
+    pub(crate) fn keep_backdrops(&self, mut placed: Vec<crate::compose::Placement>) {
+        placed.clear();
+        *self.backdrop_places.borrow_mut() = placed;
+    }
+
     /// The window it draws into (invalid before it has one).
     pub(crate) fn hwnd(&self) -> HWND {
         HWND(self.hwnd.load(Ordering::Acquire) as *mut _)
@@ -741,6 +855,13 @@ impl Surface {
     /// The current frame's time (seconds, the animation clock).
     pub(crate) fn now(&self) -> f64 {
         self.now.get()
+    }
+
+    /// True while a display frame runs, false while a deadline steps
+    /// without one: what a frame callback starting an animation's clock
+    /// counts as its first frame (`transition::Live::step_frame`).
+    pub(crate) fn display_frame(&self) -> bool {
+        self.drawn.get()
     }
 
     /// Seconds since the surface was made (the animation clock). While a test
@@ -943,6 +1064,7 @@ impl Surface {
         self.mounter.borrow_mut().clear();
         self.native.clear();
         crate::image::set_assets(self, None);
+        crate::gpu_view::clear(self);
         crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
@@ -1118,10 +1240,24 @@ impl Surface {
         *self.on_error.borrow_mut() = Some(f);
     }
 
+    /// Runs `f` when the app's bundle fails to load: no JS of it runs, so
+    /// nothing will open its windows ([`crate::app::run_app`] reports it and
+    /// quits rather than leave a process with no window).
+    pub(crate) fn set_load_failed(&self, f: ErrorHandler) {
+        *self.on_load_failed.borrow_mut() = Some(f);
+    }
+
     /// Runs `f` when a hot update could not be applied in place.
     #[cfg(feature = "dev")]
     pub(crate) fn set_hot_update_failed(&self, f: impl Fn() + 'static) {
         *self.on_hot_update_failed.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// The text size the app is showing, including its own override.
+    pub(crate) fn font_scale(&self) -> f32 {
+        self.app_font_scale
+            .get()
+            .unwrap_or_else(|| self.environment.get().font_scale)
     }
 
     /// Updates the environment and tells the engine.
@@ -1134,6 +1270,22 @@ impl Surface {
         }
     }
 
+    /// The size and scale of the window the app shows: its primary window's,
+    /// else this surface's ([`Self::window_environment`]).
+    fn app_window(&self) -> (Size<Points>, f32) {
+        crate::app_window::primary(self).unwrap_or_else(|| {
+            let s = self.root.state();
+            (s.frame.size, self.scale.get())
+        })
+    }
+
+    /// The scale the app sees as `pixelRatio()`: its primary window's, not
+    /// the hidden host window's, which sits on whichever monitor it was
+    /// made on.
+    pub(crate) fn app_scale(&self) -> f32 {
+        self.app_window().1
+    }
+
     /// Tells the engine the window size and scale the app sees
     /// (`windowSize()`, `pixelRatio()`, the size classes): its primary
     /// window's, the first of its own windows still open
@@ -1143,10 +1295,7 @@ impl Surface {
     /// the app's layout at the host's size whatever the user does with the
     /// window they see.
     pub(crate) fn window_environment(&self) {
-        let (size, scale) = crate::app_window::primary(self).unwrap_or_else(|| {
-            let s = self.root.state();
-            (s.frame.size, self.scale.get())
-        });
+        let (size, scale) = self.app_window();
         let mut env = self.environment.get();
         if env.window == size && env.pixel_ratio == scale {
             return;
@@ -1322,13 +1471,7 @@ impl Surface {
         if !crate::window::is_paintable(hwnd) {
             return;
         }
-        // New damage: a window not waiting on a retry gets the whole budget
-        // again. Device loss on another window does not come this way
-        // (`invalidate_after_device_lost`), or windows invalidating each other
-        // would refill each other's budget forever.
-        if !self.retry_armed.get() {
-            self.retry_count.set(0);
-        }
+        refill_retry_budget(&self.retry_count, &self.retry_armed);
         self.request_paint_keep_budget();
     }
 
@@ -1415,6 +1558,7 @@ impl Surface {
         // swap chain and may receive no `WM_PAINT` from DWM.
         if !self.is_painting() {
             crate::shader::reveal();
+            crate::gpu_view::reveal();
         }
         if self.composing() {
             self.ensure_ticking();
@@ -1679,17 +1823,21 @@ impl Surface {
     /// Handles what the engine sent; true when it applied a batch.
     fn handle(self: &Rc<Self>, message: Message) -> bool {
         match message {
-            Message::Batch(batch) => {
+            Message::Batch(batch, scale) => {
+                self.app_font_scale.set(scale);
                 self.apply(&batch);
                 return true;
             }
-            Message::Error(message) => {
+            Message::Error(message, load) => {
                 log::error!("{message}");
                 #[cfg(feature = "dev")]
                 if let Some(model) = &*self.test_model.borrow() {
                     model.error(message.to_string());
                 }
                 if let Some(f) = &*self.on_error.borrow() {
+                    f(&message);
+                }
+                if load && let Some(f) = &*self.on_load_failed.borrow() {
                     f(&message);
                 }
             }
@@ -1781,12 +1929,12 @@ impl Surface {
     /// Writes the animated values to the views and reports finished
     /// animations.
     pub(crate) fn write_animations(&self) {
-        let (finished, moved) = {
+        let (finished, mut moved) = {
             let mut anim = self.anim.borrow_mut();
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
             anim.write_components(
-                |id| crate::native::has_component(self, id),
+                |id| crate::native::has_component(self, id) || crate::gpu_view::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
             (std::mem::take(&mut anim.finished), moved)
@@ -1794,6 +1942,8 @@ impl Surface {
         // Shader views whose uniforms moved start rendering now that the
         // graph is not borrowed.
         crate::shader::start_pending();
+        // GPU views' renderers take theirs on the render thread.
+        crate::gpu_view::animated(self, &mut moved);
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
@@ -2096,6 +2246,7 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty();
         let now = self.clock();
         self.now.set(now);
+        self.drawn.set(drawn);
         if self.anim.borrow().animating() {
             if drawn {
                 self.anim.borrow_mut().tick_frame(now);
@@ -2518,6 +2669,30 @@ mod tests {
         assert_eq!(message_age(5, u32::MAX - 4), 10.0);
         // A message stamped a tick after the count was read is not weeks old.
         assert_eq!(message_age(1_000, 1_002), 0.0);
+    }
+
+    /// Only an app that did not start ([`nsh_engine::AppErrorKind::Load`])
+    /// runs the load-failure handler: an exception in a callback leaves the
+    /// app running.
+    #[test]
+    fn only_a_load_error_runs_the_load_failure_handler() {
+        let surface = Surface::new(Environment::default());
+        let failed = Rc::new(RefCell::new(Vec::<String>::new()));
+        let seen = failed.clone();
+        surface.set_load_failed(Box::new(move |message| {
+            seen.borrow_mut().push(message.to_owned())
+        }));
+        surface.handle(Message::Error("in a callback".into(), false));
+        assert!(failed.borrow().is_empty());
+        surface.handle(Message::Error(
+            "Could not find export 'clone' in module 'nsh:rt'".into(),
+            true,
+        ));
+        assert_eq!(
+            *failed.borrow(),
+            ["Could not find export 'clone' in module 'nsh:rt'"]
+        );
+        surface.stop();
     }
 
     /// A key message's time lands on the clock the touches use

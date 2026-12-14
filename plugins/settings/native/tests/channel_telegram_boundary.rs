@@ -1080,11 +1080,11 @@ async fn channel_telegram_real_host_js_secret_attachment_and_polling_boundary() 
         let secret_bytes = bot_token.as_bytes();
         assert_bytes_exclude_secret(&event_db_path, secret_bytes);
         assert_bytes_exclude_secret(
-            &Path::new(&format!("{}-wal", event_db_path.display())),
+            Path::new(&format!("{}-wal", event_db_path.display())),
             secret_bytes,
         );
         assert_bytes_exclude_secret(
-            &Path::new(&format!("{}-shm", event_db_path.display())),
+            Path::new(&format!("{}-shm", event_db_path.display())),
             secret_bytes,
         );
 

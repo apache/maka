@@ -1702,6 +1702,7 @@ export function QuickLauncher(
     close(): Promise<boolean>;
     closed(): void;
     quick: QuickTools;
+    registerTrayLauncher?: (controls: { toggle(): void; launch(key: string): void }) => () => void;
   },
 ) {
   const { quick } = props;
@@ -2136,6 +2137,9 @@ export function QuickLauncher(
     show(found);
     void frontmost.currentOrCapture().then((app) => usage.record(key, { app }));
   };
+  if (props.registerTrayLauncher) {
+    cleanup(props.registerTrayLauncher({ toggle, launch }));
+  }
   const shortcutCoordinator = createShortcutCoordinator(GlobalShortcut);
   const buildShortcutTargets = (
     enabled: boolean,

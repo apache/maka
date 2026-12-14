@@ -17,7 +17,7 @@
  * under the License.
  */
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::probe::Capabilities;
 use std::num::NonZeroU64;
 use termina::escape::osc::{NshTextInput, NshTextInputCaretRect, Osc};
@@ -30,7 +30,7 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn from_native(
         caret: Option<nsh_terminal::Bounds<nsh_terminal::Pixels>>,
         candidate: Option<nsh_terminal::Bounds<nsh_terminal::Pixels>>,

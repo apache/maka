@@ -25,6 +25,15 @@
 //! gone or has no text (ARIA's `aria-describedby` wins over
 //! `aria-description` alike).
 //!
+//! An element with a `tooltip` takes the tooltip's text as its name
+//! ([`crate::Accessibility::label`]) while it has no name of its own: no
+//! `accessibilityLabel` and no labels or texts inside it (an icon-only
+//! button), and the tooltip is plain text (texts in views, nothing else),
+//! as the web's `title` names an element that has no other name, and GPUI
+//! Kit's icon buttons do. The view's own `accessibilityLabel` is kept apart
+//! and wins whenever it is set. A tooltip with images, fields or other
+//! views in it says more than a name, and names nothing.
+//!
 //! A view floating over a scroll view names it the same way
 //! (`ios={{ scrollEdgeElement }}`): the platform gets the scroll view's id
 //! in [`crate::ViewProps::scroll_edge_element`], only while it is a
@@ -76,6 +85,8 @@ impl Relators {
             controls: Vec::new(),
             described_by: None,
             own_description: None,
+            tooltip: false,
+            own_label: None,
             scroll_edge: None,
         });
         self.index.insert(key, i);
@@ -106,6 +117,10 @@ struct Relator {
     described_by: Option<ElementTarget>,
     /// Its own `accessibilityDescription`, while `described_by` is set.
     own_description: Option<Arc<str>>,
+    /// It has a `tooltip`, which may name it.
+    tooltip: bool,
+    /// Its own `accessibilityLabel`, while `tooltip` is set.
+    own_label: Option<Arc<str>>,
     /// Its `ios={{ scrollEdgeElement }}`.
     scroll_edge: Option<ScrollEdgeTarget>,
 }
@@ -115,6 +130,7 @@ impl Relator {
         self.active_descendant.is_none()
             && self.controls.is_empty()
             && self.described_by.is_none()
+            && !self.tooltip
             && self.scroll_edge.is_none()
     }
 }
@@ -133,6 +149,8 @@ struct Resolved {
     described_by: Option<NodeId>,
     /// Its description, while it names an element describing it.
     description: Option<Option<Arc<str>>>,
+    /// Its name, while it has a `tooltip`.
+    label: Option<Option<Arc<str>>>,
     scroll_edge: Option<ScrollEdgeElement>,
 }
 
@@ -210,6 +228,79 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.drop_cleared(key);
+    }
+
+    /// View `key` has a `tooltip` (`has`) or none: the tooltip's text
+    /// may name it.
+    pub(super) fn set_tooltip_name(&mut self, key: Key, has: bool) {
+        let own = self.nodes[key as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.clone());
+        let Some(relator) = self.relator(key, has) else {
+            return;
+        };
+        let restore = match (relator.tooltip, has) {
+            // Its name is its own until now.
+            (false, true) => {
+                relator.own_label = own;
+                None
+            }
+            (true, false) => Some(relator.own_label.take()),
+            _ => None,
+        };
+        relator.tooltip = has;
+        if let Some(label) = restore {
+            let props = self.nodes[key as usize].props.get_or_insert_default();
+            if props.accessibility.label != label {
+                props.accessibility.label = label;
+                self.mark(key, dirty::VIEW_PROPS);
+                self.sync_grid_role(key);
+            }
+        }
+        self.drop_cleared(key);
+    }
+
+    /// Hint overlay `key` joined the view (`in_view`) or left it: the
+    /// element it is a child of (Rust's `.tooltip(..)`, which puts the
+    /// hint inside the element rather than setting its `tooltip`) has a
+    /// tooltip, which may name it, while it is there.
+    pub(super) fn set_hint_name(&mut self, key: Key, in_view: bool) {
+        let parent = self.nodes[key as usize].parent;
+        if parent == super::NO_KEY
+            || !self.nodes[key as usize].is_overlay()
+            // An anchored hint is another element's.
+            || !self
+                .overlay(key)
+                .is_some_and(|s| matches!(s.config.anchor, crate::overlay::OverlayAnchor::None))
+            // A `tooltip` prop names its element itself.
+            || self
+                .overlay_state
+                .tooltips
+                .contains_key(&self.nodes[parent as usize].id)
+        {
+            return;
+        }
+        self.set_tooltip_name(parent, in_view);
+    }
+
+    /// View `key`'s own `accessibilityLabel`: kept apart while it has a
+    /// `tooltip` (false: it has none, the label is set as it is).
+    pub(super) fn set_own_label(&mut self, key: Key, label: &Option<Arc<str>>) -> bool {
+        let Some(r) = self.relators.get_mut(key).filter(|r| r.tooltip) else {
+            return false;
+        };
+        r.own_label = label.clone();
+        true
+    }
+
+    /// View `key`'s own `accessibilityLabel`, when it has a `tooltip`
+    /// (`None`: it has none, its label is its own).
+    pub(super) fn own_label(&self, key: Key) -> Option<Option<Arc<str>>> {
+        self.relators
+            .get(key)
+            .filter(|r| r.tooltip)
+            .map(|r| r.own_label.clone())
     }
 
     /// View `key`'s own `accessibilityDescription`: kept apart while it
@@ -316,6 +407,9 @@ impl<M: TextEngine> Core<M> {
                     .and_then(|(k, _)| self.describing_text(k))
                     .or_else(|| r.own_description.clone())
             }),
+            label: r
+                .tooltip
+                .then(|| r.own_label.clone().or_else(|| self.tooltip_name(r.key))),
             scroll_edge,
         }
     }
@@ -335,6 +429,49 @@ impl<M: TextEngine> Core<M> {
         self.push_describing_text(key, false, hidden, &mut out);
         let text = out.trim_end();
         (!text.is_empty()).then(|| Arc::from(text))
+    }
+
+    /// The name the `tooltip` of view `key` gives it: the tooltip's text,
+    /// when the view has no text inside it (its labels and texts, the
+    /// hidden ones left out; its tooltip is an overlay, left out too) and
+    /// the tooltip is plain text: texts, in views or not, and nothing else.
+    fn tooltip_name(&self, key: Key) -> Option<Arc<str>> {
+        let mut out = String::new();
+        if let Some(run) = self.folded_text(key) {
+            out.push_str(run);
+        }
+        for &child in &self.nodes[key as usize].children {
+            self.push_describing_text(child, false, false, &mut out);
+        }
+        if !out.trim().is_empty() {
+            return None;
+        }
+        let content = self.tooltip_content(self.nodes[key as usize].id)?;
+        if !self.plain_text(content) {
+            return None;
+        }
+        // The tooltip of `nsh-base` is the hint overlay itself, which the
+        // text walk leaves out: its children are what it says.
+        let content_node = &self.nodes[content as usize];
+        if content_node.is_overlay() {
+            for &child in &content_node.children {
+                self.push_describing_text(child, false, false, &mut out);
+            }
+        } else {
+            self.push_describing_text(content, false, false, &mut out);
+        }
+        let text = out.trim();
+        (!text.is_empty()).then(|| Arc::from(text))
+    }
+
+    /// Whether the subtree of `key` is texts and views holding them only
+    /// (the hint overlay a tooltip is counts as a view).
+    fn plain_text(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        matches!(
+            node.kind,
+            Kind::View | Kind::Text | Kind::RawText | Kind::Overlay
+        ) && node.children.iter().all(|&child| self.plain_text(child))
     }
 
     fn push_describing_text(&self, key: Key, inline: bool, hidden: bool, out: &mut String) {
@@ -386,6 +523,10 @@ impl<M: TextEngine> Core<M> {
                 .description
                 .as_ref()
                 .map(|_| a.and_then(|a| a.description.clone())),
+            label: resolved
+                .label
+                .as_ref()
+                .map(|_| a.and_then(|a| a.label.clone())),
             scroll_edge,
         };
         let controls_equal = a.map_or(&[][..], |a| a.controls.as_slice()) == controls;
@@ -404,7 +545,15 @@ impl<M: TextEngine> Core<M> {
         if let Some(description) = resolved.description {
             a.description = description;
         }
+        let relabelled = resolved.label.as_ref().is_some_and(|l| *l != a.label);
+        if let Some(label) = resolved.label {
+            a.label = label;
+        }
         self.mark(key, dirty::VIEW_PROPS);
+        // A terminal shows an icon button's name in its place.
+        if relabelled {
+            self.sync_grid_role(key);
+        }
     }
 
     /// Forgets view `key`, being released.

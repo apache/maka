@@ -19,6 +19,8 @@ test("layout and the accessibility tree read what is on screen", async () => {
   expect(tree.name).toBe("");
   expect(tree.children.map((c) => c.role)).toEqual(["button", "checkbox", "button", "button", "button", "button", "adjustable"]);
   expect(tree.children[1].checked).toBe("true");
+  expect(tree.children[2].current).toBe("true");
+  expect(send.current).toBeUndefined();
   expect(tree.children.map((c) => c.pressed)).toEqual([undefined, undefined, "true", "false", "mixed", undefined, undefined]);
 
   // The name `role:` selectors match: the label, else the texts inside.

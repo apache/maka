@@ -82,8 +82,9 @@
 //!   until the drag ends: then the group reports every visible panel's
 //!   size (`onResize({ sizes })`), and each panel whose size changed its own
 //!   (`onResize({ size })`), which the app passes back as `size` to keep (a
-//!   group made again starts from it). Without that, the group keeps the
-//!   sizes the user gave the panels while it lives.
+//!   group made again starts from it). Double-clicking the band clears
+//!   the user sizes of the panels on its two sides, so each takes its
+//!   declared `size` or its share of the room again.
 //! - **[`ResizeHandle`]** is the same band on its own, for a container's
 //!   edge ([`HandleEdge`]: hugging it from inside, as a clipping dock frame
 //!   needs) or straddling its leading edge. It reports the drag
@@ -96,11 +97,11 @@
 //! down, TalkBack's volume keys), which move it 10 points as a whole drag
 //! would (reported with `onResize`; nothing while `disabled`), and its
 //! value is the size of the panel before it in that panel's range
-//! (`accessibilityValue`'s `now`, `min`, `max`). **Keyboards** do not move
-//! them: the core reports keys only to inputs (`onKeyPress`) and the
-//! surface's bindings (`on_key`, whatever has the focus), and no event
-//! says that a view other than an input took the focus, so a handle cannot
-//! tell that the arrow keys are meant for it.
+//! (`accessibilityValue`'s `now`, `min`, `max`). On Windows, Linux and in
+//! desktop browsers, enabled handles are Tab stops. Native macOS follows
+//! AppKit's Tab order, which skips split dividers. The focused handle's axis keys
+//! move it 10 points at a time through the same resizing path. Terminal
+//! handles keep their one-Cell steps.
 
 mod panel;
 mod resize_handle;

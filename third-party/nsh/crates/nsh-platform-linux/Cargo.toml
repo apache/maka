@@ -19,9 +19,11 @@ default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot"
 js = ["nsh-engine/js-core"]
 # Development support: dev server client, log forwarding, error overlay.
 dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "sound", "webp"]
-# Web views with WebKitGTK 6.0 (`libwebkitgtk-6.0-dev` to build,
-# `libwebkitgtk-6.0-4` to run); without it a web view shows a placeholder.
-webview = ["dep:webkit6"]
+# Web views with WebKitGTK 6.0 (`libwebkitgtk-6.0-4` to run, nothing to
+# build): opened with `dlopen` the first time a page is made
+# (`native/webkit.rs`), so hosts that show no page never load it. Without
+# the feature a web view shows a placeholder.
+webview = ["dep:libloading"]
 # Shaders (`Shader`, `ShaderEffect`, `ShaderTransition`, the shader transitions
 # of pages and dialogs), on naga and wgpu. Without it they draw nothing.
 shader = ["nsh-engine/shader"]
@@ -97,9 +99,6 @@ skrifa.workspace = true
 crossbeam-channel.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }
-# 2.42: downloads (`WebKitDownload`), which the web view's destination
-# decisions use.
-webkit6 = { workspace = true, optional = true, features = ["v2_42"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nsh-gpu.workspace = true
