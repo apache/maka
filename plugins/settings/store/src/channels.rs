@@ -335,13 +335,6 @@ pub struct PendingInbox {
     pub updated_at: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EarlierInboxMessage {
-    pub sequence: i64,
-    pub agent_message_id: String,
-    pub completed: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProactiveTargets {
     pub unanchored: usize,
@@ -2162,58 +2155,6 @@ impl ConfigurationStore {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn channel_earlier_recipient_messages(
-        &self,
-        deployment: Uuid,
-        id: Uuid,
-        generation: u64,
-        before_sequence: i64,
-        conversation_id: String,
-        sender_id: String,
-        session_id: String,
-        limit: usize,
-    ) -> Result<Vec<EarlierInboxMessage>> {
-        let limit = limit.clamp(1, 64) as i64;
-        self.transaction(TransactionMode::Deferred, move |tx| {
-            if !is_active(tx, deployment, id, generation)? {
-                return Ok(Vec::new());
-            }
-            let mut stmt = tx.prepare_cached(
-                "SELECT sequence, agent_message_id, status
-                 FROM channel_inbox
-                 WHERE account_id = ?
-                   AND conversation_id = ?
-                   AND sender_id = ?
-                   AND session_id = ?
-                   AND sequence < ?
-                   AND agent_message_id IS NOT NULL
-                   AND status IN ('dispatched', 'completed')
-                 ORDER BY sequence DESC
-                 LIMIT ?",
-            )?;
-            let mut rows = stmt.query(params![
-                id.to_string(),
-                conversation_id,
-                sender_id,
-                session_id,
-                before_sequence,
-                limit,
-            ])?;
-            let mut items = Vec::new();
-            while let Some(r) = rows.next()? {
-                let status: String = r.get(2)?;
-                items.push(EarlierInboxMessage {
-                    sequence: r.get(0)?,
-                    agent_message_id: r.get(1)?,
-                    completed: status == "completed",
-                });
-            }
-            Ok(items)
-        })
-        .await
-    }
-
     pub async fn channel_inbox_contains_operation(&self, operation_id: Uuid) -> Result<bool> {
         let operation_id = operation_id.to_string();
         self.transaction(TransactionMode::Deferred, move |tx| {
@@ -2316,9 +2257,10 @@ impl ConfigurationStore {
                 if attachments_json.len() > PAYLOAD_LIMIT_BYTES {
                     return Err(invalid());
                 }
-                let Some((conv, sender, target)) = tx
+                let Some((conv, sender, target, inbox_session, inbox_message)) = tx
                     .query_row(
-                        "SELECT i.conversation_id, i.sender_id, COALESCE(NULLIF(p.reply_target, '{}'), i.reply_target)
+                        "SELECT i.conversation_id, i.sender_id, COALESCE(NULLIF(p.reply_target, '{}'), i.reply_target),
+                                i.session_id, i.agent_message_id
                          FROM channel_inbox i
                          JOIN channel_pairings p
                            ON p.account_id = i.account_id
@@ -2332,6 +2274,8 @@ impl ConfigurationStore {
                                 r.get::<_, String>(0)?,
                                 r.get::<_, String>(1)?,
                                 r.get::<_, String>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<String>>(4)?,
                             ))
                         },
                     )
@@ -2340,6 +2284,56 @@ impl ConfigurationStore {
                     let deleted = delete_unreferenced_media(tx, &id_str, &submitted_ids)?;
                     return Ok((false, deleted));
                 };
+                // Delivery-fact idempotency: for submitted Bot outbox chunks (agent_message_id IS NOT NULL),
+                // deliver each (account, conversation, sender, session, bot_outbox_sequence) at most once
+                // regardless of inbox_sequence order (e.g. steered choices or Steer-now promotion).
+                // Synthetic interactive notices (agent_message_id IS NULL) keep per-inbox semantics.
+                if let (Some(bot_session), Some(_)) =
+                    (inbox_session.as_deref(), inbox_message.as_deref())
+                {
+                    let already_delivered: bool = tx.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1
+                             FROM channel_outbox o
+                             LEFT JOIN channel_inbox i2
+                               ON i2.sequence = o.inbox_sequence
+                              AND i2.account_id = o.account_id
+                             WHERE o.account_id = ?1
+                               AND o.conversation_id = ?2
+                               AND o.sender_id = ?3
+                               AND o.bot_outbox_sequence = ?4
+                               AND (
+                                   (o.inbox_sequence IS NOT NULL
+                                    AND o.inbox_sequence <> ?5
+                                    AND i2.session_id = ?6
+                                    AND i2.agent_message_id IS NOT NULL)
+                                   OR (o.inbox_sequence IS NULL
+                                       AND o.bot_session_id = ?6)
+                               )
+                         )",
+                        params![
+                            &id_str,
+                            &conv,
+                            &sender,
+                            bot_seq,
+                            inbox_sequence,
+                            bot_session,
+                        ],
+                        |r| r.get(0),
+                    )?;
+                    if already_delivered {
+                        tx.execute(
+                            "UPDATE channel_inbox SET outbox_cursor = MAX(outbox_cursor, ?), updated_at = ? WHERE sequence = ? AND account_id = ?",
+                            params![bot_seq, now, inbox_sequence, &id_str],
+                        )?;
+                        let deleted = if !submitted_ids.is_empty() {
+                            delete_unreferenced_media(tx, &id_str, &submitted_ids)?
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok((true, deleted));
+                    }
+                }
                 let mut stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO channel_outbox(account_id, generation, inbox_sequence, bot_outbox_sequence,
                      chunk_index, conversation_id, sender_id, reply_target, text, attachments_json, status, attempts, next_attempt_at, updated_at)

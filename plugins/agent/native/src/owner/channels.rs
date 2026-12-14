@@ -91,13 +91,6 @@ enum TurnState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EarlierTurnOwner {
-    None,
-    Dispatched,
-    Completed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DispatchOutcome {
     Progressed,
     Waiting,
@@ -1081,8 +1074,8 @@ impl Owner {
         }
         // When the head inbox is waiting (e.g. a queued IM message behind an active desktop Run),
         // also advance any later already-dispatched inboxes (such as a steered choice reply) so
-        // their live Run replies are forwarded without head-of-line blocking while still
-        // deduplicating by actual resolved (turn_id, recipient).
+        // their live Run replies are forwarded without head-of-line blocking; channel_outbox_enqueue
+        // guarantees per-(recipient, session, bot_outbox_sequence) delivery-fact idempotency.
         let later_dispatched = self
             .configuration
             .channel_dispatched_inboxes(
@@ -1125,50 +1118,6 @@ impl Owner {
         Ok(DispatchOutcome::Waiting)
     }
 
-    async fn earlier_turn_owner(
-        &self,
-        account: &WorkerAccount,
-        pending: &PendingInbox,
-        session: &str,
-        turn_id: &str,
-    ) -> Result<EarlierTurnOwner, String> {
-        let earlier = self
-            .configuration
-            .channel_earlier_recipient_messages(
-                self.data_source.deployment,
-                account.id,
-                account.generation,
-                pending.sequence,
-                pending.conversation_id.clone(),
-                pending.sender_id.clone(),
-                session.to_owned(),
-                32,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut has_dispatched = false;
-        for row in earlier {
-            if let TurnState::Running {
-                turn_id: earlier_turn_id,
-                ..
-            } = self
-                .channel_turn_state(session, &row.agent_message_id)
-                .await?
-                && earlier_turn_id == turn_id
-            {
-                if row.completed {
-                    return Ok(EarlierTurnOwner::Completed);
-                }
-                has_dispatched = true;
-            }
-        }
-        Ok(if has_dispatched {
-            EarlierTurnOwner::Dispatched
-        } else {
-            EarlierTurnOwner::None
-        })
-    }
-
     async fn dispatch_submitted_inbox(
         &self,
         account: &WorkerAccount,
@@ -1193,31 +1142,6 @@ impl Owner {
                     .await;
             }
         };
-        // Deduplicate by actual resolved (turn_id, recipient): if an earlier inbox for the
-        // exact same (conversation_id, sender_id, session) already owns this turn_id, let that
-        // earlier inbox deliver all chunks of the turn and complete this duplicate once done.
-        match self
-            .earlier_turn_owner(account, pending, session, &turn_id)
-            .await?
-        {
-            EarlierTurnOwner::Dispatched => return Ok(DispatchOutcome::Waiting),
-            EarlierTurnOwner::Completed => {
-                self.configuration
-                    .channel_inbox_advance(
-                        deployment,
-                        account.id,
-                        account.generation,
-                        pending.sequence,
-                        pending.outbox_cursor,
-                        Some(InboxFinalStatus::Completed),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                log_feedback(account, pending.sequence, FeedbackStage::Completed, None);
-                return Ok(DispatchOutcome::Progressed);
-            }
-            EarlierTurnOwner::None => {}
-        }
         let outbox = self
             .bot_outbox(&BotOutboxRead {
                 session_id: Some(session.clone()),
@@ -2156,9 +2080,9 @@ impl Owner {
                                                 },
                                             ) => {
                                                 // Always hand `message_id` to the standard inbox tracking
-                                                // path; `dispatch_pending_once` deduplicates by the actual
-                                                // resolved (turn_id, recipient) so steered choices never
-                                                // lose replies behind queued messages or drop released runs.
+                                                // path; `channel_outbox_enqueue` deduplicates by actual
+                                                // delivery fact (recipient, session, bot_outbox_sequence)
+                                                // regardless of inbox ordering or Steer-now promotion.
                                                 let marked = self
                                                     .configuration
                                                     .channel_inbox_submitted(
@@ -2815,6 +2739,12 @@ mod tests {
             if id.starts_with("confirm-chain-b-") {
                 return send_user(n, "confirm-chain-done", &["chained approvals done"]);
             }
+            if id.starts_with("steer-now-x-") {
+                // Hold Run A alive after emitting SendUser X so the test can confirm X was
+                // forwarded to IM and then promote queued message B via real Steer-now (editQueue).
+                script.hold().await;
+                return tool_call(format!("steer-now-step3-{n}"), "SessionList", json!({}));
+            }
             if id.starts_with("ask-q1-") {
                 return tool_call(
                     format!("ask-q2-{n}"),
@@ -3007,12 +2937,34 @@ mod tests {
                 }),
             );
         }
+        if latest.contains("[Decision D")
+            && request.messages.iter().any(|message| {
+                message.role == NormalizedRole::User
+                    && message.text.contains("hold active run for steer now test")
+            })
+        {
+            return tool_call(
+                format!("steer-now-x-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("steer-now-x-msg-{n}"),
+                    "messages": [{ "text": "steer-now reply X" }]
+                }),
+            );
+        }
         if latest.contains("[Decision D") {
             let summary = latest.lines().collect::<Vec<_>>().join(" | ");
             return send_user(n, "choice-ack", &[&format!("recorded: {summary}")]);
         }
         if latest.contains("D3 怎么画柱状图") {
             return send_user(n, "d3-chart", &["d3 bar chart tutorial reply"]);
+        }
+        if latest.contains("hold active run for steer now test") {
+            script.hold().await;
+            return tool_call(format!("steer-now-step1-{n}"), "SessionList", json!({}));
+        }
+        if latest.contains("steer-now queued B") {
+            return send_user(n, "steer-now-y", &["steer-now reply Y"]);
         }
         if latest.contains("hold active run for steer choice") {
             script.hold().await;
@@ -6553,6 +6505,163 @@ mod tests {
         );
 
         retire(&host2).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_steer_now_promotes_queued_im_message_without_duplicating_or_losing_replies()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "steernow", PairingDecision::Approved, None)
+            .await;
+
+        // 1. Desktop creates open choice card D1 at bot_outbox_sequence = 1.
+        let card_send = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "send inline choice single",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        wait_bot_outbox_past(&services, &bot, 0).await;
+        wait_bot_run_completed(&services, &bot, card_send["messageId"].as_str().unwrap()).await;
+
+        // 2. Desktop starts Run A and holds at Hold #1.
+        let run_a = gateway_mutate(
+            &services,
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": "hold active run for steer now test",
+                "backend": h.backend,
+            }),
+        )
+        .await;
+        script.wait_held(1).await;
+
+        // 3. IM sends ordinary queued message B (inbox seq 1, delivery="queue" -> TurnState::Pending).
+        let seq_b = h
+            .accepted(ch, generation, "steernow", "steer-now queued B", "tok-sn1")
+            .await;
+        let msg_b_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(head) = h
+                    .config
+                    .channel_pending_inbox(h.deployment, ch, generation)
+                    .await
+                    .expect("pending inbox")
+                    && head.sequence == seq_b
+                    && let Some((_, msg_id)) = head.submitted
+                {
+                    break msg_id;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("queued message B should be submitted behind Run A");
+
+        // 4. Same IM recipient sends "D1 1" (inbox seq 2), steered into Run A ahead of queued B.
+        let seq_choice = h
+            .accepted(ch, generation, "steernow", "D1 1", "tok-sn2")
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let dispatched = h
+                    .config
+                    .channel_dispatched_inboxes(h.deployment, ch, generation, seq_b, 16)
+                    .await
+                    .expect("dispatched inboxes");
+                if dispatched.iter().any(|item| item.sequence == seq_choice) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("D1 1 should be dispatched into Run A");
+
+        // 5. Release Hold #1: Run A consumes steered D1 1, emits SendUser X (bot_outbox_sequence=2),
+        //    and holds at Hold #2 while seq_choice forwards X to IM ahead of queued B!
+        script.release.notify_one();
+        script.wait_held(2).await;
+        let after_x = h
+            .wait_pull(ch, generation, |items, _| {
+                items.iter().any(|item| item.text == "steer-now reply X")
+            })
+            .await;
+        assert_eq!(
+            after_x
+                .iter()
+                .filter(|item| item.text == "steer-now reply X")
+                .count(),
+            1,
+            "expected X forwarded once via steered choice inbox: {after_x:?}"
+        );
+        assert_eq!(
+            after_x
+                .iter()
+                .find(|item| item.text == "steer-now reply X")
+                .expect("X item")
+                .inbox_sequence,
+            Some(seq_choice)
+        );
+
+        // 6. Promote queued message B into the still-running Run A via real Steer-now (editQueue Promote).
+        let queue = gateway_query(&services, "queue", json!({ "sessionId": bot })).await;
+        let promoted = gateway_mutate(
+            &services,
+            "editQueue",
+            json!({
+                "sessionId": bot,
+                "expectedRevision": queue["revision"],
+                "edit": {
+                    "kind": "promote",
+                    "messageId": msg_b_id,
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            promoted["kind"], "committed",
+            "Steer-now promote of queued B must commit: {promoted}"
+        );
+
+        // 7. Release Hold #2: Run A drains promoted B, emits SendUser Y (bot_outbox_sequence=3),
+        //    and terminates. Both seq_b and seq_choice must complete, with X delivered EXACTLY ONCE
+        //    and Y delivered EXACTLY ONCE!
+        script.release.notify_one();
+        let delivered = h.wait_completed(ch, generation, &[seq_b, seq_choice]).await;
+        wait_bot_run_completed(&services, &bot, run_a["messageId"].as_str().unwrap()).await;
+
+        let x_items: Vec<_> = delivered
+            .iter()
+            .filter(|item| item.text == "steer-now reply X")
+            .collect();
+        let y_items: Vec<_> = delivered
+            .iter()
+            .filter(|item| item.text == "steer-now reply Y")
+            .collect();
+        assert_eq!(
+            x_items.len(),
+            1,
+            "X (bot_outbox_sequence=2) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
+        );
+        assert_eq!(
+            y_items.len(),
+            1,
+            "Y (bot_outbox_sequence=3) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
+        );
+
+        retire(&host).await;
         h.finish(mock).await;
     }
 }
