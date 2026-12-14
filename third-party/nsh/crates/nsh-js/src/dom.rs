@@ -907,7 +907,29 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
     };
     let index = (id >> 1) as usize;
     d.nodes.borrow_mut().insert(index, data);
+    if tag == Some(Tag::Screen) && reactive::has_owner(cx) {
+        // A page can stay reachable from JS after its route is disposed.
+        let mut id = qjs::JS_NewFloat64(id as f64);
+        // SAFETY: one numeric data value, copied into the cleanup.
+        let cleanup = unsafe { qjs::JS_NewCFunctionData(cx, Some(screen_gone), 0, 0, 1, &mut id) };
+        reactive::add_cleanup(cx, cleanup);
+    }
     obj
+}
+
+unsafe extern "C" fn screen_gone(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    let mut id = 0f64;
+    // SAFETY: new_node supplied the screen id as the sole data value.
+    unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
+    crate::desktop::clear_screen(cx, id as NodeId);
+    UNDEFINED
 }
 
 /// Logs `message` with the VM's warnings (once), as a host prop's.

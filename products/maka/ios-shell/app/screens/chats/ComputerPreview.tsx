@@ -38,6 +38,7 @@ import { tr } from '../../locale';
 import type { RunTarget } from '../../state/chat';
 import { spacing, type } from '../../theme/tokens';
 import { Button, Icon } from '../../ui';
+import { nextPreviewTarget } from './computerPreviewTarget';
 
 type Size = { width: number; height: number };
 type Preview = { run: RunTarget; close(): void };
@@ -100,14 +101,9 @@ function Stage(props: Preview & { space: Size }) {
         return;
       }
       if (prev && stage.revision < prev.stage.revision) return;
-      const keep =
-        prev &&
-        (prev.mode === 'pinned' ||
-          (prev.mode === 'selected' && prev.stage.activeTargetId === stage.activeTargetId));
-      const id = keep ? prev.target.id : stage.activeTargetId;
-      const target = stage.targets.find((t) => t.id === id);
-      if (!target?.id || !Number.isSafeInteger(target.revision)) return finish();
-      state.set({ stage, target, mode: keep ? prev.mode : 'follow' });
+      const next = nextPreviewTarget(prev, stage);
+      if (!next) return finish();
+      state.set(next);
     },
     finish,
     undefined,
@@ -235,7 +231,17 @@ function Stage(props: Preview & { space: Size }) {
           <If
             when={state() === 'waiting'}
             else={
-              <Text style={{ ...type.footnote, color: token('foreground') }}>
+              <Text
+                accessibilityLabel={
+                  state() === 'ended' ? tr('Computer preview ended') : tr('Unavailable')
+                }
+                style={{
+                  ...type.footnote,
+                  color: token('foreground'),
+                  numberOfLines: 2,
+                  textOverflow: 'ellipsis',
+                }}
+              >
                 {state() === 'ended' ? tr('Computer preview ended') : tr('Unavailable')}
               </Text>
             }
@@ -297,7 +303,16 @@ function Loading() {
   cleanup(() => clearTimeout(timer));
   return (
     <If when={show()}>
-      <Text style={{ ...type.footnote, color: token('muted-foreground') }}>{tr('Loading…')}</Text>
+      <Text
+        style={{
+          ...type.footnote,
+          color: token('muted-foreground'),
+          numberOfLines: 1,
+          textOverflow: 'ellipsis',
+        }}
+      >
+        {tr('Loading…')}
+      </Text>
     </If>
   );
 }
@@ -339,13 +354,21 @@ function Viewer(props: { source: Source; large: boolean; resize(): void }) {
         }}
       />
       <If when={!ready()}>
-        <If when={unavailable()} else={<Loading />}>
+        <If
+          when={unavailable()}
+          else={
+            <View style={{ paddingHorizontal: 44, maxWidth: '100%' }}>
+              <Loading />
+            </View>
+          }
+        >
           <Text
             style={{
               ...type.footnote,
               color: token('foreground'),
               paddingHorizontal: 44,
               numberOfLines: 2,
+              textOverflow: 'ellipsis',
             }}
           >
             {tr('Unavailable')}

@@ -502,7 +502,7 @@ mod tests {
         app.wait_for("text:/Room one two three/").unwrap();
         app.wait_for("text:/Bot apple banana/").unwrap();
         app.wait_for(
-            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|history=none|prompt=none",
+            "text:quick-qa:enabled=true|open=false|closes=0|staleCancelled=false|samples=0|reloads=0|system=none|lang=none|history=none|prompt=none",
         )
         .unwrap();
 
@@ -515,7 +515,7 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        // Drag-selecting text in MessageRow exposes Quick Q&A and opens QuickQuestionPanel with quoted context.
+        // Drag-selecting text in MessageRow exposes Quick Q&A and auto-submits the selection directly.
         app.drag(
             "text:/Alpha beta gamma/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -527,16 +527,31 @@ mod tests {
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
 
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Ask about the selected text…").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:Ask a follow-up").unwrap();
+        app.wait_for("text:/quick-qa:enabled=true\\|open=true\\|closes=0\\|staleCancelled=false\\|samples=1\\|reloads=0\\|system=selection\\|lang=en/")
+            .unwrap();
+
+        // Hot-reloading the plugin (fresh activate() instance remounting with preserved panel.params)
+        // must never re-submit the already-consumed selection request.
+        app.press("role:button[Hot reload Quick Q&A]").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=1/").unwrap();
         assert!(
             app.screen()
-                .matches("text:/quick-qa:enabled=true\\|open=true\\|closes=0/")
+                .matches("text:/samples=1\\|reloads=1/")
                 .unwrap(),
-            "Quick Q&A panel must open through QuickQaTool.openFromSelection"
+            "hot-reloading with preserved panel.params must not trigger a duplicate sample"
+        );
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "selection Quick Q&A must auto-submit instead of staging a pending quote banner"
+        );
+        assert!(
+            !app.screen().matches("text:/prompt=> /").unwrap(),
+            "selection auto-submit must send the selected text cleanly without blockquote/template prefix"
         );
 
-        // From-selection panel menu must offer Close (not Back), and clearing the quote removes the banner.
+        // From-selection panel menu must offer Close (not Back).
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         assert!(
@@ -545,15 +560,13 @@ mod tests {
         );
         app.press_key("escape").unwrap();
 
-        app.press("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Quick question").unwrap();
-        assert!(!app.screen().matches("role:button[Remove quote]").unwrap());
-        // Escape in fromSelection mode invokes input.close() directly.
+        // Escape in fromSelection mode invokes input.close() directly once streaming finishes.
         app.press_key("escape").unwrap();
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=1/")
             .unwrap();
 
-        // Selecting text in RoomMessageRow opens Quick Q&A, submits with quoted context, clears quote, and streams answer.
+        // Selecting text in RoomMessageRow auto-submits with the selection system prompt,
+        // and the follow-up input remains usable with the default system prompt.
         app.drag(
             "text:/Room one two three/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -563,28 +576,23 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("text:/samples=2\\|reloads=1\\|system=selection/")
+            .unwrap();
 
-        app.type_text("text:Ask about the selected text…", "What is this?")
+        app.type_text("text:Ask a follow-up", "What is this?")
             .unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("text:/Quick answer:/").unwrap();
         app.wait_for("text:What is this?").unwrap();
-        assert!(
-            !app.screen().matches("role:button[Remove quote]").unwrap(),
-            "pending quote must clear after submitting the quick question"
-        );
-        assert!(
-            app.screen()
-                .matches("text:/prompt=> .+\\|\\|What is this\\?/")
-                .unwrap(),
-            "submitted prompt must use language-neutral Markdown blockquote + question"
-        );
-        // Switching to QuickQaTool's history scope must surface the saved turn with a compact quote detail.
-        app.press("role:button[Show QA history]").unwrap();
-        app.wait_for("text:/history=What is this\\?::.+/").unwrap();
+        app.wait_for("text:/samples=3\\|reloads=1\\|system=default.*\\|prompt=What is this\\?/")
+            .unwrap();
 
-        // Selecting text in BotReply also triggers Quick Q&A cleanly and closes via Close menu item.
+        // Switching to QuickQaTool's history scope must surface the saved selection turn.
+        app.press("role:button[Show QA history]").unwrap();
+        app.wait_for("text:/history=[^|]+::/").unwrap();
+
+        // Switching runtime UI locale via currentLocale.set('zh-CN') updates the emitted
+        // selection system prompt language instruction dynamically.
+        app.press("role:button[Switch locale zh-CN]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -592,9 +600,11 @@ mod tests {
         )
         .unwrap();
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
+        app.wait_for("role:menuitem[快问快答]").unwrap();
+        app.press("role:menuitem[快问快答]").unwrap();
+        app.wait_for("text:/samples=4\\|reloads=1\\|system=selection\\|lang=zh-CN/")
+            .unwrap();
+        app.press("role:button[Switch locale en]").unwrap();
         app.press("role:button[Launcher actions]").unwrap();
         app.wait_for("role:menuitem[Close]").unwrap();
         app.press("role:menuitem[Close]").unwrap();
@@ -628,23 +638,9 @@ mod tests {
         app.wait_for("text:/quick-qa:enabled=true\\|open=false\\|closes=0/")
             .unwrap();
 
-        // 1. Consecutive selection replacement before submit must remount the panel, clear unsent draft,
-        // and replace pendingQuote cleanly without stale cleanup wiping the newer quote.
-        app.hover("text:/Alpha beta gamma/").unwrap();
-        app.drag(
-            "text:/Alpha beta gamma/",
-            nsh_core::Point::new(px(120.0), px(0.0)),
-            nsh_testing::DragOptions::default(),
-        )
-        .unwrap();
-        app.right_click("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("role:menuitem[Quick Q&A]").unwrap();
-        app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.type_text("text:Ask about the selected text…", "unsent draft")
-            .unwrap();
-        app.wait_for("text:unsent draft").unwrap();
-
+        // 1. Start a slow selection auto-submit stream and type an unsent follow-up draft.
+        app.press("role:button[Arm slow stream]").unwrap();
+        app.hover("text:/Room one two three/").unwrap();
         app.drag(
             "text:/Room one two three/",
             nsh_core::Point::new(px(120.0), px(0.0)),
@@ -654,21 +650,13 @@ mod tests {
         app.right_click("text:/Room one two three/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
-        app.wait_for("text:Ask about the selected text…").unwrap();
-        assert!(
-            !app.screen().matches("text:unsent draft").unwrap(),
-            "re-opening Quick Q&A with a new selection must reset unsent draft"
-        );
+        app.wait_for("text:/Stale streaming partial/").unwrap();
+        app.type_text("text:Ask a follow-up", "unsent draft")
+            .unwrap();
+        app.wait_for("text:unsent draft").unwrap();
+
         // 2. Retriggering Quick Q&A mid-stream:
         //    a) If openPanel is rejected (e.g. launcher conversation refuses to close), active stream is NOT reset.
-        //    b) Once openPanel commits, mounting QuickQaPanelView resets the stale run, blocks late chunks,
-        //       and lets the fresh selection submit immediately in a new thread.
-        app.type_text("text:Ask about the selected text…", "Slow question")
-            .unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:/Stale streaming partial/").unwrap();
-
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
@@ -690,6 +678,8 @@ mod tests {
             "active quick-qa transcript must remain intact when openPanel is rejected"
         );
 
+        //    b) Once openPanel commits, mounting QuickQaPanelView aborts the stale run, clears unsent draft,
+        //       auto-submits the fresh selection cleanly, and drops any late chunks from the superseded stream.
         app.press("role:button[Toggle reject open]").unwrap();
         app.drag(
             "text:/Bot apple banana/",
@@ -700,16 +690,17 @@ mod tests {
         app.right_click("text:/Bot apple banana/").unwrap();
         app.wait_for("role:menuitem[Quick Q&A]").unwrap();
         app.press("role:menuitem[Quick Q&A]").unwrap();
-        app.wait_for("role:button[Remove quote]").unwrap();
         app.wait_for("text:/staleCancelled=true/").unwrap();
+        app.wait_for("text:/Quick answer:/").unwrap();
+        app.wait_for("text:/samples=1\\|reloads=0\\|system=selection/")
+            .unwrap();
+        assert!(
+            !app.screen().matches("text:unsent draft").unwrap(),
+            "re-opening Quick Q&A with a new selection must reset unsent follow-up draft"
+        );
 
         // Force the superseded stream to emit late progress + finished events: it must not resurrect.
         app.press("role:button[Release stale stream]").unwrap();
-        app.type_text("text:Ask about the selected text…", "Fresh question?")
-            .unwrap();
-        app.press_key("enter").unwrap();
-        app.wait_for("text:/Quick answer:/").unwrap();
-        app.wait_for("text:Fresh question?").unwrap();
         assert!(
             !app.screen().matches("text:/STALE_RESURRECTED/").unwrap(),
             "late events from a cancelled quick-qa run must never overwrite the new thread"
@@ -722,7 +713,7 @@ mod tests {
         );
         assert!(
             app.screen().matches("text:/samples=1/").unwrap(),
-            "fresh question must complete cleanly as a single new sample"
+            "fresh selection must complete cleanly as a single new sample"
         );
     }
 
