@@ -193,12 +193,17 @@ struct PreparingRun {
         BoxFuture<'static, maka_plugin_core::operation::OperationCleanup>,
     >,
 }
+struct FinishingRun {
+    run: maka_agent_facts::durable::RunId,
+    client_mcp: Option<crate::mcp::ClientGeneration>,
+    settlement: Option<maka_event_log::root_store::WorkSettlementObserver>,
+}
 #[derive(Default)]
 struct Runs {
     closing: bool,
     controls: BTreeMap<String, Control>,
     preparing: BTreeMap<String, PreparingRun>,
-    finishing: BTreeMap<String, maka_agent_facts::durable::RunId>,
+    finishing: BTreeMap<String, FinishingRun>,
     /// A failed probe only becomes runnable again after its Run gains evidence.
     failed_frontiers: BTreeMap<String, (maka_agent_facts::durable::RunId, u64)>,
     /// Original execution custody retained after its worker has ended.
@@ -1771,6 +1776,12 @@ impl Owner {
         // subscriptions can wait for work or authority across Host lifetimes.
         if !runs.controls.is_empty()
             || !runs.preparing.is_empty()
+            || !runs.finishing.is_empty()
+            || runs
+                .retained_cleanup
+                .values()
+                .flatten()
+                .any(|scope| scope.is_pending())
             || !self.workers.is_empty()
             || !self.cleanup_workers.is_empty()
             || self.auxiliary.resources.has_pending()

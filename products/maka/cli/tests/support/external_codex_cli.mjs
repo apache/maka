@@ -671,6 +671,7 @@ createInterface({ input: socket }).on('line', (line) => {
       if (command.action === 'release_close' && closeRequest !== undefined) {
         const id = closeRequest;
         closeRequest = undefined;
+        await record('close_released');
         await reply(id, {});
         finished = true;
         socket.end(() => process.exit(0));

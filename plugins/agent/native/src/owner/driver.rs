@@ -348,6 +348,13 @@ pub(super) enum Finish {
     Pending,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CleanupProbe {
+    Confirmed,
+    WorkersPending,
+    Unconfirmed,
+}
+
 #[expect(
     clippy::large_enum_variant,
     reason = "A driver owns one selected backend; keep the backend value inline"
@@ -839,27 +846,28 @@ impl NativeDriver {
         .await
         .map(PreparedDispatch::ordinary)
     }
-    pub(super) fn is_normal_pending_executor_teardown(&self, terminal_exit: bool) -> bool {
-        terminal_exit
-            && matches!(&self.backend, NativeBackend::Executor(_))
-            && self.cleanup.confirmed()
-            && !self.workers.is_empty()
+    pub(super) fn is_clean_executor_backend(&self) -> bool {
+        matches!(&self.backend, NativeBackend::Executor(_)) && self.cleanup.confirmed()
     }
 
     pub(super) async fn finish(&self, terminal_exit: bool) -> Result<Finish, RunError> {
         if let Some(cells) = self.run_cells() {
             cells.join_original_workers().await;
         }
-        if self.original_cleanup_confirmed().await? {
-            if !self.cleanup.confirmed() {
-                tracing::warn!("Original sources settled after historical cleanup errors");
+        match self.probe_original_cleanup().await? {
+            CleanupProbe::Confirmed => {
+                if !self.cleanup.confirmed() {
+                    tracing::warn!("Original sources settled after historical cleanup errors");
+                }
+                Ok(Finish::Confirmed)
             }
-            return Ok(Finish::Confirmed);
+            CleanupProbe::WorkersPending if terminal_exit && self.is_clean_executor_backend() => {
+                Ok(Finish::Pending)
+            }
+            CleanupProbe::WorkersPending | CleanupProbe::Unconfirmed => {
+                Err(RunError::CleanupUnconfirmed)
+            }
         }
-        if self.is_normal_pending_executor_teardown(terminal_exit) {
-            return Ok(Finish::Pending);
-        }
-        Err(RunError::CleanupUnconfirmed)
     }
 
     pub(super) async fn join_original_workers(&self) -> Result<(), RunError> {
@@ -918,7 +926,7 @@ impl NativeDriver {
             NativeBackend::Executor(_) => false,
         }
     }
-    pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+    pub(super) async fn probe_original_cleanup(&self) -> Result<CleanupProbe, RunError> {
         self.prepared.lock().await.clear();
         if let Some(cells) = self.run_cells() {
             cells.coordinator.cancel();
@@ -929,7 +937,7 @@ impl NativeDriver {
         }
         self.workers.close();
         if !self.workers.is_empty() {
-            return Ok(false);
+            return Ok(CleanupProbe::WorkersPending);
         }
         let binding = self.access.binding_cleanup_confirmed().await;
         let external = match self.external_effects.get() {
@@ -982,12 +990,17 @@ impl NativeDriver {
         let ordinary = ordinary?;
         let external = external?;
         let backend = backend?;
-        Ok(binding
+        if binding
             && ordinary
             && external
             && backend
             && self.prepared.lock().await.is_empty()
-            && self.workers.is_empty())
+            && self.workers.is_empty()
+        {
+            Ok(CleanupProbe::Confirmed)
+        } else {
+            Ok(CleanupProbe::Unconfirmed)
+        }
     }
     pub(super) fn has_live_resources(&self) -> bool {
         !self.original_effects.is_empty()

@@ -412,6 +412,8 @@ impl Owner {
             let mut original_driver = None;
             let mut preflight_cells: Option<Arc<driver_cells::RunCells>> = None;
             let mut finish_state = driver_cleanup::ScopeCleanup::Unconfirmed;
+            let mut client_mcp = None;
+            let mut client_mcp_settlement = None;
             let mut preflight_stage = Some(AuthorityStage::WorkspaceScope);
             let mut publication_store = self.durable.clone();
             // Preserve the physical lease even if data preparation fails before the driver starts.
@@ -697,10 +699,25 @@ impl Owner {
                         .controls
                         .get(&view.spec.session_id)
                         .is_some_and(|control| control.execution.run_id == view.run)
+                        && let Some(control) = runs.controls.remove(&view.spec.session_id)
                     {
-                        runs.controls.remove(&view.spec.session_id);
-                        runs.finishing
-                            .insert(view.spec.session_id.clone(), view.run);
+                        client_mcp = control.basis.client_mcp;
+                        client_mcp_settlement = client_mcp.and_then(|_| {
+                            self.store
+                                .observe_work_settlement(
+                                    access.custody().as_ref(),
+                                    &view.spec.session_id,
+                                )
+                                .ok()
+                        });
+                        runs.finishing.insert(
+                            view.spec.session_id.clone(),
+                            FinishingRun {
+                                run: view.run,
+                                client_mcp,
+                                settlement: client_mcp_settlement.clone(),
+                            },
+                        );
                     }
                 }
                 let terminal_exit = matches!(&driven, Ok(DriverExit::Terminal { .. }));
@@ -769,7 +786,18 @@ impl Owner {
             if finish_state != driver_cleanup::ScopeCleanup::Confirmed || pending.is_some() {
                 let pending_teardown = finish_state == driver_cleanup::ScopeCleanup::Pending
                     && pending.is_none()
-                    && effects.seal().is_ok();
+                    && match effects.seal() {
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                run = %view.run,
+                                session = %view.spec.session_id,
+                                %error,
+                                "Original executor work effects failed before pending teardown"
+                            );
+                            false
+                        }
+                    };
                 if !pending_teardown {
                     let _historical_failure = effects.seal();
                 }
@@ -784,6 +812,8 @@ impl Owner {
                         pending,
                     },
                     pending_teardown,
+                    client_mcp,
+                    client_mcp_settlement,
                 )
                 .await;
                 if pending_teardown {

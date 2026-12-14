@@ -655,7 +655,7 @@ impl Owner {
                         || runs
                             .finishing
                             .get(&entry.session_id)
-                            .is_some_and(|finishing| *finishing == entry.run)
+                            .is_some_and(|finishing| finishing.run == entry.run)
                     {
                         continue;
                     }
@@ -1597,7 +1597,7 @@ impl Owner {
         if runs
             .finishing
             .get(session)
-            .is_some_and(|finishing| *finishing == run)
+            .is_some_and(|finishing| finishing.run == run)
         {
             runs.finishing.remove(session);
         }
