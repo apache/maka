@@ -222,12 +222,14 @@ pub(crate) fn cli_exe() -> std::io::Result<PathBuf> {
 
 /// The Android runtime directory (`classes.dex`, `lib/<abi>/libnsh.so`),
 /// with development support or not; a Rust app's library is built for
-/// `abis` (empty: every ABI of the prebuilt runtime).
-pub(crate) fn android(dev: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
+/// `abis` (empty: every ABI of the prebuilt runtime). `development`: for a
+/// session that rebuilds it on every change, whose library is no release
+/// runner.
+pub(crate) fn android(dev: bool, development: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
     let prebuilt = prebuilt_android(dev)?;
     match crate::rust_app::current() {
         // The app's own library with the prebuilt Java runtime.
-        Some(app) => app.android(&prebuilt, dev, abis),
+        Some(app) => app.android(&prebuilt, dev, development, abis),
         None => Ok(prebuilt),
     }
 }
@@ -1134,26 +1136,12 @@ pub(crate) fn copy_browser_host(source: &Path, target: &Path) -> anyhow::Result<
     Ok(())
 }
 
-/// Whether this machine can build Linux web views: `pkg-config` finds
-/// WebKitGTK 6.0, or there is no `pkg-config` to ask (the build says
-/// then). A development host built without them shows a placeholder for
-/// each web view, which this says once (#2377). Release runners do not
-/// ask: an app that makes a web view must build with them.
+/// Whether this machine can build Linux web views: always.
 pub(crate) fn linux_web_views() -> bool {
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| {
-        let found = std::process::Command::new("pkg-config")
-            .args(["--exists", "webkitgtk-6.0"])
-            .status()
-            .map_or(true, |s| s.success());
-        if !found {
-            crate::ui::warn(
-                "WebKitGTK 6.0 is not installed (webkitgtk-6.0 / libwebkitgtk-6.0-dev): \
-                 the development host builds without web views, which show a placeholder",
-            );
-        }
-        found
-    })
+    // Building them needs no system library: the host opens WebKitGTK
+    // with `dlopen` when its first page is made, and a machine without
+    // it reports that then.
+    true
 }
 
 #[cfg(test)]

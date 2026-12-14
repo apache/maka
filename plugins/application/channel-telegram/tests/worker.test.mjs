@@ -1102,3 +1102,211 @@ test('persistent 429 acks retryable_failure and preserves sent chunk progress on
   assert.equal(sentTexts.filter((t) => t.startsWith('C')).length, 1);
   assert.equal(tracked.activeTimerCount(), 0);
 });
+
+test('inbound photo/voice downloads via putMedia and outbound attachments deliver via sendPhoto/sendDocument', async () => {
+  const tracked = createTrackedTimers();
+  const submitted = [];
+  const putMediaCalls = [];
+  const sentMultipart = [];
+  const acks = [];
+  let stopPoll;
+  const holdPoll = new Promise((resolve) => {
+    stopPoll = resolve;
+  });
+  let pollCount = 0;
+  let pulledOnce = false;
+
+  const photoBytesB64 = Buffer.from('fake-jpeg-bytes').toString('base64');
+  const pdfBytesB64 = Buffer.from('%PDF-1.4 fake').toString('base64');
+  const voiceBytesB64 = Buffer.from('OggS-voice').toString('base64');
+
+  const runtime = {
+    async listWorkerAccounts() {
+      return [makeAccount('acc-media', 1)];
+    },
+    async readCredential() {
+      return { kind: 'found', secret: '123456:MEDIA_TOKEN_ABCDEFGHIJKLMNOP', generation: 1 };
+    },
+    async reportStatus() {
+      return { kind: 'applied' };
+    },
+    async putMedia(input) {
+      putMediaCalls.push(input);
+      return {
+        kind: 'stored',
+        attachment: {
+          mediaId: `media-${putMediaCalls.length}`,
+          name: input.name,
+          mimeType: input.mimeType,
+          bytes: Buffer.from(input.dataBase64, 'base64').byteLength,
+          kind: input.mimeType.startsWith('image/') ? 'image' : 'audio',
+        },
+      };
+    },
+    async getMedia(_id, _gen, mediaId) {
+      if (mediaId === 'out-img') {
+        return {
+          kind: 'ready',
+          attachment: {
+            mediaId,
+            name: 'chart.png',
+            mimeType: 'image/png',
+            bytes: Buffer.from(photoBytesB64, 'base64').byteLength,
+            kind: 'image',
+          },
+          dataBase64: photoBytesB64,
+        };
+      }
+      if (mediaId === 'out-pdf') {
+        return {
+          kind: 'ready',
+          attachment: {
+            mediaId,
+            name: 'report.pdf',
+            mimeType: 'application/pdf',
+            bytes: Buffer.from(pdfBytesB64, 'base64').byteLength,
+            kind: 'file',
+          },
+          dataBase64: pdfBytesB64,
+        };
+      }
+      return { kind: 'not_found' };
+    },
+    async submitInbound(input) {
+      submitted.push(input);
+      return { outcome: 'accepted', sequence: submitted.length, feedbackStage: 'accepted' };
+    },
+    async pullOutbox() {
+      if (!pulledOnce) {
+        pulledOnce = true;
+        return {
+          kind: 'ready',
+          items: [
+            {
+              id: 501,
+              accountId: 'acc-media',
+              generation: 1,
+              inboxSequence: 1,
+              botOutboxSequence: 1,
+              chunkIndex: 0,
+              conversationId: '1001',
+              senderId: '1001',
+              replyTarget: { kind: 'telegram', chatId: '1001' },
+              text: 'Here are the chart and PDF',
+              attachments: [
+                {
+                  mediaId: 'out-img',
+                  name: 'chart.png',
+                  mimeType: 'image/png',
+                  bytes: 15,
+                  kind: 'image',
+                },
+                {
+                  mediaId: 'out-pdf',
+                  name: 'report.pdf',
+                  mimeType: 'application/pdf',
+                  bytes: 13,
+                  kind: 'file',
+                },
+              ],
+              attempts: 0,
+              updatedAt: 1000,
+            },
+          ],
+          feedback: [],
+        };
+      }
+      return { kind: 'ready', items: [], feedback: [] };
+    },
+    async ackOutbox(input) {
+      acks.push(input);
+      return { kind: 'updated', status: 'delivered', attempts: 0 };
+    },
+    async ackFeedback() {
+      return { kind: 'applied' };
+    },
+  };
+
+  const http = {
+    async fetch(req) {
+      if (req.url.includes('/file/bot')) {
+        assert.equal(req.responseBinary, true);
+        if (req.url.endsWith('photos/p1.jpg')) {
+          return { status: 200, ok: true, headers: {}, body: photoBytesB64 };
+        }
+        return { status: 200, ok: true, headers: {}, body: voiceBytesB64 };
+      }
+      const method = req.url.split('/').pop();
+      if (method === 'getMe') {
+        return okJson({ id: 999, is_bot: true, username: 'maka_media_bot', first_name: 'Maka' });
+      }
+      if (method === 'getUpdates') {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return okJson([
+            {
+              update_id: 1,
+              message: {
+                message_id: 10,
+                from: { id: 1001, is_bot: false },
+                chat: { id: 1001, type: 'private' },
+                photo: [{ file_id: 'f-photo-1', file_size: 15 }],
+              },
+            },
+            {
+              update_id: 2,
+              message: {
+                message_id: 11,
+                from: { id: 1001, is_bot: false },
+                chat: { id: 1001, type: 'private' },
+                voice: { file_id: 'f-voice-1', mime_type: 'audio/ogg', file_size: 10 },
+              },
+            },
+          ]);
+        }
+        await holdPoll;
+        return okJson([]);
+      }
+      if (method === 'getFile') {
+        const body = JSON.parse(req.body ?? '{}');
+        if (body.file_id === 'f-photo-1') {
+          return okJson({ file_id: 'f-photo-1', file_path: 'photos/p1.jpg', file_size: 15 });
+        }
+        return okJson({ file_id: 'f-voice-1', file_path: 'voice/v1.ogg', file_size: 10 });
+      }
+      if (method === 'sendPhoto' || method === 'sendDocument') {
+        assert.equal(req.bodyBinary, true);
+        const decoded = Buffer.from(req.body ?? '', 'base64').toString('utf8');
+        sentMultipart.push({ method, decoded });
+        return okJson({ message_id: 300 });
+      }
+      throw new Error(`unexpected method: ${method}`);
+    },
+  };
+
+  const coordinator = new workerMod.TelegramRuntimeCoordinator(runtime, http, {
+    timers: tracked.timers,
+    reconcileIntervalMs: 50,
+    outboxIdlePollMs: 10,
+  });
+  coordinator.start();
+  await waitFor(() => submitted.length >= 2 && acks.length >= 1);
+  stopPoll();
+  await coordinator.cleanup();
+
+  assert.equal(submitted[0].text, '');
+  assert.equal(submitted[0].attachments.length, 1);
+  assert.equal(submitted[0].attachments[0].mimeType, 'image/jpeg');
+  assert.equal(submitted[1].text, '');
+  assert.equal(submitted[1].attachments.length, 1);
+  assert.equal(submitted[1].attachments[0].mimeType, 'audio/ogg');
+
+  assert.equal(sentMultipart.length, 2);
+  assert.equal(sentMultipart[0].method, 'sendPhoto');
+  assert.ok(sentMultipart[0].decoded.includes('Here are the chart and PDF'));
+  assert.ok(sentMultipart[0].decoded.includes('filename="chart.png"'));
+  assert.equal(sentMultipart[1].method, 'sendDocument');
+  assert.ok(sentMultipart[1].decoded.includes('filename="report.pdf"'));
+  assert.equal(acks[0].outcome, 'delivered');
+  assert.equal(tracked.activeTimerCount(), 0);
+});

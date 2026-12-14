@@ -4,7 +4,7 @@
 // `detailsContent`), its `open` attribute, and the HTML it reads and
 // writes. Each line shows one result; its script checks each.
 import { Text, View, signal } from "nsh";
-import { Details, StarterKit, createRichEditor } from "nsh/base";
+import { Details, StarterKit, createRichEditor, insertContentAt } from "nsh/base";
 
 const content = {
   type: "doc",
@@ -66,6 +66,17 @@ function App() {
         content: { content: { type: string }[] }[];
       };
       return doc.content[0].content.map((node) => node.type).join(",");
+    });
+    step("Insert", () => {
+      // A block does not fit in a title line, and splitting the fold to
+      // make room leaves a half short of its content: the block goes after
+      // the fold, which stays one fold with what it held.
+      const editor = createRichEditor({ extensions: [StarterKit, Details], content });
+      const rule = { type: "horizontalRule" };
+      editor.run(insertContentAt(3, rule));
+      const doc = editor.getJSON() as { content: { type: string }[] };
+      const folds = doc.content.filter((node) => node.type === "details").length;
+      return `${doc.content.map((node) => node.type).join(",")} folds=${folds}`;
     });
     step("Without", () => {
       // `StarterKit` alone has no such node: the document does not fit.

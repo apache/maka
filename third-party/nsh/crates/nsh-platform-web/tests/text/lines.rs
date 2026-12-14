@@ -372,3 +372,62 @@ fn a_word_cut_by_style_changes_is_as_wide_as_all_its_pieces() {
     assert!(!breaks_between(&Split("("), &Split("a")));
     assert!(!breaks_between(&Split("a"), &Split("\u{a0}")));
 }
+
+/// A piece with its own width and wide-word mark, for padding glued to a
+/// word split into characters.
+struct Weighted(&'static str, Piece, f32, bool);
+
+impl Item for Weighted {
+    fn piece(&self) -> Piece {
+        self.1
+    }
+    fn width(&self) -> f32 {
+        self.2
+    }
+    fn text(&self) -> &str {
+        self.0
+    }
+    fn in_wide_word(&self) -> bool {
+        self.3
+    }
+}
+
+/// Padding glued to a word counts in the width that decides whether the
+/// word is wider than a line; only its text pieces are split, never the
+/// attachment.
+#[test]
+fn glued_padding_counts_toward_a_wide_word() {
+    let padding = || Weighted("", Piece::Object, 16.0, false);
+    let items = [
+        padding(),
+        Weighted("\u{2060}foo\u{2060}", Piece::Text, 24.0, false),
+        padding(),
+    ];
+    // The word fits in 40 on its own; with its two pieces of padding it
+    // does not, so its text is the wide word.
+    assert_eq!(wide_words(&items, 40.0), vec![1..2]);
+}
+
+/// Once such a word is split, the fallback that cuts where punctuation
+/// rules hold a line together still never cuts across the padding's
+/// attachment or its word joiner: no empty first or last line of padding.
+#[test]
+fn split_padding_never_breaks_away_from_its_word() {
+    let padding = || Weighted("", Piece::Object, 16.0, false);
+    let glue = || Weighted("\u{2060}", Piece::Text, 0.0, true);
+    let letter = |c| Weighted(c, Piece::Text, 10.0, true);
+    let items = [
+        padding(),
+        glue(),
+        letter("f"),
+        letter("o"),
+        letter("o"),
+        glue(),
+        padding(),
+    ];
+    let lines: Vec<_> = fill(&items, Some(20.0))
+        .iter()
+        .map(|line| (line.start, line.end))
+        .collect();
+    assert_eq!(lines, [(0, 3), (3, 4), (4, 7)]);
+}

@@ -3,7 +3,8 @@
 // its line: on the baseline (the default), at the top or the bottom of the
 // text's font, or in its middle; and a view holding text, which stands on
 // the line by that text's baseline, where a view without text stands on
-// its bottom edge.
+// its bottom edge. `sub`, `super` and a length move the baseline it
+// stands on (`align-sub`, `align-super`, `align-[...]`).
 import { Text, View } from "nsh";
 
 function App() {
@@ -26,6 +27,18 @@ function App() {
       </Text>
       <Text testID="inline-class" style={{ alignSelf: "flex-start" }}>
         A<View testID="icon-class" class="align-text-top" style={{ width: 4, height: 12 }} />
+      </Text>
+      <Text testID="inline-sub" style={{ alignSelf: "flex-start" }}>
+        A<View testID="icon-sub" style={{ width: 4, height: 12, verticalAlign: "sub" }} />
+      </Text>
+      <Text testID="inline-lowered" style={{ alignSelf: "flex-start" }}>
+        A<View testID="icon-lowered" class="align-[-2px]" style={{ width: 4, height: 12 }} />
+      </Text>
+      <Text testID="inline-shifted-span" style={{ alignSelf: "flex-start" }}>
+        A
+        <Text style={{ verticalAlign: -1 }}>
+          <View testID="icon-in-shifted-span" class="align-sub" style={{ width: 4, height: 12 }} />
+        </Text>
       </Text>
       <Text testID="inline-chip" style={{ alignSelf: "flex-start" }}>
         A

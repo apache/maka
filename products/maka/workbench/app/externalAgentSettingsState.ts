@@ -442,7 +442,10 @@ export function createExternalAgentSettings(
     try {
       const latest = await observeBasis();
       if (!current(request)) return false;
-      if (!sameValue(latest.source, original.source) || !sameValue(latest.target, original.target)) {
+      if (
+        !sameValue(latest.source, original.source) ||
+        !sameValue(latest.target, original.target)
+      ) {
         failBasis(changed());
         return false;
       }
@@ -636,9 +639,7 @@ export function createExternalAgentSettings(
     })();
   };
   const updateEditor = (
-    patch: Partial<
-      Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled' | 'original'>
-    >,
+    patch: Partial<Omit<CustomAcpEditorState, 'mode' | 'basis' | 'id' | 'wasEnabled' | 'original'>>,
   ) => {
     const currentEditor = editor();
     if (!currentEditor || busy()) return;
@@ -746,8 +747,7 @@ export function createExternalAgentSettings(
     }
     const original = draft.basis;
     const existingIds = new Set(original.target.runtimes.map((item) => item.id));
-    const id =
-      draft.mode === 'edit' ? draft.id : deriveAcpId(name, executable, existingIds);
+    const id = draft.mode === 'edit' ? draft.id : deriveAcpId(name, executable, existingIds);
     return operations.run(async () => {
       readFailure.set(null);
       try {
@@ -894,7 +894,11 @@ export function createExternalAgentSettings(
     }
     for (const runtime of runtimes()) {
       const st = statuses().find((item) => item.id === runtime.id);
-      if (runtime.enabled && (runtime.usageLimits || st?.usageLimits) && isExternalUsageRuntime(runtime.id)) {
+      if (
+        runtime.enabled &&
+        (runtime.usageLimits || st?.usageLimits) &&
+        isExternalUsageRuntime(runtime.id)
+      ) {
         invalidateUsageLimits(host, {
           kind: 'external',
           runtime: runtime.id,

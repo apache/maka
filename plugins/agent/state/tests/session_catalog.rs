@@ -854,3 +854,102 @@ async fn pending_session_count_dedups_and_respects_prefix_archive_and_child_sess
         .unwrap();
     assert_eq!(archived_page.pending_session_count, 1);
 }
+
+#[tokio::test]
+async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
+    let dir = tempdir().unwrap();
+    let (root, _store, owner) = open_test_root(dir.path()).await;
+    let catalog =
+        SessionCatalog::new(root.data_writer().unwrap(), owner.clone(), "s_".into()).unwrap();
+
+    create_session(&root, "s_01", "One", 1_000, None).await;
+    create_session(&root, "s_02", "Two", 1_100, Some("s_01")).await;
+    create_session(&root, "s_03", "Three", 1_200, None).await;
+    root.set_session_archived::<serde_json::Value>("s_03", true, 1_250)
+        .await
+        .unwrap();
+    create_session(&root, "s_04", "Four", 1_300, None).await;
+    create_session(&root, "s_retired", "Retired", 1_400, None).await;
+    let retired_rev = root
+        .get_session::<serde_json::Value>("s_retired")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    root.remove_session_family("s_retired", retired_rev)
+        .await
+        .unwrap();
+    create_session(&root, "other_01", "Other", 1_500, None).await;
+
+    let full_filter = Filter {
+        base: CatalogFilter {
+            roots_only: false,
+            archived_only: false,
+            include_archived: true,
+        },
+        needs_you_only: false,
+        room: None,
+        side: SideQuestions::Any,
+        exclude_incognito: false,
+        grouped_only: false,
+    };
+    let reference = catalog
+        .page(
+            CatalogScope::IdPrefix("s_".into()),
+            None,
+            Position::Start,
+            full_filter,
+            32,
+        )
+        .await
+        .unwrap();
+    let mut expected_ids: Vec<String> = reference
+        .sessions
+        .iter()
+        .map(|record| record.metadata.id.clone())
+        .collect();
+    expected_ids.sort();
+    assert_eq!(expected_ids, vec!["s_01", "s_02", "s_03", "s_04"]);
+
+    let mut after = None;
+    let mut revision = None;
+    let mut collected = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = catalog
+            .page_by_id(Some("s_".into()), revision.clone(), after, 2)
+            .await
+            .unwrap();
+        pages += 1;
+        for record in page.sessions {
+            collected.push(record.metadata.id);
+        }
+        revision = Some(page.revision);
+        match page.next_after_id {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 2);
+    assert_eq!(collected, expected_ids);
+
+    // Mutating catalog invalidates continuation under the previous revision.
+    let first = catalog
+        .page_by_id(Some("s_".into()), None, None, 2)
+        .await
+        .unwrap();
+    create_session(&root, "s_05", "Five", 1_600, None).await;
+    let err = catalog
+        .page_by_id(
+            Some("s_".into()),
+            Some(first.revision),
+            first.next_after_id,
+            2,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, maka_event_log::StoreError::RevisionConflict { .. }),
+        "expected RevisionConflict, got {err:?}"
+    );
+}

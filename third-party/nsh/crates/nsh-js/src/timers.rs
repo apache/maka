@@ -1,11 +1,17 @@
 use std::{cmp::Reverse, collections::BinaryHeap, time::Duration};
 
 use nsh_core::time::Instant;
-use rquickjs::{Function, Persistent};
+use rquickjs::{Function, Persistent, Value};
 use rustc_hash::FxHashMap;
 
+/// A timer's callback and the extra arguments `setTimeout` was given for it.
+pub(crate) struct Callback {
+    pub(crate) function: Persistent<Function<'static>>,
+    pub(crate) args: Vec<Persistent<Value<'static>>>,
+}
+
 struct Timer {
-    callback: Persistent<Function<'static>>,
+    callback: Callback,
     interval: Option<Duration>,
 }
 
@@ -30,12 +36,7 @@ impl Timers {
         self.next_id
     }
 
-    pub(crate) fn add(
-        &mut self,
-        callback: Persistent<Function<'static>>,
-        delay: Duration,
-        repeat: bool,
-    ) -> u32 {
+    pub(crate) fn add(&mut self, callback: Callback, delay: Duration, repeat: bool) -> u32 {
         let id = self.next_id();
         let Some(at) = nsh_core::time::now().checked_add(delay) else {
             return id;
@@ -77,7 +78,7 @@ impl Timers {
     }
 
     /// Pops one due timer, rescheduling intervals. Returns its callback.
-    pub(crate) fn pop_due(&mut self, now: Instant) -> Option<Persistent<Function<'static>>> {
+    pub(crate) fn pop_due(&mut self, now: Instant) -> Option<Callback> {
         loop {
             let &Reverse((at, id)) = self.heap.peek()?;
             if at > now {
@@ -87,7 +88,10 @@ impl Timers {
             let Some(timer) = self.timers.get(&id) else {
                 continue;
             };
-            let callback = timer.callback.clone();
+            let callback = Callback {
+                function: timer.callback.function.clone(),
+                args: timer.callback.args.clone(),
+            };
             match timer.interval {
                 // An interval after the run was due, so a late wake-up
                 // does not slow the rate; a run later than a whole
@@ -148,14 +152,20 @@ mod tests {
             let ids: Vec<u32> = (0..300)
                 .map(|_| {
                     t.add(
-                        Persistent::save(&ctx, f.clone()),
+                        Callback {
+                            function: Persistent::save(&ctx, f.clone()),
+                            args: Vec::new(),
+                        },
                         Duration::from_secs(60),
                         false,
                     )
                 })
                 .collect();
             let interval = t.add(
-                Persistent::save(&ctx, f.clone()),
+                Callback {
+                    function: Persistent::save(&ctx, f.clone()),
+                    args: Vec::new(),
+                },
                 Duration::from_millis(10),
                 true,
             );
@@ -203,7 +213,14 @@ mod tests {
             // No clock holds an `Instant` this far from now. Which JS delays
             // get here depends on the platform: `setTimeout(f, 1e22)` does
             // on Linux and macOS, and is queued on Windows.
-            let id = t.add(Persistent::save(&ctx, f), Duration::MAX, false);
+            let id = t.add(
+                Callback {
+                    function: Persistent::save(&ctx, f),
+                    args: Vec::new(),
+                },
+                Duration::MAX,
+                false,
+            );
             assert!(id > 0);
             assert!(t.timers.is_empty());
             assert_eq!(t.next_deadline(), None);

@@ -25,6 +25,8 @@ import {
   hostMutate,
   hostQuery,
   watchHost,
+  onWatchAvailability,
+  type HostWatch,
   type AgentInteractionRecord,
   type AgentInteractionSummary,
   type AgentSessionPage,
@@ -99,7 +101,7 @@ interface InboxHost {
   rootId: string;
   hostName: string;
   connectionGeneration: number;
-  stopWatch?: () => void;
+  stopWatch?: HostWatch;
   queued?: string | null;
   flight?: { hint: string | null; revision?: string; dismissed: Set<string> };
   drain?: Promise<void>;
@@ -121,7 +123,6 @@ function setStatus(host: InboxHost, patch: Partial<InboxStatus>) {
 }
 
 function startWatch(host: InboxHost) {
-  if (host.stopWatch || !current(host)) return;
   host.stopWatch = watchHost<AgentSessionPage>(
     host.rootId,
     host.connectionGeneration,
@@ -129,10 +130,7 @@ function startWatch(host: InboxHost) {
     'catalog',
     catalogInput('needs_you'),
     ({ revision }) => enqueueInbox(host, revision),
-    (cause) => {
-      host.stopWatch = undefined;
-      setStatus(host, { watchError: message(cause) });
-    },
+    (cause) => setStatus(host, { watchError: message(cause) }),
     () => setStatus(host, { watchError: undefined }),
   );
 }
@@ -162,10 +160,10 @@ function enqueueInbox(host: InboxHost, hint: string | null): Promise<void> | und
   return host.drain;
 }
 
-export function refreshHostInbox(rootId: string) {
+export function refreshHostInbox(rootId: string, retry = false) {
   const host = inboxHosts.get(rootId);
   if (!host) return;
-  startWatch(host);
+  if (retry) host.stopWatch?.retry();
   void enqueueInbox(host, null);
 }
 
@@ -173,7 +171,7 @@ export async function refreshAllInboxes() {
   retryDisconnectedHosts();
   const tasks: Promise<void>[] = [];
   for (const host of inboxHosts.values()) {
-    startWatch(host);
+    host.stopWatch?.retry();
     const task = enqueueInbox(host, null);
     if (task) tasks.push(task);
   }
@@ -325,6 +323,10 @@ export async function respondInboxItem(item: InboxItem, answer: Record<string, u
 export function startInboxStore() {
   if (initialized) return;
   initialized = true;
+
+  onWatchAvailability((available) => {
+    for (const host of inboxHosts.values()) host.stopWatch?.setAvailable(available);
+  });
 
   effect(() => {
     const hosts = connectedHosts().filter((entry) => hasAgentEndpoint(entry.connection));

@@ -310,10 +310,17 @@ pub(crate) struct Surface {
     /// surface starts, before its first frame.
     pub(crate) host_tokens: RefCell<Option<nsh_engine::Tokens>>,
     /// JS asked for a display frame.
-    js_frame: Cell<bool>,
+    pub(crate) js_frame: Cell<bool>,
     /// The view whose frame clock runs the tick callback
     /// ([`crate::window::tick_root`]), while it runs.
     ticking: RefCell<Option<NshView>>,
+    /// The tick callback on `ticking`'s clock, removed when another
+    /// clock takes over: a hidden window's never runs it to its end, and
+    /// one that maps again before it ticks would otherwise run two.
+    tick_callback: RefCell<Option<gtk::TickCallbackId>>,
+    /// Counts the tick callbacks added: one whose number is no longer the
+    /// latest stops, though its view ticks again.
+    tick_id: Cell<u64>,
     /// The frame clocks of the windows the user gave input to, each with
     /// whether input came since its last frame ([`Surface::input_given`]).
     answered_clocks: RefCell<Vec<AnsweredClock>>,
@@ -338,6 +345,9 @@ pub(crate) struct Surface {
     /// clock's, or one a deadline ran without it. Frames never go back
     /// before it.
     last_frame: Cell<f64>,
+    /// The frame running now is the frame clock's, not a deadline's run
+    /// without it ([`Surface::display_frame`]).
+    drawn: Cell<bool>,
     /// How many frames ran (the clock's and the keeper's): whether one ran
     /// since the keeper's timer was armed ([`Surface::keep_deadline`]).
     frames: Cell<u64>,
@@ -463,6 +473,8 @@ impl Surface {
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
             ticking: RefCell::new(None),
+            tick_callback: RefCell::new(None),
+            tick_id: Cell::new(0),
             answered_clocks: RefCell::default(),
             answer_late: Arc::default(),
             resize_late: Cell::new(false),
@@ -470,6 +482,7 @@ impl Surface {
             resize_clocks: RefCell::default(),
             frame_callbacks: RefCell::default(),
             last_frame: Cell::new(0.0),
+            drawn: Cell::new(false),
             frames: Cell::new(0),
             keeper: Cell::new(None),
             on_error: RefCell::new(None),
@@ -523,6 +536,23 @@ impl Surface {
                     }
                 });
                 crate::fps::log_first_frame(&clock);
+            }
+        });
+        // A GDK frame clock ticks only while its window is mapped: when the
+        // main window shows or hides, the frames asked for move to the clock
+        // of a window that shows (`tick_root`), or they would wait on one
+        // that does not tick. The app's own windows do the same
+        // (`window::connect`).
+        let weak = Rc::downgrade(&surface);
+        root.connect_map(move |_| {
+            if let Some(surface) = weak.upgrade() {
+                surface.ensure_ticking();
+            }
+        });
+        let weak = Rc::downgrade(&surface);
+        root.connect_unmap(move |_| {
+            if let Some(surface) = weak.upgrade() {
+                surface.ensure_ticking();
             }
         });
         crate::input::install(&surface);
@@ -695,6 +725,9 @@ impl Surface {
                 *self.control.borrow_mut() = Some(engine.control());
                 *self.engine.borrow_mut() = Some(engine);
                 crate::window::watch_displays(self);
+                // Makes the widgets of the first frame while the engine
+                // builds it.
+                crate::view::warm_spares();
             }
             Err(err) => log::error!("cannot start the engine: {err}"),
         }
@@ -1518,27 +1551,39 @@ impl Surface {
         if self.ticking.borrow().as_ref() == Some(&root) {
             return;
         }
+        let previous = self.tick_callback.borrow_mut().take();
+        if let Some(previous) = previous {
+            previous.remove();
+        }
         *self.ticking.borrow_mut() = Some(root.clone());
+        let id = self.tick_id.get() + 1;
+        self.tick_id.set(id);
         let weak = Rc::downgrade(self);
-        root.add_tick_callback(move |view, clock| {
+        let callback = root.add_tick_callback(move |_, clock| {
             let Some(surface) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             // Another window's clock took over.
-            if surface.ticking.borrow().as_ref() != Some(view) {
+            if surface.tick_id.get() != id {
                 return glib::ControlFlow::Break;
             }
             // GDK frame times are microseconds; the animation graph runs on
             // seconds. Never before a frame a deadline ran meanwhile.
             let now = clock.frame_time() as f64 / 1_000_000.0;
-            surface.frame(now.max(surface.last_frame.get()));
+            surface.frame(now.max(surface.last_frame.get()), true);
+            // The frame may have moved the callback to another clock.
+            if surface.tick_id.get() != id {
+                return glib::ControlFlow::Break;
+            }
             if surface.wants_frames() {
                 glib::ControlFlow::Continue
             } else {
                 *surface.ticking.borrow_mut() = None;
+                surface.tick_callback.borrow_mut().take();
                 glib::ControlFlow::Break
             }
         });
+        *self.tick_callback.borrow_mut() = Some(callback);
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1607,23 +1652,32 @@ impl Surface {
             // it due: the timer is armed again at once, and runs the frame
             // on its next turn of the loop, ahead of the paint.
             if surface.frames.get() == stepped {
-                surface.frame(surface.now());
+                surface.frame(surface.now(), false);
             }
             surface.keep_deadline();
         });
     }
 
-    /// One frame at `now` (seconds, the frame clock's): the clock's, or
-    /// one a deadline ran without it.
-    fn frame(self: &Rc<Self>, now: f64) {
+    /// True while the frame clock's frame runs, false while a deadline
+    /// runs one without it: what a frame callback starting an animation's
+    /// clock counts as its first frame (`transition::Live::step_frame`).
+    pub(crate) fn display_frame(&self) -> bool {
+        self.drawn.get()
+    }
+
+    /// One frame at `now` (seconds, the frame clock's): the clock's
+    /// (`drawn`), or one a deadline ran without it, which keeps the real
+    /// time ([`nsh_core::animation::Animator::tick_frame`]).
+    fn frame(self: &Rc<Self>, now: f64, drawn: bool) {
         self.last_frame.set(now);
         self.frames.set(self.frames.get().wrapping_add(1));
+        self.drawn.set(drawn);
         if self.anim.borrow().animating() {
-            // Frame clock frames and deadline runs both step here, so it
-            // keeps the plain tick, without the first frame's stall
-            // compensation (`Animator::tick_frame`) the other backends give
-            // their display frames.
-            self.anim.borrow_mut().tick(now);
+            if drawn {
+                self.anim.borrow_mut().tick_frame(now);
+            } else {
+                self.anim.borrow_mut().tick(now);
+            }
             self.write_animations();
         }
         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
@@ -1764,7 +1818,7 @@ mod tests {
             });
             // A frame timed half a second ago, as a slow frame's is: the
             // callback comes due 0.1 s after that, already past.
-            surface.frame(monotonic() - 0.5);
+            surface.frame(monotonic() - 0.5, true);
             assert_eq!(calls.get(), 1);
             surface.keep_deadline();
             let below = Rc::new(Cell::new(false));
@@ -1793,7 +1847,7 @@ mod tests {
         gtk_test::run(|| {
             let surface = gtk_test::surface();
             let ahead = monotonic() + 0.5;
-            surface.frame(ahead);
+            surface.frame(ahead, true);
             let called = Rc::new(Cell::new(false));
             let seen = called.clone();
             surface.add_frame_callback(move |_, _| {
@@ -1826,7 +1880,7 @@ mod tests {
                 seen.set(seen.get() + 1);
                 Next::Frame
             });
-            surface.frame(monotonic());
+            surface.frame(monotonic(), true);
             assert_eq!(calls.get(), 1);
             let until = Instant::now() + Duration::from_millis(300);
             gtk_test::wait_until(|| Instant::now() >= until);
@@ -1898,7 +1952,7 @@ mod tests {
                 }));
             }
             // Started by a frame: from here its deadline is "checked again".
-            surface.frame(monotonic());
+            surface.frame(monotonic(), true);
             assert!(surface.anim.borrow().animating());
             surface.ensure_ticking();
             assert!(

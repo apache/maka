@@ -3,11 +3,13 @@
 // input's editor first, which, with nothing of its own selected, copies the
 // selection around it; a RichEditor with nothing selected lets the key go on
 // to that Copy.
-// What the editor itself selects still copies first. macOS only; the
+// What the editor itself selects still copies first. So does a selection
+// that moved the focus to a button (a selection toolbar's): the button is
+// the first responder then. macOS only; the
 // clipboard is put back after, even when a test fails.
 import { expect, open, test } from "nsh/test";
 
-const desktop = { width: 600, height: 560 } as const;
+const desktop = { width: 600, height: 680 } as const;
 
 type App = Awaited<ReturnType<typeof open>>;
 
@@ -85,6 +87,22 @@ for (const id of ["composer", "notes", "editor"] as const) {
       await app.waitUntil(() => app.value(`id:${id}`) === "own wordsown words", { timeout: 2000 });
     }));
 }
+
+test("Cmd+C copies the selection after it focused a button", () =>
+  onMac(async (app) => {
+    // Back from the text's middle: some of its words.
+    await app.drag("text:Kappa lambda mu", { x: -60, y: 0 });
+    await app.waitFor("text:Focus [quote]");
+    await app.keyboard.press("cmd+c");
+    await app.waitUntil(
+      () => {
+        const board = app.texts().find((t) => t.startsWith("Clipboard ["));
+        const copied = board?.slice("Clipboard [".length, -1) ?? "";
+        return copied !== "copy-selection sentinel" && copied.length > 0 && "Kappa lambda mu".includes(copied);
+      },
+      { timeout: 2000 },
+    );
+  }));
 
 test("Cmd+C with nothing selected leaves the clipboard as it was", () =>
   onMac(async (app) => {

@@ -19,6 +19,7 @@
 
 use maka_agent_engine::preparation::{
     PreparationIo, PromptBuilder, PromptSettings, prepare_dispatch_prompt, restore_prompt,
+    snapshot_prompt,
 };
 use maka_agent_facts::{
     accounting::ModelEvidence,
@@ -32,7 +33,7 @@ use maka_agent_facts::{
     language::Language,
     model::{
         prompt::{ContentPart, FileData, Message, ToolOutput},
-        prompt_source::source::{ContentRecipe, MessageRecipe, ToolOutputRecipe},
+        prompt_source::source::{ContentRecipe, MessageRecipe, MessageRole, ToolOutputRecipe},
     },
 };
 use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store};
@@ -185,9 +186,45 @@ fn dummy_run_spec(
 
 #[tokio::test]
 async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
+    roundtrip(PNG_A_B64, provider()).await;
+}
+
+#[tokio::test]
+async fn resized_user_and_tool_images_keep_original_compaction_identities() {
+    use base64::Engine as _;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let mut prov = provider();
+    prov.image_input = Some(maka_agent_facts::configuration::ImageInput {
+        max_width: Some(1),
+        ..Default::default()
+    });
+    roundtrip(
+        &base64::engine::general_purpose::STANDARD.encode(png.into_inner()),
+        prov,
+    )
+    .await;
+}
+
+async fn history_identities(
+    prompt: &maka_agent_engine::prepared_prompt::PreparedPrompt,
+) -> Vec<Arc<str>> {
+    let mut cursor = prompt.recipes().unwrap().open_metadata(0);
+    let mut identities = Vec::new();
+    while let Some(message) = cursor.next().await.unwrap() {
+        if message.role != MessageRole::System {
+            identities.push(message.logical_identity);
+        }
+    }
+    identities
+}
+
+async fn roundtrip(png_a_b64: &str, prov: ProviderConfig) {
     use base64::Engine as _;
     let png_a = base64::engine::general_purpose::STANDARD
-        .decode(PNG_A_B64)
+        .decode(png_a_b64)
         .unwrap();
     let png_b = base64::engine::general_purpose::STANDARD
         .decode(PNG_B_B64)
@@ -229,7 +266,7 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
             content: vec![
                 ContentPart::text("first image"),
                 ContentPart::File {
-                    data: FileData::Data(PNG_A_B64.into()),
+                    data: FileData::Data(png_a_b64.into()),
                     media_type: "image/png".into(),
                     provider_options: None,
                 },
@@ -258,7 +295,7 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
             "read",
             ToolOutput::Content(vec![
                 ContentPart::File {
-                    data: FileData::Data(PNG_A_B64.into()),
+                    data: FileData::Data(png_a_b64.into()),
                     media_type: "image/png".into(),
                     provider_options: None,
                 },
@@ -272,7 +309,6 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
         .await
         .unwrap();
 
-    let prov = provider();
     let options = json!({});
     let settings = PromptSettings {
         operation: ModelOperation::Inference,
@@ -287,11 +323,24 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
         prepare_dispatch_prompt(hydrated, &settings, &cancel, Arc::new("sys".into()))
             .await
             .unwrap();
-    let snapshot = snapshot.expect("unchanged media prompt keeps SharedSnapshot");
-    assert!(!prompt.has_rewritten_media());
-
-    let frozen = snapshot.freeze(&res, &cancel).await.unwrap();
-    let (prompt_ref, chunks, media_blobs, layout, _cleanup) = frozen.into_parts();
+    let before = history_identities(&prompt).await;
+    assert_eq!(before.len(), 2);
+    let frozen = if prov.image_input.is_some() {
+        assert!(prompt.has_rewritten_media());
+        prompt
+            .promote(prompt.resident_bytes() + prompt.overlay_bytes(), &cancel)
+            .await
+            .unwrap();
+        drop(snapshot);
+        snapshot_prompt(io.clone(), res.clone(), &prompt.model(), &cancel)
+            .await
+            .unwrap()
+    } else {
+        let snapshot = snapshot.expect("unchanged media prompt keeps SharedSnapshot");
+        assert!(!prompt.has_rewritten_media());
+        snapshot.freeze(&res, &cancel).await.unwrap()
+    };
+    let (prompt_ref, chunks, media_blobs, layout, cleanup) = frozen.into_parts();
     assert_eq!(
         media_blobs.len(),
         2,
@@ -388,6 +437,7 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
         )
         .await
         .unwrap();
+    cleanup.await.unwrap();
     prompt.close().await.unwrap();
 
     let history = store.session_history(run_owner, "media-prefix-test".into());
@@ -407,7 +457,21 @@ async fn media_capture_prefix_preserves_offsets_dedups_and_restores_verbatim() {
     .await
     .unwrap();
     let restored_images = collect_image_bytes(&restored, &res).await;
-    assert_eq!(restored_images, vec![png_a.clone(), png_a, png_b]);
+    if prov.image_input.is_some() {
+        assert_eq!(restored_images.len(), 3);
+        assert_eq!(
+            image::load_from_memory(&restored_images[0])
+                .unwrap()
+                .width(),
+            1
+        );
+        assert_ne!(restored_images[0], png_a);
+        assert_eq!(restored_images[0], restored_images[1]);
+        assert_eq!(restored_images[2], png_b);
+    } else {
+        assert_eq!(restored_images, vec![png_a.clone(), png_a, png_b]);
+    }
+    assert_eq!(history_identities(&restored).await, before);
     restored.close().await.unwrap();
     work_lease.finish();
 }

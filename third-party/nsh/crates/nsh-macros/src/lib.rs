@@ -149,6 +149,78 @@ fn exported(vis: &syn::Visibility) -> bool {
     }
 }
 
+/// The words a JS parameter cannot be named in a module's strict code: the
+/// reserved words, the strict-mode ones, `await` and `arguments`/`eval`
+/// (nsh-js's `no_parameter_is_a_reserved_word` test keeps the same list).
+const RESERVED_PARAMS: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+/// The JS name of parameter `ident` of a function JS calls: its camel case,
+/// an error when that is a reserved word (`new`, `default`, ...), which
+/// would make the generated declaration (`stats(old: string, new: string)`)
+/// fail every app's type check.
+fn param_name(ident: &Ident) -> syn::Result<String> {
+    let name = camel(&ident.to_string());
+    if RESERVED_PARAMS.contains(&name.as_str()) {
+        return Err(syn::Error::new(
+            ident.span(),
+            format!(
+                "`{name}` is a reserved word in JS and cannot name a parameter in the \
+                 TypeScript declaration: rename it (`{name}_value`, `old_text`/`new_text`, ...)"
+            ),
+        ));
+    }
+    Ok(name)
+}
+
 /// `accessibility_label` / `AccessibilityLabel` -> `accessibilityLabel`.
 fn camel(name: &str) -> String {
     // A raw identifier is its name: `r#type` is `type`.
@@ -254,7 +326,7 @@ fn args_attr(attrs: &[Attribute]) -> syn::Result<Option<(Vec<String>, Span)>> {
             ));
         }
         out = Some((
-            names.iter().map(|n| camel(&n.to_string())).collect(),
+            names.iter().map(param_name).collect::<syn::Result<_>>()?,
             attr.span(),
         ));
     }
@@ -1243,6 +1315,11 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     .map(|f| f.ident.clone().expect("named"))
                     .collect();
                 let keys: Vec<_> = idents.iter().map(|i| camel(&i.to_string())).collect();
+                // Bound under names of their own: a field may be called
+                // `host`, `owned` or `object`, as the arm's locals are.
+                let vars: Vec<_> = (0..idents.len())
+                    .map(|i| syn::Ident::new(&format!("a{i}"), Span::call_site()))
+                    .collect();
                 let tys: Vec<_> = f.named.iter().map(|f| &f.ty).collect();
                 let arg = decl(&arg);
                 specs.push(quote! {
@@ -1262,10 +1339,10 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 });
                 name_arms.push(quote!(Self::#ident { .. } => #js));
                 data_arms.push(quote! {
-                    Self::#ident { #(#idents),* } => {
+                    Self::#ident { #(#idents: #vars),* } => {
                         let owned = #ui::JsOwned::new(host, host.new_object()?);
                         let object = owned.get().raw();
-                        #(host.set_field(object, #keys, #ui::JsValue::to_js(#idents, host)?.into_raw())?;)*
+                        #(host.set_field(object, #keys, #ui::JsValue::to_js(#vars, host)?.into_raw())?;)*
                         ::core::result::Result::Ok(owned)
                     }
                 });
@@ -1843,7 +1920,7 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
                     "a JS method's parameters are named",
                 ));
             };
-            let name = camel(&name.ident.to_string());
+            let name = param_name(&name.ident)?;
             let local = format_ident!("__arg{}", i);
             let ts = param_ts(ty, &arg.attrs)?;
             let is_optional = optional[i];
@@ -2564,7 +2641,7 @@ fn module_impl(mut item: ItemImpl, options: ModuleOptions) -> syn::Result<TokenS
                     "a module function's parameters are named",
                 ));
             };
-            names.push(camel(&name.ident.to_string()));
+            names.push(param_name(&name.ident)?);
             sources.push(Source::Js(params.len()));
             params_ts.push(param_ts(ty, &arg.attrs)?);
             params.push(ty);
@@ -2774,11 +2851,7 @@ fn overloads(f: &ImplItemFn) -> syn::Result<(Vec<TokenStream2>, Vec<TokenStream2
                     "an overload's parameters are named: `fn(path: String)`",
                 ));
             };
-            params.push((
-                camel(&name.to_string()),
-                &arg.ty,
-                param_ts(&arg.ty, &arg.attrs)?,
-            ));
+            params.push((param_name(name)?, &arg.ty, param_ts(&arg.ty, &arg.attrs)?));
         }
         let mut optional = vec![false; params.len()];
         for i in (0..params.len()).rev() {
@@ -2926,6 +2999,18 @@ mod module_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reserved_word_does_not_name_a_parameter() {
+        let ident = |s: &str| syn::Ident::new(s, proc_macro2::Span::call_site());
+        let raw = |s: &str| syn::Ident::new_raw(s, proc_macro2::Span::call_site());
+        assert_eq!(super::param_name(&ident("old_text")).unwrap(), "oldText");
+        assert_eq!(super::param_name(&raw("type")).unwrap(), "type");
+        assert!(super::param_name(&ident("new")).is_err());
+        assert!(super::param_name(&raw("default")).is_err());
+        // `this_` is `this` in JS.
+        assert!(super::param_name(&ident("this_")).is_err());
+    }
+
     /// The TS doc of a doc comment of `lines`.
     fn ts(lines: &[&str]) -> String {
         let attrs: Vec<syn::Attribute> = lines

@@ -61,6 +61,12 @@ observes the session's updated `composing` value and any committed text, so an a
 while composition is active and release it when it ends. Starting or canceling composition can keep the document
 and its revision unchanged; `onChange` reports document edits.
 
+When the app changes the text an input method composes into while it composes in a view (`clearContent()` or
+`setContent()` from a chat composer's Send button, a `dispatch` that replaces the text around the caret), the composition ends
+there, as the platform's text views end it when their text is set: `onCompositionChange` reports `false`, and the text
+being composed is dropped rather than typed into the new content later. Text the input method already committed is in
+the document as usual, and a change elsewhere in the document leaves the composition going.
+
 `onReadonlyInput()` fires when someone types into an editor that cannot be edited (`editable={false}`,
 the editor's `editable: false` / `setEditable(false)`, or a plugin's `editable`), which stays out of the document: a hardware keyboard's characters, a software keyboard's
 typing and an input method's commit, once per change. An app can use it to offer editing, as a
@@ -232,15 +238,17 @@ A copy or cut puts the selection on the clipboard in two forms at once, as Prose
 `markdown` extension's `copyAsMarkdown`) and as HTML written by the schema's `renderHTML`, which mail, documents and
 other editors paste with its formatting. The HTML marks the copied slice (`data-pm-slice`), so a paste into a
 `RichEditor` gets the same nodes back, mentions and other inline nodes included, a part of a list item stays a part of
-one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. A Rust plugin changes what
-is copied with `transform_copied`.
+one, and spaces are kept. Pasted HTML from elsewhere is read by the schema's parse rules. Text pasted without
+formatting (a clipboard with text alone) takes a format turned on or off with nothing selected (a toolbar's Bold just
+before the paste), as typed text does, and otherwise the format where it goes in; a paste with formatting keeps its
+own. A Rust plugin changes what is copied with `transform_copied`.
 
 ### Pasted and dropped files
 
 Files reach the app, which decides what they become (an image node, an attachment, a link to an uploaded copy); the
 editor inserts nothing for them and keeps its selection, where the app inserts what it makes of them. A paste of
 images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
-their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. Set `pasteMaxSize` in bytes to limit which
+their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. On native platforms, receiving the event grants read access to those exact local paths, as with a paste into an `Input`. Set `pasteMaxSize` in bytes to limit which
 files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
 On the desktops, files or web links dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes, links }`, as a [view's file drops](./view.md#desktop-file-drops)
@@ -343,7 +351,9 @@ const canIndent = editor.can(sinkListItem("listItem"));
 When `insertContent` receives text, Markdown or JSON, the content opens at its edges and fits where it goes: at a
 caret in text, one paragraph joins the text around it, while lists, tables and other blocks that cannot fit inline
 remain blocks. An HTML string follows Tiptap's `insertContent`: bare text or inline markup joins the text, and
-explicit block elements insert as blocks.
+explicit block elements insert as blocks. A block put where only inline content fits, inside a node that cannot be
+split without making up the content its halves require (`details`, whose summary line holds text alone), goes after
+that node instead: the fold stays one fold and the block is placed next to it.
 
 Positions count as ProseMirror's do: a text counts its UTF-16 code units, a leaf node one, a node with content its
 two boundaries. Anything that must outlive edits keeps an id in a node's attributes or a mark. A position query
@@ -775,6 +785,11 @@ before the summary, opens or closes it. The fold is the view's, not an edit: it 
 step, does not mark the document changed, and a read-only editor folds too. What a closed block
 does not draw it does not take the caret into — a caret inside one goes to the end of its summary
 line, and a key that would step into it stops at the summary.
+
+A fold that holds nothing — an empty summary line and an empty body — is deleted by Backspace from
+anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
+content, so the whole block goes. A paragraph takes its place, joined into the textblock before
+when there is one, which takes the caret.
 
 ## Tables
 

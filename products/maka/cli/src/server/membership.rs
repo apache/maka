@@ -50,6 +50,9 @@ pub(crate) struct Membership {
     pub(crate) server_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) server_urls: Vec<String>,
+    /// Origins supplied at join can be absent from the Server's own advertisements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    join_urls: Vec<String>,
     pub(crate) host_token: String,
     pub(crate) relay_urls: Vec<RelayEndpoint>,
     pub(crate) relay_auth_token: Option<String>,
@@ -226,6 +229,16 @@ impl Membership {
         .await??)
     }
 
+    fn merged_server_urls(&self, reported: &[String]) -> Vec<String> {
+        let mut urls = dedupe_server_urls(&self.server_url, reported, self.allow_insecure_http);
+        for url in &self.join_urls {
+            if !urls.contains(url) {
+                urls.push(url.clone());
+            }
+        }
+        urls
+    }
+
     pub(crate) async fn refresh_server_urls<O: Borrow<RootOwner> + Send + 'static>(
         &mut self,
         root: O,
@@ -234,7 +247,7 @@ impl Membership {
         if self.ephemeral || reported.is_empty() {
             return Ok(false);
         }
-        let merged = dedupe_server_urls(&self.server_url, &reported, self.allow_insecure_http);
+        let merged = self.merged_server_urls(&reported);
         if merged == self.server_urls {
             return Ok(false);
         }
@@ -264,11 +277,7 @@ impl Membership {
         let mut changed = self.server_url != winner_url;
         self.server_url = winner_url;
         if !health.server_urls.is_empty() {
-            let merged = dedupe_server_urls(
-                &self.server_url,
-                &health.server_urls,
-                self.allow_insecure_http,
-            );
+            let merged = self.merged_server_urls(&health.server_urls);
             if merged != self.server_urls {
                 self.server_urls = merged;
                 changed = true;
@@ -363,13 +372,8 @@ pub(crate) async fn enroll(
     membership.no_mirror = request.no_mirror;
     membership.no_config_sync = request.no_config_sync;
     membership.allow_insecure_http = request.allow_insecure_http;
-    let mut extras = membership.server_urls.clone();
-    extras.extend(candidates);
-    membership.server_urls = dedupe_server_urls(
-        &membership.server_url,
-        &extras,
-        membership.allow_insecure_http,
-    );
+    membership.join_urls = candidates;
+    membership.server_urls = membership.merged_server_urls(&membership.server_urls);
     membership.relays()?;
     Ok((membership, device_token))
 }
@@ -457,6 +461,7 @@ impl Membership {
             peer_id,
             server_url: server_url.to_owned(),
             server_urls: joined.server_urls,
+            join_urls: Vec::new(),
             host_token: joined.host_token,
             relay_urls: joined.relay_urls,
             relay_auth_token: joined.directory.relay_auth_token,

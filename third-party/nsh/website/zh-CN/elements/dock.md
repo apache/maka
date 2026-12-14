@@ -200,6 +200,26 @@ let area!: DockAreaRef;
 
 锁定的区域、放大的区域，以及中心区域里旁边没有其他内容的组的最后一个面板，都不能拖动。停靠区的最后一个面板可以拖出：之后停靠区保留 `open` 状态和尺寸，但不占空间，也不再接收拖放，直到用 `addPanel` 再加入面板。
 
+### 把标签页拖出窗口
+
+在桌面平台（macOS、Windows、Linux）上，标签页拖出区域所在的窗口并在窗口外松开时，布局不变，区域报告 `onPanelDropOutside`，带上 `panel` 和指针松开处的屏幕坐标 `screenPoint`（Linux 上为 `null`，GTK 不告诉窗口它在屏幕上的位置）。拆出面板由应用自己完成：用 [`Window.open`](../modules/nsh-desktop.md#windowopen) 打开一个窗口（有 `screenPoint` 时放在那里），在其中的区域显示这个面板，再从当前区域移除它（`removePanel`，和其他离开的面板一样会报告 `onPanelRemove`）。在窗口内松开但没落在任何组上、模态（`Dialog`）中的区域、锁定的区域，以及其他平台，都不报告；全屏窗口在它所在的显示器上没有窗口外的位置。不支持在两个窗口之间拖动，也不支持拖到其他应用。
+
+```tsx
+<DockArea
+  ref={area}
+  layout={layout()}
+  onLayoutChange={(e) => layout.set(e.layout)}
+  onPanelDropOutside={({ panel, screenPoint }) => {
+    Window.open(() => <PanelWindow panel={panel} />, {
+      id: `panel-${panel}`,
+      title: panel,
+      ...(screenPoint ? { defaultPosition: screenPoint } : {}),
+    });
+    area.removePanel(panel);
+  }}
+/>
+```
+
 <a id="docks"></a>
 
 ## 停靠区
@@ -277,7 +297,7 @@ const terminalOpen = signal(true);
 窄于 600 点的区域（在手机上、侧拉（Slide Over）中的 iPad 上、窄的桌面或浏览器窗口中，或宽窗口里的一个窄栏中）以单屏的方式呈现同一份布局，就像 iPad 的分栏视图会收起它的列、Material Design 的辅助窗格会变成底部面板：
 
 - 中心区域一次显示一个组，占满全部空间。它的标签栏列出中心区域的每个可见面板，选中另一个组的面板时，那个组成为显示的组。
-- 左、右停靠区是从各自边缘覆盖在中心区域之上的抽屉，宽度与停靠区相同；底部停靠区是与停靠区同高的底部面板。同一时间只显示一个，由应用呈现（`toggleDock`、`setDockOpen`，同时收起另一个）；它滑入滑出，按下背景层、按 Escape 或返回时收起。进入紧凑方式时不显示任何一个。
+- 左、右停靠区是从各自边缘覆盖在中心区域之上的抽屉，宽度与停靠区相同；底部停靠区是与停靠区同高的底部面板。同一时间只显示一个，由应用呈现（`toggleDock`、`setDockOpen`，同时收起另一个）；它滑入滑出，按下背景层、按 Escape 或返回时收起。进入紧凑方式时不显示任何一个，但同一次改动中打开的停靠区除外（应用的 `compact` 随该停靠区打开而变为紧凑时，会立即呈现它）。
 - 拖动标签页（手指先长按，指针直接拖），可以在标签栏内调整它的顺序。
 
 两种呈现方式中每个面板都一直被放置，所以切换时保留它的内容。显示哪个抽屉或底部面板属于紧凑方式自己：布局的 `open` 属于完整方式，呈现或收起抽屉不会报告 `onLayoutChange`，所以区域重新变宽时，停靠区和之前完全一样。`onDockOpenChange` 两者都报告：完整方式中布局的 `open` 改变的停靠区，紧凑方式中显示或收起的抽屉或底部面板，以及切换呈现方式时显示状态改变的每个停靠区。在 `renderDock` 中，`open` 表示停靠区在当前呈现方式中是否显示。布局也是同一个值，所以跨过 600 点的区域（折叠屏展开、iPad 进入分屏、窗口或分栏调整大小）会让每个面板留在原处，应用只需保存一份布局。区域完成布局后由它的宽度决定（在此之前以窗口宽度代替），`compact` 代替宽度选择呈现方式。抽屉、底部面板和背景层是由应用设置样式的部件（`drawerClass`、`sheetClass`、`backdropClass`），和区域的其他部分一样。
@@ -340,6 +360,7 @@ const terminalOpen = signal(true);
 | `onPanelRemove` | `.on_panel_remove(\|panel: &PanelId\| ..)` | `{ panel }`：面板永久离开了区域：被关闭、被移除，或不在新的布局中。移动的面板不会收到它。 |
 | `onZoomChange` | `.on_zoom_change(\|panel: &Option<PanelId>\| ..)` | 一个组放大或还原：`{ panel }`，它显示的面板，或 `null`。 |
 | `onDockOpenChange` | `.on_dock_open_change(\|e: &DockAreaEvent\| ..)`（`DockOpenChange(placement, open)`） | `{ placement, open }`：停靠区显示或隐藏了：完整方式中它布局的 `open` 改变，紧凑方式中它的抽屉或底部面板被显示或收起，或者呈现方式切换了。 |
+| `onPanelDropOutside` | `.on_panel_drop_outside(\|e: &DockAreaEvent\| ..)`（`PanelDropOutside(panel, screen_point)`） | 仅桌面平台：`{ panel, screenPoint }`：标签页在区域所在窗口外松开。布局不变；`screenPoint` 是指针松开处的屏幕坐标（Linux 上为 `null`）。 |
 
 <a id="parts"></a>
 

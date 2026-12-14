@@ -182,12 +182,14 @@ impl Date {
     }
 
     /// A complete value in `format` (`chrono`'s, `"%Y/%m/%d"`), a range's
-    /// ends joined by ` - `.
+    /// ends joined by ` - `. None for an incomplete value, and for a format
+    /// `chrono` cannot write (an unknown specifier, a lone `%`).
     pub fn format(&self, format: &str) -> Option<SharedString> {
         match self {
-            Self::Single(Some(v)) => Some(v.format(format).to_string().into()),
+            Self::Single(Some(v)) => written(v.format(format)).map(Into::into),
             Self::Range(Some(a), Some(b)) => {
-                Some(format!("{} - {}", a.format(format), b.format(format)).into())
+                let (a, b) = (written(a.format(format))?, written(b.format(format))?);
+                Some(format!("{a} - {b}").into())
             }
             _ => None,
         }
@@ -212,6 +214,15 @@ impl Date {
             Self::Range(..) => Self::Range(Some(day), None),
         }
     }
+}
+
+/// `value` as text, or none when it cannot be written: `chrono`'s formatted
+/// values fail on a format they cannot follow, and `to_string` panics on it.
+pub(crate) fn written(value: impl std::fmt::Display) -> Option<String> {
+    use std::fmt::Write;
+    let mut text = String::new();
+    write!(text, "{value}").ok()?;
+    Some(text)
 }
 
 /// An ISO date (`2026-10-28`).
@@ -1361,18 +1372,54 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
     let config = grid.config;
     grid.bind_keys(changed.clone());
     grid.bind_pick_keys();
-    // A change of view takes the months' or the years' items away, and an
-    // item taken away hears no blur: the keyboard leaves that view here,
-    // its keys unbound, or they would stay bound over the next view.
+    // A change of view tears down the previous view's items without firing
+    // `on_blur`: release both grids' focus state here so their shortcuts
+    // unbind. Keep a pending `focus_to` when entering the day view (set before
+    // mount by `DatePicker` or by `choose`), clearing it when leaving.
     effect(move || {
-        let _ = grid.view.get();
+        let view = grid.view.get();
         untracked(|| {
             grid.picker_cell.replace(None);
             grid.picker_moving.replace(false);
+            grid.focused_cell.replace(None);
+            grid.moving.replace(false);
             batch(|| {
                 grid.pick_focus_to.set(None);
                 grid.picker_focused.set(false);
+                if view != Mode::Day {
+                    grid.focus_to.set(None);
+                }
+                grid.days_focused.set(false);
             });
+        });
+    });
+    // Shrinking `number_of_months` drops trailing months' day cells without
+    // firing `on_blur`, while earlier months reconcile in place and keep their
+    // focus: release day-grid focus only if the focused cell belonged to a
+    // dropped month, and drop any pending `focus_to` outside the shown months.
+    effect(move || {
+        let months = grid.months() as usize;
+        untracked(|| {
+            let limit = months.saturating_mul(CELLS);
+            let dropped_focus = grid.focused_cell.get().is_some_and(|id| id >= limit);
+            let dropped_target = grid
+                .focus_to
+                .get_untracked()
+                .is_some_and(|day| !grid.shows(day));
+            if dropped_focus {
+                grid.focused_cell.replace(None);
+                grid.moving.replace(false);
+            }
+            if dropped_focus || dropped_target {
+                batch(|| {
+                    if dropped_target {
+                        grid.focus_to.set(None);
+                    }
+                    if dropped_focus {
+                        grid.days_focused.set(false);
+                    }
+                });
+            }
         });
     });
     // Leaving the months or the years forgets where the keyboard was
@@ -2352,6 +2399,25 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn a_format_chrono_cannot_write_gives_no_text() {
+        let day = d(2025, 2, 10);
+        assert_eq!(
+            Date::Single(Some(day)).format("%Y/%m/%d").as_deref(),
+            Some("2025/02/10")
+        );
+        // An unknown specifier, one a date has no value for (a zone) and a
+        // lone `%` make `chrono`'s `Display` fail.
+        for format in ["%Q", "%Z", "%"] {
+            assert_eq!(Date::Single(Some(day)).format(format), None, "{format}");
+            assert_eq!(
+                Date::Range(Some(day), Some(day)).format(format),
+                None,
+                "{format}"
+            );
+        }
     }
 
     #[test]

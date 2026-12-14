@@ -10,6 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
+        mpsc,
     },
 };
 
@@ -93,6 +94,45 @@ impl Density {
 /// [`TextEngine`] backed by Android's `StaticLayout`.
 pub(crate) struct AndroidTextEngine {
     pub(crate) density: Density,
+    /// The threads that prepare a batch's texts beside this one
+    /// ([`TextEngine::prepare_batch`]); empty on those threads themselves.
+    workers: Vec<mpsc::Sender<Job>>,
+}
+
+/// Work for a text worker, given the worker's own engine.
+type Job = Box<dyn FnOnce(&AndroidTextEngine) + Send>;
+
+impl AndroidTextEngine {
+    /// An engine with its text workers: up to [`BATCH_THREADS`] − 1
+    /// threads, started now and attached to the VM for good, so that a
+    /// batch pays neither a thread start nor an attach. (Starting and
+    /// attaching three threads per batch made a page's first, cold batch
+    /// slower than preparing it on one thread.) They end with the engine.
+    pub(crate) fn new(density: Density) -> Self {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(BATCH_THREADS);
+        let workers = (1..threads)
+            .filter_map(|i| {
+                let (jobs, inbox) = mpsc::channel::<Job>();
+                let engine = Self {
+                    density: density.clone(),
+                    workers: Vec::new(),
+                };
+                std::thread::Builder::new()
+                    .name(format!("nsh-text-{i}"))
+                    .spawn(move || {
+                        with_env(|_| Ok(()));
+                        for job in inbox {
+                            job(&engine);
+                        }
+                    })
+                    .ok()
+                    .map(|_| jobs)
+            })
+            .collect();
+        Self { density, workers }
+    }
 }
 
 /// Android Paint feature syntax, with explicit settings overriding variants.
@@ -195,6 +235,8 @@ fn prepare_options(
             s.background.map_or(0.0, |b| b.radius.0),
             s.background.map_or(0.0, |b| b.top.0),
             s.background.map_or(0.0, |b| b.bottom.0),
+            // `verticalAlign` of the spans it is in (`TextLayouts.Shift`).
+            s.baseline_shift.0,
         ]);
     }
     // Alignment, writing direction (0 from the content, 1 left to
@@ -216,8 +258,9 @@ fn prepare_options(
     let shadow = text.shadow;
     let strut = text.paragraph_strut_or_first();
     // Offset, width, height, `verticalAlign` (0 baseline, 1 text top,
-    // 2 text bottom, 3 middle) and how far below its top its own
-    // baseline is (the first baseline of the text in it; negative: it has none):
+    // 2 text bottom, 3 middle), how far below its top its own
+    // baseline is (the first baseline of the text in it; negative: it has none)
+    // and how far the baseline it stands on is raised (`AttachmentAlignments::shift`):
     // `TextLayouts.Attachment` places it as
     // `AttachmentAlignments::ascent` does, with the run's font metrics.
     let attachments: Vec<f32> = text
@@ -225,13 +268,27 @@ fn prepare_options(
         .iter()
         .flat_map(|a| {
             let align = match alignments.get(a.index) {
-                nsh_core::VerticalAlign::Baseline => 0.0,
                 nsh_core::VerticalAlign::TextTop => 1.0,
                 nsh_core::VerticalAlign::TextBottom => 2.0,
                 nsh_core::VerticalAlign::Middle => 3.0,
+                // The core stores the baseline shifts as the baseline with
+                // a shift (`AttachmentAlignments::shift`).
+                nsh_core::VerticalAlign::Baseline
+                | nsh_core::VerticalAlign::Sub
+                | nsh_core::VerticalAlign::Super
+                | nsh_core::VerticalAlign::Length(_)
+                | nsh_core::VerticalAlign::Percent(_) => 0.0,
             };
             let baseline = alignments.baseline(a.index).map_or(-1.0, |b| b.0.max(0.0));
-            [a.index as f32, a.width.0, a.height.0, align, baseline]
+            let shift = alignments.shift(a.index).0;
+            [
+                a.index as f32,
+                a.width.0,
+                a.height.0,
+                align,
+                baseline,
+                shift,
+            ]
         })
         .collect();
     Prepared(with_env(|env| {
@@ -293,6 +350,12 @@ fn prepare_options(
     }))
 }
 
+/// How many threads prepare a batch of texts ([`TextEngine::prepare_batch`]).
+const BATCH_THREADS: usize = 4;
+/// Below this many texts a batch is prepared on the engine thread alone:
+/// handing chunks to the workers would cost more than it saves.
+const MIN_PARALLEL_BATCH: usize = 24;
+
 impl TextEngine for AndroidTextEngine {
     type Prepared = Prepared;
 
@@ -315,6 +378,71 @@ impl TextEngine for AndroidTextEngine {
         options: &nsh_core::TextOptions,
     ) -> Prepared {
         prepare_options(self, text, alignments, options.indent)
+    }
+
+    /// Prepares on up to [`BATCH_THREADS`] threads: the engine thread and
+    /// its text workers. Preparing (span objects, `PrecomputedText`, i.e.
+    /// shaping) is most of a text's cost on Android, and texts do not
+    /// depend on each other. Each is measured at its natural width there
+    /// too, which builds the `StaticLayout` a text that fits keeps, so the
+    /// layout's own measurements of it find it built.
+    fn prepare_batch(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
+        fn warm(
+            engine: &AndroidTextEngine,
+            text: &AttributedText,
+            alignments: &nsh_core::AttachmentAlignments,
+            indent: Option<Points>,
+        ) -> Prepared {
+            let prepared = prepare_options(engine, text, alignments, indent);
+            engine.measure(&prepared, None);
+            prepared
+        }
+        let here =
+            |t: &nsh_core::PrepareRequest<'_>| warm(self, t.text, t.alignments, t.options.indent);
+        if self.workers.is_empty() || texts.len() < MIN_PARALLEL_BATCH {
+            return texts.iter().map(here).collect();
+        }
+        let chunk = texts.len().div_ceil(self.workers.len() + 1);
+        let mut chunks = texts.chunks(chunk);
+        let first = chunks.next().unwrap_or_default();
+        let (done, results) = mpsc::channel::<(usize, Vec<Prepared>)>();
+        // The workers' chunks, copied: a job outlives this borrow as far as
+        // the compiler can tell.
+        let others: Vec<_> = chunks
+            .zip(&self.workers)
+            .enumerate()
+            .map(|(i, (c, worker))| {
+                let owned: Vec<_> = c
+                    .iter()
+                    .map(|t| (t.text.clone(), t.alignments.clone(), t.options.indent))
+                    .collect();
+                let done = done.clone();
+                let _ = worker.send(Box::new(move |engine: &AndroidTextEngine| {
+                    let prepared = owned
+                        .iter()
+                        .map(|(text, alignments, indent)| warm(engine, text, alignments, *indent))
+                        .collect();
+                    let _ = done.send((i, prepared));
+                }));
+                c
+            })
+            .collect();
+        drop(done);
+        let mut out: Vec<Prepared> = first.iter().map(here).collect();
+        let mut parts: Vec<Option<Vec<Prepared>>> = others.iter().map(|_| None).collect();
+        // Ends once every job has answered or was dropped unrun.
+        for (i, prepared) in results {
+            parts[i] = Some(prepared);
+        }
+        for (c, part) in others.into_iter().zip(parts) {
+            // A worker that is gone: its chunk on this thread.
+            out.extend(part.unwrap_or_else(|| c.iter().map(here).collect()));
+        }
+        out
+    }
+
+    fn prepares_in_batches(&self) -> bool {
+        true
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -547,16 +675,17 @@ impl TextEngine for AndroidTextEngine {
         let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
             .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        let weight = i32::from(font_weight(&font));
+        let (min_weight, max_weight) = weight_range(&font);
         let italic = font_is_italic(&font);
         let error: Option<String> = with_env(|env| {
             let j = java();
             let family = env.new_string(&family)?;
             let bytes = env.byte_array_from_slice(data)?;
-            let args: [jvalue; 4] = [
+            let args: [jvalue; 5] = [
                 JValue::Object(&family).as_jni(),
                 JValue::Object(&bytes).as_jni(),
-                JValue::Int(weight).as_jni(),
+                JValue::Int(min_weight.into()).as_jni(),
+                JValue::Int(max_weight.into()).as_jni(),
                 JValue::Bool(italic.into()).as_jni(),
             ];
             // SAFETY: matches the signature checked in `java::init`.
@@ -636,6 +765,25 @@ fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Opti
 fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
     use skrifa::raw::TableProvider as _;
     font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// The weights a font covers: its `wght` axis for a variable font, else its
+/// one OS/2 weight.
+fn weight_range(font: &skrifa::FontRef<'_>) -> (u16, u16) {
+    use skrifa::MetadataProvider as _;
+    let weight = font_weight(font);
+    font.axes()
+        .iter()
+        .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
+        .map(|a| {
+            let (lo, hi) = (
+                a.min_value().round().clamp(1.0, 1000.0),
+                a.max_value().round().clamp(1.0, 1000.0),
+            );
+            (lo as u16, hi as u16)
+        })
+        .filter(|(lo, hi)| lo < hi)
+        .unwrap_or((weight, weight))
 }
 
 /// Whether a font is italic: OS/2 says so, or its `post` italic angle is

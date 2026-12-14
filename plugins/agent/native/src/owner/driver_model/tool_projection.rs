@@ -116,7 +116,7 @@ impl DriverModel {
                     &archived,
                     is_error,
                     view.spec.language,
-                    modalities,
+                    self.media_projection(modalities),
                     &self.resources,
                     &self.cancellation,
                 )
@@ -194,7 +194,7 @@ impl DriverModel {
             ),
             &body,
             view.spec.language,
-            modalities,
+            self.media_projection(modalities),
             &self.resources,
             &self.cancellation,
         )
@@ -290,7 +290,7 @@ impl DriverModel {
                 &archived,
                 is_error,
                 language,
-                modalities,
+                self.media_projection(modalities),
                 &self.resources,
                 &self.cancellation,
             )

@@ -1,10 +1,10 @@
 ---
 title: 标准模块
-description: "十一个 Node 风格的标准模块：固定版本的 LLRT 工具模块，以及经能力检查的文件、进程和网络。"
+description: "十一个面向 TSX 层的标准模块：固定版本的 LLRT 工具模块，以及经能力检查的文件、进程和网络。"
 order: 14.5
 ---
 
-Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 代码使用 Rust 自己的库：见[在 Rust 中](#在-rust-中)）：与 gpui-shell 兼容的 Node 风格接口，运行在应用的 VM 中，由 NSH 的原生运行时实现，能力检查在 Rust 中进行。`.nsh/types` 中的 TypeScript 声明与模块由同一份规格生成，类型所示即运行时所导出。
+Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 代码使用 Rust 自己的库：见[在 Rust 中](#在-rust-中)）。它们基于 JS 为 TSX 层提供基础开发能力，运行在应用的 VM 中，由 NSH 的原生运行时实现，能力检查在 Rust 中进行。部分名称和形状沿用 Node.js 是因为大家熟悉，但它们不是 Node.js 兼容层：只覆盖应用需要的能力，NSH 不会为了让 Node 包原样运行而增加 API。`.nsh/types` 中的 TypeScript 声明与模块由同一份规格生成，类型所示即运行时所导出。
 
 | 模块 | 导出 |
 |---|---|
@@ -16,7 +16,7 @@ Native Shell 为 TSX 提供十一个标准模块，按裸模块名导入（Rust 
 | `os` | `platform()`、`arch()`、`homedir()`、`EOL`、默认导出 |
 | `console` | 默认导出：VM 的 `console`（`log`、`info`、`debug`、`warn`、`error`） |
 | `fs/promises` | `readFile`、`writeFile`、`readdir`、`exists`、`mkdir`、`rename`、`unlink`、`rmdir`、`stat`、`lstat`、`readlink`、默认导出 |
-| `process` | `run`、`spawn`、`exit`、`platform`、`arch`、`nextTick`、`ChildProcess`、默认导出；默认导出对象还有 `env` 和 `dataDir`，它也是全局 `process` |
+| `process` | `run`、`spawn`、`exit`、`platform`、`arch`、`nextTick`、`ChildProcess`、默认导出；默认导出对象还有 `env`、`dataDir` 和 `cacheDir`，它也是全局 `process` |
 | `net` | `connect`、`Socket`、默认导出 |
 | `websocket` | `connect(url, options?)` 解析为 `WebSocketConnection`（`read`、`write`、`close(code?, reason?)`、`closeCode`、`closeReason`）、`WebSocketConnection`、default；原生宿主上另有全局 `WebSocket` 构造器 |
 
@@ -53,7 +53,7 @@ Rust 代码用 Rust 标准库和 crates.io 完成同样的工作，作为应用�
 - `ChildProcess` 的监听器收到事件的内容：输出文本，或退出时的 `{ code, signal }`（由运行时结束子进程时还带有 `error`）。`on` 返回子进程本身。`run` 以 `{ code, signal, stdout, stderr }` 完成：即 gpui-shell 的输出，加上结束子进程的信号。
 - 子进程的环境是宿主的一小组变量加上应用获授权的变量名；它在应用的数据目录中运行，或在 `fs.write` 根目录内的 `cwd` 中运行（见[进程](#进程)）。
 - `process.platform`、`process.arch`、`os.platform()` 和 `os.arch()` 给出 Rust 的 `std::env::consts` 名称，与 gpui-shell 一致：`"macos"`、`"windows"`、`"linux"`、`"ios"`、`"android"`；`"aarch64"`、`"x86_64"`（见[系统元数据](#系统元数据与日志)）。
-- 宿主没有数据目录时 `process.dataDir` 为 `null`；`process.exit` 请求宿主关闭当前应用界面。
+- 宿主没有数据目录时 `process.dataDir` 为 `null`，没有缓存目录时（Web、关闭磁盘缓存）`process.cacheDir` 为 `null`，它就是 `${cacheDir}` 所指的路径；`process.exit` 请求宿主关闭当前应用界面。
 - 限制是每个接口的一部分：大小、数量和超时在下面各模块中列出。
 
 ## 失败

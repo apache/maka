@@ -4,7 +4,12 @@
 /// A height a bottom sheet rests at (`detents`; TS `SheetDetent`): the
 /// core's, which dialogs presented as iOS sheets take too.
 pub use nsh_core::SheetDetent;
-use nsh_core::{AccessibilityActionDef, AccessibilityValue, element::Style, prelude::*};
+use nsh_core::{
+    AccessibilityActionDef, AccessibilityValue,
+    element::{Style, os},
+    platform::Os,
+    prelude::*,
+};
 
 use crate::{
     popup::{
@@ -259,7 +264,8 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     // Detents make their own translation and fade, only while the sheet
     // shows with some (`Detents::graph`): a sheet without them makes no
     // more of the graph than the nodes above.
-    let detents = Detents::new(&props, cx, motion);
+    let presented_height = signal(None::<Points>);
+    let detents = Detents::new(&props, cx, motion, presented_height);
     let swipe = move || props.close_on_swipe.get() && props.side.get() == Placement::Bottom;
     let draggable = move || swipe() || detents.draggable();
     let was_swipe = stored(false);
@@ -279,6 +285,9 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     when(motion.shown, move || {
         // Placed in a toolbar, its content is still no part of it.
         leave_bar();
+        cleanup(move || {
+            presented_height.try_set(None);
+        });
         // The backdrop and the panel, bound to the translation and fade of
         // a sheet with detents or without: whether it has some changes
         // which, and makes them again.
@@ -296,6 +305,10 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {
+                    // Ignore presses while the sheet is still mounted for its exit motion.
+                    if !open.get_untracked() {
+                        return;
+                    }
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_backdrop_press.get_untracked() {
                         change(false, OpenChangeReason::BackdropPress);
@@ -449,7 +462,16 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .close_on_escape(false)
                 .close_on_swipe(false)
                 .auto_focus(props.auto_focus)
+                .when(os() == Os::Web, |modal| {
+                    modal.on_layout(move |frame: &Bounds<Points>| {
+                        presented_height.set(Some(frame.size.height));
+                    })
+                })
                 .on_cancel(move || {
+                    // Ignore Escape and back while the sheet is still mounted for its exit motion.
+                    if !open.get_untracked() {
+                        return;
+                    }
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_escape.get_untracked() {
                         change(false, OpenChangeReason::Cancel);
@@ -495,13 +517,18 @@ struct Detents {
 }
 
 impl Detents {
-    fn new(props: &SheetProps, cx: Scope<SheetEvent>, motion: SheetMotion) -> Self {
+    fn new(
+        props: &SheetProps,
+        cx: Scope<SheetEvent>,
+        motion: SheetMotion,
+        presented_height: Signal<Option<Points>>,
+    ) -> Self {
         let (side, list, detent) = (props.side, props.detents, props.detent);
         let heights = computed(move || {
             if side.get() != Placement::Bottom {
                 return Vec::new();
             }
-            let screen = window().height;
+            let screen = presented_height.get().unwrap_or_else(|| window().height);
             let room = screen - safe_area().top;
             list.get()
                 .iter()
@@ -888,6 +915,7 @@ impl Detents {
                     max: Some((count - 1) as f32),
                     now: at.map(|at| at as f32),
                     text: None,
+                    ..Default::default()
                 })
             })
             .accessibility_actions(vec![action("increment"), action("decrement")])

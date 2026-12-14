@@ -145,6 +145,7 @@ unsafe extern "system" fn procedure(
         }
         match message {
             WM_PAINT => {
+                let pin = &*pointer;
                 let mut paint: PAINTSTRUCT = zeroed();
                 let dc = BeginPaint(window, &mut paint);
                 let mut rect = RECT::default();
@@ -157,11 +158,11 @@ unsafe extern "system" fn procedure(
                     0,
                     rect.right,
                     rect.bottom,
-                    (*pointer).surface.dc,
+                    pin.surface.dc,
                     0,
                     0,
-                    (&(*pointer).picture).width,
-                    (&(*pointer).picture).height,
+                    pin.picture.width,
+                    pin.picture.height,
                     SRCCOPY,
                 );
                 EndPaint(window, &paint);

@@ -24,7 +24,8 @@ pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
 use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
 use super::{BotOutboxRead, Owner};
 use maka_agent_api::contract::{
-    BotOpened, BotRejection, InteractionRejection, InteractionResult, SendRejection, SendResult,
+    AttachmentRejection, AttachmentUploadResult, BotMessage, BotOpened, BotRejection,
+    InteractionRejection, InteractionResult, SendRejection, SendResult,
 };
 use maka_agent_facts::{
     configuration::ModelSelection,
@@ -32,11 +33,12 @@ use maka_agent_facts::{
     interaction::{InteractionAnswer, InteractionRecord, InteractionRequest},
     language::Language,
 };
-use maka_agent_state::queue::MessageResolution;
-use maka_capabilities::call::{Attachments, Identity};
+use maka_agent_state::{artifacts::SessionScope, queue::MessageResolution};
+use maka_capabilities::call::{Attachments, Identity, immutable_bytes};
 use maka_config::channels::{
-    FeedbackStage, InboxFinalStatus, InteractionDelivery, InteractionEnqueueResult, PendingInbox,
-    WorkerAccount, derive_respond_operation_id,
+    ChannelAttachmentRef, ChannelMediaCapabilities, FeedbackStage, InboxFinalStatus,
+    InteractionDelivery, InteractionEnqueueResult, MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE,
+    PendingInbox, WorkerAccount, derive_respond_operation_id, format_degraded_attachment_notice,
 };
 use maka_event_log::{CommitTopic, root_store::RootSubscription};
 use maka_plugin_core::{
@@ -44,6 +46,7 @@ use maka_plugin_core::{
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -54,6 +57,32 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const BRIDGE_FALLBACK_POLL: Duration = Duration::from_secs(5);
+
+fn derive_upload_operation_id(inbox_operation_id: Uuid, index: usize) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"maka.channel.upload.v1\0");
+    hasher.update(inbox_operation_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((index as u64).to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn combine_text_and_notes(text: &str, notes: &[String]) -> String {
+    if notes.is_empty() {
+        return text.to_owned();
+    }
+    let joined = notes.join("\n");
+    if text.trim().is_empty() {
+        joined
+    } else {
+        format!("{text}\n\n{joined}")
+    }
+}
 
 enum TurnState {
     Pending,
@@ -229,6 +258,7 @@ impl Owner {
     async fn channel_supervisor(self: Arc<Self>) {
         let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
+        let mut configuration_unavailable = false;
         loop {
             if let Some(rx) = config_changes.as_mut() {
                 rx.borrow_and_update();
@@ -247,6 +277,7 @@ impl Owner {
                 .await
             {
                 Ok(accounts) => {
+                    configuration_unavailable = false;
                     let obsolete: Vec<_> = running
                         .iter()
                         .filter(|(id, worker)| {
@@ -290,7 +321,12 @@ impl Owner {
                             tracing::error!("Channel bridge worker cleanup failed");
                         }
                     }
-                    tracing::error!("Channel configuration unavailable; bridge workers stopped");
+                    if !configuration_unavailable {
+                        configuration_unavailable = true;
+                        tracing::error!(
+                            "Channel configuration unavailable; bridge workers stopped"
+                        );
+                    }
                 }
             }
             tokio::select! {
@@ -440,6 +476,18 @@ impl Owner {
         operation: Uuid,
         stop: &CancellationToken,
     ) -> Result<Value, BackendError> {
+        self.channel_mutation_with_attachments(method, input, operation, Attachments::new(), stop)
+            .await
+    }
+
+    async fn channel_mutation_with_attachments(
+        &self,
+        method: &str,
+        input: Value,
+        operation: Uuid,
+        attachments: Attachments,
+        stop: &CancellationToken,
+    ) -> Result<Value, BackendError> {
         let target = ServiceTarget::Export {
             name: maka_agent_api::EXPORT.into(),
         };
@@ -474,7 +522,7 @@ impl Owner {
                     input,
                     operation,
                     json!({ "channel": true }),
-                    Attachments::new(),
+                    attachments,
                 )
                 .map_err(BackendError::Transient)?
                 .await
@@ -584,25 +632,248 @@ impl Owner {
 
     async fn channel_send_message(
         &self,
+        account: &WorkerAccount,
         session_id: &str,
-        text: &str,
-        operation: Uuid,
+        pending: &PendingInbox,
         stop: &CancellationToken,
     ) -> Result<String, BackendError> {
+        let mut uploaded_ids = Vec::new();
+        let mut fallback_notes = Vec::new();
+        for (idx, att) in pending.attachments.iter().enumerate() {
+            let loaded = self
+                .configuration
+                .channel_media_read_inbound(
+                    self.data_source.deployment,
+                    account.id,
+                    account.generation,
+                    att.media_id,
+                )
+                .await
+                .map_err(|error| BackendError::Transient(error.to_string()))?;
+            let Some((meta, bytes)) = loaded else {
+                fallback_notes.push(format_degraded_attachment_notice(
+                    &att.name,
+                    att.bytes,
+                    Some("unavailable"),
+                ));
+                continue;
+            };
+            let byte_len = bytes.len();
+            let (digest, bytes) = if byte_len > 256 * 1024 {
+                tokio::task::spawn_blocking(move || {
+                    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+                    (digest, bytes)
+                })
+                .await
+                .map_err(|error| BackendError::Transient(error.to_string()))?
+            } else {
+                let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
+                (digest, bytes)
+            };
+            let mut resources = Attachments::new();
+            resources.insert("file".into(), immutable_bytes(meta.name.clone(), bytes));
+            let upload_op = derive_upload_operation_id(pending.operation_id, idx);
+            let raw = self
+                .channel_mutation_with_attachments(
+                    "uploadAttachment",
+                    json!({
+                        "sessionId": session_id,
+                        "name": meta.name,
+                        "bytes": byte_len,
+                        "digest": digest,
+                    }),
+                    upload_op,
+                    resources,
+                    stop,
+                )
+                .await?;
+            let parsed: AttachmentUploadResult = serde_json::from_value(raw).map_err(|error| {
+                BackendError::Terminal(format!("channel_upload_response_invalid: {error}"))
+            })?;
+            match parsed {
+                AttachmentUploadResult::Uploaded { attachment } => {
+                    uploaded_ids.push(attachment.id);
+                }
+                AttachmentUploadResult::Rejected {
+                    reason: AttachmentRejection::InvalidFile,
+                } => {
+                    fallback_notes.push(format_degraded_attachment_notice(
+                        &att.name,
+                        att.bytes,
+                        Some("unsupported"),
+                    ));
+                }
+                AttachmentUploadResult::Rejected {
+                    reason: AttachmentRejection::Archived,
+                } => {
+                    return Err(BackendError::Terminal("agent_session_archived".into()));
+                }
+                AttachmentUploadResult::Rejected {
+                    reason: AttachmentRejection::Closed,
+                } => {
+                    return Err(BackendError::Transient("agent_session_closed".into()));
+                }
+            }
+        }
+        let message = combine_text_and_notes(&pending.text, &fallback_notes);
+        if message.trim().is_empty() && uploaded_ids.is_empty() {
+            return Err(BackendError::Terminal("channel_empty_message".into()));
+        }
         let mut payload = json!({
             "sessionId": session_id,
-            "message": text,
+            "message": message,
             "delivery": "queue",
         });
+        if !uploaded_ids.is_empty() {
+            payload["attachments"] = json!(uploaded_ids);
+        }
         if let Some(backend) = self.channel_default_backend(session_id).await? {
             payload["backend"] = serde_json::to_value(backend).map_err(|error| {
                 BackendError::Terminal(format!("channel_send_input_invalid: {error}"))
             })?;
         }
         let sent = self
-            .channel_mutation("send", payload, operation, stop)
+            .channel_mutation("send", payload, pending.operation_id, stop)
             .await?;
         parse_send_result(sent)
+    }
+
+    async fn prepare_channel_outbound(
+        &self,
+        account: &WorkerAccount,
+        session_id: &str,
+        chunk: &BotMessage,
+    ) -> Result<Option<(String, Vec<ChannelAttachmentRef>)>, String> {
+        let caps = ChannelMediaCapabilities::for_kind(&account.channel_kind);
+        let mut staged: Vec<ChannelAttachmentRef> = Vec::new();
+        let mut degraded_notes = Vec::new();
+        for att in &chunk.attachments {
+            if !caps.supports_outbound {
+                degraded_notes.push(format_degraded_attachment_notice(
+                    &att.name, att.bytes, None,
+                ));
+                continue;
+            }
+            if staged.len() >= MAX_CHANNEL_ATTACHMENTS_PER_MESSAGE {
+                degraded_notes.push(format_degraded_attachment_notice(
+                    &att.name,
+                    att.bytes,
+                    Some("attachment limit"),
+                ));
+                continue;
+            }
+            if att.bytes > caps.max_outbound_bytes {
+                degraded_notes.push(format_degraded_attachment_notice(
+                    &att.name,
+                    att.bytes,
+                    Some("too large"),
+                ));
+                continue;
+            }
+            let max_bytes = usize::try_from(caps.max_outbound_bytes).unwrap_or(usize::MAX);
+            let read_result = match self
+                .durable
+                .artifacts()
+                .with_content(
+                    SessionScope {
+                        owner: self.run_owner(),
+                        session: session_id.to_owned(),
+                    },
+                    att.id.clone(),
+                    move |_, reader| {
+                        use std::io::Read as _;
+                        let mut buf = Vec::new();
+                        let mut limited = reader.take(max_bytes as u64 + 1);
+                        limited.read_to_end(&mut buf)?;
+                        if buf.len() > max_bytes {
+                            return Ok::<_, std::io::Error>(None);
+                        }
+                        Ok(Some(buf))
+                    },
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(error) => {
+                    let cleanup: Vec<Uuid> = staged.iter().map(|a| a.media_id).collect();
+                    let _ = self
+                        .configuration
+                        .channel_media_cleanup(account.id, cleanup)
+                        .await;
+                    return Err(error.to_string());
+                }
+            };
+            let bytes = match read_result {
+                Some(Ok(Some(bytes))) if !bytes.is_empty() => bytes,
+                Some(Ok(None)) => {
+                    degraded_notes.push(format_degraded_attachment_notice(
+                        &att.name,
+                        att.bytes,
+                        Some("too large"),
+                    ));
+                    continue;
+                }
+                Some(Ok(Some(_))) | None => {
+                    degraded_notes.push(format_degraded_attachment_notice(
+                        &att.name,
+                        att.bytes,
+                        Some("unavailable"),
+                    ));
+                    continue;
+                }
+                Some(Err(err)) => {
+                    let cleanup: Vec<Uuid> = staged.iter().map(|a| a.media_id).collect();
+                    let _ = self
+                        .configuration
+                        .channel_media_cleanup(account.id, cleanup)
+                        .await;
+                    return Err(err.to_string());
+                }
+            };
+            let staged_name = maka_agent_facts::attachment::sanitize_attachment_filename(&att.name);
+            match self
+                .configuration
+                .channel_media_stage_outbound(
+                    self.data_source.deployment,
+                    account.id,
+                    account.generation,
+                    staged_name,
+                    att.mime_type.clone(),
+                    bytes,
+                )
+                .await
+            {
+                Ok(maka_config::channel_media::StageOutboundMedia::Staged(staged_ref)) => {
+                    staged.push(staged_ref);
+                }
+                Ok(maka_config::channel_media::StageOutboundMedia::CapacityReached) => {
+                    degraded_notes.push(format_degraded_attachment_notice(
+                        &att.name,
+                        att.bytes,
+                        Some("staging queue full"),
+                    ));
+                    continue;
+                }
+                Ok(maka_config::channel_media::StageOutboundMedia::Inactive) => {
+                    let cleanup: Vec<Uuid> = staged.iter().map(|a| a.media_id).collect();
+                    let _ = self
+                        .configuration
+                        .channel_media_cleanup(account.id, cleanup)
+                        .await;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    let cleanup: Vec<Uuid> = staged.iter().map(|a| a.media_id).collect();
+                    let _ = self
+                        .configuration
+                        .channel_media_cleanup(account.id, cleanup)
+                        .await;
+                    return Err(error.to_string());
+                }
+            }
+        }
+        let text = combine_text_and_notes(&chunk.text, &degraded_notes);
+        Ok(Some((text, staged)))
     }
 
     async fn channel_turn_state(
@@ -763,7 +1034,7 @@ impl Owner {
                 .as_ref()
                 .ok_or("channel_session_missing")?;
             let message_id = match self
-                .channel_send_message(session, &pending.text, pending.operation_id, stop)
+                .channel_send_message(account, session, &pending, stop)
                 .await
             {
                 Ok(message_id) => message_id,
@@ -840,7 +1111,13 @@ impl Owner {
                         )
                         .await;
                 }
-                if chunk.text.is_empty() {
+                let Some((text, staged_attachments)) = self
+                    .prepare_channel_outbound(account, session, chunk)
+                    .await?
+                else {
+                    return Ok(DispatchOutcome::Idle);
+                };
+                if text.is_empty() && staged_attachments.is_empty() {
                     self.configuration
                         .channel_inbox_advance(
                             deployment,
@@ -852,20 +1129,39 @@ impl Owner {
                         )
                         .await
                         .map_err(|error| error.to_string())?;
-                } else if !self
-                    .configuration
-                    .channel_outbox_enqueue(
-                        deployment,
-                        account.id,
-                        account.generation,
-                        pending.sequence,
-                        chunk.sequence,
-                        chunk.text.clone(),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
-                    return Ok(DispatchOutcome::Idle);
+                } else {
+                    let cleanup_ids: Vec<Uuid> =
+                        staged_attachments.iter().map(|a| a.media_id).collect();
+                    let enqueued = self
+                        .configuration
+                        .channel_outbox_enqueue(
+                            deployment,
+                            account.id,
+                            account.generation,
+                            pending.sequence,
+                            chunk.sequence,
+                            text,
+                            staged_attachments,
+                        )
+                        .await
+                        .map_err(|error| error.to_string());
+                    match enqueued {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = self
+                                .configuration
+                                .channel_media_cleanup(account.id, cleanup_ids)
+                                .await;
+                            return Ok(DispatchOutcome::Idle);
+                        }
+                        Err(err) => {
+                            let _ = self
+                                .configuration
+                                .channel_media_cleanup(account.id, cleanup_ids)
+                                .await;
+                            return Err(err);
+                        }
+                    }
                 }
             } else {
                 self.configuration
@@ -968,7 +1264,7 @@ impl Owner {
         let mut last_call: Option<(&str, bool)> = None;
         let mut skipped_through = None;
         for chunk in &outbox.messages {
-            let proactive = if chunk.text.is_empty() {
+            let proactive = if chunk.text.is_empty() && chunk.attachments.is_empty() {
                 false
             } else if let Some((prev_id, prev_proactive)) = last_call
                 && prev_id == chunk.message_id
@@ -986,8 +1282,19 @@ impl Owner {
                 skipped_through = Some(chunk.sequence);
                 continue;
             }
+            let Some((text, staged_attachments)) = self
+                .prepare_channel_outbound(account, &bot_session, chunk)
+                .await?
+            else {
+                return Ok(DispatchOutcome::Idle);
+            };
+            if text.is_empty() && staged_attachments.is_empty() {
+                skipped_through = Some(chunk.sequence);
+                continue;
+            }
             skipped_through = None;
-            if !self
+            let cleanup_ids: Vec<Uuid> = staged_attachments.iter().map(|a| a.media_id).collect();
+            let enqueued = self
                 .configuration
                 .channel_proactive_enqueue(
                     deployment,
@@ -995,12 +1302,27 @@ impl Owner {
                     account.generation,
                     bot_session.clone(),
                     chunk.sequence,
-                    chunk.text.clone(),
+                    text,
+                    staged_attachments,
                 )
                 .await
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(DispatchOutcome::Idle);
+                .map_err(|error| error.to_string());
+            match enqueued {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self
+                        .configuration
+                        .channel_media_cleanup(account.id, cleanup_ids)
+                        .await;
+                    return Ok(DispatchOutcome::Idle);
+                }
+                Err(err) => {
+                    let _ = self
+                        .configuration
+                        .channel_media_cleanup(account.id, cleanup_ids)
+                        .await;
+                    return Err(err);
+                }
             }
         }
         if let Some(through) = skipped_through
@@ -1402,6 +1724,7 @@ impl Owner {
                 pending.sequence,
                 1,
                 reply_text,
+                Vec::new(),
             )
             .await
             .map_err(|error| error.to_string())?
@@ -1475,6 +1798,9 @@ impl Owner {
                 after_sequence = last.sequence;
             }
             for pending in page {
+                if !pending.attachments.is_empty() {
+                    continue;
+                }
                 let key = (pending.conversation_id.clone(), pending.sender_id.clone());
                 let mut addressable = Vec::new();
                 for item in &collected.assigned {
@@ -2283,6 +2609,23 @@ mod tests {
             }
             return send_user(n, "wake", &[&format!("proactive {kind} done")]);
         }
+        if let Some(pos) = latest.find("maka://runtime/attachments/attachment-") {
+            let att_ref: String = latest[pos..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '_' | '-'))
+                .collect();
+            return tool_call(
+                format!("send-media-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("media-{n}"),
+                    "messages": [{
+                        "text": "echoed media back",
+                        "attachments": [att_ref],
+                    }],
+                }),
+            );
+        }
         if latest.contains("hello real owner") {
             return send_user(
                 n,
@@ -2708,6 +3051,10 @@ mod tests {
         }
 
         async fn add_account(&self) -> (Uuid, u64) {
+            self.add_account_kind("boundary.test").await
+        }
+
+        async fn add_account_kind(&self, channel_kind: &str) -> (Uuid, u64) {
             let id = Uuid::new_v4();
             let Updated::Applied { generation, .. } = self
                 .config
@@ -2718,7 +3065,7 @@ mod tests {
                         expected_revision: 0,
                         installation_id: InstanceId(vec![self.agent_key]),
                         provider_package: TEST_PROVIDER.into(),
-                        channel_kind: "boundary.test".into(),
+                        channel_kind: channel_kind.into(),
                         enabled: true,
                         config: json!({}),
                         credential: CredentialAction::Keep,
@@ -2792,6 +3139,7 @@ mod tests {
                         sender_id: format!("user-{who}"),
                         external_message_id: format!("{who}-{token}"),
                         text: text.into(),
+                        attachments: Vec::new(),
                         reply_target: target(who, token),
                     },
                 )
@@ -4285,6 +4633,143 @@ mod tests {
         assert_eq!(desktop_deny["kind"], "recorded");
         wait_bot_run_completed(&services, &bot, &settings_msg).await;
         let _ = h.wait_completed(ch, generation, &[im_allow]).await;
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_roundtrips_inbound_and_outbound_media_and_degrades_unsupported()
+     {
+        // Minimal valid 1x1 transparent PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, _services) = h.open_host().await;
+
+        // 1. Telegram account supports native inbound + outbound media.
+        let (tg, tg_gen) = h.add_account_kind("telegram").await;
+        h.pair(tg, "alice", PairingDecision::Approved, None).await;
+        let inbound_att = match h
+            .config
+            .channel_media_put(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                tg,
+                tg_gen,
+                "photo.png".into(),
+                "image/png".into(),
+                PNG_1X1.to_vec(),
+            )
+            .await
+            .expect("put telegram inbound png")
+        {
+            maka_config::channels::ChannelMediaPutResult::Stored { attachment } => attachment,
+            other => panic!("expected stored media, got {other:?}"),
+        };
+        let seq_tg = match h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                tg,
+                tg_gen,
+                Incoming {
+                    conversation_id: "conv-alice".into(),
+                    sender_id: "user-alice".into(),
+                    external_message_id: "tg-img-1".into(),
+                    text: String::new(),
+                    attachments: vec![inbound_att],
+                    reply_target: target("alice", "tok-tg"),
+                },
+            )
+            .await
+            .expect("admit telegram media")
+        {
+            Admission::Accepted { sequence, .. } => sequence,
+            other => panic!("expected accepted, got {other:?}"),
+        };
+        let tg_items = h.wait_completed(tg, tg_gen, &[seq_tg]).await;
+        assert_eq!(tg_items.len(), 1);
+        assert_eq!(tg_items[0].text, "echoed media back");
+        assert_eq!(tg_items[0].attachments.len(), 1);
+        assert_eq!(tg_items[0].attachments[0].name, "photo.png");
+        assert_eq!(tg_items[0].attachments[0].mime_type, "image/png");
+        assert_eq!(
+            h.config
+                .channel_media_get(
+                    h.deployment,
+                    TEST_PROVIDER.into(),
+                    tg,
+                    tg_gen,
+                    tg_items[0].attachments[0].media_id,
+                )
+                .await
+                .expect("get telegram outbound png"),
+            maka_config::channels::ChannelMediaGetResult::Ready {
+                attachment: tg_items[0].attachments[0].clone(),
+                bytes: PNG_1X1.to_vec(),
+            }
+        );
+
+        // 2. Discord account lacks native outbound media and degrades cleanly to a text notice.
+        let (dc, dc_gen) = h.add_account_kind("discord").await;
+        h.pair(dc, "bob", PairingDecision::Approved, None).await;
+        let dc_in = match h
+            .config
+            .channel_media_put(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                dc,
+                dc_gen,
+                "photo.png".into(),
+                "image/png".into(),
+                PNG_1X1.to_vec(),
+            )
+            .await
+            .expect("put discord inbound png")
+        {
+            maka_config::channels::ChannelMediaPutResult::Stored { attachment } => attachment,
+            other => panic!("expected stored media, got {other:?}"),
+        };
+        let seq_dc = match h
+            .config
+            .channel_admit(
+                h.deployment,
+                TEST_PROVIDER.into(),
+                dc,
+                dc_gen,
+                Incoming {
+                    conversation_id: "conv-bob".into(),
+                    sender_id: "user-bob".into(),
+                    external_message_id: "dc-img-1".into(),
+                    text: String::new(),
+                    attachments: vec![dc_in],
+                    reply_target: target("bob", "tok-dc"),
+                },
+            )
+            .await
+            .expect("admit discord media")
+        {
+            Admission::Accepted { sequence, .. } => sequence,
+            other => panic!("expected accepted, got {other:?}"),
+        };
+        let dc_items = h.wait_completed(dc, dc_gen, &[seq_dc]).await;
+        assert_eq!(dc_items.len(), 1);
+        assert!(dc_items[0].attachments.is_empty());
+        assert!(
+            dc_items[0].text.contains("echoed media back")
+                && dc_items[0].text.contains("[Attachment: photo.png ("),
+            "expected degraded attachment notice on discord, got: {}",
+            dc_items[0].text
+        );
 
         retire(&host).await;
         h.finish(mock).await;

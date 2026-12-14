@@ -192,6 +192,16 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
     });
     return node;
   };
+  // GPU views do not draw on the web yet: a GPU view shows its own style and
+  // children, as a View, and its renderer's props and events go nowhere.
+  nsh.gpuView = (_name, spec = {}) => (props = {}) => {
+    const node = dom.rt.element("view");
+    const own = new Set(spec.props ?? []), eventNames = new Set((spec.events ?? []).map(name => "on" + name[0].toUpperCase() + name.slice(1)));
+    const forwarded = new Proxy(props, { ownKeys: target => Reflect.ownKeys(target).filter(key => key !== "children" && !own.has(key) && !eventNames.has(key)), getOwnPropertyDescriptor: () => ({ configurable: true, enumerable: true }) });
+    dom.rt.spread(node, forwarded);
+    if ("children" in props) dom.rt.insert(node, () => props.children);
+    return node;
+  };
   nsh.nativeModule = specifier => { const namespace = modules.exports.get(specifier); if (!namespace) throw new Error(`unknown native module ${specifier}`); return namespace; };
 
   const mobile = modules.exports.get("nsh/mobile") ?? {};

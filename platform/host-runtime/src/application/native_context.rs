@@ -123,10 +123,16 @@ impl NativeContext {
 /// source revision and activation epoch identify execution, not a new data owner.
 /// Cloning the store retains its lease; it does not acknowledge native cleanup.
 pub struct NativePersistence {
+    pub(super) plan: Arc<maka_plugin_core::plan::Plan>,
     pub(super) source: DeploymentRef,
     pub(super) store: Arc<maka_event_log::root_store::RootStore>,
 }
 impl NativePersistence {
+    /// Checked plan for this activation's exact source, not a later deployment head.
+    pub fn plan(&self) -> &maka_plugin_core::plan::Plan {
+        &self.plan
+    }
+
     pub fn source(&self) -> &DeploymentRef {
         &self.source
     }
