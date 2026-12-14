@@ -257,7 +257,6 @@ import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
   botOutlineSources,
-  botTurnReply,
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
@@ -379,7 +378,19 @@ import {
   ReturnToLatest,
   TurnNavigation,
 } from '../../../../products/maka/workbench/app/TurnNavigation';
-import type { TurnNavigationItem } from '../../../../products/maka/workbench/app/TurnNavigation';
+import {
+  applyLandmarkResponse,
+  beginLandmarkRequest,
+  botNavigationCardReply,
+  buildTurnNavigationItems,
+  createLandmarkRefreshState,
+  failLandmarkRequest,
+  navigationHistoryPosition,
+  resolveLoadedNavigationAnchorKey,
+  resolveNavigationPreviewSync,
+  type LandmarkEligibility,
+  type TurnNavigationItem,
+} from '../../../../products/maka/workbench/app/turnNavigationCore';
 import type { ConversationStatus } from '../../../../products/maka/workbench/app/sessionStatus';
 import type { AttachmentFilePreview } from '../../../../products/maka/workbench/app/Attachments';
 import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
@@ -2182,51 +2193,19 @@ export function Conversation(props: ConversationProps) {
   };
   const displayKeys = () => keySections().flat();
   const navigationItems = computed<TurnNavigationItem[]>(() => {
-    const items = new Map<string, TurnNavigationItem>();
-    for (const item of landmarks().items) {
-      const turnKey = historyTurnKey(item);
-      if (turnKey === undefined)
+    const view = botView();
+    const history = historyRows();
+    const botTurns = view === 'bot' ? bot.turns() : undefined;
+    return buildTurnNavigationItems({
+      landmarks: landmarks(),
+      userRows: history.userRows.values(),
+      rowsByTurn: history.byTurn,
+      botView: view,
+      botMessagesForTurn: botTurns ? (turnKey) => botTurns.get(turnKey) ?? [] : undefined,
+      onInvalidLandmark: () => {
         throw new UiError('A history landmark has no source turn identity.');
-      items.set(turnKey, {
-        turnKey,
-        order: item.order,
-        label: item.label,
-        anchor: {
-          kind: 'landmark',
-          through: landmarks().through,
-          position: item.position,
-          lastPosition: item.lastPosition,
-        },
-      });
-    }
-    for (const row of historyRows().userRows.values()) {
-      const turnKey = historyTurnKey(row);
-      if (
-        turnKey === undefined ||
-        !row.position ||
-        !row.order ||
-        row.role !== 'user' ||
-        row.origin ||
-        row.field !== 'body' ||
-        (row.fragments && row.fragments[0]?.offset !== 0)
-      )
-        continue;
-      const previous = items.get(turnKey);
-      const label = (/\S[\s\S]{0,239}/u.exec(row.text)?.[0] ?? '').replace(/\s+/g, ' ').trim();
-      if (
-        !previous ||
-        (previous.anchor.kind === 'loaded' && compareHistoryOrder(row.order, previous.order) < 0)
-      )
-        items.set(turnKey, {
-          turnKey,
-          order: row.order,
-          label,
-          anchor: { kind: 'loaded', position: row.position },
-        });
-      else if (sameHistoryRow(previous.anchor.position, row.position) && label)
-        items.set(turnKey, { ...previous, label });
-    }
-    return [...items.values()].sort((left, right) => compareHistoryOrder(left.order, right.order));
+      },
+    });
   });
   const turnOf = (entry: DisplayEntry) => {
     if (entry.kind === 'process') return entry.group.turnKey;
@@ -2614,7 +2593,8 @@ export function Conversation(props: ConversationProps) {
     messageId: string;
     exposure: object;
   } | null = null;
-  let landmarksReadingThrough = -1;
+  const landmarkEligibility = (): LandmarkEligibility => (botView() === 'bot' ? 'bot' : 'ordinary');
+  const landmarkRefresh = createLandmarkRefreshState(landmarkEligibility());
   let draftRevision = 0;
   let pendingDraft: ComposerDraftEdit | null = null;
   let saveTask: Promise<void> | null = null;
@@ -3103,23 +3083,28 @@ export function Conversation(props: ConversationProps) {
     error.set('');
     hydrateAttachmentMetadata();
   };
-  const readLandmarks = (through: number) => {
-    if (through <= landmarksReadingThrough) return;
-    landmarksReadingThrough = through;
+  const readLandmarks = (through: number, eligibility = landmarkEligibility()) => {
+    const ticket = beginLandmarkRequest(landmarkRefresh, through, eligibility);
+    if (!ticket) return;
     void host
       .query('agent', 'historyLandmarks', { sessionId, through })
       .then((page) => {
         if (page.through !== through)
           throw new UiError('Turn landmarks changed their requested fence.');
-        if (alive && page.through >= landmarks().through)
+        if (alive && applyLandmarkResponse(landmarkRefresh, ticket))
           landmarks.set({ through: page.through, items: page.landmarks });
       })
       .catch((reason) => {
-        if (!alive || through < landmarks().through) return;
-        if (landmarksReadingThrough === through) landmarksReadingThrough = -1;
+        if (!alive || !failLandmarkRequest(landmarkRefresh, ticket)) return;
         report(reason);
       });
   };
+  effect(() => {
+    const eligibility = landmarkEligibility();
+    if (eligibility !== landmarkRefresh.eligibility && latestKnown > 0) {
+      readLandmarks(latestKnown, eligibility);
+    }
+  });
   const acceptReadState = (session: AgentSession, through = readState().through) => {
     if (session.id !== sessionId) throw new UiError('The Host observed a different conversation.');
     if (session.revision >= readState().revision)
@@ -3136,7 +3121,6 @@ export function Conversation(props: ConversationProps) {
     if (observed.session.id !== sessionId) throw new UiError('Host observed a different session.');
     acceptReadState(observed.session, observed.through);
     latestKnown = Math.max(latestKnown, observed.through);
-    readLandmarks(observed.through);
     if (observed.session.revision >= sessionRevision()) {
       batch(() => {
         sessionRevision.set(observed.session.revision);
@@ -3148,6 +3132,7 @@ export function Conversation(props: ConversationProps) {
         backend.set(observed.session.backend ?? observed.rememberedBackend ?? null);
       });
     }
+    readLandmarks(observed.through);
     if (observed.through >= runThrough) {
       if (subscription === null) {
         overlay.observe(observed);
@@ -4202,17 +4187,21 @@ export function Conversation(props: ConversationProps) {
       if (navigation() === target) navigation.set(null);
     }
   };
-  const loadedAnchorKey = (item: TurnNavigationItem) => {
-    if (reading() === 'trajectory')
-      return trajectoryByKey().has(trajectoryTurnKey(item.turnKey))
-        ? trajectoryTurnKey(item.turnKey)
-        : null;
-    const row = historyRows().userRows.get(historyRowKey(item.anchor.position));
-    if (!row) return null;
-    const id = stableRowId(row);
-    const entry = displayEntry(id);
-    return entry?.kind === 'row' ? entry.key : null;
-  };
+  const loadedAnchorKey = (item: TurnNavigationItem) =>
+    resolveLoadedNavigationAnchorKey({
+      item,
+      reading: reading(),
+      botView: botView(),
+      resolveTrajectoryKey: (turnKey) => {
+        const key = trajectoryTurnKey(turnKey);
+        return trajectoryByKey().has(key) ? key : null;
+      },
+      lookupDisplayEntry: displayEntry,
+      lookupUserRowKey: (position) => {
+        const row = historyRows().userRows.get(historyRowKey(position));
+        return row ? stableRowId(row) : null;
+      },
+    });
   const navigateTurn = async (
     item: TurnNavigationItem,
     mode: 'select' | 'scrub' = 'select',
@@ -4230,7 +4219,7 @@ export function Conversation(props: ConversationProps) {
       return;
     }
     const target: HistoryNavigation = { kind: 'turn', item };
-    const position = { kind: 'row', position: item.anchor.position, field: 'body' } as const;
+    const position = navigationHistoryPosition(item);
     historyDestination = {
       position,
       explicit: true,
@@ -6549,7 +6538,7 @@ export function Conversation(props: ConversationProps) {
       visible={visibleTurns}
       busy={navigatingTurn}
       reply={(item) => {
-        if (botView() === 'bot') return botTurnReply(bot.forTurn(item.turnKey));
+        if (botView() === 'bot') return botNavigationCardReply(item, bot.forTurn(item.turnKey));
         if (botView() !== 'ordinary') return undefined;
         const turn = projectedTurn(item.turnKey);
         const id = turn?.finalOutputIds.at(-1) ?? turn?.answerOutputIds.at(-1);
@@ -6558,7 +6547,8 @@ export function Conversation(props: ConversationProps) {
       preview={async (item) => {
         const position = item.anchor.position;
         const row = historyRows().userRows.get(historyRowKey(position));
-        if (row) return row.text;
+        const immediate = resolveNavigationPreviewSync(item, row);
+        if (immediate !== null) return immediate;
         if (item.anchor.kind !== 'landmark') return item.label;
         const cacheKey = JSON.stringify([item.anchor.through, position]);
         let preview = promptPreviews.get(cacheKey);
