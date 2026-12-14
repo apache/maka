@@ -23,7 +23,10 @@ use maka_ios_shell::engine_config;
 use nsh_engine::HostChannel;
 use nsh_testing::Headless;
 use serde_json::{Value, json};
-use std::sync::mpsc;
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 fn snapshot(generation: u64) -> Value {
     json!({
@@ -94,7 +97,7 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
     assert_eq!(calls.try_recv().unwrap()["method"], "readAssetChunk");
     assert!(!app.shows("Share or save"));
     let mut offline = snapshot(2);
-    offline["connections"]["studio"] = json!({"status":"disconnected"});
+    offline["connections"]["studio"] = json!({"status":"offline"});
     app.send_host_event("ios.hostState", offline).unwrap();
     app.wait_for("Connection is unavailable").unwrap();
     assert!(!app.shows("Weekend"));
@@ -107,7 +110,28 @@ fn reads_notes_on_the_selected_connection_and_only_fetches_images_on_request() {
     reconnected["revision"] = json!(4);
     app.send_host_event("ios.hostState", reconnected).unwrap();
     app.wait_for("Weekend").unwrap();
-    let request = calls.try_recv().unwrap();
-    assert_eq!(request["method"], "read");
-    assert_eq!(request["generation"], 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut read = false;
+    let mut search = false;
+    while !read || !search {
+        let request = calls
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("reconnected notes requests");
+        assert_eq!(request["rootId"], "studio");
+        assert_eq!(request["generation"], 2);
+        assert_ne!(request["method"], "readAssetChunk");
+        match request["method"].as_str() {
+            Some("read") => read = true,
+            Some("search") => {
+                assert_eq!(request["input"]["query"], "travel");
+                search = true;
+            }
+            other => panic!("unexpected notes request: {other:?}"),
+        }
+    }
+    for request in calls.try_iter() {
+        assert_eq!(request["rootId"], "studio");
+        assert_eq!(request["generation"], 2);
+        assert_ne!(request["method"], "readAssetChunk");
+    }
 }
