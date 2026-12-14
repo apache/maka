@@ -106,6 +106,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
   `import.meta.assetBase` resource namespaces, main-thread lifecycle hooks and
   terminal inspection are required by Maka's shells and plugin composition.
+- **Scroll ordering:** Before a subscribed drag, momentum or scroll-end
+  event, the engine flushes only that view's pending scroll, even inside
+  its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
   Custom Markdown image renderers expose their own accessible

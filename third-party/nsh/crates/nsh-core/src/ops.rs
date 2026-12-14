@@ -218,7 +218,7 @@ events! {
     Buffer = "onBuffer": "A video started or stopped buffering (payload: `isBuffering`).",
     ViewableItemsChange = "onViewableItemsChange": "The range of visible list items changed (payload: `first`, `last`).",
     BackPress = "onBackPress" as "": "The Android back button was pressed and nothing native handled it (root only).",
-    Scroll = "onScroll": "A scroll view moved, at most once per frame (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
+    Scroll = "onScroll": "A scroll view moved, coalesced within a scroll phase (payload: `x`, `y`, `contentWidth`, `contentHeight`, `width`, `height`).",
     ScrollDragStart = "onScrollDragStart": "The user started dragging a scroll view (payload: [`EventPayload::Scroll`]).",
     ScrollDragEnd = "onScrollDragEnd": "The user let go of a scroll view (payload: [`EventPayload::Scroll`]).",
     MomentumStart = "onMomentumStart": "A scroll view started gliding after a fling (payload: [`EventPayload::Scroll`]).",
@@ -2215,8 +2215,8 @@ pub enum ScrollProp {
     /// `"handled"` (unless something handles the tap).
     #[prop(js = "keyboardShouldPersistTaps", with = crate::js::host_values::keyboard_taps, reset = ScrollProp::KeyboardTaps(KeyboardTaps::Never), ts = "\"never\" | \"always\" | \"handled\" | boolean", on = SCROLLING)]
     KeyboardTaps(KeyboardTaps),
-    /// `scrollEventThrottle`: minimum milliseconds between `onScroll` events (at
-    /// most one per frame anyway).
+    /// `scrollEventThrottle`: minimum milliseconds between `onScroll` events
+    /// within a phase. Subscribed drag, momentum and scroll-end events flush pending motion.
     #[prop(js = "scrollEventThrottle", on = SCROLLING)]
     EventThrottle(f32),
     /// `disableIntervalMomentum`: a fling moves one snap point at most.

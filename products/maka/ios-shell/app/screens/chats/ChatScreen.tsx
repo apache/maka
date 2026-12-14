@@ -161,7 +161,8 @@ import {
 } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
-import { ChatContext, type ContextPin } from './ChatContext';
+import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
+import { createReadingDrag } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
@@ -781,7 +782,7 @@ export function ChatScreen(
   const followLatest = signal(true);
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
-  let transcriptCanScroll = false;
+  const reading = createReadingDrag();
   let inputRef: InputRef | undefined;
   let openedTranscript = false;
 
@@ -1446,7 +1447,7 @@ export function ChatScreen(
     )
       return;
     pagingDrag = undefined;
-    const restoreShortTail = !transcriptCanScroll && followLatest();
+    const restoreShortTail = !reading.canScroll() && followLatest();
     const connection = generation();
     followLatest.set(false);
     void ctrl.loadEarlier(retry).then(async () => {
@@ -1456,7 +1457,7 @@ export function ChatScreen(
         props.active() &&
         generation() === connection &&
         !ctrl.loadingEarlier() &&
-        !transcriptCanScroll &&
+        !reading.canScroll() &&
         (!position || (position.index === 0 && position.offset <= 1))
       ) {
         followLatest.set(true);
@@ -2129,7 +2130,10 @@ export function ChatScreen(
       }
       return items;
     });
-    const contextHeight = signal(26);
+    const folded = signal(false);
+    const pillHeight = signal(26);
+    const contextHeight = () =>
+      pins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const contextGap = 6;
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
@@ -2137,6 +2141,11 @@ export function ChatScreen(
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
     const showContext = () => !compact() && !keyboardHeight();
+    effect(() => {
+      if (!props.active() || !showContext()) reading.end();
+    });
+    const foldedStatus = () =>
+      folded() && !ctrl.forking() && !fitsTitleStatus() ? titleStatus() : null;
     const pageHeight = signal(windowSize().height);
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
     const left = () => Math.max(spacing.pageX, insets().left);
@@ -2719,18 +2728,27 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
+          onLayout={({ bounds }) =>
+            folded.set(reading.viewportHeight(folded(), bounds.size.height))
+          }
+          onContentSizeChange={({ size }) =>
+            folded.set(reading.contentHeight(folded(), size.height))
+          }
           onScrollDragStart={({ offset }) => {
+            if (props.active() && showContext()) reading.start();
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
               ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
                 : generation();
             // UIKit reports a drag even when a short transcript only bounces.
-            if (offset.y <= 1 && !transcriptCanScroll) loadEarlierFromDrag();
+            if (offset.y <= 1 && !reading.canScroll()) loadEarlierFromDrag();
           }}
+          onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
-            transcriptCanScroll = contentSize.height - size.height > 1;
-            const nearEnd = contentSize.height - offset.y - size.height <= 64;
+            const end = contentSize.height - size.height;
+            folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
+            const nearEnd = end - offset.y <= 64;
             if (nearEnd) awaySince.set(null);
             else if (!showLatest() && ctrl.historyLoaded()) {
               awaySince.set(
@@ -2739,7 +2757,7 @@ export function ChatScreen(
                   : (ctrl.historyFence()?.through ?? 0),
               );
             }
-            if (!transcriptCanScroll && !ctrl.loadingEarlier()) followLatest.set(true);
+            if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
             if (delta.y > 0 && nearEnd) followLatest.set(true);
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
@@ -2937,7 +2955,6 @@ export function ChatScreen(
           >
             <View
               testID="chat-context"
-              onLayout={({ bounds }) => contextHeight.set(Math.ceil(bounds.size.height))}
               style={{
                 maxWidth: '100%',
                 width: pins().length ? '100%' : 'auto',
@@ -2949,7 +2966,11 @@ export function ChatScreen(
                 when={pins().length}
                 else={
                   <View
+                    class="transition-opacity duration-150 motion-reduce:transition-none"
+                    onLayout={({ bounds }) => pillHeight.set(Math.ceil(bounds.size.height))}
                     style={{
+                      opacity:
+                        folded() && !foldedStatus() && hostOnline() && !ctrl.forking() ? 0 : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
                       maxWidth: '100%',
                       paddingHorizontal: 10,
@@ -2974,14 +2995,16 @@ export function ChatScreen(
                         textOverflow: 'ellipsis',
                       }}
                     >
-                      {subtitleLine()}
+                      {foldedStatus() ?? subtitleLine()}
                     </Text>
                   </View>
                 }
               >
                 <ChatContext
                   pins={pins()}
+                  folded={folded()}
                   subtitle={subtitleLine()}
+                  status={foldedStatus()}
                   rootId={rootId}
                   selected={selectedPin()}
                   onSelect={(id) => selectedPin.set(id)}
