@@ -38,15 +38,25 @@ test('running chats exclude only the owning computer’s bot, including deferred
     connection: { generation: 1 },
   }));
   const catalog = new Map();
+  let pendingList;
+  let blocked = false;
+  let runEffect;
   const shared = { id: 'same', activity: 'working' };
   const bridge = {
     hasAgentEndpoint: Boolean,
     onWatchAvailability() {},
     watchHost(rootId, _generation, _key, method, _input, receive) {
       if (method === 'catalog') catalog.set(rootId, receive);
+      return Object.assign(() => {}, { setAvailable() {}, retry() {} });
     },
     async hostQuery(_endpoint, method, _input, rootId) {
-      if (method === 'list') return { revision: '1', sessions: [shared] };
+      if (method === 'list') {
+        if (blocked)
+          return await new Promise((resolve) => {
+            pendingList = resolve;
+          });
+        return { revision: '1', sessions: [shared] };
+      }
       assert.equal(method, 'botOutbox');
       return { sessionId: rootId === 'A' ? shared.id : null };
     },
@@ -62,7 +72,10 @@ test('running chats exclude only the owning computer’s bot, including deferred
     },
     nsh: {
       computed: (read) => read,
-      effect: (run) => run(),
+      effect: (run) => {
+        runEffect = run;
+        run();
+      },
       untracked: (read) => read(),
       signal(value) {
         return Object.assign(() => value, {
@@ -80,6 +93,17 @@ test('running chats exclude only the owning computer’s bot, including deferred
   await setImmediate();
   const running = () => store.runningChats().map(({ rootId, session }) => [rootId, session.id]);
   assert.deepEqual(running(), [['B', 'same']]);
+  blocked = true;
+  const refresh = store.refreshHostSessions('B', 'B', 'mutation');
+  assert.deepEqual(running(), [['B', 'same']], 'refresh keeps the current snapshot');
+  pendingList({ revision: '1', sessions: [shared] });
+  await refresh;
+  hosts[1].connection = { generation: 2 };
+  runEffect();
+  assert.deepEqual(running(), [], 'a new connection does not expose the old snapshot');
+  pendingList({ revision: '1', sessions: [shared] });
+  await setImmediate();
+  assert.deepEqual(running(), [['B', 'same']], 'fresh head restores the accessory');
   store.setCatalogBrowsing(true);
   catalog.get('A')({ revision: '2', sessions: [shared, { id: 'new', activity: 'working' }] });
   catalog.get('B')({ revision: '2', sessions: [{ ...shared, activity: 'idle' }] });
@@ -88,4 +112,12 @@ test('running chats exclude only the owning computer’s bot, including deferred
     ['same'],
   );
   assert.deepEqual(running(), [['A', 'new']]);
+  catalog.get('B')({
+    revision: '3',
+    sessions: [{ id: 'recent', activity: 'working', updatedAt: 42 }],
+  });
+  assert.deepEqual(running(), [
+    ['B', 'recent'],
+    ['A', 'new'],
+  ]);
 });

@@ -59,6 +59,7 @@ export function RunningChats(props: {
           alignItems: 'center',
           gap: 8,
           paddingHorizontal: spacing.pageX,
+          paddingVertical: 10,
           minHeight: spacing.rowMinHeight,
         }}
       >
@@ -98,7 +99,8 @@ export function RunningChats(props: {
       <Sheet
         open={open()}
         accessibilityLabel={title()}
-        detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+        detents={['large']}
+        closeOnSwipe
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
@@ -106,6 +108,9 @@ export function RunningChats(props: {
         popupStyle={{
           ...layout.extraGutters(),
           backgroundColor: token('grouped-bg'),
+          borderTopLeftRadius: spacing.panelRadius,
+          borderTopRightRadius: spacing.panelRadius,
+          borderCurve: 'continuous',
           paddingTop: 4,
         }}
       >

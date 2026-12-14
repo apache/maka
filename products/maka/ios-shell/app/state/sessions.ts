@@ -126,6 +126,7 @@ const showArchived = signal(false);
 
 interface SessionSubscription {
   connectionGeneration: number;
+  catalogFresh: Signal<boolean>;
   stopCatalog?: HostWatch;
   catalogWatchError: Signal<string | null>;
   stopBot: HostWatch;
@@ -243,21 +244,34 @@ export const catalogSessions = computed(() => {
 
 export const runningChats = computed(() => {
   if (showArchived()) return [];
-  return connectedHosts().flatMap(({ host: { rootId, hostName }, connection }) => {
-    if (!hasAgentEndpoint(connection) || hostSessionSync(rootId).kind !== 'idle') return [];
-    // The visible list can be frozen while reading. Never mix its suffix with a newer head.
-    const sessions =
-      pendingHeads()[rootId]?.sessions ?? sessionsByHost()[rootId]?.snapshot?.catalog.sessions;
-    if (!sessions) return [];
-    const botSessionId = botsByHost()[rootId]?.sessionId;
-    const rows: ScopedSession[] = [];
-    for (const session of sessions) {
-      if (session.id === botSessionId || session.archived || chatSection({ session }) !== 'working')
-        continue;
-      rows.push({ key: rootId + '::' + session.id, rootId, hostName, session });
-    }
-    return rows;
-  });
+  return connectedHosts()
+    .flatMap(({ host: { rootId, hostName }, connection }) => {
+      const sub = activeSubscriptions.get(rootId);
+      if (
+        !hasAgentEndpoint(connection) ||
+        sub?.connectionGeneration !== connection.generation ||
+        !sub.catalogFresh() ||
+        hostSessionSync(rootId).kind === 'failed'
+      )
+        return [];
+      // The visible list can be frozen while reading. Never mix its suffix with a newer head.
+      const sessions =
+        pendingHeads()[rootId]?.sessions ?? sessionsByHost()[rootId]?.snapshot?.catalog.sessions;
+      if (!sessions) return [];
+      const botSessionId = botsByHost()[rootId]?.sessionId;
+      const rows: ScopedSession[] = [];
+      for (const session of sessions) {
+        if (
+          session.id === botSessionId ||
+          session.archived ||
+          chatSection({ session }) !== 'working'
+        )
+          continue;
+        rows.push({ key: rootId + '::' + session.id, rootId, hostName, session });
+      }
+      return rows;
+    })
+    .sort(compareSessionHeads);
 });
 
 export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
@@ -585,6 +599,7 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
       }
       sub.headRequest = undefined;
       void receiveCatalogHead(rootId, hostName, page);
+      sub.catalogFresh.set(true);
     },
     (cause) => sub.catalogWatchError.set(errorMessage(cause)),
     () => sub.catalogWatchError.set(null),
@@ -627,6 +642,7 @@ export async function refreshHostSessions(
         const watchRevision = request.watchRevision;
         sub.headRequest = undefined;
         const applied = receiveCatalogHead(rootId, hostName, page);
+        sub.catalogFresh.set(true);
         // Neither digest orders the two replies. Sample once after both if
         // they disagree; a subsequent stream delivery supersedes this sample.
         if (watchRevision !== undefined && watchRevision !== page.revision && !applied) {
@@ -1012,6 +1028,7 @@ export function startSessionsStore() {
       if (activeSubscriptions.has(rootId)) continue;
       const sub: SessionSubscription = {
         connectionGeneration: generation,
+        catalogFresh: signal(false),
         catalogWatchError: signal<string | null>(null),
         stopBot: watchHost<BotOutbox>(
           rootId,
