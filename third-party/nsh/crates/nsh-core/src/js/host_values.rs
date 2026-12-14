@@ -729,6 +729,7 @@ impl HostValue for HeaderItem {
             disabled: flag("disabled"),
             press_id: 0,
             menu,
+            menu_lifetime: None,
             shares_background: input
                 .field("sharesBackground")
                 .and_then(|v| v.as_bool())

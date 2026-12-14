@@ -120,6 +120,7 @@
   "Project": "項目",
   "Group by project": "按項目分組",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "只能變更分組，不支援將對話移至其他項目或電腦。",
+  "Browse projects…": "瀏覽項目…",
   "All projects": "所有項目",
   "Clear project filter": "清除項目篩選",
   "No projects in loaded chats": "已載入的聊天中沒有項目",

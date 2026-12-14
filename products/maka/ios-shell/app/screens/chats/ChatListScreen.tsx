@@ -103,7 +103,7 @@ import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects } from '../../state/chatProjects';
-import { ProjectFilter } from './ProjectFilter';
+import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
@@ -718,6 +718,46 @@ export function ChatListScreen(props: {
     }
   };
 
+  const headerLeftItems = computed(() => [
+    {
+      key: 'chat-projects',
+      symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
+      label: tr('Projects'),
+      title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
+      menu: projectMenu(projects),
+    },
+  ]);
+  const headerRightItems = computed(() => {
+    const archived = showingArchivedSessions();
+    return [
+      {
+        key: 'compose',
+        symbol: 'square.and.pencil',
+        label: tr('New Chat'),
+        onPress: () => {
+          if (canCompose()) newChatOpen.set(true);
+          else openAddComputerFlow();
+        },
+      },
+      {
+        key: 'filter-menu',
+        transitionId: 'chats-overflow',
+        symbol: 'ellipsis.circle',
+        label: tr('More'),
+        menu: [
+          {
+            label: archived ? tr('Show active chats') : tr('Show archived chats'),
+            onSelect: () => setShowingArchivedSessions(!archived),
+          },
+          {
+            label: tr('Add Computer…'),
+            onSelect: openAddComputerFlow,
+          },
+        ],
+      },
+    ];
+  });
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -727,44 +767,8 @@ export function ChatListScreen(props: {
       headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={{
-        headerLeftItems: [
-          {
-            key: 'chat-projects',
-            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
-            label: tr('Projects'),
-            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
-            onPress: () => projects.open.set(true),
-          },
-        ],
-        headerRightItems: [
-          {
-            key: 'compose',
-            symbol: 'square.and.pencil',
-            label: tr('New Chat'),
-            onPress: () => {
-              if (canCompose()) newChatOpen.set(true);
-              else openAddComputerFlow();
-            },
-          },
-          {
-            key: 'filter-menu',
-            transitionId: 'chats-overflow',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: [
-              {
-                label: showingArchivedSessions()
-                  ? tr('Show active chats')
-                  : tr('Show archived chats'),
-                onSelect: () => setShowingArchivedSessions(!showingArchivedSessions()),
-              },
-              {
-                label: tr('Add Computer…'),
-                onSelect: openAddComputerFlow,
-              },
-            ],
-          },
-        ],
+        headerLeftItems: headerLeftItems(),
+        headerRightItems: headerRightItems(),
       }}
       header={
         <ScreenHeader

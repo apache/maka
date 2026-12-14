@@ -14,6 +14,28 @@ use std::{fmt, rc::Rc, sync::Arc};
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
 use crate::{HeaderItemContent, HeaderSystemItem};
 
+/// Shared by a JS menu, its native actions and queued selections.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MenuLifetime {
+    pub screen: crate::NodeId,
+    pub release: std::sync::Weak<dyn Fn(crate::NodeId) + Send + Sync>,
+}
+
+impl PartialEq for MenuLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Drop for MenuLifetime {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.upgrade() {
+            release(self.screen);
+        }
+    }
+}
+
 /// An iOS bar button for [`super::host::Screen::header_left_items`] and
 /// [`super::host::Screen::header_right_items`]:
 /// what it shows, an optional native menu of [`desktop::MenuItem`]s, and
@@ -218,6 +240,7 @@ fn decode_item(
         disabled: item.disabled,
         press_id,
         menu,
+        menu_lifetime: None,
         shares_background: item.shares_background,
         badge: item.badge,
     }
@@ -334,6 +357,7 @@ mod tests {
             disabled: false,
             press_id: 0,
             menu: None,
+            menu_lifetime: None,
             shares_background: true,
             badge: None,
         }

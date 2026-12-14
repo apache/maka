@@ -1931,6 +1931,9 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Keeps JS menu handlers alive through presentation and event delivery.
+    #[doc(hidden)]
+    pub menu_lifetime: Option<Arc<crate::element::header::MenuLifetime>>,
     /// Whether the button shares its background with the bar buttons next
     /// to it (default true). iOS 26 and later draw neighboring buttons in
     /// one glass capsule; false gives this one a capsule of its own
@@ -1968,6 +1971,7 @@ impl HeaderItem {
             press_id,
             menu,
             transition_id: None,
+            menu_lifetime: None,
             shares_background: true,
             badge: None,
         }
