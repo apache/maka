@@ -396,6 +396,9 @@ pub(crate) struct Surface {
     pub(crate) perf_mode: RefCell<Option<PerfMode>>,
     /// When the last frame ran (`CACurrentMediaTime`).
     last_tick: Cell<f64>,
+    /// The frame running now is a display frame, not a deadline's step
+    /// without one ([`Surface::display_frame`]).
+    drawn: Cell<bool>,
     /// A batch is being applied ([`Surface::apply`]). An item can run a
     /// nested run loop (AppKit animates the `zoom:` a window's
     /// `SetMode(Maximized)` asks for, #3175), in which the display link,
@@ -572,6 +575,7 @@ impl Surface {
             perf_toggle: RefCell::new(None),
             perf_mode: RefCell::new(None),
             last_tick: Cell::new(0.0),
+            drawn: Cell::new(false),
             applying: Cell::new(false),
             drain_after_apply: Cell::new(false),
             keeper: Cell::new(None),
@@ -1585,6 +1589,13 @@ impl Surface {
         }
     }
 
+    /// True while a display frame runs, false while a deadline steps
+    /// without one: what a frame callback starting an animation's clock
+    /// counts as its first frame (`transition::Live::step_frame`).
+    pub(crate) fn display_frame(&self) -> bool {
+        self.drawn.get()
+    }
+
     /// A frame callback that keeps running needs at most `hz` frames per
     /// second (a keyframe animation alone on its view): it says so on each
     /// of its frames.
@@ -1810,6 +1821,7 @@ impl Surface {
     /// `drawn`: a display link frame; a deadline's keeps the real time
     /// ([`nsh_core::animation::Animator::tick_frame`]).
     fn tick(self: &Rc<Self>, now: f64, drawn: bool) {
+        self.drawn.set(drawn);
         let applied = self.apply_queued(FRAME_BATCHES);
         let ticked = if self.anim.borrow().animating() {
             if drawn {
@@ -2332,10 +2344,16 @@ mod tests {
         assert!(view.has_parent(), "the disappear animation keeps the view");
         assert!(!surface.frame_callbacks.borrow().is_empty());
 
+        // Display frames at 60 Hz: a first frame that comes late would
+        // move the fade's start (`Live::step_frame`).
         let start = objc2_quartz_core::CACurrentMediaTime();
-        surface.frame(start + 0.05, 1.0 / 60.0, true);
+        for frame in 1..=3 {
+            surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
         assert!(view.has_parent(), "the view leaves before its fade ends");
-        surface.frame(start + 0.20, 1.0 / 60.0, true);
+        for frame in 4..=12 {
+            surface.frame(start + f64::from(frame) / 60.0, 1.0 / 60.0, true);
+        }
         assert!(!view.has_parent(), "the finished delete did not unparent");
     }
 

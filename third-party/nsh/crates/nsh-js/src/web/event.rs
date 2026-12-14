@@ -50,7 +50,8 @@ struct Listener {
     capture: bool,
     once: bool,
     passive: bool,
-    /// Removed (a dispatch in progress skips it).
+    /// Removed (a dispatch in progress skips it, and a signal abort only
+    /// removes this registration while it is still active).
     removed: Rc<Cell<bool>>,
 }
 
@@ -362,7 +363,7 @@ native!(
         {
             return Ok(V::undefined());
         }
-        {
+        let removed = {
             let mut t = target(cx, this)?;
             let exists = t.listeners.iter().any(|l| {
                 l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
@@ -370,20 +371,28 @@ native!(
             if exists {
                 return Ok(V::undefined());
             }
+            let removed = Rc::<Cell<bool>>::default();
             t.listeners.push(Listener {
                 kind: kind.clone(),
                 callback: V::dup(cx, callback),
                 capture,
                 once,
                 passive,
-                removed: Rc::default(),
+                removed: removed.clone(),
             });
-        }
+            removed
+        };
         if let Some(s) = signal {
-            // Aborting the signal removes the listener.
+            // Aborting the signal removes only this registration; if it was
+            // already removed (explicitly or via `once`), a later re-addition
+            // of the same callback must stay registered. Because `addEventListener`
+            // deduplicates by `(kind, capture, callback)`, `!removed.get()`
+            // guarantees the matching entry is still this registration.
             let captures = vec![V::dup(cx, this), V::dup(cx, callback)];
             let remove = js::closure(cx, captures, move |cx, c, _| {
-                target(cx, c[0].raw())?.remove(&kind, c[1].raw(), capture);
+                if !removed.get() {
+                    target(cx, c[0].raw())?.remove(&kind, c[1].raw(), capture);
+                }
                 Ok(V::undefined())
             })?;
             add_algorithm(cx, s.raw(), remove)?;

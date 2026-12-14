@@ -29,7 +29,7 @@ function App() {
         previousAccessibilityLabel="Previous"
         nextAccessibilityLabel="Next"
         class="gap-[2px]"
-        itemClass="w-[30px] h-[30px] selected:bg-[#00ff00] disabled:opacity-50"
+        itemClass="flex w-[30px] h-[30px] selected:bg-[#00ff00] disabled:opacity-50"
         itemStyle={{ fontSize: 12 }}
         onChange={({ page: next }) => {
           log.set([...log(), String(next)]);

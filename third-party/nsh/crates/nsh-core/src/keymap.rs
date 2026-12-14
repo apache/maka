@@ -40,6 +40,21 @@ pub struct Modifiers {
     pub alt_graph: bool,
 }
 
+impl Modifiers {
+    /// Whether a key pressed with these modifiers is a shortcut rather
+    /// than the keyboard navigating or typing: Command (Super), Control or
+    /// Alt (Option) is held, and the key does not type from the layout's
+    /// AltGr level. Such a key does not report
+    /// [`crate::platform::InputModality::Keyboard`], so a shortcut (Copy, a
+    /// command palette's binding) leaves `focus-visible:` as the last
+    /// pointer or key decided, as CSS's `:focus-visible` does in
+    /// browsers. Shift alone is navigation (Shift+Tab, a selection's
+    /// Shift+arrows).
+    pub fn holds_shortcut(&self) -> bool {
+        (self.cmd || self.ctrl || self.alt) && !self.alt_graph
+    }
+}
+
 /// A key, by what it is on the US layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -1040,7 +1055,7 @@ impl Keymap {
 
     /// No bindings: the platform need not look at keys.
     pub fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
+        self.bindings.is_empty() && self.typed.is_empty()
     }
 
     /// The bindings, oldest first.
@@ -1220,6 +1235,31 @@ mod tests {
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
         );
+    }
+
+    #[test]
+    fn is_empty_includes_typed_bindings() {
+        let key = Keystroke::parse_with("a", false).unwrap();
+        let binding = KeyBinding::new(1, key, When::NotEditing, false);
+        let typed = KeyBinding::new(2, key, When::NotEditing, false);
+
+        let empty = Keymap::new(vec![]);
+        assert!(empty.is_empty());
+        assert!(!empty.takes_typed());
+        assert!(Keymap::default().is_empty());
+        assert!(Keymap::new(vec![]).with_typed(vec![]).is_empty());
+
+        let typed_only = Keymap::new(vec![]).with_typed(vec![typed]);
+        assert!(!typed_only.is_empty());
+        assert!(typed_only.takes_typed());
+
+        let keystroke_only = Keymap::new(vec![binding]);
+        assert!(!keystroke_only.is_empty());
+        assert!(!keystroke_only.takes_typed());
+
+        let both = Keymap::new(vec![binding]).with_typed(vec![typed]);
+        assert!(!both.is_empty());
+        assert!(both.takes_typed());
     }
 
     #[test]

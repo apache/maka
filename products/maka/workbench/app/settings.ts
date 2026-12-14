@@ -166,6 +166,7 @@ export type ModelSettingsSnapshot = {
   credential: CredentialStatus | null;
   discovery: 'idle' | 'ready' | 'failed';
   confirmation: 'connection' | 'key' | 'model' | null;
+  selectedExternal?: string | null;
   initialModel: ModelSelection | null;
 };
 export const thinkingLevels: ThinkingLevel[] = [
@@ -240,7 +241,7 @@ export function createModelSettings(
   const modelQuery = signal(restored?.modelQuery ?? '');
   const openingProvider = signal<SettingsProviderSummary['identity'] | null>(null);
   const selectedProvider = signal<SettingsProviderSummary['identity'] | null>(null);
-  const selectedExternal = signal<string | null>(null);
+  const selectedExternal = signal<string | null>(restored?.selectedExternal ?? null);
   const failedProvider = signal<SettingsProviderSummary['identity'] | null>(null);
   const revision = signal<number | null>(restored?.revision ?? null);
   const defaultTarget = signal<{
@@ -1684,6 +1685,7 @@ export function createModelSettings(
         credential: credential(),
         discovery: currentDiscovery === 'fetching' ? 'idle' : currentDiscovery,
         confirmation: confirmation(),
+        selectedExternal: selectedExternal(),
         initialModel: pendingInitialModel,
       };
     },

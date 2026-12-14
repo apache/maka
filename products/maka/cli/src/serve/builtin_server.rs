@@ -1029,11 +1029,13 @@ mod tests {
 
     #[test]
     fn plaintext_custom_bind_does_not_append_lan_ip_when_explicit_hosts_exist() {
-        let mut config = BuiltinServerConfig::default();
-        config.bind_mode = BuiltinServerBindMode::Custom;
-        config.bind_ip = Some("192.168.1.50".into());
-        config.allow_insecure_http = true;
-        config.extra_hosts = vec!["vpn.maka.internal".into()];
+        let mut config = BuiltinServerConfig {
+            bind_mode: BuiltinServerBindMode::Custom,
+            bind_ip: Some("192.168.1.50".into()),
+            allow_insecure_http: true,
+            extra_hosts: vec!["vpn.maka.internal".into()],
+            ..Default::default()
+        };
         let bind_ip: IpAddr = "192.168.1.50".parse().unwrap();
 
         let entries = resolve_host_entries(&config, bind_ip, false, &[]);
@@ -1048,10 +1050,12 @@ mod tests {
 
     #[test]
     fn custom_loopback_preserves_explicit_extra_hosts_without_appending_loopback() {
-        let mut config = BuiltinServerConfig::default();
-        config.bind_mode = BuiltinServerBindMode::Custom;
-        config.bind_ip = Some("127.0.0.1".into());
-        config.extra_hosts = vec!["proxy.maka.example".into()];
+        let config = BuiltinServerConfig {
+            bind_mode: BuiltinServerBindMode::Custom,
+            bind_ip: Some("127.0.0.1".into()),
+            extra_hosts: vec!["proxy.maka.example".into()],
+            ..Default::default()
+        };
         let bind_ip: IpAddr = "127.0.0.1".parse().unwrap();
 
         let entries = resolve_host_entries(&config, bind_ip, true, &[]);

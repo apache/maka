@@ -226,6 +226,9 @@ fn prepare_setup(
                     synchronized: false,
                     sixel_geometry: Default::default(),
                     ui_scale: 1.0,
+                    kitty_transport: Default::default(),
+                    is_otty: false,
+                    sixel_incremental: false,
                 },
                 tracing,
             ));

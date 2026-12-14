@@ -50,6 +50,24 @@ pub fn same_path_spelling(left: &Path, right: &Path) -> bool {
     path::same_spelling(left, right)
 }
 
+/// Resolve external parent aliases for both approval and execution. Keep the
+/// leaf intact so a symlink cannot be mistaken for its target or a new file.
+pub fn resolve_external_write_path(absolute: &Path) -> Result<PathBuf, ToolError> {
+    if path::has_parent_dir(absolute) {
+        return Err(failed("Write does not support parent (..) path components"));
+    }
+    let name = absolute
+        .file_name()
+        .ok_or_else(|| failed("Write requires a file name"))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| failed("Write requires a parent directory"))?;
+    Ok(parent
+        .canonicalize()
+        .map_err(crate::write_target::io_error)?
+        .join(name))
+}
+
 struct Root {
     path: PathBuf,
     aliases: Vec<PathBuf>,
@@ -246,20 +264,7 @@ impl Authority {
                         // resolved path without following links again.
                         absolute = absolute.canonicalize().map_err(io_error)?;
                     } else if matches!(self.scope, CapturedScope::Workspace(_)) {
-                        if path::has_parent_dir(&absolute) {
-                            return Err(failed(
-                                "Write does not support parent (..) path components",
-                            ));
-                        }
-                        let name = absolute
-                            .file_name()
-                            .ok_or_else(|| failed("Write requires a file name"))?;
-                        absolute = absolute
-                            .parent()
-                            .ok_or_else(|| failed("Write requires a parent directory"))?
-                            .canonicalize()
-                            .map_err(io_error)?
-                            .join(name);
+                        absolute = resolve_external_write_path(&absolute)?;
                     }
                 }
                 let root = absolute

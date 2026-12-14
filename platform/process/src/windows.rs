@@ -39,6 +39,7 @@ use windows_sys::Win32::{
 };
 
 pub(crate) mod attributes;
+pub mod cmd_shim;
 pub(crate) mod job;
 pub(crate) mod pipe;
 pub(crate) mod spawn;

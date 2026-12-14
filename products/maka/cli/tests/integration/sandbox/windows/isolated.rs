@@ -35,9 +35,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-#[path = "../../../support/windows_sandbox.rs"]
-mod windows_sandbox;
-use windows_sandbox::WindowsSandboxGuard;
+use crate::external_jobs::windows_sandbox::WindowsSandboxGuard;
 
 /// After `owner/closure.json` is published, the detached helper process may still
 /// be tearing down its own stdio/directory handles for a few milliseconds.

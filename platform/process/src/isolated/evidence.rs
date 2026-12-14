@@ -59,16 +59,15 @@ mod watch {
                     return;
                 }
                 Ok(event) => {
-                    if event.need_rescan()
+                    if (event.need_rescan()
                         || event.paths.is_empty()
                         || event
                             .paths
                             .iter()
-                            .any(|path| path == &self.session_lock || path == &self.owner)
+                            .any(|path| path == &self.session_lock || path == &self.owner))
+                        && self.session_lock.exists()
                     {
-                        if self.session_lock.exists() {
-                            self.has_session_lock.store(true, Ordering::Release);
-                        }
+                        self.has_session_lock.store(true, Ordering::Release);
                     }
                 }
                 Err(_) => {

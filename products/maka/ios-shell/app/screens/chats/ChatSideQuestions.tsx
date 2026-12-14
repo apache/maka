@@ -38,7 +38,7 @@ export function SideQuestionList(props: {
     <Sheet
       open={props.open}
       accessibilityLabel={props.title}
-      detents={['medium', 'large']}
+      detents={['large']}
       closeOnSwipe
       onOpenChange={({ open }) => {
         if (!open) props.onClose();

@@ -48,7 +48,7 @@ fn review() -> impl IntoElement {
 }
 ```
 
-视图填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
+应用没有给它高度时，视图和它的行（加上 `contentInset`）一样高，最高到它的 `max-h-*`（`class="max-h-96"`），超过后滚动，就像多行 `Input` 随内容增高。否则它填满应用给它的盒子（`flex-1`、一个高度），在其中滚动：纵向滚动所有行，横向滚动到最长的一行，并排视图的两侧一起滚动。设置 `softWrap` 时长行在这一侧的宽度处换行，并排的一行和较高的一侧一样高，两侧始终对齐。断行位置与 [`Editor`](./editor.md) 相同：代码和拉丁文字在空格处换行；中日韩文字按 Unicode 的断行规则换行，可以在字与字之间换行，`，` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
 <a id="two-texts-or-a-patch"></a>
 
@@ -242,6 +242,7 @@ function Proposal(props: { file: string; current: string; proposed: string; onAp
 | `previousHunk()` | `Promise<number \| null>`：把上一处改动滚动到顶部，并给出它的序号（第一处之前是最后一处）。 |
 | `currentHunk()` | `Promise<number \| null>`：视图仍停在上次跳转到的改动时就是它，否则是视图顶部的改动，或视野中的第一处。 |
 | `selectedLines()` | `Promise<DiffLineRange \| null>`：在行号上选中的行。 |
+| `lineInfo(side, line)` | `Promise<DiffLine \| null>`：一侧第 `line` 行（从 0 开始）的行号 `number`，补丁还有它所在文件 `file`；用在 `DiffLineRange` 的两端。超出最后一行时为 `null`。 |
 | `setSelectedLines(range)` | 选中一侧的若干行（`null`：不选），不触发 `onLineSelectionChange`。 |
 | `selectedText()` | `Promise<string>`：选中各行的文本。 |
 | `files()` | `Promise<DiffFile[]>`：补丁中的文件，按顺序，带有各自的统计数字（两段文本时为空）。 |
@@ -267,6 +268,14 @@ const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   <Button onPress={() => diff.nextHunk()}><Text>Next</Text></Button>
 </View>
 <DiffView ref={diff} oldValue={before()} newValue={after()} onStatsChange={(e) => stats.set(e.stats)} class="flex-1" />
+```
+
+### 不挂载视图直接统计
+
+`DiffView.stats(oldText, newText, options?)`（Rust 为 `DiffView::stats(old_text, new_text, options)`）返回的 `DiffStats`，与显示这两段文本的视图所报告的一致，无需挂载视图，适合折叠行或变更文件列表里的“+12 −3”。`options.ignoreWhitespace` 与同名属性的含义相同。它在调用线程上同步计算差异。
+
+```tsx
+const { added, deleted } = DiffView.stats(before, after, { ignoreWhitespace: true });
 ```
 
 <a id="an-overview-ruler"></a>
@@ -416,7 +425,7 @@ fn review(old: SharedString, new: SharedString) -> impl IntoElement {
 
 ## 评审评论
 
-行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number }`：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
+行号用来选中一侧的行：点击选中一行，按住 Shift 点击把选区扩展到这一行，用鼠标在行号上拖动选中经过的各行。`onLineSelectionChange` 以 `range` 报告选中的行（`DiffLineRange`：`{ side, start, end }`，行号从 0 开始，没有选中时为 `null`），点击行号还会报告 `onLineNumberPress({ line })`（`{ side, line, number, file }`，补丁中 `file` 是它所在文件在 `files()` 里的序号：回传给 `DiffAnnotation`、`DiffLineRange` 或 `setSelectedLines` 时使用 0 基 `line`；用于展示或对应源文件/补丁行号时使用包含补丁偏移的 1 基 `number`）。开启 `selectLineOnPress` 后，点击代码也会同样选中该行并触发 `onLineNumberPress`，长按仍归文本选择。ref 读取选区（`selectedLines()`、`selectedText()`）并可以设置它。
 
 `annotations` 把应用的内容放在行的下方：每个 `{ id, side, line }` 由 `renderAnnotation` 绘制，横跨所在行的一侧（合并显示时横跨整个视图），高度就是它布局后的高度，所在的行显示时它也显示。`renderAddAnnotation` 是应用用来添加批注的控件，显示在指针所在行和最后一个选中行的行号栏右侧；所在行被选中时它拿到选中的各行，否则拿到这一行。
 
@@ -531,7 +540,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | 事件 | Rust | 说明 |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | 一处改动被保留或撤销：`{ change }`，现在的两段文本（`{ oldValue, newValue }`）。 |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number }`。 |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | 行号（或开启 `selectLineOnPress` 时的代码行）被点击：`{ line }`，一个 `{ side, line, number, file }`。 |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | 选中的行变了：`{ range }`，一个 `{ side, start, end }` 或 `null`。 |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | 统计数字变了：`{ stats }`，一个 `{ added, deleted, hunks }`。视图创建时触发一次，之后每次比较文本得到不同的数字时再触发，用于显示“+8 −8 · 5 处改动”这样的一行。 |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | 补丁中的一个文件被折叠或展开（通过它的标题或 ref）：`{ file }`，现在的 `DiffFile`。 |

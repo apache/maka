@@ -4,7 +4,8 @@
 // reporting the next value (`onChange`) while the app owns it
 // (`checked`), `disabled`, and the app's look of the switch
 // (`checkedStyle`) and of its track and thumb (`trackClass`, `trackStyle`,
-// `thumbClass`, `thumbStyle`), whose `checked:` and `disabled:` classes
+// `thumbClass`, `thumbStyle`) with the app's mark inside the thumb
+// (`thumb`), whose `checked:` and `disabled:` classes
 // follow the switch, and how far outside it presses count (`hitSlop`, a
 // number for every side or some sides), and the mouse over it
 // (`onMouseEnter`, `onMouseLeave`, as over any component). The parts'
@@ -37,6 +38,7 @@ function App() {
           changes.set(changes() + 1);
           wifi.set(checked);
         }}
+        thumb={<Text>{wifi() ? "Thumb: on" : "Thumb: off"}</Text>}
         {...parts}
       >
         <Text>Wi-Fi</Text>

@@ -213,6 +213,7 @@ impl<M: TextEngine> Core<M> {
                 start,
                 end,
                 offset,
+                pinned: false,
             },
         ))
     }

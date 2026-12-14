@@ -22,44 +22,41 @@ import {
   cleanup,
   createAnimatedValue,
   Easing,
+  effect,
   platform,
   reduceMotion,
   signal,
   Text,
+  untracked,
   View,
   type CanvasProps,
   type ViewRef,
 } from 'nsh';
 import { FadingText } from './Loading';
+import { currentDaySnapshot } from './localDayClock';
 import { currentLocale, tr } from './locale';
-import { dayKey } from './timelineMarksCore';
+import { formatDayDividerLabel, type DayDividerLabel } from './messageTimeCore.ts';
 import { C, captionTextStyle, durations, easeOut, radius, stateLayer } from './ui';
 
 /** Today: the time, with the full form on hover. Other days: date, weekday and time. */
-export function dayLabel(at: number, todayKey: string): DayLabel {
-  const day = new Date(at);
-  const time = day.toLocaleTimeString(currentLocale(), { hour: '2-digit', minute: '2-digit' });
-  const date = day.toLocaleDateString(currentLocale(), {
-    month: 'short',
-    day: 'numeric',
-    ...(day.getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }),
+export function dayLabel(at: number): DayLabel {
+  const { now, timeZone, hourCycle } = currentDaySnapshot();
+  return formatDayDividerLabel(at, now, {
+    locale: currentLocale(),
+    timeZone,
+    hourCycle,
   });
-  const weekday = day.toLocaleDateString(currentLocale(), { weekday: 'long' });
-  return {
-    short: dayKey(at) === todayKey ? time : null,
-    long: `${date} ${weekday} ${time}`,
-  };
 }
 
 /** `short` is set only for today; hovering it shows `long`. */
-export type DayLabel = { short: string | null; long: string };
+export type DayLabel = DayDividerLabel;
 
 export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
   const hovered = signal(false);
   const layer = createAnimatedValue(0);
   let row: ViewRef | undefined;
-  const hover = (on: boolean) => {
-    if (props.label().short === null || hovered() === on) return;
+  const setHover = (on: boolean) => {
+    if (untracked(hovered) === on) return;
     const still = platform.idiom === 'terminal' || reduceMotion();
     // The chip widens to the full date around its center instead of jumping.
     if (!still)
@@ -72,6 +69,15 @@ export function DayDivider(props: { label(): DayLabel; tight?: boolean }) {
         easing: Easing.bezier(...easeOut),
       });
   };
+  const hover = (on: boolean) => {
+    if (on && props.label().short === null) return;
+    setHover(on);
+  };
+  effect(() => {
+    if (props.label().short === null && untracked(hovered)) {
+      setHover(false);
+    }
+  });
   cleanup(() => layer.stop());
   return (
     <View

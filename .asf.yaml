@@ -235,6 +235,14 @@ github:
           type: User
         - id: Astro-Han
           type: User
+        - id: me2seeks
+          type: User
+        - id: jackwener
+          type: User
+        - id: MicroGery
+          type: User
+        - id: YayoiNanoka
+          type: User
       wait_timer: 0
       prevent_self_review: true
       deployment_branch_policy:
@@ -247,6 +255,14 @@ github:
         - id: M4n5ter
           type: User
         - id: Astro-Han
+          type: User
+        - id: me2seeks
+          type: User
+        - id: jackwener
+          type: User
+        - id: MicroGery
+          type: User
+        - id: YayoiNanoka
           type: User
       wait_timer: 0
       prevent_self_review: true

@@ -24,15 +24,15 @@
 //! isolated from Maka's primary tray (`nsh-platform-macos/src/tray.rs`).
 //! Non-macOS targets degrade gracefully with `{ supported: false }`.
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use base64::Engine as _;
 #[cfg(target_os = "macos")]
 use nsh_engine::HostSender;
 use nsh_engine::{HostCall, HostChannel, JsonValue};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
 use serde::Serialize;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::sync::{
@@ -40,39 +40,39 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_ITEMS_PER_OWNER: usize = 16;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_SVG_BYTES: usize = 64 * 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_PNG_BYTES: usize = 512 * 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const MAX_PNG_BASE64_BYTES: usize = MAX_PNG_BYTES.div_ceil(3) * 4;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_MENU_ITEMS: usize = 64;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_MENU_DEPTH: usize = 4;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_KEY_BYTES: usize = 256;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MIN_FIXED_POINTS: f64 = 1.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_FIXED_POINTS: f64 = 512.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MIN_ICON_SIZE: f64 = 8.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_ICON_SIZE: f64 = 24.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const DEFAULT_ICON_SIZE: f64 = 18.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_ICON_WIDTH: f64 = 256.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const MAX_ICON_RASTER_PIXELS: u64 = 1024 * 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const MAX_SEQ_ENTRIES: usize = 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const SVG_RASTER_SCALE: f64 = 2.0;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 #[cfg(target_os = "macos")]
@@ -123,7 +123,7 @@ impl Capabilities {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum StatusItemLength {
@@ -135,7 +135,7 @@ pub(crate) enum StatusItemLength {
     },
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum StatusIconSpec {
@@ -162,7 +162,7 @@ pub(crate) enum StatusIconSpec {
     },
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum StatusMenuItemSpec {
@@ -179,7 +179,7 @@ pub(crate) enum StatusMenuItemSpec {
     Separator,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpsertRequest {
@@ -205,7 +205,7 @@ pub(crate) struct UpsertRequest {
     pub(crate) observe_scroll: Option<bool>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoveRequest {
@@ -213,14 +213,14 @@ pub(crate) struct RemoveRequest {
     pub(crate) id: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClearRequest {
     pub(crate) owner: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PreparedIcon {
     Rgba {
@@ -245,7 +245,7 @@ pub(crate) enum PreparedIcon {
     },
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreparedMenuItem {
     Item {
@@ -258,7 +258,7 @@ pub(crate) enum PreparedMenuItem {
     Separator,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PreparedUpsert {
     pub(crate) owner: String,
@@ -275,7 +275,7 @@ pub(crate) struct PreparedUpsert {
 }
 
 /// Validates and rasterizes an upsert request off the UI main thread.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn prepare_upsert(request: UpsertRequest) -> Result<PreparedUpsert, String> {
     validate_key("owner", &request.owner)?;
     validate_key("id", &request.id)?;
@@ -304,20 +304,20 @@ pub(crate) fn prepare_upsert(request: UpsertRequest) -> Result<PreparedUpsert, S
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn validate_remove(request: &RemoveRequest) -> Result<(), String> {
     validate_key("owner", &request.owner)?;
     validate_key("id", &request.id)?;
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn validate_clear(request: &ClearRequest) -> Result<(), String> {
     validate_key("owner", &request.owner)?;
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn validate_key(field: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err(format!("statusItems.{field} must not be empty"));
@@ -335,7 +335,7 @@ fn validate_key(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn validate_length(length: StatusItemLength) -> Result<StatusItemLength, String> {
     if let StatusItemLength::Fixed { points } = length
         && (!points.is_finite() || !(MIN_FIXED_POINTS..=MAX_FIXED_POINTS).contains(&points))
@@ -347,7 +347,7 @@ fn validate_length(length: StatusItemLength) -> Result<StatusItemLength, String>
     Ok(length)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn validate_icon_size(size: Option<f64>) -> Result<f64, String> {
     let size = size.unwrap_or(DEFAULT_ICON_SIZE);
     if !size.is_finite() || !(MIN_ICON_SIZE..=MAX_ICON_SIZE).contains(&size) {
@@ -360,7 +360,7 @@ fn validate_icon_size(size: Option<f64>) -> Result<f64, String> {
 
 /// Scales an icon's intrinsic dimensions to fit `target_height` points while
 /// preserving aspect ratio and clamping width to `MAX_ICON_WIDTH` points.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn scale_icon_to_height(
     src_width: f64,
     src_height: f64,
@@ -379,7 +379,7 @@ pub(crate) fn scale_icon_to_height(
     Ok((point_width.max(1.0), point_height.max(1.0)))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     if bytes.len() < 24
         || !bytes.starts_with(PNG_SIGNATURE)
@@ -400,7 +400,7 @@ fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((width, height))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn strip_png_data_url_prefix(data: &str) -> &str {
     let trimmed = data.trim();
     trimmed
@@ -408,13 +408,13 @@ fn strip_png_data_url_prefix(data: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn validate_menu(items: &[StatusMenuItemSpec]) -> Result<Vec<PreparedMenuItem>, String> {
     let mut total = 0usize;
     validate_menu_level(items, 1, &mut total)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn validate_menu_level(
     items: &[StatusMenuItemSpec],
     depth: usize,
@@ -465,7 +465,7 @@ fn validate_menu_level(
     Ok(prepared)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn prepare_icon(spec: StatusIconSpec) -> Result<PreparedIcon, String> {
     match spec {
         StatusIconSpec::Svg {
@@ -553,7 +553,7 @@ pub(crate) fn prepare_icon(spec: StatusIconSpec) -> Result<PreparedIcon, String>
 
 /// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace) with a strict
 /// pre-allocation encoded length bound derived from `MAX_PNG_BYTES`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn decode_png_base64(input: &str) -> Result<Vec<u8>, String> {
     let trimmed = strip_png_data_url_prefix(input);
     let encoded_len = trimmed.bytes().filter(|b| !b.is_ascii_whitespace()).count();
@@ -575,14 +575,14 @@ pub(crate) fn decode_png_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ItemKey {
     pub(crate) owner: String,
     pub(crate) id: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 impl ItemKey {
     pub(crate) fn new(owner: impl Into<String>, id: impl Into<String>) -> Self {
         Self {
@@ -592,7 +592,7 @@ impl ItemKey {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpsertOutcome {
     Created,
@@ -600,14 +600,14 @@ pub(crate) enum UpsertOutcome {
     Stale,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UpsertError<E> {
     LimitExceeded { owner: String, max: usize },
     Create(E),
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 struct RegistryEntry<T> {
     generation: u64,
     op_seq: u64,
@@ -622,7 +622,7 @@ struct RegistryEntry<T> {
 /// `owner_clear_seq` for retired owners) discard stale `upsert` writes without
 /// unbounded memory growth across long-running sessions. Removal methods return
 /// removed values so callers can drop native handles outside any mutable borrow.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) struct Registry<T> {
     items: HashMap<ItemKey, RegistryEntry<T>>,
     owner_clear_seq: HashMap<String, u64>,
@@ -632,7 +632,7 @@ pub(crate) struct Registry<T> {
     max_seq_entries: usize,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 impl<T> Registry<T> {
     pub(crate) fn new(max_per_owner: usize) -> Self {

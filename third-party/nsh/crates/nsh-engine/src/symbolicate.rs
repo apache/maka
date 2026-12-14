@@ -150,75 +150,138 @@ impl Symbolicator {
         s
     }
 
-    /// Adds the source map of the script `name`.
+    /// Adds or replaces the source map of the script `name`.
     pub(crate) fn add(&mut self, name: &str, json: Arc<str>) {
-        self.scripts.push(Script {
-            needle: format!("{name}:"),
-            state: SourceMapState::Json(json),
-        });
+        self.set(name, SourceMapState::Json(json));
     }
 
-    /// Registers a lazily-read source map file for the script `name`.
+    /// Registers or replaces a lazily-read source map file for the script `name`.
     pub(crate) fn add_path(&mut self, name: &str, path: PathBuf) {
-        self.scripts.push(Script {
-            needle: format!("{name}:"),
-            state: SourceMapState::Path(path),
-        });
+        self.set(name, SourceMapState::Path(path));
+    }
+
+    fn set(&mut self, name: &str, state: SourceMapState) {
+        if let Some(script) = self
+            .scripts
+            .iter_mut()
+            .find(|script| script.needle.strip_suffix(':') == Some(name))
+        {
+            script.state = state;
+        } else {
+            self.scripts.push(Script {
+                needle: format!("{name}:"),
+                state,
+            });
+        }
     }
 
     /// Rewrites every `script:L:C` of a known script in `text` to
-    /// `source:L:C`.
+    /// `source:L:C` in a single pass, so symbolicated output is never rewritten
+    /// again by another registered map.
     pub(crate) fn rewrite(&mut self, text: &str) -> String {
-        let mut text = text.to_owned();
-        for script in &mut self.scripts {
-            if text.contains(&script.needle) {
-                text = rewrite(script, &text);
+        let mut pending: Vec<(usize, Match)> = self
+            .scripts
+            .iter()
+            .enumerate()
+            .filter(|(_, script)| !matches!(script.state, SourceMapState::Unavailable))
+            .filter_map(|(idx, script)| {
+                find_match(text, 0, &script.needle).map(|found| (idx, found))
+            })
+            .collect();
+        if pending.is_empty() {
+            return text.to_owned();
+        }
+
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        while let Some((script_idx, found)) =
+            pending.iter().copied().min_by(|(ia, ma), (ib, mb)| {
+                ma.start.cmp(&mb.start).then_with(|| {
+                    self.scripts[*ib]
+                        .needle
+                        .len()
+                        .cmp(&self.scripts[*ia].needle.len())
+                })
+            })
+        {
+            out.push_str(&text[cursor..found.start]);
+            match self.scripts[script_idx]
+                .state
+                .ensure_parsed()
+                .and_then(|map| {
+                    map.lookup(found.line.saturating_sub(1), found.col.saturating_sub(1))
+                }) {
+                Some((source, token)) => {
+                    let _ = write!(
+                        out,
+                        "{}:{}:{}",
+                        source,
+                        token.get_src_line() + 1,
+                        token.get_src_col() + 1
+                    );
+                }
+                None => out.push_str(&text[found.start..found.end]),
+            }
+            cursor = found.end;
+
+            let mut i = 0;
+            while i < pending.len() {
+                let (idx, cached) = pending[i];
+                if matches!(self.scripts[idx].state, SourceMapState::Unavailable) {
+                    pending.swap_remove(i);
+                } else if cached.start < cursor {
+                    if let Some(next) = find_match(text, cursor, &self.scripts[idx].needle) {
+                        pending[i].1 = next;
+                        i += 1;
+                    } else {
+                        pending.swap_remove(i);
+                    }
+                } else {
+                    i += 1;
+                }
             }
         }
-        text
+        out.push_str(&text[cursor..]);
+        out
     }
 }
 
-fn rewrite(script: &mut Script, text: &str) -> String {
-    let Some(map) = script.state.ensure_parsed() else {
-        return text.to_owned();
-    };
-    let needle = script.needle.as_str();
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(needle) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + needle.len()..];
-        // The end of a longer name (`bundle.js:` for chunk `e.js`).
-        let inside = rest[..at]
+#[derive(Clone, Copy)]
+struct Match {
+    start: usize,
+    end: usize,
+    line: u32,
+    col: u32,
+}
+
+/// Characters that continue a script name or path segment before a match,
+/// preventing `tools.js:` from matching `ext/tools.js:` or `bundle.js:` for `e.js:`.
+fn is_script_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\')
+}
+
+/// Finds the earliest boundary-aligned `needle` + `LINE:COL` match in `text`
+/// at or after `from`.
+fn find_match(text: &str, mut from: usize, needle: &str) -> Option<Match> {
+    let step = needle.chars().next().map_or(1, char::len_utf8);
+    while let Some(rel) = text[from..].find(needle) {
+        let start = from + rel;
+        let after_needle = start + needle.len();
+        let inside = text[..start]
             .chars()
             .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || "_-.".contains(c));
-        match parse_position(after).filter(|_| !inside) {
-            Some((line, col, used)) => {
-                // Stack positions are 1-based; source maps are 0-based.
-                match map.lookup(line.saturating_sub(1), col.saturating_sub(1)) {
-                    Some((source, token)) => {
-                        let _ = write!(
-                            out,
-                            "{}:{}:{}",
-                            source,
-                            token.get_src_line() + 1,
-                            token.get_src_col() + 1
-                        );
-                    }
-                    None => out.push_str(&rest[at..at + needle.len() + used]),
-                }
-                rest = &after[used..];
-            }
-            None => {
-                out.push_str(needle);
-                rest = after;
-            }
+            .is_some_and(is_script_name_char);
+        if !inside && let Some((line, col, used)) = parse_position(&text[after_needle..]) {
+            return Some(Match {
+                start,
+                end: after_needle + used,
+                line,
+                col,
+            });
         }
+        from = start + step;
     }
-    out.push_str(rest);
-    out
+    None
 }
 
 /// Parses `LINE:COL` at the start of `s`; returns both and the bytes used.
@@ -350,6 +413,101 @@ mod tests {
         assert_eq!(s.rewrite("at f (bundle.js:1:1)"), "at f (bundle.js:1:1)");
         assert!(matches!(s.scripts[0].state, SourceMapState::Unavailable));
         assert_eq!(s.rewrite("at f (bundle.js:1:1)"), "at f (bundle.js:1:1)");
+    }
+
+    #[test]
+    fn ignores_script_names_after_path_separators() {
+        let app_map = r#"{"version":3,"sources":["app/tools.ts"],"names":[],"mappings":"AAAA"}"#;
+        let ext_map =
+            r#"{"version":3,"sources":["ext/src/tools.ts"],"names":[],"mappings":"AAAA"}"#;
+        let stack = "\
+at a (ext/tools.js:1:1)
+at b (src/tools.js:1:1)
+at c (src\\tools.js:1:1)
+at d (tools.js:1:1)";
+
+        let mut s = Symbolicator::new(None);
+        s.add("tools.js", app_map.into());
+        assert_eq!(
+            s.rewrite(stack),
+            "\
+at a (ext/tools.js:1:1)
+at b (src/tools.js:1:1)
+at c (src\\tools.js:1:1)
+at d (app/tools.ts:1:1)"
+        );
+
+        s.add("ext/tools.js", ext_map.into());
+        assert_eq!(
+            s.rewrite(stack),
+            "\
+at a (ext/src/tools.ts:1:1)
+at b (src/tools.js:1:1)
+at c (src\\tools.js:1:1)
+at d (app/tools.ts:1:1)"
+        );
+    }
+
+    #[test]
+    fn replacing_registered_script_uses_latest_source_map() {
+        let v1 = r#"{"version":3,"sources":["v1.tsx"],"names":[],"mappings":"AAAA"}"#;
+        let v2 = r#"{"version":3,"sources":["v2.tsx"],"names":[],"mappings":"AAAA"}"#;
+        let v3 = r#"{"version":3,"sources":["v3.tsx"],"names":[],"mappings":"AAAA"}"#;
+
+        let mut s = Symbolicator::new(None);
+        s.add("hot.js", v1.into());
+        assert_eq!(s.rewrite("at f (hot.js:1:1)"), "at f (v1.tsx:1:1)");
+
+        s.add("hot.js", v2.into());
+        assert_eq!(s.scripts.len(), 1);
+        assert_eq!(s.rewrite("at f (hot.js:1:1)"), "at f (v2.tsx:1:1)");
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-symbolicate-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_path = dir.join("hot.js.map");
+        std::fs::write(&map_path, v3).unwrap();
+
+        s.add_path("hot.js", map_path);
+        assert_eq!(s.scripts.len(), 1);
+        assert_eq!(s.rewrite("at f (hot.js:1:1)"), "at f (v3.tsx:1:1)");
+
+        s.add("hot.js", v2.into());
+        assert_eq!(s.scripts.len(), 1);
+        assert_eq!(s.rewrite("at f (hot.js:1:1)"), "at f (v2.tsx:1:1)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn does_not_rewrite_symbolicated_output_with_other_maps() {
+        let bundle_map = r#"{"version":3,"sources":["chunk.js"],"names":[],"mappings":"AAAA"}"#;
+        let chunk_map = r#"{"version":3,"sources":["src/chunk.tsx"],"names":[],"mappings":"AAAA"}"#;
+
+        let mut s = Symbolicator::new(None);
+        s.add(BUNDLE_NAME, bundle_map.into());
+        s.add("chunk.js", chunk_map.into());
+        assert_eq!(
+            s.rewrite("at f (bundle.js:1:1)\nat g (chunk.js:1:1)"),
+            "at f (chunk.js:1:1)\nat g (src/chunk.tsx:1:1)"
+        );
+
+        let rev_chunk_map = r#"{"version":3,"sources":["bundle.js"],"names":[],"mappings":"AAAA"}"#;
+        let rev_bundle_map =
+            r#"{"version":3,"sources":["src/app.tsx"],"names":[],"mappings":"AAAA"}"#;
+        let mut s = Symbolicator::new(None);
+        s.add("chunk.js", rev_chunk_map.into());
+        s.add(BUNDLE_NAME, rev_bundle_map.into());
+        assert_eq!(
+            s.rewrite("at f (chunk.js:1:1)\nat g (bundle.js:1:1)"),
+            "at f (bundle.js:1:1)\nat g (src/app.tsx:1:1)"
+        );
     }
 
     /// Benchmarks `Bundle::read_trusted` with a ~4 MB sibling `bundle.js.map`

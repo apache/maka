@@ -157,16 +157,10 @@ if (!process.env.NSH_BIN) {
 const rawInputsPath = inputsOut ?? join(outDir, '.nsh-bundle-inputs.json');
 env.NSH_BUNDLE_INPUTS_OUT = rawInputsPath;
 
-// products/maka/web/build.rs embeds only .gz sidecars and discards .br;
-// skip Brotli 11 precompression here to avoid >1 minute of unused work per build.
-const pkg = spawnSync(
-  nshBin,
-  ['package', appDir, '--target', 'web', '--precompress', 'gzip', '-o', outDir],
-  {
-    stdio: 'inherit',
-    env,
-  },
-);
+const pkg = spawnSync(nshBin, ['package', appDir, '--target', 'web', '-o', outDir], {
+  stdio: 'inherit',
+  env,
+});
 if (pkg.status !== 0) process.exit(pkg.status ?? 1);
 
 const bundleDir = join(outDir, 'Maka');

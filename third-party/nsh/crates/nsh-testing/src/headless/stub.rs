@@ -393,7 +393,12 @@ fn deliver(
     awaited: &Arc<Awaited>,
 ) {
     use std::sync::atomic::Ordering;
-    let at = clock.now() + response.delay;
+    // A duration the test validated fits the clock in practice; if a clock
+    // already moved beyond what the platform can add it to, the response can
+    // have no representable due time and never comes.
+    let Some(at) = clock.now().checked_add(response.delay) else {
+        return;
+    };
     if response.delay.is_zero() {
         respond(answer, url, response, at, clock, awaited);
         return;
@@ -457,7 +462,9 @@ fn send_parts(
 ) {
     use std::sync::atomic::Ordering;
     while let Some((after, bytes)) = parts.next() {
-        let at = from + after;
+        let Some(at) = from.checked_add(after) else {
+            return;
+        };
         // Later on the clock: sent when it gets there, the rest after it.
         if at > clock.now() {
             let answer = answer.clone();

@@ -121,6 +121,8 @@ pub(crate) struct PublishOptions<'a> {
     pub(crate) source_map: SourceMapOut,
     /// Without line tables (`nsh_js::Strip::All`).
     pub(crate) strip_debug: bool,
+    /// An extension package of the host these name (`--extension`).
+    pub(crate) extension: Option<crate::extension::HostArgs>,
 }
 
 /// `nsh publish`: a release build of the app, signed into a `.nshpkg`.
@@ -150,6 +152,26 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     } else {
         nsh_js::Strip::Source
     };
+    if let Some(host) = &options.extension {
+        let host = crate::extension::host_of(host)?;
+        let app = App {
+            id: id.clone(),
+            name,
+            version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
+            build: build_number.into(),
+        };
+        let (mut contents, summary) = crate::extension::contents(&entry, app, host, config, strip)?;
+        crate::ui::done(format!("built {} {summary}", crate::ui::path(&entry)));
+        let separate_map = match options.source_map {
+            SourceMapOut::Package => None,
+            SourceMapOut::File => contents.source_map.take(),
+            SourceMapOut::Omit => {
+                contents.source_map = None;
+                None
+            }
+        };
+        return write_package(&contents, &key, &cert, options.out, separate_map);
+    }
     let mut built =
         crate::build::compile_release(&entry, strip, config).map_err(|e| e.into_error(&entry))?;
     crate::ui::done(format!(
@@ -183,11 +205,23 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         source_map: built.source_map,
         assets,
         min_runtime: config.min_runtime.clone(),
+        extension: None,
     };
-    let bytes = build(&contents, &key, &cert)?;
-    let out = options
-        .out
-        .unwrap_or_else(|| default_out(&id, build_number));
+    write_package(&contents, &key, &cert, options.out, separate_map)
+}
+
+/// Signs `contents` into a package at `out` (default: [`default_out`]),
+/// with the source map `separate_map` next to it.
+fn write_package(
+    contents: &Contents,
+    key: &SecretKey,
+    cert: &Certificate,
+    out: Option<PathBuf>,
+    separate_map: Option<String>,
+) -> anyhow::Result<()> {
+    let bytes = build(contents, key, cert)?;
+    let (id, build_number) = (&contents.app.id, contents.app.build);
+    let out = out.unwrap_or_else(|| default_out(id, build_number));
     write(&out, &bytes)?;
     if let Some(map) = &separate_map {
         let path = map_path(&out);
@@ -199,9 +233,14 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         ));
     }
     println!(
-        "{}: {} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
+        "{}: {}{} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
         out.display(),
         id,
+        contents
+            .extension
+            .as_ref()
+            .map(extension_text)
+            .unwrap_or_default(),
         contents.app.version,
         build_number,
         contents.assets.len(),
@@ -213,6 +252,15 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
             .unwrap_or(nsh_package::RUNTIME_VERSION)
     );
     Ok(())
+}
+
+/// How `nsh publish` and `nsh verify` name a package's extension field, after
+/// its id: ` (an extension of <host>, API <api>)`.
+fn extension_text(extension: &nsh_package::Extension) -> String {
+    format!(
+        " (an extension of {}, API {})",
+        extension.host, extension.api
+    )
 }
 
 /// Whether `nsh publish` was given a package to sign again, not an app.
@@ -303,8 +351,9 @@ pub(crate) fn verify(
         let header = verify_signature(&bytes)?;
         let app = header.app();
         println!(
-            "signature valid: {} {} (build {}), for runtime {} or newer; the certificate was not checked (pass --root)",
+            "signature valid: {}{} {} (build {}), for runtime {} or newer; the certificate was not checked (pass --root)",
             app.id,
+            header.extension().map(extension_text).unwrap_or_default(),
             app.version,
             app.build,
             header.min_runtime()
@@ -323,8 +372,13 @@ pub(crate) fn verify(
     }
     let verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
     println!(
-        "valid: {} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
+        "valid: {}{} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
         verified.app.id,
+        verified
+            .extension
+            .as_ref()
+            .map(extension_text)
+            .unwrap_or_default(),
         verified.app.version,
         verified.app.build,
         verified.key_id,
@@ -429,6 +483,7 @@ mod tests {
             source_map: None,
             assets: Vec::new(),
             min_runtime: None,
+            extension: None,
         };
         let input = dir.join("in.nshpkg");
         write(&input, &build(&contents, &ci, &ci_cert).unwrap()).unwrap();

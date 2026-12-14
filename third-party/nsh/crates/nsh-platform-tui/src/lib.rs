@@ -7,6 +7,7 @@
 
 mod app;
 mod canvas;
+mod control;
 mod dialog;
 mod geometry;
 mod gradient;

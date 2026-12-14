@@ -564,6 +564,34 @@ impl Said {
     }
 }
 
+/// Per-run directory under `<work_dir>/build/` holding the `.nshc` and `.js.map`
+/// files built for a headless runner; distinct per process and run so concurrent
+/// `nsh test` invocations in the same project never overwrite each other's
+/// bytecode, and removed when the run finishes.
+struct RunnerBuildDir(PathBuf);
+
+impl RunnerBuildDir {
+    fn new(work_dir: &Path) -> Self {
+        static NEXT_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let run = NEXT_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(
+            work_dir
+                .join("build")
+                .join(format!("{}-{run}", std::process::id())),
+        )
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunnerBuildDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs `request` in the headless runner of the app with Rust crates
 /// `app`, `jobs` files at a time: a runner process a file, as the files of
 /// an app without crates take an engine each. Their results show file by
@@ -577,13 +605,21 @@ fn in_runners(
     tally: &mut Tally,
 ) -> anyhow::Result<()> {
     let runner = app.test_runner()?;
+    let build_dir = RunnerBuildDir::new(&request.work_dir);
     // The entries the runners ask for are numbered across the run: they
-    // share its work directory.
+    // share its build directory.
     let builds = std::sync::atomic::AtomicUsize::new(0);
     if jobs <= 1 || request.files.len() <= 1 {
-        return in_runner(&runner, request, &builds, release, &mut |said| {
-            said.show(shown, tally);
-        });
+        return in_runner(
+            &runner,
+            request,
+            build_dir.path(),
+            &builds,
+            release,
+            &mut |said| {
+                said.show(shown, tally);
+            },
+        );
     }
     let files = &request.files;
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -592,7 +628,7 @@ fn in_runners(
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(files.len()) {
             let done = done.clone();
-            let (next, builds, runner) = (&next, &builds, &runner);
+            let (next, builds, runner, build_dir) = (&next, &builds, &runner, build_dir.path());
             scope.spawn(move || {
                 loop {
                     let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -602,7 +638,9 @@ fn in_runners(
                         ..request.clone()
                     };
                     let mut said = Vec::new();
-                    let ran = in_runner(runner, &one, builds, release, &mut |s| said.push(s));
+                    let ran = in_runner(runner, &one, build_dir, builds, release, &mut |s| {
+                        said.push(s)
+                    });
                     if done.send((n, said, ran)).is_err() {
                         break;
                     }
@@ -632,6 +670,7 @@ fn in_runners(
 fn in_runner(
     runner: &Path,
     request: &TestRequest,
+    build_dir: &Path,
     builds: &std::sync::atomic::AtomicUsize,
     release: bool,
     said: &mut dyn FnMut(Said),
@@ -661,7 +700,7 @@ fn in_runner(
                 let reply = build_for_runner(
                     &entry,
                     kind,
-                    &request.work_dir,
+                    build_dir,
                     n,
                     release,
                     request.coverage_root.as_deref(),
@@ -686,11 +725,11 @@ fn in_runner(
 }
 
 /// Builds `entry` for the app's runner, the `n`th build of the run: its
-/// files in `work_dir`, or the app's root.
+/// files in `build_dir`, or the app's root.
 fn build_for_runner(
     entry: &Path,
     kind: Entry,
-    work_dir: &Path,
+    build_dir: &Path,
     n: usize,
     release: bool,
     coverage_root: Option<&Path>,
@@ -707,13 +746,12 @@ fn build_for_runner(
                 bytecode_of(&entry, &crate::ui_sets(), true, release, coverage_root)?
             }
         };
-        let dir = work_dir.join("build");
-        std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
-        let file = dir.join(format!("{n}.nshc"));
+        std::fs::create_dir_all(build_dir).with_context(|| format!("{}", build_dir.display()))?;
+        let file = build_dir.join(format!("{n}.nshc"));
         std::fs::write(&file, bytecode).with_context(|| format!("write {}", file.display()))?;
         let source_map = match map {
             Some(map) => {
-                let path = dir.join(format!("{n}.js.map"));
+                let path = build_dir.join(format!("{n}.js.map"));
                 std::fs::write(&path, map).with_context(|| format!("write {}", path.display()))?;
                 Some(path)
             }
@@ -1022,7 +1060,7 @@ pub(crate) fn app_entry(path: &Path) -> anyhow::Result<PathBuf> {
     }
     let mut dir = path.parent();
     while let Some(d) = dir {
-        if d.join("nsh.json").is_file() || crate::entry::resolve(d).is_ok() {
+        if d.join("nsh.json").exists() || crate::entry::resolve(d).is_ok() {
             return crate::entry::resolve(d);
         }
         dir = d.parent();
@@ -1632,5 +1670,45 @@ test src/lib.rs - App (line 3) ... ok
             release.0.len(),
             debug.0.len()
         );
+    }
+
+    #[test]
+    fn runner_build_dirs_isolate_concurrent_runs_and_clean_up_on_drop() {
+        let root = std::env::temp_dir().join(format!("nsh-test-build-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nsh.json"), "{}").unwrap();
+        std::fs::write(root.join("App.tsx"), "export {};\n").unwrap();
+        let entry = root.join("App.tsx");
+        let work_dir = root.join(".nsh/test");
+
+        let first = RunnerBuildDir::new(&work_dir);
+        let second = RunnerBuildDir::new(&work_dir);
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().starts_with(work_dir.join("build")));
+        assert!(second.path().starts_with(work_dir.join("build")));
+
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+
+        let (first_bc, second_bc) = match (
+            build_for_runner(&entry, Entry::App, first.path(), 1, false, None),
+            build_for_runner(&entry, Entry::App, second.path(), 1, false, None),
+        ) {
+            (Reply::Js { bytecode: a, .. }, Reply::Js { bytecode: b, .. }) => (a, b),
+            other => panic!("expected Reply::Js for both runs, got {other:?}"),
+        };
+        assert_ne!(first_bc, second_bc);
+        assert!(first_bc.is_file());
+        assert!(second_bc.is_file());
+
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second_bc.is_file());
+
+        drop(second);
+        assert!(!second_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

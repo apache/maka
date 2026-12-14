@@ -58,7 +58,67 @@ pub(crate) fn unsupported_media_notice(
             parts.push(
                 "Use VideoView with this reference to inspect timestamped frames and audio.".into(),
             );
+        } else if matches!(kind, "audio" | "PDF" | "video") {
+            parts.push(format!(
+                "You can forward this reference to a model or worker session that supports {kind} input."
+            ));
         }
     }
     parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_media_notice_gives_actionable_routing_hints() {
+        let with_video_view = unsupported_media_notice(
+            Language::EN,
+            "video/mp4",
+            Some("demo.mp4"),
+            Some(1024),
+            Some("maka://session/s1/attachments/a1"),
+            true,
+        );
+        assert!(
+            with_video_view.contains("Use VideoView"),
+            "{with_video_view}"
+        );
+        assert!(with_video_view.contains("maka://session/s1/attachments/a1"));
+
+        let without_video_view = unsupported_media_notice(
+            Language::EN,
+            "video/mp4",
+            Some("demo.mp4"),
+            Some(1024),
+            Some("maka://session/s1/attachments/a1"),
+            false,
+        );
+        assert!(!without_video_view.contains("Use VideoView"));
+        assert!(
+            without_video_view.contains("forward this reference"),
+            "{without_video_view}"
+        );
+
+        let audio = unsupported_media_notice(
+            Language::EN,
+            "audio/ogg",
+            Some("voice.ogg"),
+            Some(512),
+            Some("attachment:a2"),
+            true,
+        );
+        assert!(audio.contains("supports audio input"), "{audio}");
+
+        let pdf = unsupported_media_notice(
+            Language::EN,
+            "application/pdf",
+            Some("spec.pdf"),
+            Some(2048),
+            Some("attachment:a3"),
+            true,
+        );
+        assert!(pdf.contains("supports PDF input"), "{pdf}");
+    }
 }

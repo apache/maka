@@ -140,7 +140,11 @@ impl Minibuffer {
             }
             Command::Insert(character) => {
                 session.record();
-                session.query.push(character);
+                session.query.push(if character.is_control() {
+                    ' '
+                } else {
+                    character
+                });
                 session.find(false, scene);
             }
             Command::Undo => session.undo(scene),

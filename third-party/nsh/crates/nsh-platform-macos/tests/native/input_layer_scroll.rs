@@ -4,6 +4,10 @@
 //! once an input is being edited the offset moves the bounds on every step
 //! instead, so typing and an input method's composition during a scroll
 //! keep the text, the caret and the candidate window where the field shows.
+//! A keyboard sink (a caretless multiline input, as RichEditor and Editor
+//! type through) keeps riding the transform while it composes nothing; an
+//! input method's query commits the offset first, and its composition
+//! scrolls live (nsh#5621).
 
 use std::{
     cell::RefCell,
@@ -37,6 +41,17 @@ fn Page() -> impl IntoElement {
                 .test_id("top")
                 .text_size(px(28.0))
                 .h(px(60.0))
+                .mx(px(20.0)),
+        )
+        // A keyboard sink, as RichEditor and Editor type through: a
+        // multiline input that draws no caret (nsh#5621).
+        .child(
+            input()
+                .test_id("sink")
+                .multiline(true)
+                .caret(false)
+                .text_size(px(14.0))
+                .h(px(40.0))
                 .mx(px(20.0)),
         )
         .child(view().h(px(250.0)))
@@ -448,6 +463,116 @@ pub(super) fn run() {
         fail(format!(
             "the caret ended at {selected:?}, not after the text"
         ));
+    }
+
+    // 3. The keyboard sink: focused, it scrolls by the layer; an input
+    //    method's rect query commits the offset first, so the rect is
+    //    where the sink shows; composing, the bounds move live; committed,
+    //    the layer again.
+    send(0, 1);
+    for _ in 0..4 {
+        send(-40, 2);
+    }
+    send(0, 4);
+    until("the commit back at the top", || layer_shift(&root) < 0.5);
+    pump(200);
+    let sink = view_with_id(&root, "sink").expect("the sink");
+    let rest = drawn(&window, &sink);
+    click(
+        &window,
+        rest.origin.x + rest.size.width / 2.0,
+        rest.origin.y + rest.size.height / 2.0,
+    );
+    let sink_text = || {
+        window
+            .firstResponder()
+            .and_then(|r| r.downcast::<objc2_app_kit::NSTextView>().ok())
+            .filter(|t| t.isDescendantOf(&sink))
+    };
+    until("the sink's focus", || sink_text().is_some());
+    let text = sink_text().unwrap();
+    // A rect query must find the sink where it is drawn.
+    let rect_on_sink = |what: &str, fail: &dyn Fn(String)| {
+        // SAFETY: NSTextInputClient's query on the main thread.
+        let rect = unsafe {
+            text.firstRectForCharacterRange_actualRange(text.selectedRange(), std::ptr::null_mut())
+        };
+        let shows = on_screen(&window, drawn(&window, &sink));
+        let mid_y = rect.origin.y + rect.size.height / 2.0;
+        println!("input layer scroll: sink {what} rect {rect:?} shows {shows:?}");
+        if mid_y < shows.origin.y - 1.0 || mid_y > shows.origin.y + shows.size.height + 1.0 {
+            fail(format!(
+                "sink {what}: the input method's rect {rect:?} is not on the sink {shows:?}"
+            ));
+        }
+    };
+    // Further than the sink is tall: a rect left where AppKit had the sink
+    // before the scroll is off it.
+    send(0, 1);
+    for _ in 0..3 {
+        send(15, 2);
+    }
+    pump(30);
+    let shift = layer_shift(&root);
+    if shift < 1.0 {
+        fail(format!(
+            "a focused keyboard sink's scroll moved the bounds, not the layer (shift {shift})"
+        ));
+    }
+    rect_on_sink("focused", &fail);
+    let shift = layer_shift(&root);
+    if shift > 0.5 {
+        fail(format!(
+            "the input method's query left the offset in the layer (shift {shift})"
+        ));
+    }
+    send(2, 2);
+    pump(30);
+    let marked = NSString::from_str("pin");
+    // SAFETY: NSTextInputClient's method, on the main thread, as an input
+    // method calls it.
+    let _: () = unsafe {
+        msg_send![
+            &*text,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0),
+            replacementRange: NSRange::new(isize::MAX as usize, 0)
+        ]
+    };
+    for step in 0..3 {
+        send(2, 2);
+        pump(30);
+        let shift = layer_shift(&root);
+        if shift > 0.5 {
+            fail(format!(
+                "step {step}: a composing sink's scroll moved the layer (shift {shift})"
+            ));
+        }
+        rect_on_sink("composing", &fail);
+    }
+    let committed = NSString::from_str("拼");
+    // SAFETY: NSTextInputClient's insertion, as the input method commits.
+    let _: () = unsafe {
+        msg_send![
+            &*text,
+            insertText: &*committed,
+            replacementRange: NSRange::new(isize::MAX as usize, 0)
+        ]
+    };
+    for _ in 0..3 {
+        send(3, 2);
+    }
+    pump(30);
+    let shift = layer_shift(&root);
+    if shift < 1.0 {
+        fail(format!(
+            "after the composition the sink's scroll still moves the bounds (shift {shift})"
+        ));
+    }
+    send(0, 4);
+    pump(300);
+    if text.string().to_string() != "拼" {
+        fail(format!("the sink holds {:?}", text.string().to_string()));
     }
 
     surface.stop();

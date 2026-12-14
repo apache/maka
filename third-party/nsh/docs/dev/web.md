@@ -283,13 +283,16 @@ through wasm-bindgen (`crates/nsh-cli/src/bindgen.rs`) is split the same way, be
 (`web::link`): wasm-bindgen rewrites the module it reads, and its output could not be split, so it runs on the main
 module alone. What wasm-bindgen reads or rewrites stays in the main module, and the CLI checks that its output still
 has what the side modules import from it. A Rust app's runtime, with wasm-bindgen or without, splits off the gates
-of the `nsh/base` parts and of shaders (`web::rust_on_demand`), which the page loads the first time the app makes a
-component of the part by name or shows a shader, not before it starts. It leaves out the gates the app never needs
-before it is split (`prune::unused_gates`), rather than publishing side modules no page loads: when no code
-reachable from its other exports makes a component by name (`ComponentElement::by_name`, found by the symbol
-`nsh_core::element::__private::BY_NAME_MARKER` names: the stand-in `make` of such an element, kept by a test in
-`nsh-core`), the `nsh_part_*` gates go with the code only they reach; when one does, every gate
-stays, as a part is loaded when its first component is made. The `nsh_feature_shader` gate (naga's GLSL ES
+of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
+(`web::rust_on_demand_parts`, below), which the page loads the first time the app makes a component of the part by
+name or shows a shader, not before it starts. A part of its own sets whose component the app also makes by type
+stays in the main module, which has that code anyway, and registers before the start (`prune::made_by_type`; `-v`
+lists apart a part whose gate reaches no component's `make`, which it keeps too). It leaves out the gates the app never needs
+before it is split (`prune::unused_gates`), rather than publishing side modules no page loads: a part's gate
+(`nsh_part_*`, or a part of the app's own sets) stays only when code reachable from the other exports makes one of
+the components it registers by name (`ComponentElement::by_name`, told apart per component through
+`nsh_core::element::__private::TYPE_ID_MARKER`, kept by a test in `nsh-core`); the others go with the code only
+they reach, so making one component by name does not keep every part. The `nsh_feature_shader` gate (naga's GLSL ES
 back end) goes the same way when no code reachable from the other exports (and the part gates that stay) makes a shader view
 or a shader transition (`nsh_core::element::__private::SHADER_USE_MARKER`, the function every `shader()`-like
 constructor and `transition_shader` calls, kept by a test in `nsh-core`). A runtime with every
@@ -349,10 +352,20 @@ imports only some of the components a set links whenever it is imported (a set l
 components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
 split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
 (a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
-spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+spans of the function's statements and its lint attributes. A Rust app's root gates its sets made of parts the same
+way (`RustApp::write_rust_web_lib`, written after the app is described, as the TSX runtime's library): `__set` and
+the parts of components it makes by type register before it starts, and a component it makes only by name
+(`ComponentElement::by_name`) loads with its part when first made, like a part of `nsh/base`; the generated library
+tells the runtime which component each such part registers (`ui_set_parts_on_demand`). A set whose only component
+in a part of its own is the root, always made by type, registers whole, and only a runtime with a part to load on
+demand is built with `nsh-platform-web`'s `rust-app-parts`, so the others link none of that path. This is the Rust
+counterpart of a TSX app's `import()`: the boundary is a component of the app's set, so a screen's own code moves with
+the components it makes by type. A component made by name reads the same context and takes the same Rust props as
+one made by type, also when its part loads after its element was built. A part whose download failed is loaded again
+when the page is back online or shown again (`web/nsh.js`), and the components still waiting for it are made then. A download that stopped making progress is given up and made again the next time the part is asked for; one that keeps receiving bytes is left to finish, however slow. The parts of one set gated before the app starts make up
 one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
-main module.
+main module, the smallest of them, so a large part never moves there for its place in the order.
 
 ### Historical QuickJS package sizes
 
@@ -455,12 +468,12 @@ at all: its member `rust-web` is `nsh-platform-web` **without the feature `brows
 engine without `js`) and `nsh_platform_web::rust_app!(sets, app_root())`, whose `nsh_app_init` also registers the
 root (`set_root`); `app_root()` is generated from `"root"`, `"theme"` (compiled in with `include_str!`) and
 `"appearance"` (`Root::appearance`). Its `sets` take `nsh/base`'s core part only
-(`nsh_base::registry_of([parts::core])`, `RustApp::rust_web_sets`), not `nsh_base::registry()`: with no JS, nothing
-makes a component by its registered name, the root makes each component by type (`nsh_base::select()`), which links
-that component where it is used, and the set gives the theme's tokens and the built-in scroll bars. Registering every
+(`nsh_base::registry_of([parts::core])`, `RustApp::write_rust_web_lib`), not `nsh_base::registry()`: with no JS, the root
+makes each component by type (`nsh_base::select()`), which links that component where it is used, or by name for
+what loads on demand (above), and the set gives the theme's tokens and the built-in scroll bars. Registering every
 part would link every component of `nsh/base` into the module, and for the same reason the runtime (feature
-`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts whose gates a
-component made by name ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
+`rust-parts`) has no `nsh/base` default of its own: it serves the sets `rust_app!` gave, plus the parts, of
+`nsh/base` and of the app's own sets, whose gates ran. The page calls `player.runRust()` (`nsh_start_rust`) instead of `runModule`:
 the packaged page when `app.rust` is set (no `app.js`), the dev page (`{{rust}}`) once the dev server greets it; the
 dev session publishes no bundles (`DevSession::rust_root`). The browser host's exports (`nsh_browser_*`) are
 `cfg(feature = "browser-core")`. The runtime builds to
@@ -601,7 +614,8 @@ first), `regional` (the locale's hour cycle and first day of the week from `Intl
 (`Intl.DateTimeFormat().resolvedOptions().timeZone`), `lifecycle` (`background` while `document.visibilityState` is
 `hidden` or the page is in the back / forward cache, from a `persisted` `pagehide` to a `persisted` `pageshow`, else
 `active` with the focus and `inactive` without), `rtl` (`<html dir>`, else the locale's script),
-`reduceMotion`, `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
+`reduceMotion`, `accentColor` (the `AccentColor` system color of a hidden probe in each `color-scheme`, `null` where
+the browser has none; read again with the rest), `fontScale` (the root font size / 16), `pixelRatio`, `safeArea` (`env(safe-area-inset-*)` read through a
 hidden probe element, clipped to the container) and `keyboard` (the container's part below `visualViewport`). The Rust
 side keeps it (`PAGE`) for the next start; the appearance and the window keep their own calls (`nsh_set_dark`,
 `nsh_resize`). Changes come from media query listeners, `languagechange`, `visibilitychange`, `focus` and `blur` (the
@@ -705,7 +719,10 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
 - **Pages** push and pop as on Linux: a slide of 300 ms with the page under it moving by 30 % of the width, a
   200 ms fade for `animation: "fade"` (and for every page with reduced motion), nothing for `"none"`, easing out
   cubically (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
-  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. NSH draws no header: a
+  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. A back whose `popstate`
+  says the browser showed its own motion (`hasUAVisualTransition`: iOS Safari's edge swipe) takes the page away at
+  once (`browserMoved`), since a slide of the player's would move the page under it, already in place, again. NSH
+  draws no header: a
   page's `header` (the app's view, which the core places at its top, full width, with the content below it) is
   appended to the page above its content (`placeHeader`, class `nsh-page-header`), and the page's content insets
   drop the safe area's top while it has one (`screenInsets`).
@@ -949,7 +966,7 @@ browsers' touches into what phones report:
   shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
-  the DOM, which is also their paint order, left alone), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
+  the DOM, which is also their paint order, left alone but in a selectable view as a selection starts, `orderSelecting`), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
   they are all that shows it: as the desktop backends, the runtime draws no ring of its own; a popped page gives the focus back to what had it when the page was pushed
   (`screenGone`). A click never moves the focus (`mousedown` is prevented outside fields, selectable
   text, selectable views and hosted pages), as in native apps; it focuses the app's window in an iframe. A touch moves
@@ -961,7 +978,8 @@ browsers' touches into what phones report:
   `Dialog` or alert are `inert`; the focus one took comes back when it closes.
 - **Accessibility**: `op_vp` sets ARIA from the accessibility props (roles mapped by `ARIA_ROLES`, `aria-disabled`,
   `-selected`, `-checked`, `-busy`, `-expanded`, `-value*`, `-live`, `-hidden`, the hint as `aria-description`);
-  `Command::Announce` writes into a polite live region, `Command::AccessibilityFocus` focuses the view.
+  `Command::Announce` writes into a polite live region and clears it 7 s later (`ANNOUNCE_CLEAR`), so the message
+  does not stay in the accessibility tree; `Command::AccessibilityFocus` focuses the view.
 - **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: a stack inside the newest
   dialog pops, else the dialog gets the close attempt (`onCancel`, reason `"cancel"`) and closes natively when
   `closeOnEscape` (the default), reporting `onOpenChange({ open: false, reason: "cancel" })` and `onClose`; without a dialog the root's
@@ -1126,7 +1144,18 @@ browsers' touches into what phones report:
   except texts set off (`userSelect: "none"`: `nsh-noselect`, set by `op_t`), images and videos; an area inside
   another is part of the outer one (`areaOf`). `textAt` takes the area's texts and `areaGap` its other places outside
   views that take presses, so `mousedown` is not prevented there and a drag may start between texts, as between a
-  web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. Copying joins
+  web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. The selection
+  and its copy (`copyText`) follow the DOM order, and a list's recycled cells are not in their rows' order there, so
+  the content of the area's scroll views is put in the DOM in the order it is on screen (`orderSelecting`, as
+  `orderReading` reads it; `placeChild` moves only the children out of place) as a selection is about to start: by
+  a mouse's or a pen's primary press in the area (`pointerDown`: before the browser's `mousedown` starts it, and not
+  at `selectstart`, after which Firefox places the first move of the drag at the content's start) and by select all.
+  Nothing is done as the content changes, so a scroll costs nothing, and nothing for a touch, which would pay as
+  every scroll starts: a long press there still selects recycled cells in the DOM order. The cell pressed never
+  moves (Firefox starts the selection at the content's start when it did): the others go around it. Content the
+  selection reaches into stays as it is (a move of the cell one of its ends is in would cut it) unless the press
+  replaces that selection: a mouse's, without Shift, off the selection and off a scroll bar (`replacesSelection`).
+  So does content whose children overlap, which paint in the DOM order (a list's cells never overlap). Copying joins
   the area's texts on one row (their boxes overlap vertically: a table's cells) with a tab instead of a newline, joins
   a text whose props have `continuesText` (`ViewProps::continues_text`: a wrapped line's later part) to the one
   before it with nothing, puts a blank line between two single-text rows `BLOCK_BREAK` (`nsh-core`'s
@@ -1222,6 +1251,8 @@ retargets one in flight carries on from where it is, as the core's `animate_to` 
 animation with the content (`op_sb`, as `nsh-core`'s `shifted`), so it goes on from the content it was on. The
 scroll ends on the animation's last frame (`ownEnd`); the browser's `scrollend` for the frames it drew is not the
 end, because the scroll is driven here (`drive`). The user's wheel, pointer, touch or key takes it over.
+While the command drives the offsets, `nsh-scroll-animating` suspends CSS snapping so the browser paints the
+intermediate positions. Completion or takeover removes the class, restoring the scroll view's snapping policy.
 
 The glides of the wheel and the keys are nsh's too (`scrollSmoothly`, on animation frames), and each frame writes
 the glide's offset: a `ScrollBy` moves the glide with the content, and `scrollTo` / `scrollToEnd` stop it where it

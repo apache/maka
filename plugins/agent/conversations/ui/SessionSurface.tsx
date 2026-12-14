@@ -41,6 +41,7 @@ import {
   keymap,
   windowSize,
   platform,
+  Storage,
   type InputRef,
   type ViewRef,
   type Signal,
@@ -262,6 +263,16 @@ import {
   TerminalInterrupt,
 } from '../../../../products/maka/workbench/app/TerminalInterrupt';
 import { viewRuntimeContext } from '../../../../products/maka/workbench/app/plugins/viewContext';
+import {
+  capabilityHintsAllowed,
+  sharedCapabilityHintStore,
+} from '../../../../products/maka/workbench/app/composerCapabilityHints';
+import {
+  ensurePredictionPreferences,
+  observePredictionPreferences,
+  predictionPreferences,
+  subscribePredictionPreferences,
+} from '../../../../products/maka/workbench/app/messagePrediction';
 import { projectComposerAttachments } from '../../../../products/maka/workbench/app/composerSession';
 import { watchBotHead } from '../../../../products/maka/workbench/app/botNotificationHead';
 import {
@@ -574,12 +585,24 @@ export function createConversationUi(
   // Reads and writes of the Host default run in order, so an earlier read
   // never replaces a later choice.
   let defaultAccessTask = Promise.resolve();
-  const preferences = async () => {
+  const readFreshPreferences = async () => {
     const value = (await host.query(
       'settings',
       'assistantPreferences',
       {},
     )) as SettingsAssistantPreferences;
+    if (alive) {
+      promptTemplates.observe(value, host.rootId);
+      if (value?.predictions) observePredictionPreferences(value, host.rootId);
+    }
+    return value;
+  };
+  const preferences = async () => {
+    const value = await ensurePredictionPreferences(
+      () =>
+        host.query('settings', 'assistantPreferences', {}) as Promise<SettingsAssistantPreferences>,
+      host.rootId,
+    );
     if (alive) promptTemplates.observe(value, host.rootId);
     return value;
   };
@@ -593,6 +616,27 @@ export function createConversationUi(
       }
     });
   };
+  const hintStore = sharedCapabilityHintStore(Storage);
+  const hintStoreVersion = signal(0);
+  cleanup(hintStore.subscribe(() => hintStoreVersion.set(hintStoreVersion() + 1)));
+  const predictionPrefsVersion = signal(0);
+  cleanup(
+    subscribePredictionPreferences(
+      () => predictionPrefsVersion.set(predictionPrefsVersion() + 1),
+      host.rootId,
+    ),
+  );
+  effect(() => {
+    predictionPrefsVersion();
+    if (
+      !alive ||
+      selected() !== null ||
+      pendingWorkspace() === null ||
+      predictionPreferences(host.rootId) !== null
+    )
+      return;
+    void preferences().catch(report);
+  });
   // What the draft shows is what its conversation gets: submission applies it
   // even when the Host default changed after it was read.
   const draftAccess = () => pendingAccess() ?? defaultAccess();
@@ -601,7 +645,7 @@ export function createConversationUi(
     defaultAccess.set(access);
     defaultAccessTask = defaultAccessTask.then(async () => {
       try {
-        const current = await preferences();
+        const current = await readFreshPreferences();
         const mode = sandboxModeOfAccess[access];
         if (current.defaultSandboxMode === mode) return;
         const result = settingsValue(
@@ -1116,7 +1160,9 @@ export function createConversationUi(
     const { sessionId } = request;
     if (!alive || selected() !== sessionId) return;
     const target: OverlayTarget =
-      request.kind === 'models' && sessionId === null ? { kind: 'settings', sessionId } : request;
+      request.kind === 'models' && sessionId === null
+        ? { kind: 'settings', sessionId, page: 'connections' }
+        : request;
     if (target.kind === 'settings') {
       overlay.set(null);
       shell()?.openSettings(target.model, target.page);
@@ -1161,7 +1207,7 @@ export function createConversationUi(
       handle()?.sessionId === sessionId &&
       closeOverlay(instance)
     )
-      open({ kind: 'settings', sessionId });
+      open({ kind: 'settings', sessionId, page: 'connections' });
   };
   const chooseModel = async (
     owner: ConversationHandle,
@@ -1532,8 +1578,22 @@ export function createConversationUi(
       pendingWorkspace() === workspace &&
       pendingDraftGeneration() === generation;
     const confirmation = () => `${generation}/${pending()?.revision ?? 0}`;
+    const pendingHintDismissed = signal(false);
     return {
       id: `pending/${generation}`,
+      prediction: {
+        current: () => {
+          predictionPrefsVersion();
+          hintStoreVersion();
+          if (pendingHintDismissed() || !owns()) return null;
+          if (!capabilityHintsAllowed(predictionPreferences(host.rootId), 'workspace')) return null;
+          return hintStore.pick('workspace', `pending/${generation}`, tr);
+        },
+        dismiss: (sourceTurnId: string) => {
+          pendingHintDismissed.set(true);
+          hintStore.retire(sourceTurnId);
+        },
+      },
       completion: projectComposerCompletion(
         host,
         { kind: 'draft', workspace },
@@ -2284,7 +2344,8 @@ export function createConversationUi(
     open({ kind: 'models', sessionId: context.sessionId });
   };
   const commandSettings = (context: ActionContext) => {
-    if (closeCommand(context)) open({ kind: 'settings', sessionId: context.sessionId });
+    if (closeCommand(context))
+      open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
   };
   const commandFiles = (context: ActionContext) => {
     if (closeCommand(context) && context.sessionId)
@@ -2893,7 +2954,9 @@ export function createConversationUi(
       latest: () => window.command('latest'),
       nextSession: () => stepSession(1),
       previousSession: () => stepSession(-1),
-      settings: () => invokeOwn('settings'),
+      settings: () => {
+        if (shell() && !reloading()) open({ kind: 'settings', sessionId: selected() });
+      },
       openUpdates: () => {
         overlay.set(null);
         shell()?.openSettings(undefined, 'general');
@@ -3318,7 +3381,9 @@ export function createConversationUi(
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),
     selectedRoot,
-    settings: (sessionId) => invokeCommand({ id: 'settings', sessionId }),
+    settings: (sessionId) => {
+      if (shell() && !reloading()) open({ kind: 'settings', sessionId });
+    },
     search: () => {
       void ensureLocalSurface().then((ready) => {
         if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
@@ -4208,7 +4273,7 @@ export function createConversationUi(
                 session={composerSession}
                 stop={() => stopAction()()}
                 expand={input.compact!.expand}
-                chooseModel={() => shell()?.openSettings()}
+                chooseModel={() => shell()?.openSettings(undefined, 'connections')}
                 attach={(node) => {
                   compactInput = node;
                 }}
@@ -4677,7 +4742,7 @@ export function createConversationUi(
                           manage={({ instance }) => {
                             if (pendingModelInstance() !== instance) return;
                             pendingModelInstance.set(null);
-                            shell()?.openSettings();
+                            shell()?.openSettings(undefined, 'connections');
                           }}
                           select={async (_instance, backend, label) => {
                             if (pendingSending()) return;

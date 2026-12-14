@@ -950,7 +950,7 @@ view()
 
 While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
 
-Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. With reduced motion the new view is placed at once. Views without a key cost nothing.
+Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. Views pair within a `Dialog` or an overlay, but not across one: the core does not know where the platform puts it, so a view in a `Dialog` does not pair with one outside it. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
 When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out as its frame moves onto the new bounds (its content keeps its own layout). The old view shows from the first frame where it was, above the views around it, even when it goes with a parent that is removed, so one of the two ends always shows.
 

@@ -183,8 +183,8 @@ pub use self::{
         native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
         shader_transition, svg, video, web_view, web_view_html,
     },
-    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
-    json_host::from_json,
+    js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw, RowField},
+    json_host::{from_json, to_json},
     keyboard::Keyboard,
     module::{
         Constant, ConstantValue, Function, FunctionCall, FunctionKind, FunctionSpec, Module,
@@ -271,7 +271,7 @@ pub use crate::{
 pub mod __private {
     pub use serde_json::Map as JsonMap;
 
-    pub use super::component::BY_NAME_MARKER;
+    pub use super::component::{MAKE_MARKER, TYPE_ID_MARKER};
     pub use crate::shader::USE_MARKER as SHADER_USE_MARKER;
 
     /// The type of a props struct's field `I` as its setter takes it (the

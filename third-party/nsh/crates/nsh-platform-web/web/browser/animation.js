@@ -66,6 +66,7 @@ export function createAnimation(invoke, live, wake, environment) {
   const start = (node, spec) => wait(id => send(4, idOf(node), id, spec));
   Object.assign(AnimatedValue.prototype, {
     set(value) { send(3,idOf(this),value); },
+    adjust(factor,offset) { send(16,idOf(this),factor,offset); },
     stop() { return rejecting(() => { send(5,idOf(this)); return this.getValue().then(value => ({ value })); }); },
     getValue() { return wait(id => send(15,idOf(this),id), true); },
     setOffset(value) { send(12,idOf(this),value); },

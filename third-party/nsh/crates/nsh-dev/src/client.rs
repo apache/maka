@@ -123,6 +123,10 @@ pub enum DevEvent {
         /// [`ServerMessage::Bundle`]): `nsh_core::js::Limits::development`
         /// reads them; `None` is none.
         limits: Option<String>,
+        /// The extension packages to run on top of the app
+        /// (`nsh run --extension`): the engine's installed extensions in
+        /// this run, each module named `ext/<id>.js`.
+        extensions: Vec<crate::protocol::DevExtension>,
     },
 }
 
@@ -148,7 +152,9 @@ pub struct HostInfo {
     pub attach: bool,
     /// It asks the developer before applying a build
     /// ([`DevEvent::UpdateReady`]): the client keeps each build after the
-    /// first until [`DevClient::reload`]. A test session's builds, and the
+    /// first until [`DevClient::reload`]. A test session's builds, a
+    /// session's run with `nsh run --auto-reload` ([`ServerMessage::Hello`]'s
+    /// `auto_reload`), and the
     /// ones before an attached session's steps, apply as they come.
     pub reload_prompt: bool,
 }
@@ -443,11 +449,13 @@ fn session(
         window: Option<String>,
         application: Option<String>,
         limits: Option<String>,
+        extensions: Vec<crate::protocol::DevExtension>,
         bytes: Option<Vec<u8>>,
     }
     let mut pending: Option<Pending> = None;
     let mut server_session = 0;
-    // A test session applies each build as it comes.
+    // A test session, or one run with `--auto-reload`, applies each build
+    // as it comes.
     let mut asks = reload_prompt;
     let mut held = Held::default();
     // Requests from before this connection apply to nothing it holds.
@@ -486,9 +494,14 @@ fn session(
                     session,
                     test,
                     attach: attachable,
+                    auto_reload,
                     ..
                 }) => {
                     server_session = session;
+                    // The developer asked for every build as it comes.
+                    if auto_reload {
+                        asks = false;
+                    }
                     if test {
                         asks = false;
                         on_event(DevEvent::Testing);
@@ -544,6 +557,7 @@ fn session(
                     window,
                     application,
                     limits,
+                    extensions,
                 }) => {
                     pending = Some(Pending {
                         version,
@@ -556,6 +570,7 @@ fn session(
                         window,
                         application,
                         limits,
+                        extensions,
                         bytes: None,
                     })
                 }
@@ -575,6 +590,7 @@ fn session(
                         window: None,
                         application: None,
                         limits: None,
+                        extensions: Vec::new(),
                         bytes: None,
                     })
                 }
@@ -620,6 +636,7 @@ fn session(
                         window: p.window,
                         application: p.application,
                         limits: p.limits,
+                        extensions: p.extensions,
                     },
                 };
                 // The first build runs as it comes; later ones wait for

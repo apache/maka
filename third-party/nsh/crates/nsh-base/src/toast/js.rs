@@ -13,9 +13,16 @@ use nsh_core::{
 
 use super::{ToastMotion as Motion, ToastOptions as Options, ToastTransitionStatus};
 
-/// Milliseconds as a duration (none for a negative or not finite number).
+/// Milliseconds as a duration (none for a negative, not finite or
+/// unrepresentable number).
 fn ms(n: f64) -> Option<Duration> {
-    (n.is_finite() && n >= 0.0).then(|| Duration::from_secs_f64(n / 1000.0))
+    // Reject negatives and NaN up front; `try_from_secs_f64` rejects
+    // infinities and finite values that exceed `Duration::MAX`.
+    if n >= 0.0 {
+        Duration::try_from_secs_f64(n / 1000.0).ok()
+    } else {
+        None
+    }
 }
 
 /// Motion tokens of a toast stack and its manager (`ToastMotion.sonner()`
@@ -97,7 +104,7 @@ pub(crate) struct ToastOptions {
 pub(crate) struct ToastEntry {
     /// Its id.
     id: String,
-    /// The app's value.
+    /// The app's value as JSON data.
     value: JsonValue,
     /// Its lifecycle phase.
     status: ToastTransitionStatus,
@@ -147,7 +154,8 @@ impl ToastManager {
     }
 
     /// Adds the newest toast, replacing one with the same `id`, whose value
-    /// it returns.
+    /// it returns. Pass JSON data for `value`. Keep callbacks and JSX in
+    /// application state keyed by `id`.
     pub(crate) fn push(
         &mut self,
         id: String,
@@ -213,5 +221,61 @@ impl ToastManager {
     /// No toast is mounted.
     pub(crate) fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ms_rejects_unrepresentable_and_invalid_durations() {
+        assert_eq!(ms(1e30), None);
+        assert_eq!(ms(f64::MAX), None);
+        assert_eq!(ms(f64::INFINITY), None);
+        assert_eq!(ms(f64::NEG_INFINITY), None);
+        assert_eq!(ms(f64::NAN), None);
+        assert_eq!(ms(-1.0), None);
+        assert_eq!(ms(0.0), Some(Duration::ZERO));
+        assert_eq!(ms(1500.0), Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn unrepresentable_motion_durations_fall_back_to_default() {
+        let default = Motion::sonner();
+        let huge = Motion::from(ToastMotion {
+            duration: Some(1e30),
+            exit_duration: Some(f64::MAX),
+            ..ToastMotion::default()
+        });
+        let infinite = Motion::from(ToastMotion {
+            duration: Some(f64::INFINITY),
+            exit_duration: Some(f64::INFINITY),
+            ..ToastMotion::default()
+        });
+        assert_eq!(huge.duration, default.duration);
+        assert_eq!(huge.exit_duration, default.exit_duration);
+        assert_eq!(huge, infinite);
+    }
+
+    #[test]
+    fn unrepresentable_timeout_does_not_auto_dismiss() {
+        let mut manager = ToastManager::new(None);
+        manager.push(
+            "a".into(),
+            JsonValue::Null,
+            Some(ToastOptions {
+                timeout: Some(1e30),
+            }),
+        );
+        let motion = Motion::sonner();
+        let start = now();
+        let presented = manager.inner.advance(start + motion.duration, false);
+        assert_eq!(presented.presented, vec!["a"]);
+        let later = manager
+            .inner
+            .advance(start + motion.duration + Duration::from_secs(3600), false);
+        assert!(later.ending.is_empty());
+        assert_eq!(manager.entries()[0].status, ToastTransitionStatus::Present);
     }
 }

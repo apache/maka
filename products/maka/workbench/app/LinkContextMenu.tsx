@@ -73,7 +73,7 @@ export function textViewLinkContextMenu(options?: {
 }
 
 export function handleTextViewLinkContextMenuSelect(
-  event: { id: string; url?: string },
+  event: { id: string; url?: string | null },
   options?: {
     selection?: MessageSelection;
     onError?: (reason: unknown) => void;
