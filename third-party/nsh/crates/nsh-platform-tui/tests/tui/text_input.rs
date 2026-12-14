@@ -453,6 +453,21 @@ fn wide_input_glyphs_do_not_emit_spaces_over_their_continuation_cells() {
 }
 
 #[test]
+fn a_control_character_in_a_field_takes_a_blank_cell_where_the_caret_counts_it() {
+    // An escape has no shape, and the terminal would act on it: the field
+    // draws a blank Cell for it, as it does for a tab, so the text after
+    // it stays under the Cells the caret and the selection count.
+    let (mut view, mut terminal, rx) = field("");
+    view.handle(Input::Paste("a\u{1b}b".into()));
+    draw_until(&mut view, &mut terminal, &rx, "changes:1 sel:3-3");
+    terminal.backend_mut().assert_cursor_position((3, 0));
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(0, 0)].symbol(), "a");
+    assert_eq!(buffer[(1, 0)].symbol(), " ");
+    assert_eq!(buffer[(2, 0)].symbol(), "b");
+}
+
+#[test]
 fn readline_words_and_whitespace_kills_keep_their_distinct_boundaries() {
     let (mut view, mut terminal, rx) = field("");
     view.handle(Input::Paste("foo.bar baz".into()));

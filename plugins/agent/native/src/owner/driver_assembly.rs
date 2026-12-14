@@ -381,11 +381,8 @@ impl Owner {
         view: RunView,
         claim: maka_agent_state::DriverClaim,
         cancellation: CancellationToken,
-    ) -> (
-        Result<DriverExit, RunError>,
-        maka_plugin_core::operation::OperationCleanup,
-    ) {
-        let mut scope_cleanup = maka_plugin_core::operation::OperationCleanup::Confirmed;
+    ) -> (Result<DriverExit, RunError>, driver_cleanup::ScopeCleanup) {
+        let mut scope_cleanup = driver_cleanup::ScopeCleanup::Confirmed;
         let result: Result<DriverExit, RunError> = async {
             if claim.run() != view.run || claim.purpose() != maka_agent_state::DriverPurpose::Business {
                 return Err(RunError::InvalidInput("not the admitted business driver claim".into()));
@@ -411,10 +408,12 @@ impl Owner {
                 }
             };
             let (lease, effects) = scope.accept(cancellation.clone());
-            scope_cleanup = maka_plugin_core::operation::OperationCleanup::Unconfirmed;
+            scope_cleanup = driver_cleanup::ScopeCleanup::Unconfirmed;
             let mut original_driver = None;
             let mut preflight_cells: Option<Arc<driver_cells::RunCells>> = None;
-            let mut cleanup_confirmed = false;
+            let mut finish_state = driver_cleanup::ScopeCleanup::Unconfirmed;
+            let mut client_mcp = None;
+            let mut client_mcp_settlement = None;
             let mut preflight_stage = Some(AuthorityStage::WorkspaceScope);
             let mut publication_store = self.durable.clone();
             // Preserve the physical lease even if data preparation fails before the driver starts.
@@ -700,14 +699,27 @@ impl Owner {
                         .controls
                         .get(&view.spec.session_id)
                         .is_some_and(|control| control.execution.run_id == view.run)
+                        && let Some(control) = runs.controls.remove(&view.spec.session_id)
                     {
-                        runs.controls.remove(&view.spec.session_id);
-                        runs.finishing
-                            .insert(view.spec.session_id.clone(), view.run);
+                        client_mcp = control.basis.client_mcp;
+                        client_mcp_settlement = client_mcp.map(|_| effects.settlement_observer());
+                        runs.finishing.insert(
+                            view.spec.session_id.clone(),
+                            FinishingRun {
+                                run: view.run,
+                                client_mcp,
+                                settlement: client_mcp_settlement.clone(),
+                            },
+                        );
                     }
                 }
-                let cleaned = driver.finish().await;
-                cleanup_confirmed = cleaned.is_ok();
+                let terminal_exit = matches!(&driven, Ok(DriverExit::Terminal { .. }));
+                let cleaned = driver.finish(terminal_exit).await;
+                finish_state = match &cleaned {
+                    Ok(driver::Finish::Confirmed) => driver_cleanup::ScopeCleanup::Confirmed,
+                    Ok(driver::Finish::Pending) => driver_cleanup::ScopeCleanup::Pending,
+                    Err(_) => driver_cleanup::ScopeCleanup::Unconfirmed,
+                };
                 if let Err(error) = &cleaned {
                     tracing::error!(
                         run = %view.run,
@@ -718,7 +730,7 @@ impl Owner {
                     );
                 }
                 // Preserve any original driver failure alongside its cleanup state;
-                // unconfirmed cleanup is still enforced below via `cleanup_confirmed`.
+                // unconfirmed cleanup is still enforced below via `finish_state`.
                 match driven {
                     Ok(exit) => {
                         cleaned?;
@@ -739,16 +751,16 @@ impl Owner {
             // observation must still prove its own VM/reader cleanup before releasing the Scope.
             // A pending canonical batch still owns its original payload independently of that proof.
             if original_driver.is_none() && !matches!(&result, Err(RunError::PublicationUncertain { .. })) {
-                cleanup_confirmed = match &preflight_cells {
+                finish_state = match &preflight_cells {
                     Some(cells) => {
                         cells.coordinator.cancel();
                         cells.join_original_workers().await;
                         match cells.original_cleanup_confirmed().await {
                             Ok(true) if !cells.has_original_workers() => {
                                 preflight_cells = None;
-                                true
+                                driver_cleanup::ScopeCleanup::Confirmed
                             }
-                            Ok(_) => false,
+                            Ok(_) => driver_cleanup::ScopeCleanup::Unconfirmed,
                             Err(error) => {
                                 tracing::error!(
                                     run = %view.run,
@@ -756,17 +768,33 @@ impl Owner {
                                     cleanup_error = %error,
                                     "Preflight Cell cleanup remained unconfirmed"
                                 );
-                                false
+                                driver_cleanup::ScopeCleanup::Unconfirmed
                             }
                         }
                     }
-                    None => true,
+                    None => driver_cleanup::ScopeCleanup::Confirmed,
                 };
             }
             let pending = match &result { Err(RunError::PublicationUncertain { publication, .. }) => Some(publication.clone()), _ => None };
-            if !cleanup_confirmed || pending.is_some() {
-                let _historical_failure = effects.seal();
-                self.retain_original_scope(
+            if finish_state != driver_cleanup::ScopeCleanup::Confirmed || pending.is_some() {
+                let pending_teardown = finish_state == driver_cleanup::ScopeCleanup::Pending
+                    && pending.is_none()
+                    && match effects.seal() {
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                run = %view.run,
+                                session = %view.spec.session_id,
+                                %error,
+                                "Original executor work effects failed before pending teardown"
+                            );
+                            false
+                        }
+                    };
+                if !pending_teardown {
+                    let _historical_failure = effects.seal();
+                }
+                self.retain_scope(
                     view.spec.session_id.clone(),
                     lease,
                     driver_cleanup::OriginalScope::Driver {
@@ -776,8 +804,15 @@ impl Owner {
                         state: publication_store,
                         pending,
                     },
+                    pending_teardown,
+                    client_mcp,
+                    client_mcp_settlement,
                 )
                 .await;
+                if pending_teardown {
+                    scope_cleanup = driver_cleanup::ScopeCleanup::Pending;
+                    return result;
+                }
                 return result.and(Err(RunError::CleanupUnconfirmed));
             }
             if let Err(error) = effects.settle().await {
@@ -789,7 +824,7 @@ impl Owner {
                 tracing::warn!(error = %error, "MCP snapshot prune failed after Run cleanup");
             }
             lease.finish();
-            scope_cleanup = maka_plugin_core::operation::OperationCleanup::Confirmed;
+            scope_cleanup = driver_cleanup::ScopeCleanup::Confirmed;
             result
         }.await;
         (result, scope_cleanup)

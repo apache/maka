@@ -570,6 +570,34 @@ fn shaders_are_unavailable_where_the_platform_draws_none() {
     }
 }
 
+/// A window at `x`, 800 × 600.
+fn window_at(x: f32) -> nsh_core::desktop::WindowState {
+    let bounds = nsh_core::geometry::Bounds::new(
+        nsh_core::geometry::point(px(x), px(0.0)),
+        Size::new(px(800.0), px(600.0)),
+    );
+    nsh_core::desktop::WindowState::new(
+        bounds,
+        nsh_core::desktop::WindowPlacement::new(nsh_core::desktop::WindowMode::Normal, bounds),
+    )
+}
+
+#[test]
+fn a_window_move_settling_keeps_the_shaders_unavailable() {
+    let at = |x| nsh_core::platform::Environment {
+        window_state: Some(window_at(x)),
+        ..Default::default()
+    };
+    let (engine, rx) = start_in(SHADERS_AVAILABLE_APP, None, at(0.0));
+    assert_eq!(shown_within(&rx, Duration::from_secs(2)), ["shaders true"]);
+    let control = engine.control();
+    // The move is held back until the window has stayed; the platform finds
+    // no GPU meanwhile.
+    control.set_environment(at(20.0));
+    control.shaders_unavailable();
+    assert_eq!(shown_within(&rx, Duration::from_secs(2)), ["shaders false"]);
+}
+
 const WEB_LOAD_APP: &str = r#"import { mount, View, WebView } from "nsh";
 
 function App() {

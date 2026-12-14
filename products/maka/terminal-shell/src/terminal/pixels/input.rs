@@ -38,16 +38,13 @@ pub(in crate::terminal) struct Offer {
     pub geometry: u64,
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) struct Candidate {
     pub frame: CandidateFrame,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub geometry: u64,
 }
 
-#[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "windows")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(super) enum WireFrame {
     Kitty(nsh_terminal::kitty::KittyFrame),
     Inline(nsh_terminal::inline::InlineFrame),
@@ -67,8 +64,7 @@ pub(super) struct Encoded {
     pub geometry: u64,
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) enum Completion {
     Finished,
     Superseded {
@@ -84,10 +80,7 @@ struct FrameJob {
     work: FrameWork,
 }
 
-#[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "windows")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 enum FrameWork {
     Reserved,
     Rendered(Candidate),
@@ -115,7 +108,7 @@ pub(crate) struct Inbox {
     /// Last current-viewport writer receipt; also rejects late older snapshots.
     pub published: Option<FrameToken>,
     frames: VecDeque<FrameJob>,
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_capacity: usize,
     /// Last full-viewport Kitty image slot acknowledged by the terminal.
     pub last_fully_written_image: Option<u32>,
@@ -125,7 +118,7 @@ pub(crate) struct Inbox {
     pub last_fully_written_geometry: Option<u64>,
     /// Sequence of the last flushed frame for the current viewport geometry.
     pub last_fully_written_sequence: Option<u64>,
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     damage_history: VecDeque<(u64, nsh_terminal::FrameDamage)>,
     /// Sole writer transaction, retained until the native owner consumes its receipt.
     pub(super) in_flight: Option<Offer>,
@@ -155,7 +148,7 @@ impl Inbox {
             // Keep that finite candidate width; GUI/writer throughput is separate.
             // Smaller hosts use the same hardware width as the native executor.
             // Capacity gates native captures; it never rejects input or application data.
-            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             frame_capacity: std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(1)
@@ -165,7 +158,7 @@ impl Inbox {
             active_kitty_tiles: nsh_terminal::kitty::TileMask::EMPTY,
             last_fully_written_geometry: None,
             last_fully_written_sequence: None,
-            #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             damage_history: VecDeque::new(),
             in_flight: None,
             ready: None,
@@ -182,7 +175,7 @@ impl Inbox {
 
     /// Admission is checked before drawing, so the native dirty bit coalesces
     /// changes while these finite readback/codec/result slots are occupied.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn can_submit(&self) -> bool {
         let protocol = self.capabilities.protocol;
         let capacity = match protocol {
@@ -214,7 +207,7 @@ impl Inbox {
                 && !self.frames.iter().any(|job| job.geometry == self.geometry))
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn reserve_frame(&mut self) -> bool {
         if !self.can_submit() {
             return false;
@@ -253,7 +246,7 @@ impl Inbox {
         true
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn release_reservation(&mut self) {
         // A pump can produce no draw, or fail before producing a ticket.
         self.frames
@@ -269,7 +262,7 @@ impl Inbox {
             .map(|token| token.sequence())
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn take_candidate(&mut self) -> Option<(Candidate, nsh_terminal::FrameDamage)> {
         if self.capabilities.protocol == Some(Protocol::Kitty)
             && self
@@ -336,7 +329,7 @@ impl Inbox {
 
     /// A worker can only finish its own immutable token. Stale and cancelled
     /// jobs release capacity here, after their codec actually returned.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn finished(&mut self, token: &FrameToken, encoded: Option<Encoded>) -> Completion {
         let Some(index) = self
             .frames
@@ -461,7 +454,7 @@ impl Inbox {
         })
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::terminal) fn set_ui_scale(&mut self, scale: f32) -> Result<(), String> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err("interface scale must be a finite positive number".into());
@@ -606,7 +599,7 @@ impl Inbox {
         } else {
             self.active_kitty_tiles.merge(tiles_mask);
         }
-        #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         while self
             .damage_history
             .front()
@@ -622,7 +615,7 @@ impl Inbox {
 
     /// Revoke the old app's captures before replacing its native engine.
     /// Running jobs and a started writer retain ownership until completion.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn reload(&mut self) -> Result<(), String> {
         self.invalidate_geometry()?;
         self.frames
@@ -640,7 +633,7 @@ impl Inbox {
         self.last_fully_written_sequence = None;
         // Keep active_kitty_tiles intact across geometry invalidations: the z=2
         // placements remain live in the terminal until a full frame deletes them.
-        #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         self.damage_history.clear();
         self.cursor = super::cursor::Cursor::default();
         self.frames
@@ -654,12 +647,12 @@ impl Inbox {
         self.events.retain(|input| !pointer(&input.event));
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn has_pending_input(&self) -> bool {
         !self.events.is_empty() && self.resize.is_none()
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn pop(&mut self) -> Option<Input> {
         if !self.has_pending_input() {
             return None;
@@ -667,7 +660,7 @@ impl Inbox {
         self.events.pop_front()
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(super) fn queue_len(&self) -> usize {
         self.events.len()
     }

@@ -1,5 +1,7 @@
 # What a user does and sees (compat/apps.rs): each case after its tap.
 platform macos
+# A desktop window wide enough for a regular (not compact) size class.
+viewport 1200 800
 # desktop-props
 tap id:case-desktop-props
 expect Title bar
@@ -302,3 +304,28 @@ key enter
 expect Confirms: 1
 covers [nsh/base] Sheet
 covers [props] autoFocus
+# base-slider-focus
+tap id:case-base-slider-focus
+tap id:focus-volume
+style label:Volume opacity 0.5
+prop label:Volume accessibilityValue min=0 max=100 now=50 text=50
+tap id:focus-start
+style label:Minimum opacity 0.5
+tap id:focus-end
+style label:Maximum opacity 0.5
+# The range defaults to its start. A disabled slider cannot take focus from it.
+tap id:focus-disabled
+style label:Minimum opacity 0.5
+covers [nsh/base] Slider
+# base-split-view-widths
+tap id:case-base-split-view-widths
+# A regular window: the three columns side by side, the sidebar at its
+# ideal width and the content's ideal inside its bounds (each page at its
+# column's width, relative to its stack).
+expect Sidebar column
+expect Content column
+expect Detail column
+frame id:split-sidebar 0 0 240 300
+frame id:split-content 0 0 260 300
+covers [props] SplitView.sidebarWidth
+covers [props] SplitView.contentWidth

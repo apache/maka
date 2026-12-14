@@ -244,6 +244,64 @@ if (found) {
 }
 ```
 
+## 扩展
+
+`nsh.json` 声明了 `"extensions"`（应用提供给扩展的 API 和为扩展签名的根密钥）的应用，会在自己的代码之上运行扩展包，
+由 `nsh/extensions` 列出和激活。以下函数让扩展保持最新，规则与 OTA 包相同：每个扩展有自己的已下载、试运行和已安装版本，
+新版本从应用下次启动时开始运行（扩展不能卸载）。
+
+### checkForExtension
+
+```ts
+function checkForExtension(id: string, options?: {
+  locale?: string | null;
+  url?: string | null;
+}): Promise<ExtensionUpdate | null>;
+
+interface ExtensionUpdate {
+  id: string;
+  version: string;
+  build: number;
+  notes?: string | null;
+  size?: number | null;
+}
+```
+
+获取扩展的清单（`url`，用于 `nsh.json` 设置了 `"extensions": { "source": "runtime" }` 的应用），当其中的包比已安装的版本新
+（未安装时任何版本都算）且本运行时能运行时，返回这个包。清单用应用的 `publicKey` 签名，且必须写明扩展的 `id`。
+没有新版本、应用不运行扩展，或在应用不更新的地方（Web、`nsh run`）时返回 `null`；`id` 不是单个路径段、没有传 `url`，
+以及 `checkForPackage` 会拒绝的情况下拒绝。
+
+### downloadExtension
+
+```ts
+function downloadExtension(
+  available: ExtensionUpdate,
+  onProgress?: ((progress: UpdateProgress) => void) | null,
+): Promise<void>;
+```
+
+下载 `checkForExtension` 找到的版本，断点续传和重试与 `downloadPackage` 相同，并像应用下次启动时那样校验它：由
+`extensions.roots` 之一认证的发布密钥签名、是本应用的扩展且针对应用提供的 API、比已安装版本新、本运行时能运行。
+没有检查找到这个版本时以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 拒绝；下载失败或包被拒绝时以 `extension refused: …` 拒绝。
+
+### installedExtensions
+
+```ts
+function installedExtensions(): InstalledExtension[];
+
+interface InstalledExtension {
+  id: string;
+  version: string;
+  build: number;
+  api: string;
+  state: "running" | "trial" | "incompatible" | "failed";
+}
+```
+
+本次运行看到的、为应用安装的扩展，按 id 排序：已加载（`"running"`；首次运行时为 `"trial"`；激活抛出异常后为 `"failed"`）
+或未加载（`"incompatible"`：为应用的其他 API 构建）。在应用不更新的地方为空。
+
 ## 进行中的调用
 
 同一时间只运行一个检查、下载或安装：其中一个进行时再调用任何一个都会 reject。进行期间请禁用按钮。

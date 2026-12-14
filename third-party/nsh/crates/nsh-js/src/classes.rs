@@ -39,8 +39,8 @@ use nsh_core::{
     JsonValue,
     element::{
         CallbackHandle, ClassDef, ClassInstance, Exception, JsCall, JsClass, JsHost, JsIn, JsKind,
-        JsRaw, Member, MemberCall, MemberKind, Posts, PropError, RustCall, RustOp, SyncCall,
-        Thrown, Tracer,
+        JsRaw, Member, MemberCall, MemberKind, Posts, PropError, RowField, RustCall, RustOp,
+        SharedString, SyncCall, Thrown, Tracer,
     },
 };
 use rquickjs::qjs;
@@ -940,6 +940,55 @@ impl JsHost for CallHost<'_> {
         keys
     }
 
+    fn row_fields(
+        &self,
+        v: JsRaw,
+        len: usize,
+        keys: &mut Vec<SharedString>,
+        visit: &mut dyn FnMut(usize, usize, RowField<'_>),
+    ) -> Result<(), PropError> {
+        // Names are atoms, interned integers: each new one is turned into
+        // text once and given a key, and rows of the previous row's shape
+        // (most arrays have one) are not looked up at all.
+        let mut names = RowNames::new(self.cx);
+        let mut shape: Vec<(qjs::JSAtom, usize)> = Vec::new();
+        let array = from_raw(v);
+        for i in 0..len {
+            // SAFETY: a property read of a live value (getters may run JS).
+            let item = unsafe { qjs::JS_GetPropertyUint32(self.cx, array, i as u32) };
+            let item = V::checked(self.cx, item).map_err(|Throw| self.threw())?;
+            if self.kind(to_raw(item.raw())) != JsKind::Object {
+                continue;
+            }
+            let own = crate::dom::OwnKeys::of(self.cx, item.raw()).map_err(|_| self.threw())?;
+            self.read(own.len())?;
+            if !own.atoms().eq(shape.iter().map(|&(atom, _)| atom)) {
+                shape.clear();
+                for atom in own.atoms() {
+                    let key = names.key(atom, keys).map_err(|Throw| self.threw())?;
+                    shape.push((atom, key));
+                }
+            }
+            for &(atom, key) in &shape {
+                self.read(1)?;
+                let field =
+                    js::get_atom(self.cx, item.raw(), atom).map_err(|Throw| self.threw())?;
+                let field = field.raw();
+                // SAFETY: tag checks of a live value.
+                if unsafe { qjs::JS_IsNumber(field) } {
+                    if let Ok(n) = js::to_number(self.cx, field) {
+                        visit(i, key, RowField::Number(n));
+                    }
+                } else if unsafe { qjs::JS_IsString(field) } {
+                    js::with_usv_str(self.cx, field, |text| {
+                        visit(i, key, RowField::String(text));
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn date(&self, v: JsRaw) -> Option<f64> {
         let v = from_raw(v);
         // SAFETY: a class check of a live value.
@@ -1623,6 +1672,55 @@ fn thrown_json(cx: Ctx, e: Raw) -> Option<JsonValue> {
         }
     }
     Some(json)
+}
+
+/// The keys [`CallHost::row_fields`] gave the names it met, by atom: each
+/// atom held (so no other name takes its number while it is listed here)
+/// until this is dropped.
+struct RowNames {
+    cx: Ctx,
+    keys: FxHashMap<qjs::JSAtom, usize>,
+}
+
+impl RowNames {
+    fn new(cx: Ctx) -> Self {
+        Self {
+            cx,
+            keys: FxHashMap::default(),
+        }
+    }
+
+    /// The key of name `atom` (borrowed), its text pushed to `keys` when
+    /// it is a new name. Atoms spelling the same text (a lone surrogate
+    /// reads as U+FFFD) share its key.
+    fn key(&mut self, atom: qjs::JSAtom, keys: &mut Vec<SharedString>) -> R<usize> {
+        if let Some(&key) = self.keys.get(&atom) {
+            return Ok(key);
+        }
+        // SAFETY: a live atom; JS_AtomToString returns an owned string.
+        let name = V::checked(self.cx, unsafe { qjs::JS_AtomToString(self.cx, atom) })?;
+        let name = js::to_string(self.cx, name.raw())?;
+        let key = match keys.iter().position(|k| **k == *name) {
+            Some(key) => key,
+            None => {
+                keys.push(SharedString::from(name));
+                keys.len() - 1
+            }
+        };
+        // SAFETY: a live atom; the reference taken is freed on drop.
+        self.keys
+            .insert(unsafe { qjs::JS_DupAtom(self.cx, atom) }, key);
+        Ok(key)
+    }
+}
+
+impl Drop for RowNames {
+    fn drop(&mut self) {
+        for &atom in self.keys.keys() {
+            // SAFETY: the references `key` took.
+            unsafe { qjs::JS_FreeAtom(self.cx, atom) };
+        }
+    }
 }
 
 /// A host for conversions outside a call.
@@ -3354,5 +3452,208 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(shown, ["8 true true"]);
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use std::{fmt, sync::Arc};
+
+    use nsh_core::element::{JsIn, JsKind, JsValue, RowText, Rows, SharedString};
+
+    use super::{host_outside_calls, js, to_raw};
+    use crate::{Host, HostOptions};
+
+    /// Rows as `Rows`' `Debug` shows them, read field by field by name
+    /// (`keys`, then `field` for each), as the decoder read them before it
+    /// walked a row's names as atoms: the reference the atoms' pass
+    /// matches.
+    fn rows_by_name(value: JsIn<'_>) -> String {
+        struct Read {
+            len: usize,
+            columns: Vec<(SharedString, Arc<[f64]>)>,
+            texts: Vec<(SharedString, Arc<[SharedString]>)>,
+        }
+        impl fmt::Debug for Read {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("Rows")
+                    .field("len", &self.len)
+                    .field("columns", &self.columns)
+                    .field("texts", &self.texts)
+                    .finish_non_exhaustive()
+            }
+        }
+        let len = value.array_len().unwrap().unwrap();
+        let mut columns: Vec<(SharedString, Vec<f64>)> = Vec::new();
+        let mut texts: Vec<(SharedString, Vec<SharedString>)> = Vec::new();
+        for i in 0..len {
+            let row = value.index(i).unwrap();
+            let row = row.get();
+            if row.kind() != JsKind::Object {
+                continue;
+            }
+            for key in row.keys().unwrap() {
+                let field = row.field(&key).unwrap();
+                let field = field.get();
+                if let Some(n) = field.as_number() {
+                    let at = match columns.iter().position(|(k, _)| **k == *key) {
+                        Some(at) => at,
+                        None => {
+                            columns.push((SharedString::from(key), vec![f64::NAN; len]));
+                            columns.len() - 1
+                        }
+                    };
+                    columns[at].1[i] = n;
+                } else if let Some(text) = field.as_string() {
+                    let at = match texts.iter().position(|(k, _)| **k == *key) {
+                        Some(at) => at,
+                        None => {
+                            texts.push((key.into(), vec![SharedString::default(); len]));
+                            texts.len() - 1
+                        }
+                    };
+                    texts[at].1[i] = text.into();
+                }
+            }
+        }
+        format!(
+            "{:?}",
+            Read {
+                len,
+                columns: columns.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                texts: texts.into_iter().map(|(k, t)| (k, t.into())).collect(),
+            }
+        )
+    }
+
+    /// `f` with the value of JS expression `source`, read in a host.
+    fn with_value<T>(source: &str, f: impl FnOnce(JsIn<'_>) -> T) -> T {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_script("rows", &format!("globalThis.__rows = ({source}); true"))
+            .unwrap();
+        host.with_raw(|cx| {
+            let value = js::get(cx, js::global(cx).raw(), "__rows").unwrap();
+            let call = host_outside_calls(cx);
+            f(JsIn::new(&call, to_raw(value.raw())))
+        })
+    }
+
+    /// `source`'s rows read by atoms, checked against reading them by
+    /// name: their `Debug`.
+    fn read_as_by_name(source: &str) -> String {
+        with_value(source, |value| {
+            let rows = format!("{:?}", Rows::from_js(value).unwrap());
+            assert_eq!(rows, rows_by_name(value), "{source}");
+            rows
+        })
+    }
+
+    /// Rows of different shapes (keys in another order, more, fewer, the
+    /// same count of other keys): one column per name, in the order the
+    /// names first hold a number, gaps where a row has none.
+    #[test]
+    fn rows_of_mixed_shapes_read_as_by_name() {
+        let rows = read_as_by_name(
+            "[{t: 1, open: 2}, {open: 3, t: 4}, {t: 5, open: 6, close: 7}, {t: 8}, {}, \
+             {t: 9, high: 10}, {t: 11, low: 12}, {low: 13, high: 14, t: 15}]",
+        );
+        assert!(rows.contains(
+            r#"columns: [("t", [1.0, 4.0, 5.0, 8.0, NaN, 9.0, 11.0, 15.0]), ("open", [2.0, 3.0, 6.0, NaN, NaN, NaN, NaN, NaN]), ("close", [NaN, NaN, 7.0, NaN, NaN, NaN, NaN, NaN]), ("high", [NaN, NaN, NaN, NaN, NaN, 10.0, NaN, 14.0]), ("low", [NaN, NaN, NaN, NaN, NaN, NaN, 12.0, 13.0])]"#
+        ), "{rows}");
+    }
+
+    /// Items that are not plain objects, and fields that hold neither a
+    /// number nor a string, are gaps.
+    #[test]
+    fn missing_fields_and_other_items_are_gaps() {
+        let rows = read_as_by_name(
+            "[null, undefined, 5, 's', [1, 2], () => 1, new Date(0), {t: 1}, {t: null}, \
+             {t: undefined}, {t: true}, {t: {}}, {t: [3]}, {t: 2n}, {t: NaN}, {t: -0}]",
+        );
+        assert!(rows.contains(
+            r#"columns: [("t", [NaN, NaN, NaN, NaN, NaN, NaN, NaN, 1.0, NaN, NaN, NaN, NaN, NaN, NaN, NaN, -0.0])], texts: []"#
+        ), "{rows}");
+    }
+
+    /// A field that holds strings in some rows and numbers in others has
+    /// a column of each.
+    #[test]
+    fn string_and_number_columns() {
+        let source = "[{name: 'a', v: 1}, {name: 2, v: 'x'}, {v: 3, name: 'b\\u00e9'}, {name: ''}]";
+        let rows = read_as_by_name(source);
+        assert!(
+            rows.contains(
+                r#"columns: [("v", [1.0, NaN, 3.0, NaN]), ("name", [NaN, 2.0, NaN, NaN])]"#
+            ),
+            "{rows}"
+        );
+        assert!(
+            rows.contains(r#"texts: [("name", ["a", "", "bé", ""]), ("v", ["", "x", "", ""])]"#),
+            "{rows}"
+        );
+        with_value(source, |value| {
+            let rows = Rows::from_js(value).unwrap();
+            let names = RowText::key("name").texts_now(&rows).unwrap();
+            assert_eq!(
+                names.iter().map(|t| &**t).collect::<Vec<_>>(),
+                ["a", "2", "bé", ""]
+            );
+        });
+    }
+
+    /// Own enumerable string keys only (integer keys first, as listed),
+    /// enumerable getters read, a class instance's own fields.
+    #[test]
+    fn keys_as_listed_and_getters_read() {
+        read_as_by_name(
+            "(() => { \
+               class P { constructor(t) { this.t = t; } get g() { return 1; } } \
+               const hidden = {t: 4}; Object.defineProperty(hidden, 'h', {value: 5, enumerable: false}); \
+               const got = {}; Object.defineProperty(got, 'v', {get: () => 6, enumerable: true}); \
+               return [new P(1), {2: 7, 1: 8, a: 9}, {[Symbol('s')]: 1, t: 2}, hidden, got, \
+                 new Proxy({t: 10, u: 'p'}, {}), Object.create({t: 11})]; \
+             })()",
+        );
+    }
+
+    /// Many rows of a few shapes, read as by name.
+    #[test]
+    fn many_rows() {
+        let rows = read_as_by_name(
+            "Array.from({length: 5000}, (_, i) => i % 97 == 0 \
+               ? {t: i, open: i + 1, label: 'r' + i} \
+               : i % 13 == 0 ? {open: i * 2, t: i} : {t: i, open: i + 1, close: i + 2, volume: i * 10})",
+        );
+        assert!(rows.starts_with("Rows { len: 5000"));
+    }
+
+    /// A name with a lone surrogate reads its field (by name, its text
+    /// with U+FFFD named another property, so it read nothing).
+    #[test]
+    fn a_name_with_a_lone_surrogate_reads_its_field() {
+        with_value("[{'\\ud800': 1, t: 2}, {'\\ud800': 3}]", |value| {
+            let rows = Rows::from_js(value).unwrap();
+            assert_eq!(rows.column("\u{FFFD}"), Some(&[1.0, 3.0][..]));
+            assert_eq!(rows.column("t").map(|t| t[0]), Some(2.0));
+        });
+    }
+
+    /// A getter that throws fails the read (its exception pending); one
+    /// that changes the rows still to read is seen as it changed them.
+    #[test]
+    fn getters_that_throw_or_change_rows() {
+        with_value(
+            "[{t: 1}, {get t() { throw new Error('no'); }, u: 2}, {t: 3}]",
+            |value| assert!(Rows::from_js(value).is_err()),
+        );
+        with_value(
+            "(() => { const rows = [{t: 1, u: 2}, {t: 3, u: 4}]; \
+               rows.unshift({get t() { delete rows[2].u; rows[2].w = 'x'; return 0; }, u: 5}); \
+               return rows; })()",
+            |value| {
+                let rows = format!("{:?}", Rows::from_js(value).unwrap());
+                assert!(rows.contains(r#"columns: [("t", [0.0, 1.0, 3.0]), ("u", [5.0, 2.0, NaN])], texts: [("w", ["", "", "x"])]"#), "{rows}");
+            },
+        );
     }
 }

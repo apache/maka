@@ -424,10 +424,12 @@ impl Owner {
         mut control: mpsc::Receiver<Retirement>,
         mut adoptions: mpsc::Receiver<Adoption>,
         stop: CancellationToken,
+        retiring: CancellationToken,
     ) {
         let mut commands_open = true;
         let mut control_open = true;
         let mut adoptions_open = true;
+        let mut retiring_notified = false;
         let mut changes = match self
             .persisted
             .as_ref()
@@ -469,6 +471,10 @@ impl Owner {
             }
             self.publish();
             tokio::select! {
+                _ = retiring.cancelled(), if !retiring_notified => {
+                    retiring_notified = true;
+                    self.notify_native_retiring();
+                },
                 _ = stop.cancelled(), if !self.closing => {
                     self.stop();
                     commands.close();
@@ -668,6 +674,16 @@ impl Owner {
         self.starting = true;
         self.sync_observers();
         Ok(())
+    }
+    fn notify_native_retiring(&mut self) {
+        for owned in self.owned.values() {
+            if let Some(native) = owned.lifecycle.native_owner()
+                && std::panic::catch_unwind(AssertUnwindSafe(|| native.retiring())).is_err()
+            {
+                self.other_cleanup_error
+                    .get_or_insert("native retirement notification panicked".into());
+            }
+        }
     }
     fn stop(&mut self) {
         self.preparation_resources.close();

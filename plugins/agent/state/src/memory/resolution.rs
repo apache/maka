@@ -778,7 +778,7 @@ impl Commit {
         grants: Option<&[ExtractionGrant]>,
     ) -> Result<Vec<MemoryResult>, StoreError> {
         enum Prior<'a> {
-            Assertion(Candidate),
+            Assertion(Box<Candidate>),
             SkippedConflict {
                 digest: String,
                 metadata: &'a MemoryMetadata,
@@ -847,7 +847,7 @@ impl Commit {
                 let mut other = self.assertion(c, &id, assertion)?;
                 other.body = text.into();
                 results.push(MemoryResult::Suppressed);
-                batch.push(Prior::Assertion(other));
+                batch.push(Prior::Assertion(Box::new(other)));
                 continue;
             }
             let mut equivalent = None;
@@ -980,7 +980,7 @@ impl Commit {
             }
             if let Some(other) = suppressed {
                 results.push(MemoryResult::Suppressed);
-                batch.push(Prior::Assertion(other));
+                batch.push(Prior::Assertion(Box::new(other)));
                 continue;
             }
             if equivalent.is_some() && replace.is_some() {
@@ -1071,7 +1071,7 @@ impl Commit {
                 pinned::check_budget(c, &self.scope)?;
             }
             results.push(result);
-            batch.push(Prior::Assertion(current));
+            batch.push(Prior::Assertion(Box::new(current)));
         }
         Ok(results)
     }

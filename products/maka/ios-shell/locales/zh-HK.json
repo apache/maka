@@ -1,4 +1,5 @@
 {
+  "Can’t reach Maka Server": "暫時無法連接至 Maka Server",
   "Access key ID": "存取密鑰 ID",
   "Add to queue": "加入隊列",
   "Application risk is unknown. Review its identity before allowing access.": "應用程式風險未知。請核對其身份後再允許存取。",
@@ -49,6 +50,7 @@
   "Goal Details…": "目標詳情…",
   "Installed plugins": "已安裝插件",
   "Mark Complete": "標記為完成",
+  "Mark this goal complete?": "要將這個目標標記為完成嗎？",
   "Models & Connections": "模型與連接",
   "Network Proxy": "網絡代理",
   "Network: all destinations": "網絡：所有目標",
@@ -118,6 +120,7 @@
   "Project": "項目",
   "Group by project": "按項目分組",
   "Only the group changes. Moving chats to another project or computer isn’t supported.": "只能變更分組，不支援將對話移至其他項目或電腦。",
+  "Browse projects…": "瀏覽項目…",
   "All projects": "所有項目",
   "Clear project filter": "清除項目篩選",
   "No projects in loaded chats": "已載入的聊天中沒有項目",

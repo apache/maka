@@ -44,7 +44,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    writes `latest.json`'s `"package"`: `version`, `build`, `url`, `sha256`, `size`, `minRuntime`
    (`PackageAsset`). `platforms` may be empty: a release can be a package alone.
 3. `checkForPackage` offers it when its build is newer than the running one (the running package's, else
-   `Config::build`) and `minRuntime` is at most this runtime (`Config::check_package`).
+   `Config::build`) and `minRuntime` is at most this runtime (`Config::check_package`). A `minRuntime` the
+   runtime cannot read as a version is not met, so the package is not offered.
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
    the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime; nothing
@@ -90,6 +91,13 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   HTTPS or loopback, and redirects between plain-HTTP URLs on the same origin (`updater_redirect_allowed` in
   `nsh-engine`). URLs with user info are refused
   when selecting a runtime feed. Packaged `github`, `url`, and `channels` retain their existing rules.
+- **Extensions update by the packages' rules** (`extensions.md`). `checkForExtension(id, { url })` takes a feed only
+  under `"extensions": { "source": "runtime" }` (`Config::extension_feed`); `Config::check_extension` wants the
+  manifest's `id` to be the extension's and its package newer than the installed build
+  (`UpdaterHost::installed_extensions`, the launcher's list). `downloadExtension` writes
+  `updates/extensions/<id>/next.nshpkg` through the same part, retry and verify path as `downloadPackage`, verifying
+  with `UpdaterHost::verify_extension` (the extension roots, the host and its API). The id is one path segment
+  (`nsh_core::js::extension_of_chunk`), so it cannot name another directory.
 - **A plugin cannot replace its host.** `Installation::current` needs the executable beside an `app.json` of the id and
   a `nsh-updater.json` with the same bytes the module read. A plugin's own configuration does not identify the host's
   installation. The host's packaged settings still decide which sources are allowed and which key verifies them.
@@ -102,7 +110,10 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   absolute URLs under the release's own `releases/download/<tag>/` (`nsh update-manifest --base-url`, which warns
   without it). The runtime does not chase redirects to find that base itself: it would need the host to report them,
   a second transport contract next to `UpdaterHost::get` and `set_updater_transport`.
-- **Swapping.** Linux and macOS rename the whole directory or `.app`, which keeps a user's own name for it. Windows
+- **Swapping.** Linux renames the whole directory, which keeps a user's own name for it. macOS keeps the `.app`
+  directory and swaps its `Contents` (`swap_entries` at the bundle's top level), so the bundle stays the same file: a
+  new directory at the same path left a pinned Dock tile bound to the old one, and the restarted app showed as a second
+  Dock icon until it was quit. Only a bundle the update renames moves as a whole. Windows
   cannot rename a directory holding the running executable, but can rename the executable: `swap_entries` swaps entry
   by entry, undoes on failure, and the next check removes what was still in use.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's

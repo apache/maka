@@ -93,8 +93,16 @@ impl Group {
 
 impl Area {
     /// The area `layout` describes, ids assigned and every tree normalized.
+    #[cfg(test)]
     pub(crate) fn from_layout(layout: &DockAreaLayout) -> Self {
-        let (center, docks) = layout.to_trees();
+        Self::from_layout_with_dock_min(layout, |_| super::PANEL_MIN_SIZE)
+    }
+
+    pub(crate) fn from_layout_with_dock_min(
+        layout: &DockAreaLayout,
+        dock_min: impl Fn(DockPlacement) -> Points,
+    ) -> Self {
+        let (center, docks) = layout.to_trees_with_dock_min(dock_min);
         Self {
             center,
             docks: docks
@@ -377,11 +385,20 @@ impl Area {
 
     /// Sets the size of the dock at `placement` across its edge.
     pub(crate) fn set_dock_size(&mut self, placement: DockPlacement, size: Points) -> bool {
+        self.set_dock_size_with_min(placement, size, super::PANEL_MIN_SIZE)
+    }
+
+    pub(crate) fn set_dock_size_with_min(
+        &mut self,
+        placement: DockPlacement,
+        size: Points,
+        min: Points,
+    ) -> bool {
         let Some(pane) = self.dock_mut(placement) else {
             return false;
         };
         let before = pane.dock;
-        pane.dock.set_size(size);
+        pane.dock.set_size_with_min(size, min);
         pane.dock != before
     }
 

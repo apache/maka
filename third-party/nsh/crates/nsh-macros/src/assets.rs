@@ -64,14 +64,36 @@ fn crate_assets(span: Span) -> syn::Result<(PathBuf, String)> {
     Ok((dir.join("assets"), package))
 }
 
-/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name.
+/// The density number in an `@<n>x` suffix, as `nsh_core` reads it:
+/// ASCII digits with at most one decimal point (digits on both sides of
+/// it), a positive finite `f32` whose division of the largest bitmap
+/// dimension stays finite. Signs, exponents, hexadecimal numbers,
+/// whitespace and the floating-point names are no density.
+fn parse_density(text: &str) -> Option<f32> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let decimal = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !decimal {
+        return None;
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0 && (u32::MAX as f32 / *n).is_finite())
+}
+
+/// `logo@2x.png` -> 2.0: the pixel density encoded in the file name; 1
+/// when the suffix is not one under the core's rule.
 fn density(path: &Path) -> f64 {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
     match stem.rsplit_once('@').and_then(|(_, d)| d.strip_suffix('x')) {
-        Some(d) => d.parse().unwrap_or(1.0),
+        Some(d) => parse_density(d).map(f64::from).unwrap_or(1.0),
         None => 1.0,
     }
 }
@@ -93,7 +115,7 @@ fn variants(file: &Path) -> Vec<(f32, PathBuf)> {
     let suffixed = stem
         .rsplit_once('@')
         .and_then(|(_, d)| d.strip_suffix('x'))
-        .is_some_and(|d| d.parse::<f64>().is_ok());
+        .is_some_and(|d| parse_density(d).is_some());
     if suffixed {
         return Vec::new();
     }
@@ -535,6 +557,95 @@ mod tests {
             "size : :: nsh_core :: geometry :: size (:: nsh_core :: geometry :: Points ({w}) , \
              :: nsh_core :: geometry :: Points ({h}) ,)"
         )
+    }
+
+    #[test]
+    fn density_suffixes_are_strict_positive_decimals() {
+        for (suffix, want) in [
+            ("0.5", 0.5),
+            ("1.5", 1.5),
+            ("2", 2.0),
+            ("2.5", 2.5),
+            ("3", 3.0),
+        ] {
+            assert_eq!(density(Path::new(&format!("logo@{suffix}x.png"))), want);
+        }
+        for suffix in [
+            "",
+            ".",
+            ".5",
+            "2.",
+            "0",
+            "-2",
+            "+2",
+            "nan",
+            "inf",
+            "infinity",
+            "1e40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "1..2",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            assert_eq!(
+                density(Path::new(&format!("logo@{suffix}x.png"))),
+                1.0,
+                "@{suffix}x"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_density_suffixes_size_an_image_in_points() {
+        let dir = dir(
+            "fractional-densities",
+            &[("half@0.5x.png", (40, 30)), ("wide@2.5x.png", (40, 30))],
+        );
+        let half = expand(&dir, "half@0.5x.png");
+        assert!(half.contains(&size("80f32", "60f32")), "{half}");
+        let wide = expand(&dir, "wide@2.5x.png");
+        assert!(wide.contains(&size("16f32", "12f32")), "{wide}");
+    }
+
+    #[test]
+    fn invalid_density_suffixes_leave_an_images_size_in_pixels() {
+        let dir = dir("invalid-densities", &[]);
+        let suffixes = [
+            "0",
+            "-2",
+            "+2",
+            "nan",
+            "inf",
+            "infinity",
+            "1e40",
+            "1e-40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ];
+        for suffix in suffixes {
+            let file = format!("logo@{suffix}x.png");
+            std::fs::write(dir.join(&file), png(40, 30)).unwrap();
+            let out = expand(&dir, &file);
+            assert!(out.contains(&size("40f32", "30f32")), "@{suffix}x: {out}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_density_suffix_does_not_hide_density_variants() {
+        let dir = dir(
+            "invalid-suffix-variants",
+            &[("odd@infx.png", (40, 30)), ("odd@infx@2x.png", (80, 60))],
+        );
+        let out = expand(&dir, "odd@infx.png");
+        assert!(out.contains(&size("40f32", "30f32")), "{out}");
+        assert!(out.contains("scales : & [1f32 , 2f32]"), "{out}");
     }
 
     #[test]

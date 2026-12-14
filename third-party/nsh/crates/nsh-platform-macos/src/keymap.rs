@@ -100,8 +100,11 @@ pub(crate) fn fires_now(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     let Some(table) = surface.keymap.table.borrow().clone() else {
         return false;
     };
-    // Before a binding acts: the focus it moves shows (`focus-visible:`).
-    surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
+    // Before a binding acts: the focus it moves shows (`focus-visible:`),
+    // unless the key is a shortcut (held with Command, Control or Option).
+    if !crate::input::modifiers(event.modifierFlags()).holds_shortcut() {
+        surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
+    }
     let control = || crate::input::control_activation_target(surface, event).is_some();
     let Some((window_root, focus)) = focus_in(surface, &window, root, control) else {
         return false;

@@ -45,7 +45,7 @@ use crate::{
     LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
     TransitionProps,
     element::task::{Action, Task, act_after},
-    geometry::{Bounds, Points, point, px, size},
+    geometry::{Bounds, Point, Points, point, px, size},
     style::ViewStyle,
     text::TextEngine,
 };
@@ -82,6 +82,11 @@ struct Leaving {
     taken: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
+    /// The layout root it was in ([`Core::shared_root`]).
+    root: NodeId,
+    /// It leaves with a hero page being popped: the shared element of its
+    /// key on the page below, which it goes back into.
+    reverse: Option<NodeId>,
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -111,6 +116,13 @@ pub(super) struct SharedElements {
     pub(super) zooming: Vec<Key>,
     /// Of those, the ones whose source may have changed in this commit.
     pub(super) zoom_changed: Vec<Key>,
+    /// The pages with `animation="shared"` (hero pages): their shared
+    /// elements are heroes.
+    pub(super) heroes: Vec<Key>,
+    /// The pages inserted in this commit: only a page pushed in it grows
+    /// its heroes out of the page below, not one already on top whose hero
+    /// view comes later (an image shown once it loads).
+    pub(super) pushed: Vec<Key>,
 }
 
 /// A shared element moving: what it lifts until its timer fires.
@@ -121,6 +133,19 @@ struct Move {
     /// when it settles.
     fading: Vec<NodeId>,
     _settled: Task<()>,
+}
+
+/// How a parent's children project into the window: their own scroll
+/// offset and zoom first (when it scrolls), then the zoom of every scroll
+/// view strictly above it. The parent frame's window origin is the
+/// translation of that projection; ancestor offsets and origins cancel in
+/// its inverse.
+#[derive(Clone, Copy)]
+struct ParentTransform {
+    origin: Point<Points>,
+    outer_zoom: f32,
+    scroll_offset: (f32, f32),
+    zoom: f32,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -205,9 +230,21 @@ impl<M: TextEngine> Core<M> {
                 while let Some(v) = inside.pop() {
                     let node = &self.nodes[v as usize];
                     subtree.push(node.id);
-                    inside.extend(node.children.iter().rev());
+                    inside.extend(
+                        node.children
+                            .iter()
+                            .rev()
+                            .filter(|&&c| self.own_child(v, c)),
+                    );
                 }
                 let style = self.mounted_view_style(k);
+                let reverse = if self.shared.heroes.is_empty() {
+                    None
+                } else {
+                    self.hero_page(k, Some(key))
+                        .and_then(|page| self.shared_source(&name, page))
+                };
+                let root = self.shared_root(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
@@ -216,6 +253,8 @@ impl<M: TextEngine> Core<M> {
                     subtree,
                     taken,
                     style,
+                    root,
+                    reverse,
                 });
             }
         }
@@ -227,6 +266,7 @@ impl<M: TextEngine> Core<M> {
         // same commit) has no options left to send: its key is freed.
         self.shared.zooming.retain(|&k| k != key);
         self.shared.zoom_changed.retain(|&k| k != key);
+        self.shared.heroes.retain(|&k| k != key);
         if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key)
             && !self.shared.zooming.is_empty()
         {
@@ -248,6 +288,14 @@ impl<M: TextEngine> Core<M> {
     /// each at its pair's frame. After the commit's rounds, before scoped
     /// frames are split.
     pub(super) fn pair_shared_elements(&mut self) {
+        // Hero pages pair across pages: a pushed one's hero with the
+        // source still showing below it, a popped one's with the source it
+        // goes back into.
+        let pushed = std::mem::take(&mut self.shared.pushed);
+        if !self.shared.heroes.is_empty() || self.shared.leaving.iter().any(|l| l.reverse.is_some())
+        {
+            self.pair_heroes(&pushed);
+        }
         if self.shared.entering.is_empty() {
             self.shared.leaving.clear();
             return;
@@ -268,7 +316,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let Some(name) = s.key.as_ref() else { continue };
-            let Some(at) = leaving.iter().position(|l| &l.name == name) else {
+            // Only within one layout root: a modal is placed by the
+            // platform, so frames in two roots do not compare.
+            let root = self.shared_root(key);
+            let Some(at) = leaving
+                .iter()
+                .position(|l| &l.name == name && l.root == root)
+            else {
                 continue;
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
@@ -283,19 +337,11 @@ impl<M: TextEngine> Core<M> {
             if !node.created || !valid(&target) {
                 continue;
             }
-            let parent = node.parent;
-            let Some(origin) = (if parent == NO_KEY || parent == self.root {
-                Some(point(px(0.0), px(0.0)))
-            } else {
-                self.window_frame_unclipped(parent).map(|b| b.origin)
-            }) else {
+            let Some(transform) = self.parent_transform(node.parent) else {
                 continue;
             };
-            let start = Bounds {
-                origin: point(from.origin.x - origin.x, from.origin.y - origin.y),
-                size: from.size,
-            };
-            if start == target {
+            let start = window_to_parent(transform, from);
+            if !finite(&start) || same_frame(&start, &target) {
                 continue;
             }
             // Its frames in the batch give way to the move: it starts at
@@ -316,10 +362,9 @@ impl<M: TextEngine> Core<M> {
             ]);
             // The window area it crosses: from its pair's frame to its own
             // (through its parent's scroll offset and zoom).
-            let to = self.window_frame_unclipped(key).unwrap_or(Bounds {
-                origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
-                size: target.size,
-            });
+            let to = self
+                .window_frame_unclipped(key)
+                .unwrap_or_else(|| parent_to_window(transform, target));
             // Its pair's old view moves onto its bounds while it fades.
             let fading = if bounds {
                 self.crossfade(key, id, &old, to, transition)
@@ -329,6 +374,94 @@ impl<M: TextEngine> Core<M> {
             let path = union(&from, &to);
             self.lift_shared(key, id, path, &transition, fading);
         }
+    }
+
+    /// The hero pairs of this commit (`animation="shared"`), as
+    /// same-commit pairs: a shared element coming in with a page pushed
+    /// on top of its stack pairs with the view of its key
+    /// showing on the page below, which stays where it is (it is noted as
+    /// leaving without leaving: nothing of it moves, fades or goes); a
+    /// popped page's hero pairs with that view again, which then comes
+    /// back from the hero's frame to its own. Before the pairing of the
+    /// commit's own views, which then moves them.
+    fn pair_heroes(&mut self, pushed: &[Key]) {
+        // Popped: the source comes back from where the hero showed.
+        let mut sources = Vec::new();
+        for l in &self.shared.leaving {
+            let Some(source) = l.reverse else { continue };
+            let Ok(k) = self.key(source) else { continue };
+            if self.in_tree(k) && !self.shared.entering.iter().any(|&(_, id)| id == source) {
+                sources.push((k, source));
+            }
+        }
+        self.shared.entering.extend(sources);
+        // Pushed: the hero starts where its source shows.
+        let mut virtual_leaving = Vec::new();
+        for &(key, id) in &self.shared.entering {
+            if self.key(id) != Ok(key) {
+                continue;
+            }
+            let Some(name) = self.shared.views.get(&key).and_then(|s| s.key.clone()) else {
+                continue;
+            };
+            if self.shared.leaving.iter().any(|l| l.name == name) {
+                continue;
+            }
+            let Some(page) = self
+                .hero_page(key, None)
+                .filter(|page| pushed.contains(page))
+            else {
+                continue;
+            };
+            // Only on top: a page below re-keying its view flies nothing.
+            let stack = self.nodes[page as usize].parent;
+            if stack == NO_KEY || self.nodes[stack as usize].children.last() != Some(&page) {
+                continue;
+            }
+            let Some(source) = self.shared_source(&name, page) else {
+                continue;
+            };
+            let Ok(sk) = self.key(source) else { continue };
+            // Showing: one scrolled away pairs with nothing.
+            let Some(frame) = self.window_frame(sk) else {
+                continue;
+            };
+            virtual_leaving.push(Leaving {
+                name,
+                frame,
+                ancestors: Vec::new(),
+                id: source,
+                subtree: Vec::new(),
+                taken: source,
+                style: self.mounted_view_style(sk),
+                root: self.shared_root(sk),
+                reverse: None,
+            });
+        }
+        self.shared.leaving.extend(virtual_leaving);
+    }
+
+    /// The hero page `view` is on: the nearest page around it (itself
+    /// included), when it is in [`SharedElements::heroes`]. With `within`,
+    /// only a page at or inside it (the view taken out with it).
+    fn hero_page(&self, view: Key, within: Option<Key>) -> Option<Key> {
+        let mut page = view;
+        while self.nodes[page as usize].kind != super::Kind::Screen {
+            page = self.nodes[page as usize].parent;
+            if page == NO_KEY {
+                return None;
+            }
+        }
+        if let Some(within) = within {
+            let mut a = page;
+            while a != within {
+                a = self.nodes[a as usize].parent;
+                if a == NO_KEY {
+                    return None;
+                }
+            }
+        }
+        self.shared.heroes.contains(&page).then_some(page)
     }
 
     /// Shared element `key` (`id`) starts moving with `transition` across
@@ -374,14 +507,9 @@ impl<M: TextEngine> Core<M> {
             }
             k = parent;
         }
-        let ms = settle_ms(transition);
+        let delay = settle_duration(transition);
         let executor = self.components.executor.clone();
-        let settled = act_after(
-            &executor,
-            id,
-            std::time::Duration::from_secs_f32(ms / 1000.0),
-            Action::SharedSettled(id),
-        );
+        let settled = act_after(&executor, id, delay, Action::SharedSettled(id));
         self.shared.moving.insert(
             id,
             Move {
@@ -503,12 +631,14 @@ impl<M: TextEngine> Core<M> {
         else {
             return Vec::new();
         };
-        let (Some(start), Some(end)) = (
-            self.in_parent(host, old.frame),
-            self.in_parent(host, bounds),
-        ) else {
+        let Some(transform) = self.parent_transform(host.0) else {
             return Vec::new();
         };
+        let start = window_to_parent(transform, old.frame);
+        let end = window_to_parent(transform, bounds);
+        if !finite(&start) || !finite(&end) {
+            return Vec::new();
+        }
         let mut inside = old.subtree.clone();
         inside.sort_unstable();
         let mut fading = Vec::new();
@@ -656,6 +786,21 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The layout root `key` is in (a modal, an overlay, ...), or the
+    /// window's root view. A page (`Screen`) is not one here: pages are
+    /// laid out where their stack puts them.
+    fn shared_root(&self, key: Key) -> NodeId {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY && k != self.root {
+            let n = &self.nodes[k as usize];
+            if n.kind.is_root() && n.kind != super::Kind::Screen {
+                return n.id;
+            }
+            k = n.parent;
+        }
+        self.nodes[self.root as usize].id
+    }
+
     /// Where `key` shows in the window: `None` when it does not (not laid
     /// out, a spare list cell, scrolled out of its viewport).
     fn window_frame(&self, key: Key) -> Option<Bounds<Points>> {
@@ -663,36 +808,46 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// `frame`, in the window, in the coordinates of `parent`'s children
-    /// (its key and id: through its scroll offset and zoom when it
-    /// scrolls): `None` once it is released or not laid out.
-    fn in_parent(
-        &self,
-        (parent, id): (Key, NodeId),
-        frame: Bounds<Points>,
-    ) -> Option<Bounds<Points>> {
+    /// (through its scroll offset and zoom when it scrolls): `None` once
+    /// it is not laid out. Tests cover the inverse directly; production
+    /// callers project through [`Core::parent_transform`].
+    #[cfg(test)]
+    pub(super) fn in_parent(&self, parent: Key, frame: Bounds<Points>) -> Option<Bounds<Points>> {
+        let transform = self.parent_transform(parent)?;
+        Some(window_to_parent(transform, frame))
+    }
+
+    /// How `parent` projects its children's frames into the window,
+    /// exactly as [`Core::window_frame_in`] applies them.
+    fn parent_transform(&self, parent: Key) -> Option<ParentTransform> {
         if parent == NO_KEY || parent == self.root {
-            return Some(frame);
+            return Some(ParentTransform {
+                origin: point(px(0.0), px(0.0)),
+                outer_zoom: 1.0,
+                scroll_offset: (0.0, 0.0),
+                zoom: 1.0,
+            });
         }
         let node = self.nodes.get(parent as usize)?;
-        if node.id != id {
+        let (frame, outer_zoom) = self.window_frame_with_zoom(parent, false)?;
+        if !(outer_zoom.is_finite() && outer_zoom > 0.0) {
             return None;
         }
-        let o = self.window_frame_unclipped(parent)?.origin;
-        let (mut x, mut y) = (frame.origin.x.0 - o.x.0, frame.origin.y.0 - o.y.0);
-        let mut size = frame.size;
-        if let Some(scroll) = node.scroll.as_deref()
+        let (scroll_offset, zoom) = if let Some(scroll) = node.scroll.as_deref()
             && !node.list.as_ref().is_some_and(|l| l.parent)
         {
-            let (dx, dy) = self.content_offset(node, scroll);
-            let z = if scroll.zoom > 0.0 { scroll.zoom } else { 1.0 };
-            x = (x + dx) / z;
-            y = (y + dy) / z;
-            size.width = px(size.width.0 / z);
-            size.height = px(size.height.0 / z);
+            (self.content_offset(node, scroll), scroll.zoom)
+        } else {
+            ((0.0, 0.0), 1.0)
+        };
+        if !(zoom.is_finite() && zoom > 0.0) {
+            return None;
         }
-        Some(Bounds {
-            origin: point(px(x), px(y)),
-            size,
+        Some(ParentTransform {
+            origin: frame.origin,
+            outer_zoom,
+            scroll_offset,
+            zoom,
         })
     }
 
@@ -703,11 +858,20 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn window_frame_in(&self, key: Key, clip: bool) -> Option<Bounds<Points>> {
+        self.window_frame_with_zoom(key, clip)
+            .map(|(frame, _)| frame)
+    }
+
+    /// [`Core::window_frame_in`], with the product of the zoom scales it
+    /// applied (those of the scroll views around `key`, `key` itself not
+    /// included: its children's coordinates are inside it).
+    fn window_frame_with_zoom(&self, key: Key, clip: bool) -> Option<(Bounds<Points>, f32)> {
         let node = &self.nodes[key as usize];
         if !node.created || node.spare || !valid(&node.frame) {
             return None;
         }
         let mut frame = node.frame;
+        let mut zoom = 1.0;
         let mut k = node.parent;
         // The window's root is at its origin.
         while k != NO_KEY && k != self.root {
@@ -720,6 +884,7 @@ impl<M: TextEngine> Core<M> {
             {
                 let (x, y) = self.content_offset(n, scroll);
                 let z = scroll.zoom;
+                zoom *= z;
                 frame.origin = point(px(frame.origin.x.0 * z - x), px(frame.origin.y.0 * z - y));
                 frame.size.width = px(frame.size.width.0 * z);
                 frame.size.height = px(frame.size.height.0 * z);
@@ -736,7 +901,46 @@ impl<M: TextEngine> Core<M> {
             frame.origin += n.frame.origin;
             k = n.parent;
         }
-        Some(frame)
+        Some((frame, zoom))
+    }
+}
+
+/// `frame` of a child, projected through `transform` into the window.
+fn parent_to_window(transform: ParentTransform, frame: Bounds<Points>) -> Bounds<Points> {
+    let (dx, dy) = transform.scroll_offset;
+    let z = transform.zoom;
+    let x = frame.origin.x.0 * z - dx;
+    let y = frame.origin.y.0 * z - dy;
+    let width = frame.size.width.0 * z;
+    let height = frame.size.height.0 * z;
+    let outer = transform.outer_zoom;
+    Bounds {
+        origin: point(
+            px(transform.origin.x.0 + x * outer),
+            px(transform.origin.y.0 + y * outer),
+        ),
+        size: size(px(width * outer), px(height * outer)),
+    }
+}
+
+/// `frame` in the window, projected back through `transform` into the
+/// parent's children's coordinates: the exact inverse of
+/// [`parent_to_window`].
+fn window_to_parent(transform: ParentTransform, frame: Bounds<Points>) -> Bounds<Points> {
+    let outer = transform.outer_zoom;
+    let mut x = (frame.origin.x.0 - transform.origin.x.0) / outer;
+    let mut y = (frame.origin.y.0 - transform.origin.y.0) / outer;
+    let mut width = frame.size.width.0 / outer;
+    let mut height = frame.size.height.0 / outer;
+    let (dx, dy) = transform.scroll_offset;
+    let z = transform.zoom;
+    x = (x + dx) / z;
+    y = (y + dy) / z;
+    width /= z;
+    height /= z;
+    Bounds {
+        origin: point(px(x), px(y)),
+        size: size(px(width), px(height)),
     }
 }
 
@@ -759,10 +963,12 @@ fn style_transition(t: &LayoutTransition) -> Transition {
     }
 }
 
-/// How long a move with `transition` lasts, in milliseconds, delay
-/// included. A spring that never settles, or a curve timed by the
-/// platform, lifts for its duration or a second.
-fn settle_ms(transition: &LayoutTransition) -> f32 {
+/// How long a move with `transition` lasts, delay included. A spring that
+/// never settles, or a curve timed by the platform, lifts for its duration
+/// or a second. NaN, infinite and negative delays count as none, as a
+/// style transition's do; a finite one keeps its exact length, saturating
+/// only where no `Duration` can hold it (a deadline that never comes).
+fn settle_duration(transition: &LayoutTransition) -> std::time::Duration {
     let run = match transition.curve {
         LayoutCurve::Spring(spring) => spring.settle_ms(),
         _ => transition.duration_ms,
@@ -772,7 +978,35 @@ fn settle_ms(transition: &LayoutTransition) -> f32 {
     } else {
         1000.0
     };
-    transition.delay_ms.max(0.0) + run.min(10_000.0)
+    let delay = if transition.delay_ms.is_finite() {
+        transition.delay_ms.max(0.0)
+    } else {
+        0.0
+    };
+    let ms = f64::from(delay) + f64::from(run.min(10_000.0));
+    std::time::Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(std::time::Duration::MAX)
+}
+
+/// A frame inversion produced finite coordinates. `valid` is only the
+/// not-yet-laid-out NaN check; an affine inversion can also overflow to
+/// infinity, which must not reach the platform.
+fn finite(r: &Bounds<Points>) -> bool {
+    valid(r)
+        && r.origin.x.0.is_finite()
+        && r.origin.y.0.is_finite()
+        && r.size.width.0.is_finite()
+        && r.size.height.0.is_finite()
+}
+
+/// Whether two frames are the same within the rounding a zoomed window
+/// round trip can carry. Beyond it the move is real; below it native
+/// interpolation could not show a difference.
+fn same_frame(a: &Bounds<Points>, b: &Bounds<Points>) -> bool {
+    const EPSILON: f32 = 0.001;
+    (a.origin.x.0 - b.origin.x.0).abs() <= EPSILON
+        && (a.origin.y.0 - b.origin.y.0).abs() <= EPSILON
+        && (a.size.width.0 - b.size.width.0).abs() <= EPSILON
+        && (a.size.height.0 - b.size.height.0).abs() <= EPSILON
 }
 
 /// The smallest bounds holding `a` and `b`.

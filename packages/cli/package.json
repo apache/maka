@@ -1,6 +1,6 @@
 {
   "name": "@maka-agent/cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Platform launcher for Apache Maka (incubating) CLI",
   "license": "Apache-2.0",
   "private": true,

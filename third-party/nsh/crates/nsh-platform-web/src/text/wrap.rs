@@ -232,10 +232,18 @@ fn holds_before(item: &impl Item) -> bool {
 /// Whether two neighbouring texts are cut apart for a break, rather than
 /// being one word whose style changes between them: beside a CJK character
 /// (a piece of its own), after a hyphen followed by a letter or digit, or
-/// inside a word wider than a line.
+/// inside a word wider than a line. Even as a last resort there is no cut
+/// across an attachment or at U+2060: the zero-width joiner would leave
+/// padding it glues on a line of its own.
 fn cut_between(before: &impl Item, after: &impl Item) -> bool {
+    if (before.piece(), after.piece()) != (Piece::Text, Piece::Text) {
+        return false;
+    }
     let last = before.text().chars().next_back();
     let first = after.text().chars().next();
+    if last == Some('\u{2060}') || first == Some('\u{2060}') {
+        return false;
+    }
     before.in_wide_word()
         || after.in_wide_word()
         || before.text().chars().next().is_some_and(is_cjk)
@@ -243,30 +251,57 @@ fn cut_between(before: &impl Item, after: &impl Item) -> bool {
         || (last == Some('-') && first.is_some_and(char::is_alphanumeric))
 }
 
-/// The words of `items` wider than `max`, as ranges of items: texts the
-/// line may not break between ([`breaks_between`]), such as a word whose
-/// style changes inside it, are one word.
+/// The words of `items` wider than `max`, as ranges of their text items:
+/// texts and attachments the line may not break between ([`breaks_between`]),
+/// such as padding glued to a word whose style changes inside it, are one
+/// word. Attachments count in its width but are no range to split.
 pub(crate) fn wide_words(items: &[impl Item], max: f32) -> Vec<Range<usize>> {
+    let flush = |wide: &mut Vec<Range<usize>>, start: usize, end: usize, width: f32| {
+        if width <= max + 0.01 {
+            return;
+        }
+        let mut text = start;
+        let mut in_text = false;
+        for (i, item) in items.iter().enumerate().take(end).skip(start) {
+            if item.piece() == Piece::Text {
+                if !in_text {
+                    text = i;
+                    in_text = true;
+                }
+            } else if in_text {
+                wide.push(text..i);
+                in_text = false;
+            }
+        }
+        if in_text {
+            wide.push(text..end);
+        }
+    };
     let mut wide = Vec::new();
     let mut start = 0;
     let mut width = 0.0f32;
+    let mut in_cluster = false;
     for (i, item) in items.iter().enumerate() {
-        let joined = i > start && !breaks_between(&items[i - 1], item);
-        if item.piece() != Piece::Text || !joined {
-            if width > max + 0.01 {
-                wide.push(start..i);
+        if !matches!(item.piece(), Piece::Text | Piece::Object) {
+            if in_cluster {
+                flush(&mut wide, start, i, width);
+                in_cluster = false;
             }
-            start = i;
-            width = 0.0;
+            continue;
         }
-        if item.piece() == Piece::Text {
+        if in_cluster && !breaks_between(&items[i - 1], item) {
             width += item.width();
         } else {
-            start = i + 1;
+            if in_cluster {
+                flush(&mut wide, start, i, width);
+            }
+            start = i;
+            width = item.width();
+            in_cluster = true;
         }
     }
-    if width > max + 0.01 {
-        wide.push(start..items.len());
+    if in_cluster {
+        flush(&mut wide, start, items.len(), width);
     }
     wide
 }
@@ -276,8 +311,9 @@ pub(crate) fn wide_words(items: &[impl Item], max: f32) -> Vec<Range<usize>> {
 /// may not break before it, the line breaks at its last opportunity
 /// instead, and only a line without one breaks at its last cut between
 /// pieces anyway. Inside a word whose style changes there is no cut: the
-/// word overflows the line as it does in one style. A newline ends its
-/// line and belongs to none.
+/// word overflows the line as it does in one style. Even the last-resort
+/// cut crosses no attachment or U+2060. A newline ends its line and
+/// belongs to none.
 #[allow(
     dead_code,
     reason = "the engine fills from a line on (`fill_from`); tests/text fill whole texts"

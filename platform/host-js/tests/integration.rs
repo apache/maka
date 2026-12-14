@@ -395,7 +395,7 @@ async fn js_host_plugin_composition_admission_background_lifecycle_streaming_and
             }};
             "#,
             contract = serde_json::to_string(&plugin_contract()).unwrap(),
-            close_url = format!("http://{http_addr}/goodbye"),
+            close_url = format_args!("http://{http_addr}/goodbye"),
         );
 
         let plugin_pkg = make_package(

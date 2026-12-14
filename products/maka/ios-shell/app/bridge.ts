@@ -80,7 +80,11 @@ export type HostConnectionState =
 export interface HostStateSnapshot {
   revision: number;
   devicePeerId: string;
-  serverConfigured?: boolean;
+  server: {
+    origin: string;
+    generation: number;
+    sync: 'loading' | 'ready' | 'unavailable' | 'accessDenied';
+  } | null;
   hosts: SavedHostItem[];
   connections: Record<string, HostConnectionState>;
   pendingPairUri?: string;
@@ -660,10 +664,13 @@ export const goalHost = {
 
 export const enrollServer = (
   input: import('../../../../plugins/shared/makaServer').ServerEnrollment,
-) => host.call('ios.enrollServer', input);
-export const refreshServer = () =>
-  host.call('ios.refreshServer', {}, { timeout: 0 }) as Promise<HostStateSnapshot>;
-export const readMirror = (input: import('../../../../plugins/shared/makaServer').MirrorRequest) =>
-  host.call('ios.readMirror', input, { timeout: 0 }) as Promise<
+) => host.call('ios.enrollServer', input, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const refreshServer = (generation: number) =>
+  host.call('ios.refreshServer', { generation }, { timeout: 0 }) as Promise<HostStateSnapshot>;
+export const readMirror = (
+  generation: number,
+  request: import('../../../../plugins/shared/makaServer').MirrorRequest,
+) =>
+  host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;

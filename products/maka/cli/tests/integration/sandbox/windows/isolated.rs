@@ -35,9 +35,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-#[path = "../../../support/windows_sandbox.rs"]
-mod windows_sandbox;
-use windows_sandbox::WindowsSandboxGuard;
+use crate::external_jobs::windows_sandbox::WindowsSandboxGuard;
 
 /// After `owner/closure.json` is published, the detached helper process may still
 /// be tearing down its own stdio/directory handles for a few milliseconds.
@@ -93,7 +91,7 @@ async fn isolated_task_keeps_native_output_and_private_files()
         let descriptor = task.descriptor();
         let shell =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
-        let mxc_active = maka_sandbox::windows::mxc::is_available();
+        let mxc_active = maka_sandbox::windows::mxc::is_ready();
         let mut command = Command::private_task(&shell);
         command.env("TEST_SECRET", state.join("secret"));
         if mxc_active {
@@ -282,7 +280,7 @@ async fn unconfigured_state_root_uses_mxc_or_requires_windows_sandbox_setup()
         CancellationToken::new(),
     )
     .await;
-    if maka_sandbox::windows::mxc::is_available() {
+    if maka_sandbox::windows::mxc::is_ready() {
         let task = prepared?;
         assert_eq!(Installation::new(&state).status()?, Status::NotConfigured);
         assert!(!state.join("windows-sandbox").exists());

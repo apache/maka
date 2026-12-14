@@ -1121,10 +1121,35 @@ impl<C> LayoutTree<C> {
         self.nodes[key(node)].cache.is_empty()
     }
 
+    /// Calls `f` with each node under `root` (itself too) that has a
+    /// context and whose cached layouts are gone: the leaves a layout of
+    /// `root` is going to measure. A clean node's subtree is skipped, as
+    /// the layout skips it.
+    pub(crate) fn each_dirty_context(&self, root: NodeId, mut f: impl FnMut(NodeId, &C)) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let Some(n) = self.nodes.get(key(node)) else {
+                continue;
+            };
+            if !n.cache.is_empty() {
+                continue;
+            }
+            if let Some(cx) = n.context.as_deref() {
+                f(node, cx);
+            }
+            stack.extend(n.children.iter().rev().copied());
+        }
+    }
+
     /// `node`'s layout as the algorithms computed it, relative to its
     /// parent, unrounded.
     pub(crate) fn unrounded_layout(&self, node: NodeId) -> &Layout {
         &self.nodes[key(node)].unrounded
+    }
+
+    /// The boundaries [`Self::relayout_boundaries`] is going to lay out.
+    pub(crate) fn dirty_boundaries(&self) -> &[NodeId] {
+        &self.dirty_boundaries
     }
 
     /// Lays out the boundaries a change inside made dirty, each with what

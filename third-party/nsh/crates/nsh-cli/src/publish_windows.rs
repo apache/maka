@@ -514,7 +514,7 @@ pub(crate) fn status(args: &StatusArgs) -> anyhow::Result<()> {
 
 pub(crate) fn doctor(app: &AppArgs) -> anyhow::Result<()> {
     let mut problems = 0;
-    let config = crate::package::read_config(&app.entry).ok();
+    let config = crate::package::read_config(&app.entry);
     let check = |ok: bool, what: String, problems: &mut i32| {
         if ok {
             ui::done(what);
@@ -523,7 +523,10 @@ pub(crate) fn doctor(app: &AppArgs) -> anyhow::Result<()> {
             *problems += 1;
         }
     };
-    if let Some(config) = &config {
+    if let Err(error) = &config {
+        check(false, format!("nsh.json: {error:#}"), &mut problems);
+    }
+    if let Ok(config) = &config {
         let w = &config.windows;
         check(
             w.identity_name.is_some(),

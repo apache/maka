@@ -981,6 +981,12 @@ fn update(cx: *mut JsContext, gs: JsValue, last: JsValue, e: JsValue) -> Option<
         return Some(());
     }
     set(cx, gs, c"numberActiveTouches", number(n as f64));
+    if n == 0 {
+        // The last finger lifted: no centroid is left to follow, so the
+        // gesture ends where the fingers were (the release reads it).
+        remember(cx, last, lx, ly, time, 0);
+        return Some(());
+    }
     if n == ln {
         // Timestamps are milliseconds, velocities per second.
         let dt = (time - lt).max(1.0) / 1000.0;
@@ -1408,6 +1414,148 @@ mod tests {
                 command: nsh_core::Command::ClearJsResponder
             }
         )));
+    }
+
+    #[test]
+    fn a_pan_responder_keeps_where_the_last_touch_lifted() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            import { PanResponder } from "nsh";
+            const log = [];
+            globalThis.log = log;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            const state = (g) => [g.moveX, g.moveY, g.dx, g.dy, Math.round(g.vx * 100) / 100, Math.round(g.vy * 100) / 100, g.numberActiveTouches].join(",");
+            const pan = PanResponder.create({
+                onStartShouldSetPanResponder: () => true,
+                onPanResponderEnd: (e, g) => log.push(`end ${state(g)}`),
+                onPanResponderRelease: (e, g) => log.push(`release ${state(g)}`),
+            });
+            spread(inner, pan.panHandlers);
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Start, 10.0, 20.0, 0.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::Move, 60.0, 80.0, 16.0),
+        );
+        host.dispatch_event(
+            4,
+            EventKind::Touch,
+            &touch(TouchPhase::End, 60.0, 80.0, 32.0),
+        );
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let log = ops
+            .iter()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            log, "end 60,80,50,60,2187.5,2625,0|release 60,80,50,60,2187.5,2625,0",
+            "the end and the release read where the finger was"
+        );
+    }
+
+    /// A touch event with fingers `(id, x, y, changed)` on view 4.
+    fn positioned(phase: TouchPhase, fingers: &[(u32, f32, f32, bool)], t: f64) -> EventPayload {
+        let EventPayload::Touch(mut e) = touch(phase, 10.0, 10.0, t) else {
+            unreachable!()
+        };
+        let first = e.points.remove(0);
+        e.points = fingers
+            .iter()
+            .map(|&(id, x, y, changed)| TouchPoint {
+                id,
+                page: point(px(x), px(y)),
+                location: point(px(x), px(y)),
+                changed,
+                ..first.clone()
+            })
+            .collect();
+        EventPayload::Touch(e)
+    }
+
+    #[test]
+    fn a_pan_responder_keeps_the_last_finger_after_others_lift() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, append, spread } from "nsh:rt";
+            import { PanResponder } from "nsh";
+            const log = [];
+            globalThis.log = log;
+            const outer = element("view");
+            const inner = element("view");
+            append(outer, inner);
+            const state = (g) => [g.moveX, g.moveY, g.dx, g.dy,
+                Math.round(g.vx * 100) / 100, Math.round(g.vy * 100) / 100,
+                g.numberActiveTouches].join(",");
+            const pan = PanResponder.create({
+                onStartShouldSetPanResponder: () => true,
+                onPanResponderEnd: (e, g) => log.push(`end ${state(g)}`),
+                onPanResponderRelease: (e, g) => log.push(`release ${state(g)}`),
+            });
+            spread(inner, pan.panHandlers);
+            globalThis.keep = outer;
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let send = |phase, fingers: &[(u32, f32, f32, bool)], t| {
+            host.dispatch_event(4, EventKind::Touch, &positioned(phase, fingers, t));
+        };
+        send(TouchPhase::Start, &[(1, 10.0, 20.0, true)], 0.0);
+        send(
+            TouchPhase::Start,
+            &[(1, 10.0, 20.0, false), (2, 110.0, 140.0, true)],
+            128.0,
+        );
+        send(
+            TouchPhase::Move,
+            &[(1, 20.0, 30.0, true), (2, 120.0, 150.0, false)],
+            256.0,
+        );
+        send(
+            TouchPhase::End,
+            &[(1, 20.0, 30.0, false), (2, 120.0, 150.0, true)],
+            384.0,
+        );
+        send(TouchPhase::Move, &[(1, 50.0, 70.0, true)], 512.0);
+        send(TouchPhase::End, &[(1, 50.0, 70.0, true)], 640.0);
+        host.eval_source(r#"import { text } from "nsh:rt"; text(globalThis.log.join("|"));"#)
+            .unwrap();
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        let log = ops
+            .iter()
+            .find_map(|o| match o {
+                Op::CreateText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            log,
+            "end 20,30,10,10,54.69,54.69,1|end 50,70,40,50,180.47,235.16,0|release 50,70,40,50,180.47,235.16,0",
+            "one finger lifting keeps the other active; the last lifting freezes it"
+        );
     }
 
     #[test]

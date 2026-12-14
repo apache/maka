@@ -459,16 +459,15 @@ fn find_first_unicode61_match(
     }
     MATCHER.with(|cell| {
         let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            if let Ok(conn) = Connection::open_in_memory()
-                && conn
-                    .execute_batch(
-                        "CREATE VIRTUAL TABLE msg_match USING fts5(body, tokenize='unicode61');",
-                    )
-                    .is_ok()
-            {
-                *guard = Some(conn);
-            }
+        if guard.is_none()
+            && let Ok(conn) = Connection::open_in_memory()
+            && conn
+                .execute_batch(
+                    "CREATE VIRTUAL TABLE msg_match USING fts5(body, tokenize='unicode61');",
+                )
+                .is_ok()
+        {
+            *guard = Some(conn);
         }
         let conn = guard.as_mut()?;
         let tx = conn.transaction().ok()?;
@@ -627,7 +626,7 @@ fn token_spans(text: &str) -> Vec<(usize, usize)> {
 
 fn token_matches(token: &str, terms: &[String]) -> bool {
     let lower = token.to_lowercase();
-    terms.iter().any(|t| lower == *t)
+    terms.contains(&lower)
 }
 
 pub(super) fn build_snippet(text: &str, terms: &[String]) -> String {
