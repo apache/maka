@@ -14,6 +14,28 @@ use std::{fmt, rc::Rc, sync::Arc};
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
 use crate::{HeaderItemContent, HeaderSystemItem};
 
+/// Shared by a JS menu, its native actions and queued selections.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MenuLifetime {
+    pub screen: crate::NodeId,
+    pub release: std::sync::Weak<dyn Fn(crate::NodeId) + Send + Sync>,
+}
+
+impl PartialEq for MenuLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Drop for MenuLifetime {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.upgrade() {
+            release(self.screen);
+        }
+    }
+}
+
 /// An iOS bar button for [`super::host::Screen::header_left_items`] and
 /// [`super::host::Screen::header_right_items`]:
 /// what it shows, an optional native menu of [`desktop::MenuItem`]s, and
@@ -45,6 +67,7 @@ pub struct HeaderItem {
     disabled: bool,
     on_press: Option<MenuHandler>,
     menu: Option<Vec<desktop::MenuItem>>,
+    transition_id: Option<Arc<str>>,
     shares_background: bool,
     badge: Option<Arc<str>>,
 }
@@ -53,6 +76,7 @@ impl HeaderItem {
     fn of(content: HeaderItemContent) -> Self {
         Self {
             key: None,
+            transition_id: None,
             content,
             label: None,
             disabled: false,
@@ -92,6 +116,12 @@ impl HeaderItem {
     /// (`id:<key>`).
     pub fn key(mut self, key: impl Into<Arc<str>>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// Match this button across iOS 26+ navigation transitions without sharing handlers.
+    pub fn transition_id(mut self, id: impl Into<Arc<str>>) -> Self {
+        self.transition_id = Some(id.into());
         self
     }
 
@@ -148,6 +178,7 @@ impl fmt::Debug for HeaderItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HeaderItem")
             .field("key", &self.key)
+            .field("transition_id", &self.transition_id)
             .field("content", &self.content)
             .field("label", &self.label)
             .field("disabled", &self.disabled)
@@ -203,11 +234,13 @@ fn decode_item(
     });
     crate::HeaderItem {
         key: item.key,
+        transition_id: item.transition_id,
         content: item.content,
         label: item.label,
         disabled: item.disabled,
         press_id,
         menu,
+        menu_lifetime: None,
         shares_background: item.shares_background,
         badge: item.badge,
     }
@@ -318,11 +351,13 @@ mod tests {
     fn keyed(key: &str, content: HeaderItemContent) -> PlatformHeaderItem {
         PlatformHeaderItem {
             key: Some(Arc::from(key)),
+            transition_id: None,
             content,
             label: None,
             disabled: false,
             press_id: 0,
             menu: None,
+            menu_lifetime: None,
             shares_background: true,
             badge: None,
         }

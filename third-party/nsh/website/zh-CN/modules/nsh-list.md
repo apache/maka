@@ -146,7 +146,7 @@ interface ViewabilityConfig {
 | `contentOffset` | `{ x?, y? }` | | 初始滚动位置。 |
 | `keyboardShouldPersistTaps` | `"never" \| "always" \| "handled" \| boolean` | `"never"` | 点击是否收起键盘（`"never"`：这次点击只用来收起键盘）。 |
 | `keyboardDismissMode` | `"none" \| "on-drag" \| "interactive"` | `"none"` | 拖动时是否收起键盘。 |
-| `scrollEventThrottle` | `number` | | `onScroll` 事件之间的最小间隔毫秒数（无论如何每帧最多一次）。 |
+| `scrollEventThrottle` | `number` | | 同一滚动阶段内两次 `onScroll` 之间的最小毫秒数。派发已监听的拖动、惯性或滚动结束事件前，先派发该视图积累的位移。 |
 | `scrollValue` | `AnimatedValue` | | 在 UI 线程上接收滚动偏移（主轴方向）的[动画值](./nsh.md#animation)，用于与滚动联动的效果。 |
 
 ### 滚动事件
