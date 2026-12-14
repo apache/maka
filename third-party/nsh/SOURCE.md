@@ -112,7 +112,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   controls instead of a labelled wrapper that hides them from screen readers.
   List geometry replays pending instant scrolls without projecting animated
   targets; end-follow tolerates platform rounding without quantizing reading
-  anchors or native overscroll.
+  anchors or native overscroll. End-follow applies a shrinking content clamp
+  explicitly before batched remeasurement can replace the smaller extent.
+  Bottom-aligned lists carry that clamp into the end anchor while waiting
+  for a replacement last row to be measured.
   Markdown without source mapping uses the upstream incremental parser,
   including chunked reads for long documents with eligible plugins.
   RichEditor exposes leased geometry for the composer and terminal surfaces.
