@@ -953,3 +953,686 @@ async fn page_by_id_matches_prefix_membership_and_enforces_revision() {
         "expected RevisionConflict, got {err:?}"
     );
 }
+
+fn run_spec(session: &str, owner: &RunOwner, input: ContentRef, empty: &ContentRef) -> RunSpec {
+    RunSpec {
+        schema_version: SCHEMA_VERSION,
+        session_id: session.into(),
+        owner: owner.clone(),
+        turn_id: Uuid::new_v4().to_string(),
+        origin: RunOrigin::Local,
+        trigger: Trigger::Message {
+            message_id: format!("m-{}", Uuid::new_v4()),
+        },
+        workspace: "/tmp".into(),
+        permission_basis: maka_sandbox::workspace::PermissionBasis {
+            boundary_revision: 1,
+            binding: maka_sandbox::workspace::BindingStamp {
+                id: Uuid::new_v4(),
+                permission_epoch: 1,
+            },
+        },
+        permission_ceiling: maka_sandbox::Permissions {
+            sandbox: maka_sandbox::Sandbox::Disabled,
+            approval: maka_sandbox::Approval::Never,
+        },
+        network_approval_ceiling: None,
+        filesystem_approval_ceiling: None,
+        backend: BackendSpec::Model {
+            binding: test_binding(),
+            descriptor: empty.clone(),
+        },
+        collaboration: CollaborationMode::Agent,
+        language: Language::EN,
+        tool_discovery: false,
+        allowed_tools: None,
+        mcp_revision: None,
+        compaction_prompt: None,
+        memory_projection: None,
+        memory_admission: Default::default(),
+        automatic_memory_epoch: None,
+        system_prompt: empty.clone(),
+        tool_selection: empty.clone(),
+        input,
+        budget: Budget {
+            tokens: None,
+            retries: 1,
+            deadline: None,
+        },
+        budget_basis: None,
+    }
+}
+
+fn page_ids(page: &maka_agent_state::session_catalog::Page) -> Vec<&str> {
+    page.sessions
+        .iter()
+        .map(|r| r.metadata.id.as_str())
+        .collect()
+}
+
+async fn create_bound_session(
+    root: &RootStore,
+    id: &str,
+    title: &str,
+    workspace_path: &str,
+    project_name: &str,
+    created_at: u64,
+) -> Uuid {
+    let writer = root.data_writer().unwrap();
+    let plan = root
+        .plan_available_project(
+            maka_event_log::projects::ProjectRegistration {
+                identity: format!("dir:{workspace_path}"),
+                name: project_name.into(),
+                path: workspace_path.into(),
+                is_worktree: false,
+            },
+            created_at,
+            &writer,
+        )
+        .await
+        .unwrap();
+    let (ws, title_owned, fp) = (
+        workspace_path.to_owned(),
+        title.to_owned(),
+        format!("fp-{id}"),
+    );
+    let creation = root
+        .prepare_session_creation(
+            maka_event_log::root_store::SessionCreationRequest {
+                id,
+                fingerprint: &fp,
+                owner_scope: "test/agent",
+                workspace: move |project_id| json!({"kind": "directory", "path": ws, "projectId": project_id}),
+                project: Some(plan),
+                now: created_at,
+            },
+            &writer,
+            move |binding| Ok(json!({"title": title_owned, "labels": [], "pinned": false, "workspace": binding, "boundary_revision": 1})),
+        )
+        .await
+        .unwrap();
+    writer.write(creation).await.unwrap();
+    let rec = root
+        .get_session::<serde_json::Value>(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let bid = Uuid::parse_str(rec.configuration["workspace"]["id"].as_str().unwrap()).unwrap();
+    let binding = root
+        .workspace_binding::<serde_json::Value>(bid)
+        .await
+        .unwrap()
+        .unwrap();
+    Uuid::parse_str(binding.workspace["projectId"].as_str().unwrap()).unwrap()
+}
+
+async fn admit_user_message(
+    store: &Store,
+    owner: &RunOwner,
+    session: &str,
+    text: &str,
+    at: i64,
+) -> RunId {
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let content = MessageInput::from(text.to_string());
+    let msg = RootSourceMessage {
+        message: DeliveredMessage {
+            message_id: format!("m-{}", Uuid::new_v4()),
+            submitted_content_digest: content.content_digest().unwrap(),
+            content: content.clone(),
+            origin: None,
+        },
+        unprepared_content: content,
+        submitted_placement: Placement::CurrentTurn,
+        disposition: MessageDisposition::Steering,
+        submitted_intent: None,
+        from_channel: false,
+    };
+    let input = ContentBlob::json(&RunInput::Message {
+        content: msg.message.content.clone(),
+        request_fingerprint: None,
+        source_messages: vec![msg],
+    })
+    .unwrap();
+    let spec = run_spec(session, owner, input.reference().clone(), empty.reference());
+    store
+        .admit(Admission::new(spec, UnixMillis(at), vec![empty, input]))
+        .await
+        .unwrap()
+        .facts[0]
+        .run
+}
+
+async fn establish_side_lineage(
+    catalog: &SessionCatalog,
+    store: &Store,
+    owner: &RunOwner,
+    parent: &str,
+    child: &str,
+    at: i64,
+) {
+    let source = store
+        .session_history(owner.clone(), parent.into())
+        .capture()
+        .await
+        .unwrap();
+    catalog
+        .apply(
+            child.into(),
+            maka_agent_state::session_catalog::ControlCommand {
+                id: maka_agent_facts::durable::FactId::new(),
+                at: UnixMillis(at),
+                expected_revision: 0,
+                edit: maka_agent_state::session_catalog::ControlEdit::EstablishLineage {
+                    lineage: maka_agent_facts::session::Lineage::Branch {
+                        origin: maka_agent_facts::session::BranchOrigin {
+                            parent_session_id: parent.into(),
+                            position: maka_agent_facts::session::ForkPosition::End,
+                            side: true,
+                        },
+                    },
+                    source,
+                },
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn catalog_key_filtering_preserves_tie_breakers_pinned_rooms_workspaces_side_pending_and_cursors()
+ {
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+    let rooms = store.rooms(owner.clone());
+
+    for (id, title) in [("s_pin_b", "Pinned B"), ("s_pin_a", "Pinned A")] {
+        root.create_session(
+            id,
+            &format!("fp-{id}"),
+            &json!({"title": title, "labels": [], "pinned": true}),
+            1_000,
+        )
+        .await
+        .unwrap();
+    }
+
+    let (ws_alpha, ws_beta) = (dir.path().join("ws-alpha"), dir.path().join("ws-beta"));
+    std::fs::create_dir_all(&ws_alpha).unwrap();
+    std::fs::create_dir_all(&ws_beta).unwrap();
+    let (ws_alpha_str, ws_beta_str) = (
+        ws_alpha.to_string_lossy().into_owned(),
+        ws_beta.to_string_lossy().into_owned(),
+    );
+    let proj_alpha = create_bound_session(
+        &root,
+        "s_ws_alpha",
+        "Needle Alpha",
+        &ws_alpha_str,
+        "Alpha",
+        2_000,
+    )
+    .await;
+    let _proj_beta = create_bound_session(
+        &root,
+        "s_ws_beta",
+        "Beta Plain",
+        &ws_beta_str,
+        "Beta",
+        2_500,
+    )
+    .await;
+
+    create_session(&root, "s_plain", "Needle Plain", 1_500, None).await;
+    admit_user_message(&store, &owner, "s_plain", "hello plain", 5_000).await;
+
+    create_session(&root, "s_room", "Team Room", 1_200, None).await;
+    data.write(rooms.create_statement("s_room".into()))
+        .await
+        .unwrap();
+    data.write(rooms.post_statement(maka_agent_state::room::Post {
+        session: "s_room".into(),
+        id: "rm-1".into(),
+        at: UnixMillis(6_000),
+        author: maka_agent_facts::room::RoomAuthor::Human,
+        content: MessageInput::from("hello room".to_string()),
+        reply_to: None,
+        mentions: Vec::new(),
+        deliveries: Vec::new(),
+        published_evidence: Vec::new(),
+    }))
+    .await
+    .unwrap();
+
+    create_session(&root, "s_side_quiet", "Quiet Side", 3_000, None).await;
+    establish_side_lineage(&catalog, &store, &owner, "s_plain", "s_side_quiet", 3_010).await;
+    create_session(&root, "s_side_pending", "Pending Side", 3_100, None).await;
+    establish_side_lineage(&catalog, &store, &owner, "s_plain", "s_side_pending", 3_110).await;
+    establish_pending_interactions(&store, &owner, "s_side_pending", &["req-side-1"], 4_500).await;
+
+    let expected_order = vec![
+        "s_pin_a",
+        "s_pin_b",
+        "s_room",
+        "s_plain",
+        "s_side_pending",
+        "s_ws_beta",
+        "s_ws_alpha",
+    ];
+    let full = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&full), expected_order);
+    assert_eq!(full.pending_session_count, 1);
+
+    let room_rec = full
+        .sessions
+        .iter()
+        .find(|r| r.metadata.id == "s_room")
+        .unwrap();
+    assert!(room_rec.is_room);
+    assert_eq!(room_rec.metadata.updated_at, 6_000);
+    assert_eq!(
+        room_rec
+            .last_message
+            .as_ref()
+            .map(|m| (m.tail_message_id.as_str(), m.preview.as_deref())),
+        Some(("rm-1", Some("hello room")))
+    );
+
+    let plain_rec = full
+        .sessions
+        .iter()
+        .find(|r| r.metadata.id == "s_plain")
+        .unwrap();
+    assert!(!plain_rec.is_room);
+    assert_eq!(plain_rec.metadata.updated_at, 5_000);
+    assert_eq!(
+        plain_rec.last_message.as_ref().map(|m| m.recorded_at),
+        Some(5_000)
+    );
+
+    let side_rec = full
+        .sessions
+        .iter()
+        .find(|r| r.metadata.id == "s_side_pending")
+        .unwrap();
+    assert_eq!(side_rec.status.pending_interaction_since, Some(4_510));
+
+    let needs_you = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            Filter {
+                needs_you_only: true,
+                ..root_filter()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&needs_you), vec!["s_side_pending"]);
+
+    let sides = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            Filter {
+                side: SideQuestions::Of("s_plain".into()),
+                ..root_filter()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&sides), vec!["s_side_pending", "s_side_quiet"]);
+
+    let only_rooms = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            Filter {
+                room: Some(true),
+                ..root_filter()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&only_rooms), vec!["s_room"]);
+    let no_rooms = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            Filter {
+                room: Some(false),
+                ..root_filter()
+            },
+            20,
+        )
+        .await
+        .unwrap();
+    assert!(!page_ids(&no_rooms).contains(&"s_room"));
+
+    let empty_title = catalog
+        .page(
+            CatalogScope::Owned {
+                id_prefix: "s_".into(),
+                selection: maka_event_log::sessions::CatalogSelection::All,
+                title_query: String::new(),
+            },
+            None,
+            Position::Start,
+            root_filter(),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&empty_title), expected_order);
+    let needle = catalog
+        .page(
+            CatalogScope::Owned {
+                id_prefix: "s_".into(),
+                selection: maka_event_log::sessions::CatalogSelection::All,
+                title_query: "Needle".into(),
+            },
+            None,
+            Position::Start,
+            root_filter(),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&needle), vec!["s_plain", "s_ws_alpha"]);
+
+    let by_ws = catalog
+        .page(
+            CatalogScope::Workspace(ws_beta_str),
+            None,
+            Position::Start,
+            root_filter(),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&by_ws), vec!["s_ws_beta"]);
+    let by_project = catalog
+        .page(
+            CatalogScope::Owned {
+                id_prefix: "s_".into(),
+                selection: maka_event_log::sessions::CatalogSelection::Project(proj_alpha),
+                title_query: String::new(),
+            },
+            None,
+            Position::Start,
+            root_filter(),
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&by_project), vec!["s_ws_alpha"]);
+
+    let rev = full.revision.clone();
+    let (mut forward, mut cursor) = (Vec::new(), None);
+    loop {
+        let pos = cursor.clone().map_or(Position::Start, Position::After);
+        let p = catalog
+            .page(
+                CatalogScope::Profile,
+                Some(rev.clone()),
+                pos,
+                root_filter(),
+                2,
+            )
+            .await
+            .unwrap();
+        forward.extend(p.sessions.into_iter().map(|r| r.metadata.id));
+        match p.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(
+        forward.iter().map(String::as_str).collect::<Vec<_>>(),
+        expected_order
+    );
+
+    let (mut back_pages, mut prev) = (Vec::new(), Some("s_ws_alpha".to_string()));
+    while let Some(anchor) = prev {
+        let p = catalog
+            .page(
+                CatalogScope::Profile,
+                Some(rev.clone()),
+                Position::Before(anchor),
+                root_filter(),
+                2,
+            )
+            .await
+            .unwrap();
+        back_pages.push(
+            p.sessions
+                .into_iter()
+                .map(|r| r.metadata.id)
+                .collect::<Vec<_>>(),
+        );
+        prev = p.previous_cursor;
+    }
+    back_pages.reverse();
+    let back_flat: Vec<String> = back_pages.into_iter().flatten().collect();
+    assert_eq!(
+        back_flat.iter().map(String::as_str).collect::<Vec<_>>(),
+        &expected_order[..expected_order.len() - 1]
+    );
+
+    let at_pin_b = catalog
+        .page(
+            CatalogScope::Profile,
+            Some(rev),
+            Position::At("s_pin_b".into()),
+            root_filter(),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&at_pin_b), vec!["s_pin_b", "s_room"]);
+    assert_eq!(at_pin_b.previous_cursor.as_deref(), Some("s_pin_b"));
+    assert_eq!(at_pin_b.next_cursor.as_deref(), Some("s_room"));
+}
+
+#[tokio::test]
+async fn catalog_historical_cutoff_excludes_pre_marker_admissions_and_pending() {
+    let dir = tempdir().unwrap();
+    let (root, store, owner) = open_test_root(dir.path()).await;
+    let data = root.data_writer().unwrap();
+    let catalog = SessionCatalog::new(data.clone(), owner.clone(), "s_".into()).unwrap();
+
+    create_session(&root, "s_src", "Source", 1_000, None).await;
+    let src_run = admit_user_message(&store, &owner, "s_src", "source msg", 1_100).await;
+    let claim = store.claim(src_run).await.unwrap();
+    let head = maka_agent_state::Head::from(&store.frontier(src_run).await.unwrap());
+    store
+        .append(
+            &claim,
+            head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(1_200),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let src_rev = root
+        .get_session::<serde_json::Value>("s_src")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let src_history = store.session_history(owner.clone(), "s_src".into());
+    let guard = root
+        .session("s_src")
+        .await
+        .unwrap()
+        .revision_guard(&data, src_rev)
+        .unwrap();
+    let captured = src_history
+        .capture_fork_snapshot(
+            maka_agent_facts::history_snapshot::SnapshotId::new(),
+            maka_agent_facts::session::ForkPosition::End,
+            guard,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    create_session(&root, "s_mid", "Midpoint", 3_000, None).await;
+    create_session(&root, "s_cut", "Cutoff Session", 1_050, None).await;
+    let pre_run = admit_user_message(&store, &owner, "s_cut", "pre-marker msg", 5_000).await;
+    let pre_claim = store.claim(pre_run).await.unwrap();
+    let pre_head = maka_agent_state::Head::from(&store.frontier(pre_run).await.unwrap());
+    store
+        .append(
+            &pre_claim,
+            pre_head,
+            vec![Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Completed,
+                    diagnostic: None,
+                },
+                UnixMillis(5_100),
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let before_cut = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&before_cut), vec!["s_cut", "s_mid", "s_src"]);
+
+    let target_history = store.session_history(owner.clone(), "s_cut".into());
+    let empty = ContentBlob::json(&json!({})).unwrap();
+    let input = ContentBlob::json(&RunInput::HistorySource {
+        source: captured.snapshot().reference().clone(),
+    })
+    .unwrap();
+    let mut adopt_spec = run_spec(
+        "s_cut",
+        &owner,
+        input.reference().clone(),
+        empty.reference(),
+    );
+    adopt_spec.origin = RunOrigin::Forked {
+        source_run: src_run,
+        source: captured.snapshot().reference().clone(),
+    };
+    adopt_spec.trigger = Trigger::HistorySource;
+    adopt_spec.backend = BackendSpec::Historical {};
+    adopt_spec.budget.retries = 0;
+
+    let adoption = captured
+        .snapshot()
+        .adopt(
+            &target_history,
+            Uuid::new_v4(),
+            adopt_spec,
+            UnixMillis(2_000),
+            vec![empty, input],
+        )
+        .unwrap();
+    let guard = root
+        .session("s_src")
+        .await
+        .unwrap()
+        .revision_guard(&data, src_rev)
+        .unwrap();
+    data.write(captured.guard(&src_history, guard, adoption).unwrap())
+        .await
+        .unwrap();
+
+    // Historical marker cuts off the pre-marker t=5_000 admission so s_cut drops below s_mid (3_000).
+    let after_cut = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&after_cut), vec!["s_mid", "s_cut", "s_src"]);
+
+    // Tucked side question stays hidden until a post-marker pending interaction arrives.
+    establish_side_lineage(&catalog, &store, &owner, "s_src", "s_cut", 2_100).await;
+    let tucked = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(!page_ids(&tucked).contains(&"s_cut"));
+
+    establish_pending_interactions(&store, &owner, "s_cut", &["req-post"], 6_000).await;
+    let post_all = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            root_filter(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_ids(&post_all), vec!["s_cut", "s_mid", "s_src"]);
+    let post_needs = catalog
+        .page(
+            CatalogScope::Profile,
+            None,
+            Position::Start,
+            Filter {
+                needs_you_only: true,
+                ..root_filter()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        post_needs
+            .sessions
+            .iter()
+            .map(|r| (r.metadata.id.as_str(), r.status.pending_interaction_since))
+            .collect::<Vec<_>>(),
+        vec![("s_cut", Some(6_010))]
+    );
+}
