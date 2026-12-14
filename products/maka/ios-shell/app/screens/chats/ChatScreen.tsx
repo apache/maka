@@ -1429,13 +1429,15 @@ export function ChatScreen(
     if (!props.active()) detailsOpen.set(false);
   });
 
-  const topKey = signal<string>();
+  const topReplyKey = signal<string>();
   const outline = signal<ReplyOutline>();
   const publishOutline = (value: ReplyOutline) => {
     outline.set(value);
     return () => outline.update((active) => (active === value ? undefined : active));
   };
-  const sectionOrigin = signal<Pick<DisplayTurn, 'key' | 'order'> & { offset: number }>();
+  const sectionOrigin = signal<
+    Pick<DisplayTurn, 'key' | 'order'> & { offset: number; replyKey: string }
+  >();
   const readingWidth = computed(() => windowSize().width);
   let sectionRequest = 0;
   const clearSections = () => {
@@ -1692,7 +1694,7 @@ export function ChatScreen(
     <View style={{ gap: 2 }}>
       <MessageBody
         publishOutline={
-          props.single && topKey() === props.row.key && isCompleteHistoryRow(props.row)
+          props.single && topReplyKey() === props.row.key && isCompleteHistoryRow(props.row)
             ? publishOutline
             : undefined
         }
@@ -2337,6 +2339,7 @@ export function ChatScreen(
         request === sectionRequest && props.active() && transcriptRef() === list;
       const unavailable = () => showToast(tr('Source unavailable'));
       try {
+        const rows = turns();
         const [position, viewport, body, y] = await Promise.all([
           list.measureScrollPosition(),
           list.measure(),
@@ -2344,15 +2347,27 @@ export function ChatScreen(
           target.view.headingOffset(heading.blockIndex),
         ]);
         if (!current() || sections() !== target) return;
-        const turn = position && turns()[position.index];
-        if (!position || !viewport || !body || y === null || !turn || turn.key !== target.key)
+        const turn = position && rows[position.index];
+        if (
+          !position ||
+          !viewport ||
+          !body ||
+          y === null ||
+          !turn ||
+          turns()[position.index]?.key !== turn.key
+        )
           return unavailable();
-        // Convert the document-local heading to the outer turn's coordinates.
+        // The viewport can still start in the preceding prompt. Measure relative to that row.
         const depth = position.offset + body.pagePosition.y - viewport.pagePosition.y + y;
         pagingDrag = undefined;
         followLatest.set(false);
-        if (sectionOrigin()?.key !== turn.key)
-          sectionOrigin.set({ key: turn.key, order: turn.order, offset: position.offset });
+        if (sectionOrigin()?.replyKey !== target.key)
+          sectionOrigin.set({
+            key: turn.key,
+            order: turn.order,
+            offset: position.offset,
+            replyKey: target.key,
+          });
         list.scrollToIndex({
           index: position.index,
           viewOffset: transcriptTop() - depth,
@@ -2829,7 +2844,12 @@ export function ChatScreen(
           maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
-          onViewableItemsChange={({ viewableItems }) => topKey.set(viewableItems[0]?.key)}
+          onViewableItemsChange={({ viewableItems }) =>
+            topReplyKey.set(
+              viewableItems.find(({ item }) => item.kind === 'agent' && item.role === 'assistant')
+                ?.key,
+            )
+          }
           onLayout={({ bounds }) =>
             folded.set(reading.viewportHeight(folded(), bounds.size.height))
           }
