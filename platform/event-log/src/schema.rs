@@ -135,6 +135,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    crate::migration::Migration {
+        version: 99,
+        description: "add partial index for non-app content_packs garbage collection",
+        sql: include_str!("../migrations/0099_content_packs_gc.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 /// Values written before `RunId` are invocation ids, not UUIDs, and cannot decode.
