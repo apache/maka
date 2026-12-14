@@ -287,7 +287,7 @@ fn sha1(input: &[u8]) -> [u8; 20] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -355,13 +355,13 @@ fn encode_pbbp2_event_frame(
     payload: &[u8],
 ) -> Vec<u8> {
     let mut buf = Vec::new();
-    push_varint(&mut buf, (1 << 3) | 0);
+    push_varint(&mut buf, 1 << 3);
     push_varint(&mut buf, seq_id);
-    push_varint(&mut buf, (2 << 3) | 0);
+    push_varint(&mut buf, 2 << 3);
     push_varint(&mut buf, seq_id + 100);
-    push_varint(&mut buf, (3 << 3) | 0);
+    push_varint(&mut buf, 3 << 3);
     push_varint(&mut buf, service);
-    push_varint(&mut buf, (4 << 3) | 0);
+    push_varint(&mut buf, 4 << 3);
     push_varint(&mut buf, 1); // FRAME_METHOD_DATA
     for (k, v) in [
         ("type", "event"),
@@ -587,13 +587,12 @@ async fn handle_conn(
                 res = read_ws_frame(&mut stream) => {
                     let Some((opcode, data)) = res? else { return Ok(()) };
                     if opcode == 8 { return Ok(()); }
-                    if opcode == 2 {
-                        if let Some((seq_id, method, json)) = decode_pbbp2_ack(&data) {
-                            if method == 1 {
-                                state.ws_acks.lock().unwrap().push((seq_id, method, json));
-                                break;
-                            }
-                        }
+                    if opcode == 2
+                        && let Some((seq_id, method, json)) = decode_pbbp2_ack(&data)
+                        && method == 1
+                    {
+                        state.ws_acks.lock().unwrap().push((seq_id, method, json));
+                        break;
                     }
                 }
             }
@@ -632,12 +631,11 @@ async fn handle_conn(
                 res = read_ws_frame(&mut stream) => {
                     let Some((opcode, data)) = res? else { return Ok(()) };
                     if opcode == 8 { return Ok(()); }
-                    if opcode == 2 {
-                        if let Some((seq_id, method, json)) = decode_pbbp2_ack(&data) {
-                            if method == 1 {
-                                state.ws_acks.lock().unwrap().push((seq_id, method, json));
-                            }
-                        }
+                    if opcode == 2
+                        && let Some((seq_id, method, json)) = decode_pbbp2_ack(&data)
+                        && method == 1
+                    {
+                        state.ws_acks.lock().unwrap().push((seq_id, method, json));
                     }
                 }
             }

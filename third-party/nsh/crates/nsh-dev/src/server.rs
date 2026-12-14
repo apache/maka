@@ -103,6 +103,9 @@ pub struct AppInfo {
     pub application: Option<String>,
     /// Checked URL schemes claimed by the app, as in its packaged bundle.
     pub url_schemes: Vec<String>,
+    /// The extension packages it runs on top of the app
+    /// (`nsh run --extension`).
+    pub extensions: Vec<crate::protocol::DevExtension>,
 }
 
 struct Bundle {
@@ -115,6 +118,7 @@ struct Bundle {
     url_schemes: Vec<String>,
     window: Option<String>,
     application: Option<String>,
+    extensions: Vec<crate::protocol::DevExtension>,
     /// The UI sets it imports.
     ui_sets: Arc<[String]>,
 }
@@ -178,6 +182,8 @@ struct Shared {
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
     /// A test session ([`DevServer::test_session`]).
     test: AtomicBool,
+    /// Hosts apply builds as they come ([`DevServer::set_auto_reload`]).
+    auto_reload: AtomicBool,
     /// The token `nsh test --attach` gives to drive the hosts of this
     /// development session ([`DevServer::set_attach_token`]); `None`: it
     /// takes no attached steps.
@@ -262,6 +268,7 @@ impl DevServer {
             clients: AtomicUsize::new(0),
             on_event: Box::new(on_event),
             test: AtomicBool::new(false),
+            auto_reload: AtomicBool::new(false),
             prompting: AtomicUsize::new(0),
             restart_ready: AtomicBool::new(false),
             attach_token: Mutex::new(None),
@@ -365,6 +372,15 @@ impl DevServer {
     /// need ([`DevServer::step`]).
     pub fn test_session(&self) {
         self.shared.test.store(true, Ordering::Relaxed);
+    }
+
+    /// Hosts connecting from now on apply each build as it comes, even
+    /// those that ask before reloading (`nsh run --auto-reload`): they
+    /// show no update prompt, and [`DevServer::prompting_clients`] does
+    /// not count them, so a change to the app's Rust code starts the
+    /// session again right away. Off by default.
+    pub fn set_auto_reload(&self, on: bool) {
+        self.shared.auto_reload.store(on, Ordering::Relaxed);
     }
 
     /// Lets `nsh test --attach` drive the hosts of this development session
@@ -564,6 +580,7 @@ impl DevServer {
             url_schemes: app.url_schemes,
             window: app.window,
             application: app.application,
+            extensions: app.extensions,
             ui_sets,
         });
         self.set(Event::Bundle(bundle.clone()));
@@ -937,6 +954,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     };
     let test = shared.test.load(Ordering::Relaxed);
     let attachable = !test && shared.attach_token.lock().expect("token lock").is_some();
+    let auto_reload = !test && shared.auto_reload.load(Ordering::Relaxed);
     send(
         &mut socket,
         &ServerMessage::Hello {
@@ -944,6 +962,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
             session: shared.session,
             test,
             attach: attachable,
+            auto_reload,
         },
     )
     .await?;
@@ -954,7 +973,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         ui_sets,
         format,
         refused: None,
-        prompts: reload_prompt && !test,
+        prompts: reload_prompt && !test && !auto_reload,
     };
 
     // Subscribe before reading the latest state so no event is missed.
@@ -1475,6 +1494,7 @@ async fn send_event(
                     window: bundle.window.clone(),
                     application: bundle.application.clone(),
                     limits,
+                    extensions: bundle.extensions.clone(),
                 },
             )
             .await?;

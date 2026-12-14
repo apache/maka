@@ -35,6 +35,7 @@ import { ChannelsSettings, channelsSettingsSearch } from '../../app/ChannelsSett
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { ModelSettings } from '../../app/ModelSettings';
 import { SettingsAnchor } from '../../app/SettingsAnchor';
+import { createSettingsDiscard } from '../../app/settingsDiscard';
 import {
   SettingsBody,
   SettingsButton,
@@ -150,7 +151,10 @@ function ChannelFixture() {
   const selectedChannelKey = signal<string | null>(null);
   const alphaNote = signal('');
   const alphaNested = signal(false);
-  const alphaPendingLeave = signal<{ run(): void } | null>(null);
+  const alphaDiscard = createSettingsDiscard(
+    () => alphaNote().length > 0,
+    () => alphaNote.set(''),
+  );
   const alphaUnmounts = signal(0);
   const alphaAccountsRevealed = signal(0);
   const alphaSuppressedRevealed = signal(0);
@@ -265,7 +269,7 @@ function ChannelFixture() {
       }
       if (contribution.key === alphaChannel.key) {
         cleanup(() => {
-          alphaPendingLeave.set(null);
+          alphaDiscard.clear();
           alphaUnmounts.set(alphaUnmounts() + 1);
         });
         const input = props.input as SettingsPageInput<JSX.Element> | undefined;
@@ -290,11 +294,7 @@ function ChannelFixture() {
                 return id;
               },
               leave(next) {
-                if (alphaNote().length > 0) {
-                  alphaPendingLeave.set({ run: next });
-                  return;
-                }
-                next();
+                alphaDiscard.leave(next);
               },
             }),
           );
@@ -349,18 +349,11 @@ function ChannelFixture() {
                 </SettingsSection>
               </If>
             </SettingsBody>
-            <If when={alphaPendingLeave() !== null}>
+            <If when={alphaDiscard.asking()}>
               <SettingsDiscard
                 name="Alpha note"
-                onKeep={() => alphaPendingLeave.set(null)}
-                onDiscard={() => {
-                  const pending = alphaPendingLeave();
-                  batch(() => {
-                    alphaPendingLeave.set(null);
-                    alphaNote.set('');
-                    pending?.run();
-                  });
-                }}
+                onKeep={alphaDiscard.keep}
+                onDiscard={alphaDiscard.discard}
               />
             </If>
           </>

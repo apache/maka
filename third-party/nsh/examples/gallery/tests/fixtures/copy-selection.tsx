@@ -1,10 +1,12 @@
-import { Clipboard, mount, platform, signal, Text, View } from "nsh";
+import { Clipboard, mount, platform, signal, Text, View, type ViewRef } from "nsh";
 import { Window } from "nsh/desktop";
 import { createRichEditor, Input, RichEditor } from "nsh/base";
 
 // A chat's shape: selectable messages above a composer (single-line,
 // multiline or a rich text editor) that keeps the keyboard focus while the
 // messages are selected.
+// A selection toolbar's shape too: selecting the last text focuses its
+// Quote button (the first responder then), as the toolbar would.
 // Shows the clipboard's text, read every 100 ms, and puts back what it held
 // before on "Restore" (nothing if it was never read).
 function App() {
@@ -32,6 +34,7 @@ function App() {
     if (before !== undefined) await Clipboard.writeText(before);
     restored.set(true);
   };
+  let quote: ViewRef | undefined;
   const field = { width: 320, color: "#111", borderWidth: 1, borderColor: "#999" } as const;
   return (
     <View style={{ flex: 1, padding: 24, gap: 12, backgroundColor: "white" }}>
@@ -47,6 +50,20 @@ function App() {
       <Text style={{ userSelect: "text", color: "#111", fontSize: 18, width: 320 }}>
         Zeta eta theta iota
       </Text>
+      <View selectable onSelectionChange={(e) => e.text && quote?.focus()} style={{ width: 320 }}>
+        <Text style={{ color: "#111", fontSize: 18 }}>Kappa lambda mu</Text>
+      </View>
+      <View
+        ref={(r) => (quote = r)}
+        role="button"
+        testID="quote"
+        onPress={() => {}}
+        onFocus={() => focused.set("quote")}
+        onBlur={() => focused.set("none")}
+        style={{ padding: 8, width: 120 }}
+      >
+        <Text style={{ color: "#111" }}>Quote</Text>
+      </View>
       <Input
         testID="composer"
         placeholder="Message"

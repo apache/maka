@@ -308,6 +308,9 @@ jobs:
           ./target/debug/nsh test crates/nsh-platform-web/tests/video --target web
           # A copy across blocks: a blank line between them (#4139).
           ./target/debug/nsh test crates/nsh-platform-web/tests/selection --target web
+          # One Escape in a dialog's field closes the dialog.
+          ./target/debug/nsh test crates/nsh-platform-web/tests/dialog-escape --target web
+          ./target/debug/nsh test crates/nsh-platform-web/tests/sheet-viewport --target web
           # Apps with Rust crates, in their hosts' runtime: a TSX app and a
           # Rust app (its root).
           ./target/debug/nsh test examples/rust-exports/App.test.tsx --target web

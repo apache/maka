@@ -26,7 +26,7 @@ use ropey::Rope;
 use rustc_hash::FxHashSet;
 
 use super::{
-    DiffFile, DiffFileStatus, DiffHunk, DiffViewPart,
+    DiffFile, DiffFileStatus, DiffHunk, DiffSide, DiffViewPart,
     controller::Dv,
     layout::{self, Expansions, Header, Layout, Options, Row},
     model::{self, DiffModel, Hunk},
@@ -84,23 +84,40 @@ pub(crate) fn ready(segments: &[Segment]) -> bool {
 /// ready).
 pub(crate) fn make_highlighters(segments: &mut [Segment]) {
     for segment in segments {
-        segment.highlighter = segment
-            .syntax
-            .ready()
-            .then(|| Highlighter::with(&segment.syntax))
-            .flatten();
+        if segment.highlighter.is_none() && segment.syntax.ready() {
+            segment.highlighter = Highlighter::with(&segment.syntax);
+        }
     }
+}
+
+/// Reuses equal segments at the same index so any jobs out for them can
+/// still return their parsers.
+pub(super) fn retain_highlighters(before: &mut [Segment], after: &mut [Segment]) {
+    for (before, after) in before.iter_mut().zip(after) {
+        if before.highlighter.is_some()
+            && before.syntax.same(&after.syntax)
+            && before.rope == after.rope
+        {
+            after.highlighter = before.highlighter.take();
+        }
+    }
+}
+
+/// The segment joined line `line` belongs to.
+pub(crate) fn segment_at(segments: &[Segment], line: usize) -> Option<usize> {
+    let index = segments
+        .partition_point(|s| s.first <= line)
+        .checked_sub(1)?;
+    let segment = &segments[index];
+    (line < segment.first + segment.lines).then_some(index)
 }
 
 /// The tokens of joined line `line`, empty while it is not highlighted.
 pub(crate) fn tokens(segments: &[Segment], line: usize) -> Vec<(Range<usize>, Token)> {
-    let at = segments.partition_point(|s| s.first <= line);
-    let Some(segment) = at.checked_sub(1).map(|i| &segments[i]) else {
+    let Some(index) = segment_at(segments, line) else {
         return Vec::new();
     };
-    if line >= segment.first + segment.lines {
-        return Vec::new();
-    }
+    let segment = &segments[index];
     segment
         .highlighter
         .as_ref()
@@ -109,15 +126,22 @@ pub(crate) fn tokens(segments: &[Segment], line: usize) -> Vec<(Range<usize>, To
         .unwrap_or_default()
 }
 
-/// The parse (and a guess, for lines far past it) of each segment with
-/// lines in `lines`, up to the last of them and on past it, by segment
-/// index: the work [`finish`] takes back.
+/// The parse (and a guess, for lines far past it) of each `(segment, lines)`
+/// of `lines`, up to the lines' last one and on past it within the segment:
+/// the work [`finish`] takes back. The joined-line ranges are separate so a
+/// collapsed file between two visible ones is not parsed with them.
 pub(crate) fn work(
     segments: &mut [Segment],
-    lines: Range<usize>,
+    lines: &[(usize, Range<usize>)],
 ) -> Vec<(usize, Option<Guess>, Option<Job>)> {
     let mut work = Vec::new();
-    for (index, segment) in segments.iter_mut().enumerate() {
+    for &(index, ref lines) in lines {
+        if lines.start >= lines.end {
+            continue;
+        }
+        let Some(segment) = segments.get_mut(index) else {
+            continue;
+        };
         if !(segment.first < lines.end && lines.start < segment.first + segment.lines) {
             continue;
         }
@@ -322,6 +346,21 @@ impl Files {
     /// Whether the texts are a patch's files.
     pub(crate) fn any(&self) -> bool {
         !self.sections.is_empty()
+    }
+
+    /// The index of the file line `line` of `side`'s joined text belongs
+    /// to; `None` for two texts. A file with no lines on a side starts where
+    /// the next one does, so the last file that starts at or before `line`
+    /// is the one.
+    pub(crate) fn file_of(&self, side: DiffSide, line: usize) -> Option<usize> {
+        let starts = |section: &FileSection| match side {
+            DiffSide::Old => section.old_at,
+            DiffSide::New => section.new_at,
+        };
+        let after = self.sections.partition_point(|s| starts(s) <= line);
+        after
+            .checked_sub(1)
+            .map(|at| self.sections[at].file.index as usize)
     }
 
     /// How many files there are.
@@ -585,6 +624,48 @@ rename to c.txt
 diff --git a/logo.png b/logo.png
 Binary files a/logo.png and b/logo.png differ
 ";
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn patch_updates_keep_colors_of_equal_segments() {
+        let mut before = join(PATCH, Some("rs"), false);
+        make_highlighters(&mut before.segments.0);
+        make_highlighters(&mut before.segments.1);
+        for side in [&mut before.segments.0, &mut before.segments.1] {
+            for segment in side {
+                let highlighter = segment.highlighter.as_mut().unwrap();
+                assert!(
+                    highlighter
+                        .highlight(&segment.rope, segment.lines, std::time::Duration::MAX,)
+                        .1
+                );
+            }
+        }
+        let mut after = join(&PATCH.replace("+TWO", "+let new = 1;"), Some("rs"), true);
+        retain_highlighters(&mut before.segments.0, &mut after.segments.0);
+        retain_highlighters(&mut before.segments.1, &mut after.segments.1);
+        assert!(
+            after
+                .segments
+                .0
+                .iter()
+                .all(|segment| segment.highlighter.is_some())
+        );
+        assert!(after.segments.1[0].highlighter.is_none());
+        assert!(after.segments.1[1].highlighter.is_some());
+    }
+
+    #[test]
+    fn a_line_belongs_to_the_file_it_starts_in() {
+        let mut files = Files::default();
+        assert_eq!(files.file_of(DiffSide::Old, 0), None);
+        files.set(join(PATCH, None, false).sections);
+        // a.rs: old 0..5, new 0..6; c.txt: old 5..7, new 6..7.
+        assert_eq!(files.file_of(DiffSide::Old, 4), Some(0));
+        assert_eq!(files.file_of(DiffSide::Old, 5), Some(1));
+        assert_eq!(files.file_of(DiffSide::New, 5), Some(0));
+        assert_eq!(files.file_of(DiffSide::New, 6), Some(1));
+    }
 
     #[test]
     fn files_join_with_their_lines_and_hunks_in_order() {

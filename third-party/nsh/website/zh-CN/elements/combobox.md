@@ -190,6 +190,7 @@ fn tag_picker() -> impl IntoElement {
 | `groupClass`、`groupStyle` | `.group_class(..)`、`.group_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 每个分组的标题。 |
 | `inputClass`、`inputStyle` | `.input_class(..)`、`.input_style(..)` | `string`、`StyleProp<InputStyle>` | 无 | 输入框：编辑时应用 `focus:`，组合框禁用时应用 `disabled:`。 |
 | `inputTestID` | `.input_test_id(..)` | `string` | 无 | UI 测试查找输入框所用的 id（`nsh/test` 的 `id:`），与 `testID` 指向组合框自己的视图一样。 |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | false | 显示后输入框立即取得键盘焦点（同 `Input` 的 `autoFocus`），用于桌面端：表单对话框的第一个字段往往就是组合框。在手机上聚焦输入框会像点击那样打开列表、并叠在软键盘之上，手机上请保持未设置。 |
 | `footerClass`、`footerStyle` | `.footer_class(..)`、`.footer_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 行下方的底部区域。 |
 | `clearButtonClass`、`clearButtonStyle` | `.clear_button_class(..)`、`.clear_button_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 清除按钮（`cleanable`）。 |
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | 无 | 清除按钮的内容。 |
@@ -218,6 +219,13 @@ fn tag_picker() -> impl IntoElement {
 
 它们按这个顺序到来：选择时先是 `onChange`，没有选择就关闭时先是 `onCancel`，然后是 `onOpenChange`，列表关闭时是 `onConfirm`，列表显示或消失之后是 `onOpen` 或 `onClose`。
 
+## Ref 方法
+
+| 方法 | Rust | 说明 |
+|---|---|---|
+| `focus()` | `focus()`（`ComboboxApi`） | 让输入框获得键盘焦点并弹出软键盘，与按下 `Input` 相同。列表保持原样，在触屏上也是如此（触屏上点按输入框获得焦点会打开列表）。禁用的组合框不会获得焦点。 |
+| `node` | `node()`（`ComponentRef`） | 组合框的宿主视图，即它有方法之前 `ref` 给出的 `ViewRef`。 |
+
 <a id="parts"></a>
 
 ## 部件
@@ -241,6 +249,8 @@ fn tag_picker() -> impl IntoElement {
 <a id="keyboard"></a>
 
 ## 键盘
+
+输入框聚焦时，Home 和 End 用于文本编辑，即使查询为空也是如此。Page Up 和 Page Down 按页移动列表高亮。
 
 输入框保持焦点时，按键与选择框的相同（见[键盘](./select.md#keyboard)），区别在于：字母和数字输入到输入框中并筛选列表，而不是输入跳转；Down 和 Up 打开关闭着的列表；在 `multiple` 时，Return 切换高亮的条目并保持列表打开；Mac 上的 Cmd+Return（其他平台为 Ctrl+Return）关闭列表并确认。Tab 和 Shift+Tab 关闭打开的列表，焦点移到下一个或上一个控件。在桌面平台上列表以其他方式关闭时，焦点留在输入框，除非选择的 `onChange` 把它移到了别的视图。
 

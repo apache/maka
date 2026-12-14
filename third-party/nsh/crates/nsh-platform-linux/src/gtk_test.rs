@@ -30,8 +30,9 @@ thread_local! {
 }
 
 /// Runs `f` on the tests' GTK thread and returns what it returns; `None`
-/// where no display can be opened (it does not run). A display that is set
-/// but does not open fails the test.
+/// where no display is set (it does not run). A display that is set but
+/// gives GTK no X11 display, a Wayland session without Xwayland included,
+/// fails the test.
 ///
 /// A panic in `f` fails the calling test with its message and location.
 /// The GTK thread's own panic output cannot show them: a thread takes its
@@ -56,10 +57,10 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
                 // input goes through XTest, and on a Wayland session GTK
                 // blocks in a popup's configure and has crashed in a removed
                 // field's teardown (#2628). Xwayland gives a desktop session
-                // the same backend.
-                if std::env::var_os("DISPLAY").is_some() {
-                    gtk::gdk::set_allowed_backends("x11");
-                }
+                // the same backend; a Wayland session without it has no X11
+                // display, so GTK does not start and the tests fail below
+                // instead of hanging in that configure.
+                gtk::gdk::set_allowed_backends("x11");
                 let initialized = gtk::init().is_ok();
                 let _ = ready.send(initialized);
                 if initialized {
@@ -72,8 +73,17 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
         started.recv().unwrap_or(false).then_some(jobs)
     });
     let Some(jobs) = jobs else {
-        let display = std::env::var_os("DISPLAY").or_else(|| std::env::var_os("WAYLAND_DISPLAY"));
-        assert!(display.is_none(), "GTK cannot open the display {display:?}");
+        let display = std::env::var_os("DISPLAY");
+        assert!(
+            display.is_none(),
+            "GTK cannot open the X11 display {display:?}"
+        );
+        let wayland = std::env::var_os("WAYLAND_DISPLAY");
+        assert!(
+            wayland.is_none(),
+            "the GTK tests run on X11, and the Wayland display {wayland:?} has no Xwayland: \
+             run them under `xvfb-run -a`"
+        );
         return None;
     };
     let (done, result) = mpsc::channel();

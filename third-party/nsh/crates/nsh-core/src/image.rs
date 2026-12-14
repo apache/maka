@@ -73,7 +73,7 @@ type Bytes = dyn AsRef<[u8]> + Send + Sync;
 pub struct ImageData {
     bytes: Arc<Bytes>,
     /// Set when the image is a pixel buffer ([`Self::rgba`]): then
-    /// [`Self::bytes`] is its PNG, encoded on first use.
+    /// [`Self::bytes`] is its PNG, encoded only if something asks for it.
     rgba: Option<Arc<Rgba>>,
 }
 
@@ -89,8 +89,8 @@ impl ImageData {
 
     /// An image of `width` × `height` pixels held in `pixels`, not copied:
     /// straight (not premultiplied) 8-bit RGBA, rows top to bottom with no
-    /// padding. The backends that draw pixels take them as they are; the
-    /// others get them as a PNG ([`Self::bytes`]).
+    /// padding. Every backend takes the pixels ([`Self::rgba`]); a PNG of
+    /// them ([`Self::bytes`]) is made only for a caller that asks for one.
     ///
     /// # Panics
     ///
@@ -119,7 +119,8 @@ impl ImageData {
     }
 
     /// The bytes: a pixel buffer's ([`Self::rgba`]) encoded as a PNG the
-    /// first time they are asked for.
+    /// first time they are asked for, and kept with the pixels from then on.
+    /// The backends read a pixel buffer's [`Self::rgba`] instead.
     pub fn bytes(&self) -> &[u8] {
         (*self.bytes).as_ref()
     }
@@ -137,8 +138,8 @@ impl ImageData {
     }
 }
 
-/// A pixel buffer, and the PNG it is to the backends that load encoded
-/// images only (iOS, Android, the browser).
+/// A pixel buffer, and its PNG once a caller of [`ImageData::bytes`] asked
+/// for one (no backend does: they take the pixels).
 struct Rgba {
     width: u32,
     height: u32,
@@ -149,13 +150,16 @@ struct Rgba {
 impl AsRef<[u8]> for Rgba {
     fn as_ref(&self) -> &[u8] {
         self.png
-            .get_or_init(|| stored_png(self.width, self.height, (*self.pixels).as_ref()))
+            .get_or_init(|| rgba_png(self.width, self.height, (*self.pixels).as_ref()))
     }
 }
 
 /// `rgba` (straight, `width * height * 4` bytes) as an uncompressed PNG:
-/// no compression to wait for, a copy and two checksums.
-fn stored_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+/// no compression to wait for, a copy and two checksums. For a backend
+/// that shows encoded files only (the browser's `<img>`), which hands it
+/// over and drops it.
+#[doc(hidden)]
+pub fn rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     fn crc32(parts: &[&[u8]]) -> u32 {
         static TABLE: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| {
             std::array::from_fn(|n| {
@@ -211,6 +215,79 @@ fn stored_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     chunk(&mut out, b"IDAT", &zlib);
     chunk(&mut out, b"IEND", &[]);
     out
+}
+
+/// Writes the straight RGBA pixels `rgba` of a `width` × `height` buffer
+/// into `out` premultiplied, as Android's and Core Graphics' bitmaps keep
+/// them, in one pass: rows `stride` bytes apart, and each `sample` ×
+/// `sample` block of the buffer averaged into one pixel (1: pixel for
+/// pixel), so `out` gets `max(width / sample, 1)` × `max(height / sample, 1)`
+/// pixels. Columns and rows past the last whole block are left out.
+///
+/// # Panics
+///
+/// When `rgba` or `out` is too short for them, or `stride` for a row.
+#[doc(hidden)]
+pub fn premultiply(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    sample: u32,
+    out: &mut [u8],
+    stride: usize,
+) {
+    let (w, h, s) = (width as usize, height as usize, sample.max(1) as usize);
+    let (out_w, out_h) = ((w / s).max(1), (h / s).max(1));
+    assert!(
+        rgba.len() >= w * h * 4
+            && stride >= out_w * 4
+            && out.len() >= stride * (out_h - 1) + out_w * 4,
+        "a {w}x{h} buffer sampled by {s} does not fit"
+    );
+    if w == 0 || h == 0 {
+        return;
+    }
+    if s == 1 {
+        let mul = |c: u8, a: u16| ((u16::from(c) * a + 127) / 255) as u8;
+        for (src, dst) in rgba.chunks_exact(w * 4).zip(out.chunks_mut(stride)) {
+            let dst = dst[..w * 4].as_chunks_mut::<4>().0;
+            for (p, d) in src.as_chunks::<4>().0.iter().zip(dst) {
+                let a = u16::from(p[3]);
+                *d = match a {
+                    255 => *p,
+                    _ => [mul(p[0], a), mul(p[1], a), mul(p[2], a), p[3]],
+                };
+            }
+        }
+        return;
+    }
+    for oy in 0..out_h {
+        let rows = oy * s..((oy + 1) * s).min(h);
+        let dst = &mut out[oy * stride..][..out_w * 4];
+        for (ox, d) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let cols = ox * s..((ox + 1) * s).min(w);
+            // Premultiplied sums: a channel times its alpha, and the alphas.
+            let mut sum = [0u64; 4];
+            for y in rows.clone() {
+                let row = &rgba[(y * w + cols.start) * 4..(y * w + cols.end) * 4];
+                for p in row.as_chunks::<4>().0 {
+                    let a = u64::from(p[3]);
+                    sum[0] += u64::from(p[0]) * a;
+                    sum[1] += u64::from(p[1]) * a;
+                    sum[2] += u64::from(p[2]) * a;
+                    sum[3] += a;
+                }
+            }
+            let n = (rows.len() * cols.len()) as u64;
+            let color = |c: u64| ((c + 255 * n / 2) / (255 * n)) as u8;
+            *d = [
+                color(sum[0]),
+                color(sum[1]),
+                color(sum[2]),
+                ((sum[3] + n / 2) / n) as u8,
+            ];
+        }
+    }
 }
 
 /// The short URI a pixel buffer goes by: unique to it, and of the form of a
@@ -363,7 +440,14 @@ fn percent_decode(s: &str) -> Vec<u8> {
 pub struct InlineImages {
     /// Every source's copy of a URI's bytes (sources decoded apart hold
     /// equal bytes apart): the URI stays reachable while one lives.
-    map: FxHashMap<Arc<str>, Vec<Weak<Bytes>>>,
+    map: FxHashMap<Arc<str>, Vec<Held>>,
+}
+
+/// A source's bytes, and its pixels when it is a pixel buffer, so a
+/// backend that looks it up by URI gets the pixels, not a PNG of them.
+struct Held {
+    bytes: Weak<Bytes>,
+    rgba: Option<Weak<Rgba>>,
 }
 
 impl InlineImages {
@@ -374,21 +458,32 @@ impl InlineImages {
             return false;
         };
         let held = self.map.entry(source.uri.clone()).or_default();
-        let new = !held.iter().any(|w| w.strong_count() > 0);
+        let new = !held.iter().any(|h| h.bytes.strong_count() > 0);
         let ptr = Arc::as_ptr(&data.bytes);
-        if !held.iter().any(|w| std::ptr::addr_eq(w.as_ptr(), ptr)) {
-            held.push(data.downgrade());
+        if !held
+            .iter()
+            .any(|h| std::ptr::addr_eq(h.bytes.as_ptr(), ptr))
+        {
+            held.push(Held {
+                bytes: data.downgrade(),
+                rgba: data.rgba.as_ref().map(Arc::downgrade),
+            });
         }
         new
     }
 
-    /// The bytes of `uri`, while a source the core keeps holds them.
+    /// The bytes of `uri` (a pixel buffer's pixels: [`ImageData::rgba`]),
+    /// while a source the core keeps holds them.
     pub fn get(&self, uri: &str) -> Option<ImageData> {
-        self.map
-            .get(uri)?
-            .iter()
-            .find_map(Weak::upgrade)
-            .map(|bytes| ImageData { bytes, rgba: None })
+        self.map.get(uri)?.iter().find_map(|h| {
+            Some(ImageData {
+                bytes: h.bytes.upgrade()?,
+                rgba: match &h.rgba {
+                    Some(rgba) => Some(rgba.upgrade()?),
+                    None => None,
+                },
+            })
+        })
     }
 
     /// Forgets the URIs whose bytes no source keeps any more, and returns
@@ -396,7 +491,7 @@ impl InlineImages {
     pub fn prune(&mut self) -> Vec<Arc<str>> {
         let mut gone = Vec::new();
         self.map.retain(|uri, held| {
-            held.retain(|w| w.strong_count() > 0);
+            held.retain(|h| h.bytes.strong_count() > 0);
             if held.is_empty() {
                 gone.push(uri.clone());
             }
@@ -406,7 +501,36 @@ impl InlineImages {
     }
 }
 
-/// `logo@2x.png` -> 2: the pixel density a file name declares (1 without).
+/// Whether `density` is usable as a file name's pixel density: positive,
+/// finite, and not so small that the largest bitmap dimension overflows
+/// when divided by it.
+pub(crate) fn valid_density(density: f32) -> bool {
+    density.is_finite() && density > 0.0 && (u32::MAX as f32 / density).is_finite()
+}
+
+/// The density number in an `@<n>x` suffix: ASCII digits with at most one
+/// decimal point (digits on both sides of it), parsed as the `f32` the core
+/// lays out with. Signs, exponents, hexadecimal numbers, whitespace and the
+/// floating-point names (`inf`, `NaN`) are no density. `nsh-macros`,
+/// `nsh-bundler` and the web runtime repeat this rule; change them together.
+fn parse_density(text: &str) -> Option<f32> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let decimal = !whole.is_empty()
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && fraction.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()));
+    if !decimal {
+        return None;
+    }
+    text.parse::<f32>().ok().filter(|n| valid_density(*n))
+}
+
+/// `logo@2x.png` -> 2: the pixel density a file name declares. The number is
+/// ASCII digits with at most one decimal point (digits on both sides of it),
+/// positive and finite, and not so small that dividing the largest bitmap
+/// dimension by it overflows. Anything else, or no suffix, means 1.
 pub fn density(uri: &str) -> f32 {
     let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
         uri.split_once(['?', '#']).map_or(uri, |(path, _)| path)
@@ -417,8 +541,7 @@ pub fn density(uri: &str) -> f32 {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     stem.rsplit_once('@')
         .and_then(|(_, s)| s.strip_suffix('x'))
-        .and_then(|n| n.parse::<f32>().ok())
-        .filter(|n| *n > 0.0)
+        .and_then(parse_density)
         .unwrap_or(1.0)
 }
 
@@ -445,6 +568,45 @@ mod tests {
         assert!(decode_data_uri("data:nocomma").is_err());
         assert!(decode_data_uri("data:;base64,a*b").is_err());
         assert!(decode_data_uri("https://example.com/a.png").is_err());
+    }
+
+    #[test]
+    fn file_name_density_is_a_strict_positive_decimal() {
+        for (suffix, want) in [
+            ("0.5", 0.5),
+            ("1.5", 1.5),
+            ("2", 2.0),
+            ("2.5", 2.5),
+            ("3", 3.0),
+        ] {
+            assert_eq!(density(&format!("asset:/logo@{suffix}x.png")), want);
+        }
+        for suffix in [
+            "",
+            ".",
+            ".5",
+            "2.",
+            "0",
+            "-2",
+            "+2",
+            "nan",
+            "inf",
+            "infinity",
+            "1e40",
+            "1e-45",
+            "1e-308",
+            "0x10",
+            " 2 ",
+            "1..2",
+            "999999999999999999999999999999999999999999",
+            "0.000000000000000000000000000001",
+        ] {
+            assert_eq!(
+                density(&format!("asset:/logo@{suffix}x.png")),
+                1.0,
+                "@{suffix}x"
+            );
+        }
     }
 
     #[test]
@@ -522,12 +684,65 @@ mod tests {
         }
         .inline();
         assert_eq!(&*forged.uri, "data:,");
-        // The backends that load encoded images get a PNG.
+        // Looked up by URI (Android's loader), the source is still the
+        // pixels, not a PNG of them.
+        let mut images = InlineImages::default();
+        let mounted = ImageSource {
+            uri: src.uri.to_arc(),
+            data: src.data.clone(),
+            ..ImageSource::default()
+        };
+        assert!(images.register(&mounted));
+        let held = images.get(&mounted.uri).unwrap();
+        assert!(std::ptr::eq(held.rgba().unwrap().2, &*pixels));
+        assert_eq!(held, data);
+        // A caller that asks for the bytes gets a PNG.
         assert_eq!(&data.bytes()[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(
             crate::image::Natural::of(data.bytes()),
             Some(crate::image::Natural::Pixels(3, 2))
         );
+        let uri = mounted.uri.clone();
+        drop((src, again, sized, data, held, mounted));
+        assert!(images.get(&uri).is_none());
+        assert_eq!(images.prune(), vec![uri]);
+    }
+
+    #[test]
+    fn premultiply_copies_rows_into_a_strided_bitmap() {
+        // Opaque, half transparent, clear: two rows of two.
+        let rgba = [
+            255, 128, 0, 255, 200, 100, 50, 128, //
+            10, 20, 30, 0, 255, 255, 255, 255,
+        ];
+        let mut out = [9u8; 2 * 12];
+        premultiply(&rgba, 2, 2, 1, &mut out, 12);
+        assert_eq!(
+            out,
+            [
+                255, 128, 0, 255, 100, 50, 25, 128, 9, 9, 9, 9, //
+                0, 0, 0, 0, 255, 255, 255, 255, 9, 9, 9, 9,
+            ]
+        );
+    }
+
+    #[test]
+    fn premultiply_averages_blocks_when_sampling() {
+        // 5 x 3 by 2: two pixels of one row; the last column and row are
+        // left out. The first block: opaque red and three clear pixels.
+        #[rustfmt::skip]
+        let rgba = [
+            255, 0, 0, 255,  0, 0, 0, 0,  0, 255, 0, 255,  0, 255, 0, 255,  1, 1, 1, 1,
+            0, 0, 0, 0,      0, 0, 0, 0,  0, 255, 0, 255,  0, 0, 255, 255,  1, 1, 1, 1,
+            1, 1, 1, 1,      1, 1, 1, 1,  1, 1, 1, 1,      1, 1, 1, 1,      1, 1, 1, 1,
+        ];
+        let mut out = [0u8; 8];
+        premultiply(&rgba, 5, 3, 2, &mut out, 8);
+        assert_eq!(out, [64, 0, 0, 64, 0, 191, 64, 255]);
+        // A side shorter than the sample still makes one pixel.
+        let mut one = [0u8; 4];
+        premultiply(&[0, 0, 255, 255, 0, 0, 255, 255], 2, 1, 4, &mut one, 4);
+        assert_eq!(one, [0, 0, 255, 255]);
     }
 
     #[test]

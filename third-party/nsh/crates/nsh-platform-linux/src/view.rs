@@ -989,12 +989,21 @@ glib::wrapper! {
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(id: NodeId, kind: ViewKind) -> Self {
-        let view: NshView = glib::Object::new();
+        let view = SPARE
+            .with_borrow_mut(|spare| spare.views.pop())
+            .unwrap_or_else(Self::blank);
         *view.imp().state.borrow_mut() = ViewState::new(id, kind);
+        view.sync_overflow();
+        view
+    }
+
+    /// A new widget that was never a node's: what [`NshView::new`] starts
+    /// from, made ahead of time by [`warm_spares`].
+    fn blank() -> Self {
+        let view: NshView = glib::Object::new();
         // Only while Tab or `focus()` picks them (`key_focus`); hosted fields
         // take it as usual.
         view.set_focusable(false);
-        view.sync_overflow();
         view
     }
 
@@ -1885,5 +1894,76 @@ mod tests {
             );
             window.destroy();
         });
+    }
+}
+
+/// How many blank widgets [`warm_spares`] keeps ready.
+const SPARE_TARGET: usize = 256;
+/// How long one idle pass of [`warm_spares`] may make widgets for.
+const SPARE_SLICE: std::time::Duration = std::time::Duration::from_micros(500);
+
+#[derive(Default)]
+struct Spare {
+    views: Vec<NshView>,
+    scheduled: bool,
+}
+
+thread_local! {
+    /// Blank widgets made while the main thread is idle. Making a GTK widget
+    /// (its CSS node and accessibility context) is most of a view's mount
+    /// cost, about 2.5 us each; a first frame of a thousand views otherwise
+    /// pays it all at once on the main thread, while the engine was building
+    /// that frame on its own thread and the main thread had nothing to do.
+    static SPARE: RefCell<Spare> = RefCell::new(Spare::default());
+}
+
+/// Tops the spare widgets up to [`SPARE_TARGET`] at low priority, in
+/// slices of [`SPARE_SLICE`], so frames and input always go first.
+pub(crate) fn warm_spares() {
+    let schedule = SPARE.with_borrow_mut(|spare| {
+        let needed = spare.views.len() < SPARE_TARGET && !spare.scheduled;
+        spare.scheduled |= needed;
+        needed
+    });
+    if !schedule {
+        return;
+    }
+    glib::idle_add_local_full(glib::Priority::LOW, || {
+        let started = std::time::Instant::now();
+        loop {
+            let full = SPARE.with_borrow(|spare| spare.views.len() >= SPARE_TARGET);
+            if full {
+                SPARE.with_borrow_mut(|spare| spare.scheduled = false);
+                return glib::ControlFlow::Break;
+            }
+            let view = NshView::blank();
+            SPARE.with_borrow_mut(|spare| spare.views.push(view));
+            if started.elapsed() >= SPARE_SLICE {
+                return glib::ControlFlow::Continue;
+            }
+        }
+    });
+}
+
+/// The spare widgets ready now.
+#[cfg(test)]
+pub(crate) fn spare_count() -> usize {
+    SPARE.with_borrow(|spare| spare.views.len())
+}
+
+/// Drops the spare widgets, as before the first idle pass.
+#[cfg(test)]
+pub(crate) fn drop_spares() {
+    SPARE.with_borrow_mut(|spare| spare.views.clear());
+}
+
+/// Runs the main loop until [`warm_spares`] filled the spares.
+#[cfg(test)]
+pub(crate) fn fill_spares() {
+    warm_spares();
+    let context = glib::MainContext::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while spare_count() < SPARE_TARGET && std::time::Instant::now() < deadline {
+        context.iteration(false);
     }
 }

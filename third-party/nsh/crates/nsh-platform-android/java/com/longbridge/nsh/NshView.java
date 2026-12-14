@@ -1012,7 +1012,13 @@ public class NshView extends FrameLayout {
                 // The system's, whatever the embedding app's language: Android
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
-                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+                java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag(),
+                // `accentColor()`: the dynamic colors' primary in light and
+                // in dark (Material 3's tones 40 and 80), Android 12 on.
+                Build.VERSION.SDK_INT >= 31 ? new int[] {
+                    getContext().getColor(android.R.color.system_accent1_600),
+                    getContext().getColor(android.R.color.system_accent1_200),
+                } : null);
         // What the keyboard covers is measured once the app answered its height.
         if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
@@ -1474,9 +1480,9 @@ public class NshView extends FrameLayout {
     private final android.graphics.Rect sightRect = new android.graphics.Rect();
 
     /**
-     * Which of the shader views {@code ids} can be seen: shown, and not
-     * entirely clipped away by an ancestor (scrolled out of a scroll view).
-     * Called by libnsh on the UI thread during {@link Native#tick}.
+     * Which of the shader or GPU views {@code ids} can be seen: shown, and
+     * not entirely clipped away by an ancestor (scrolled out of a scroll
+     * view). Called by libnsh on the UI thread during {@link Native#tick}.
      */
     boolean[] shadersInSight(int[] ids) {
         boolean[] shown = new boolean[ids.length];
@@ -1515,6 +1521,22 @@ public class NshView extends FrameLayout {
      */
     void requestJsFrame() {
         android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
+    }
+
+    private final Runnable gpuFrames = () -> {
+        if (handle != 0) requestFrames();
+    };
+
+    /**
+     * A GPU view's renderer has frames or events for the UI thread while no
+     * frame is asked for (libnsh's render thread): the next display frame
+     * takes them. Asynchronous, as {@link #requestJsFrame}; a window that
+     * does not show parks it ({@link #requestFrames}).
+     */
+    void gpuReady() {
+        android.os.Message request = android.os.Message.obtain(main, gpuFrames);
         request.setAsynchronous(true);
         main.sendMessage(request);
     }

@@ -186,9 +186,6 @@ impl Decoder {
             codes.pop();
             cut += 2;
         }
-        if stream {
-            self.pending = bytes[bytes.len() - cut..].to_vec();
-        }
         let mut out = String::with_capacity(codes.len());
         for r in char::decode_utf16(codes.iter().copied()) {
             match r {
@@ -196,6 +193,11 @@ impl Decoder {
                 Err(_) if self.fatal => return Err(Malformed),
                 Err(_) => out.push('\u{FFFD}'),
             }
+        }
+        // Kept only once the chunk decoded: a fatal error drops the cut
+        // sequence, as it does for UTF-8.
+        if stream {
+            self.pending = bytes[bytes.len() - cut..].to_vec();
         }
         if !stream && cut > 0 {
             if self.fatal {
@@ -456,6 +458,19 @@ mod tests {
             "\u{FFFD}\u{FFFD}"
         );
         assert_eq!(d.decode(b"\xAD", false).ok().unwrap(), "中");
+    }
+
+    #[test]
+    fn fatal_streaming_utf16_errors_without_retaining_pending_bytes() {
+        // A lone low surrogate, then the first byte of the next unit.
+        let mut d = Decoder::new(Encoding::Utf16Le, true, false);
+        assert!(d.decode(b"\x00\xDC\x41", true).is_err());
+        assert_eq!(d.decode(b"\x42\x00", false).ok().unwrap(), "B");
+
+        // A lone low surrogate, then a high surrogate that waits for its pair.
+        let mut d = Decoder::new(Encoding::Utf16Le, true, false);
+        assert!(d.decode(b"\x00\xDC\x3D\xD8", true).is_err());
+        assert_eq!(d.decode(b"a\x00", false).ok().unwrap(), "a");
     }
 
     #[test]

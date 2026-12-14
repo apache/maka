@@ -466,3 +466,55 @@ fn an_app_that_declares_no_file_types_hears_no_file() {
     );
     assert_eq!(text, "opened: later: done");
 }
+
+#[test]
+fn startup_url_scheme_is_counted_in_events_handled() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct HandledSink {
+        handled: Arc<AtomicU64>,
+    }
+
+    impl nsh_engine::MountSink for HandledSink {
+        fn submit(&self, _batch: nsh_core::MountBatch) {}
+        fn handled(&self, events: u64) {
+            self.handled.store(events, Ordering::SeqCst);
+        }
+    }
+
+    let handled = Arc::new(AtomicU64::new(0));
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(600.0)),
+        ui_sets: vec![nsh_base::registry()],
+        ..EngineConfig::new(bundle().with_url_schemes(["myapp"]))
+    };
+    let mut engine = nsh_engine::LocalEngine::start_with(
+        config,
+        ApproxTextEngine,
+        HandledSink {
+            handled: handled.clone(),
+        },
+        |control| {
+            open(control, "myapp://first");
+            open(control, "myapp://second");
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        handled.load(Ordering::SeqCst),
+        2,
+        "early startup UrlScheme events must be acknowledged via MountSink::handled"
+    );
+
+    open(&engine.control(), "myapp://third");
+    let _ = engine.pump();
+    assert_eq!(
+        handled.load(Ordering::SeqCst),
+        3,
+        "subsequent events must stay aligned with total dispatched events"
+    );
+}

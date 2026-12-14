@@ -212,14 +212,14 @@ fn build_decoder_sandbox(
     {
         let windows_mxc = maka_sandbox::windows::mxc::is_available()
             && maka_sandbox::windows::mxc::supports_deny_paths();
-        return build_decoder_sandbox_windows(
+        build_decoder_sandbox_windows(
             executable,
             canonical_input,
             canonical_work_dir,
             windows_mxc,
             exec_ctx.state_root.as_deref(),
             exec_ctx.helper.as_deref(),
-        );
+        )
     }
     #[cfg(not(windows))]
     {

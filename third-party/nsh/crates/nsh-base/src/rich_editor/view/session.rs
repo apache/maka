@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use super::node_view::NodeView;
 use crate::rich_editor::{
     commands::{BoxCommand, helpers, tiptap::FOCUS_META},
-    formats::{DomParser, slice_from_text},
-    model::{Attrs, Slice},
+    formats::{DomParser, slice_from_text_with_marks},
+    model::{Attrs, Mark, Slice},
     state::{EditorState, StateError, Transaction, TransactionOrigin},
     transform::StepMap,
 };
@@ -814,8 +814,10 @@ impl JsValue for EditorSession {
 /// What a paste of `text` and `html` is in `state`: HTML through the
 /// plugins' `transform_pasted_html` and the clipboard parser (the schema's
 /// parse rules), else text through `transform_pasted_text` and
-/// `clipboard_text_parser` (`plain`: a paste as plain text). Into code,
-/// HTML is skipped; HTML that parses to nothing falls back to the text.
+/// `clipboard_text_parser` (`plain`: a paste as plain text), and text no
+/// parser takes with the stored marks when set, else the marks at the
+/// selection. Into code, HTML is skipped; HTML that parses to nothing
+/// falls back to the text.
 pub(crate) fn parse_paste(
     state: &EditorState,
     text: &str,
@@ -847,7 +849,16 @@ pub(crate) fn parse_paste(
     Some(
         state
             .some_prop(|p| p.clipboard_text_parser(state, &text, &from, plain))
-            .unwrap_or_else(|| slice_from_text(state.schema(), &text, &from)),
+            .unwrap_or_else(|| {
+                // A format chosen with nothing selected (the stored marks)
+                // is what the next text gets, typed or pasted, as the
+                // toolbar shows it on. ProseMirror's paste takes only the
+                // marks at the selection, which drops it.
+                let marks = state
+                    .stored_marks()
+                    .map_or_else(|| from.marks(), <[Mark]>::to_vec);
+                slice_from_text_with_marks(state.schema(), &text, &from, marks)
+            }),
     )
 }
 

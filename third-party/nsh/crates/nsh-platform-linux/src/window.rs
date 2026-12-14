@@ -600,6 +600,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let window = gtk::Window::new();
     window.add_css_class("nsh-window");
     crate::surface::reveal_on_frames(window.upcast_ref());
+    crate::gpu::reveal_on_frames(window.upcast_ref(), surface);
     let main = main_window(surface);
     if let Some(app) = main.as_ref().and_then(|w| w.application()) {
         window.set_application(Some(&app));
@@ -618,7 +619,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     window.set_default_size(pixels(content.width.0), pixels(content.height.0));
     let mode = open
         .placement
-        .map(|p| p.mode)
+        .map(|p| kept_mode(p.mode, maximized_is_meaningless()))
         .or(options.default_mode)
         .unwrap_or_default();
     match mode {
@@ -676,6 +677,11 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         if std::mem::replace(&mut view.state_mut().frame, frame) != frame {
             view.queue_allocate();
         }
+        // The core may have laid this root out at another size before it
+        // opened (a `<Window>` scene's root, laid out in the app root at the
+        // main surface's size): with no allocation that differs from
+        // `content` (a hidden title bar), `resize` never corrects it (#5541).
+        surface.control(|c| c.set_root_size(id, content, EdgeInsets::default()));
         crate::system::window_environment(surface);
         crate::navigation::resize_modals(surface);
         crate::system::root_resized(view, content.width.0, content.height.0);
@@ -798,6 +804,11 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
+        // Frames asked for while no window showed wait on a clock that does
+        // not tick: move them to this window's (`tick_root`).
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
         let weak = weak.clone();
         // After GTK set the surface's own input region.
         glib::idle_add_local_once(move || {
@@ -806,7 +817,14 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
             }
         });
     });
-    window.connect_unmap(|_| crate::system::lifecycle_changed());
+    let weak = Rc::downgrade(surface);
+    window.connect_unmap(move |_| {
+        crate::system::lifecycle_changed();
+        // Its clock stops: frames move to a window that still shows.
+        if let Some(surface) = weak.upgrade() {
+            surface.ensure_ticking();
+        }
+    });
     let weak = Rc::downgrade(surface);
     window.connect_close_request(move |_| {
         let Some(surface) = weak.upgrade() else {
@@ -1849,6 +1867,40 @@ fn report(surface: &Surface, id: NodeId, event: WindowEvent) {
 
 // --- State ------------------------------------------------------------------------------
 
+/// Whether the compositor tells every toplevel it is maximized, whatever
+/// its layout. Hyprland does (it marks each window maximized when it maps
+/// so GTK drops its client-side decorations, and never clears it), so
+/// there the flag says nothing about a tiled, floating or maximized window.
+fn maximized_is_meaningless() -> bool {
+    // Tests run under any desktop: they see GTK's flag as is.
+    thread_local! {
+        static HYPRLAND: bool =
+            !cfg!(test) && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    }
+    HYPRLAND.with(|h| *h)
+}
+
+/// Whether `window` is maximized as far as its kept mode goes.
+fn reported_maximized(window: &gtk::Window) -> bool {
+    maximized_flag(window.is_maximized(), maximized_is_meaningless())
+}
+
+/// The maximized flag GTK reports, ignored where the compositor sets it
+/// on every window.
+fn maximized_flag(maximized: bool, meaningless: bool) -> bool {
+    maximized && !meaningless
+}
+
+/// The kept `mode` a window reopens in: a maximized one kept where the
+/// flag is meaningless (an earlier build saved tiled windows so) opens
+/// normal, at its kept size, instead of maximized.
+fn kept_mode(mode: WindowMode, meaningless: bool) -> WindowMode {
+    match mode {
+        WindowMode::Maximized if meaningless => WindowMode::Normal,
+        mode => mode,
+    }
+}
+
 /// The mode of a window in full screen or maximized.
 fn mode_of(fullscreen: bool, maximized: bool) -> WindowMode {
     if fullscreen {
@@ -1948,7 +2000,7 @@ fn state_of(
         .as_ref()
         .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
         .is_some_and(|s| s.contains(gdk::ToplevelState::MINIMIZED));
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     if mode == WindowMode::Normal && !minimized {
         *normal = Some(bounds);
     }
@@ -1995,6 +2047,24 @@ fn state_changed(surface: &Rc<Surface>, id: NodeId) {
         return;
     };
     w.tracker.normal = normal;
+    // GTK 4 clears an unmapped window's allocation, so `state_of` returns `None`
+    // once it hides. Reuse the last reported state with `visible` and `focused`
+    // cleared only after the window has reported once, keeping `WindowRef.state()`
+    // `null` before its first show.
+    // A window shown again has no allocation until GTK lays it out (and one
+    // shown at its old size may get no resize): it is back where it was left.
+    let next = next.or_else(|| {
+        w.tracker.last.and_then(|seen| {
+            hidden(&window, Some(seen)).or_else(|| {
+                window.is_mapped().then(|| {
+                    let mut state = seen;
+                    state.visible = !state.minimized;
+                    state.focused = is_focused(&window);
+                    state
+                })
+            })
+        })
+    });
     let Some(next) = next else {
         return;
     };
@@ -2071,7 +2141,7 @@ pub(crate) fn launch_hidden(surface: &Surface) {
     main_state_changed(surface);
 }
 
-/// The state of a hidden main window, which GTK has no size for: where it
+/// The state of a hidden window, which GTK has no size for: where it
 /// was left (`seen`, its state when it last had a size: mode and bounds),
 /// or, not shown yet (nsh.json `window.defaultVisible: false`) or changed
 /// by the app since, as GTK holds it for its next show: in its mode, at
@@ -2100,7 +2170,7 @@ fn state_before_show(window: &gtk::Window, seen: Option<WindowState>) -> Option<
         point(Points(0.0), Points(0.0)),
         size(Points(width as f32), Points(height as f32)),
     );
-    let mode = mode_of(window.is_fullscreen(), window.is_maximized());
+    let mode = mode_of(window.is_fullscreen(), reported_maximized(window));
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, bounds));
     state.visible = false;
     Some(state)
@@ -2311,6 +2381,7 @@ pub(crate) fn launch_main(
     if !launch.attributes.is_empty() {
         main_attributes(surface, &launch.attributes);
     }
+    let kept = kept.map(|mode| kept_mode(mode, maximized_is_meaningless()));
     match kept.or(launch.default_mode).unwrap_or_default() {
         WindowMode::Normal => {}
         WindowMode::Maximized => window.maximize(),
@@ -2826,6 +2897,39 @@ fn launcher_params(app_id: &str, progress: Option<WindowProgress>, urgent: bool)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiled_windows_under_hyprland_keep_the_normal_mode() {
+        use super::{WindowMode, kept_mode, maximized_flag, mode_of};
+        // GNOME, KDE, sway: the flag means maximized.
+        assert_eq!(
+            mode_of(false, maximized_flag(true, false)),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            mode_of(false, maximized_flag(false, false)),
+            WindowMode::Normal
+        );
+        // Hyprland sets it on every window (#5424).
+        assert_eq!(
+            mode_of(false, maximized_flag(true, true)),
+            WindowMode::Normal
+        );
+        assert_eq!(
+            mode_of(true, maximized_flag(true, true)),
+            WindowMode::FullScreen
+        );
+        // A maximized mode an earlier build kept there reopens normal.
+        assert_eq!(kept_mode(WindowMode::Maximized, true), WindowMode::Normal);
+        assert_eq!(
+            kept_mode(WindowMode::Maximized, false),
+            WindowMode::Maximized
+        );
+        assert_eq!(
+            kept_mode(WindowMode::FullScreen, true),
+            WindowMode::FullScreen
+        );
+    }
+
     use nsh_core::desktop::ProgressState;
     use nsh_engine::Lifecycle;
 
@@ -2900,6 +3004,148 @@ mod tests {
                 WindowPlacement::new(WindowMode::Maximized, opening)
             );
             window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_hidden_app_window_reads_where_it_was_left() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            // Before its first show, stay unreported so `WindowRef.state()` remains `null`.
+            state_changed(&surface, 41);
+            assert_eq!(surface.windows.borrow()[&41].tracker.last, None);
+            // Once shown and hidden, GTK drops its size to zero: keep the last bounds and
+            // mode while clearing `visible` and `focused` immediately (no settle delay).
+            let mut seen = state(640.0);
+            seen.mode = WindowMode::Maximized;
+            seen.placement = WindowPlacement::new(WindowMode::Maximized, seen.bounds);
+            seen.visible = true;
+            seen.focused = true;
+            surface
+                .windows
+                .borrow_mut()
+                .get_mut(&41)
+                .expect("app window")
+                .tracker
+                .last = Some(seen);
+            state_changed(&surface, 41);
+            let windows = surface.windows.borrow();
+            let tracker = &windows[&41].tracker;
+            let left = tracker.last.expect("hidden app window state");
+            assert!(!left.visible && !left.focused);
+            assert_eq!(left.mode, seen.mode);
+            assert_eq!(left.bounds, seen.bounds);
+            assert_eq!(left.placement, seen.placement);
+            assert!(tracker.settle.is_none());
+            drop(windows);
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    #[test]
+    fn opened_windows_only_report_their_own_layout_size() {
+        use std::sync::Mutex;
+
+        use nsh_core::{
+            element::desktop::{open_window, window},
+            prelude::*,
+        };
+
+        const WINDOWS: [(&str, f32, f32); 2] = [("small", 400.0, 300.0), ("tall", 260.0, 520.0)];
+        static LAYOUTS: Mutex<Vec<(&str, f32, f32)>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn Opener() -> impl IntoElement {
+            request_animation_frame(|_| {
+                for (name, w, h) in WINDOWS {
+                    open_window(window().id(name).default_size(size(px(w), px(h))).content(
+                        move || {
+                            view()
+                                .flex_1()
+                                .on_layout(move |b: &Bounds<Points>| {
+                                    LAYOUTS.lock().unwrap().push((
+                                        name,
+                                        b.size.width.0,
+                                        b.size.height.0,
+                                    ));
+                                })
+                                .child(text(name))
+                        },
+                    ));
+                }
+            });
+            view().size_full().child(text("main"))
+        }
+
+        crate::gtk_test::run(|| {
+            let surface = crate::AppView::new(crate::AppOptions {
+                size: (900, 700),
+                ..Default::default()
+            });
+            let host = gtk::Window::new();
+            host.set_default_size(900, 700);
+            host.set_child(Some(&surface.widget()));
+            host.present();
+            surface.load(nsh_engine::App::Rust(nsh_engine::Root::of::<Opener>()));
+            let laid_out = crate::gtk_test::wait_until(|| {
+                let seen = LAYOUTS.lock().unwrap();
+                WINDOWS
+                    .iter()
+                    .all(|(name, ..)| seen.iter().any(|(n, ..)| n == name))
+            });
+            // Keep dispatching frames after the first correct layout: an
+            // intervening host-sized callback can be followed by a correct one.
+            let until = Instant::now() + Duration::from_millis(300);
+            crate::gtk_test::wait_until(|| Instant::now() >= until);
+            surface.stop();
+            host.destroy();
+            let seen = std::mem::take(&mut *LAYOUTS.lock().unwrap());
+            println!("window_layout: {seen:?}");
+            assert!(laid_out, "the windows never laid out: {seen:?}");
+            assert!(
+                seen.iter().all(|layout| WINDOWS.contains(layout)),
+                "a window was laid out at another window's size: {seen:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn hiding_a_shown_app_window_updates_state() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&42].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            let shown = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("shown app window state");
+            hide(&surface, 42);
+            assert!(crate::gtk_test::wait_until(|| !window.is_mapped()));
+            let hidden_state = surface.windows.borrow()[&42]
+                .tracker
+                .last
+                .expect("hidden app window state");
+            assert!(!hidden_state.visible && !hidden_state.focused);
+            assert_eq!(hidden_state.bounds, shown.bounds);
+            assert_eq!(hidden_state.placement, shown.placement);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible)
+            }));
+            assert!(removed(&surface, &view));
         });
     }
 
@@ -3301,6 +3547,98 @@ mod tests {
             // Closing the last one leaves the app in the background.
             assert!(removed(&surface, &view));
             assert_eq!(reported(), Lifecycle::Background);
+        });
+    }
+
+    /// A frame JS asks for while no window shows waits on the hidden host's
+    /// clock, which never ticks: it runs once a window of the app's own
+    /// shows.
+    #[test]
+    fn a_frame_asked_for_before_a_window_shows_runs_when_it_does() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            assert!(!surface.root.is_mapped(), "the host never shows");
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            let view = NshView::new(40, nsh_core::ViewKind::View);
+            open(&surface, &view, &OpenWindow::default());
+            let window = surface.windows.borrow()[&40].window.clone();
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| window.is_mapped()));
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the host's clock"
+            );
+            assert!(removed(&surface, &view));
+        });
+    }
+
+    /// The window whose clock a frame waits on hides: the frame runs on the
+    /// clock of the one that still shows. Hidden and shown again before it
+    /// ticks, a window runs one tick callback, not two.
+    #[test]
+    fn a_frame_moves_to_a_window_that_still_shows() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let first = NshView::new(40, nsh_core::ViewKind::View);
+            let second = NshView::new(41, nsh_core::ViewKind::View);
+            open(&surface, &first, &OpenWindow::default());
+            open(&surface, &second, &OpenWindow::default());
+            let window = |id| surface.windows.borrow()[&id].window.clone();
+            let (first_window, second_window) = (window(40), window(41));
+            first_window.present();
+            second_window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                first_window.is_mapped() && second_window.is_mapped()
+            }));
+            surface.js_frame.set(true);
+            surface.ensure_ticking();
+            let (hidden, shown, view) = if surface.ticking_or_root() == first {
+                (&first_window, &second_window, &second)
+            } else {
+                assert_eq!(surface.ticking_or_root(), second);
+                (&second_window, &first_window, &first)
+            };
+            hidden.set_visible(false);
+            assert!(!hidden.is_mapped());
+            assert_eq!(&surface.ticking_or_root(), view);
+            assert!(
+                crate::gtk_test::wait_until(|| !surface.js_frame.get()),
+                "the frame waited on the hidden window's clock"
+            );
+            // Only `shown` shows: frames tick on its clock. It hides (they
+            // move to the host's, which never ticks) and shows again.
+            let counters = Rc::new(RefCell::new(Vec::new()));
+            surface.add_frame_callback({
+                let counters = counters.clone();
+                let (shown, view) = (shown.clone(), view.clone());
+                move |_, _| {
+                    if shown.is_mapped() {
+                        let clock = view.frame_clock().expect("a shown view has a clock");
+                        counters.borrow_mut().push(clock.frame_counter());
+                    }
+                    if counters.borrow().len() < 12 {
+                        crate::surface::Next::Frame
+                    } else {
+                        crate::surface::Next::Done
+                    }
+                }
+            });
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 2));
+            shown.set_visible(false);
+            assert!(!shown.is_mapped());
+            assert_eq!(surface.ticking_or_root(), surface.root);
+            shown.present();
+            assert!(crate::gtk_test::wait_until(|| counters.borrow().len() >= 12));
+            let counters = counters.borrow();
+            assert!(
+                counters.windows(2).all(|pair| pair[0] < pair[1]),
+                "a frame ran twice on one tick: {counters:?}"
+            );
+            drop(counters);
+            assert!(removed(&surface, &first));
+            assert!(removed(&surface, &second));
         });
     }
 

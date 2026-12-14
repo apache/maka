@@ -519,7 +519,7 @@ impl Mounter {
                 {
                     return;
                 }
-                if child.has_parent() {
+                if child.has_parent() && !child.detach_for_same_window_insert(parent) {
                     child.unparent();
                 }
                 child.insert_before(parent, before);
@@ -644,6 +644,7 @@ impl Mounter {
                 // viewport.
                 if old.size != frame.size {
                     crate::access::scroll_bar::moved(view);
+                    crate::scroll::resized(surface, view);
                 }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),

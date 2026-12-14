@@ -24,9 +24,9 @@ use maka_event_log::root::RootLocation;
 use maka_host_runtime::application::host::{Client as HostClient, discovery, startup};
 use maka_workbench::bindings::{Bindings, HostFilesystem};
 use nsh_engine::EngineConfig;
+use std::path::PathBuf;
 #[cfg(not(windows))]
-use std::path::Path;
-use std::{path::PathBuf, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::runtime::Handle;
 #[cfg(not(windows))]
 use uuid::Uuid;
@@ -35,6 +35,7 @@ use uuid::Uuid;
 #[cfg(not(windows))]
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
 /// How long quitting waits for the Host connection to close.
+#[cfg(not(windows))]
 pub const DETACH_LIMIT: Duration = Duration::from_secs(5);
 
 /// The workbench on one Host: its bindings, the engine configuration made

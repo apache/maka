@@ -91,6 +91,22 @@ fn a_long_press_on_blank_space_places_the_caret_with_its_menu() {
     assert_eq!(labels(&app), ["Cut", "Copy"]);
 }
 
+/// A tap on the caret opens its menu and leaves the caret where it is, with
+/// the marks set for the text typed there (a toolbar's bold).
+#[test]
+fn a_tap_on_the_caret_keeps_stored_marks() {
+    let mut app = phone(paragraphs(&[""]));
+    app.type_text("id:editor", "ab").unwrap();
+    keys(&mut app, &["mod+b"]);
+    // Past the line's end, on the caret.
+    app.press_at("text:ab", char_point(&app, "ab", 2)).unwrap();
+    see(&mut app, "Sel 3-3");
+    // Nothing on the clipboard: no Paste.
+    assert_eq!(labels(&app), ["Select All"]);
+    app.type_text("id:editor", "c").unwrap();
+    see(&mut app, r#"Tree doc(paragraph("ab", bold("c")))"#);
+}
+
 #[test]
 fn a_long_press_selects_with_the_pointer_meta() {
     let (mut app, noted) =

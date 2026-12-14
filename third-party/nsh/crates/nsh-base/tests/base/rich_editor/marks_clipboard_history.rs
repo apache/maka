@@ -464,6 +464,67 @@ fn a_paste_replaces_the_selection() {
     see(&mut app, "Sel 4-4");
 }
 
+/// A paragraph of bold "ab".
+fn bold_ab() -> Value {
+    json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "ab", "marks": [{"type": "bold"}]}
+    ]}]})
+}
+
+#[test]
+fn pasted_text_takes_the_marks_around_it() {
+    let mut app = start_any(bold_ab());
+    focus(&mut app);
+    keys(&mut app, &["right"]);
+    see(&mut app, "Sel 2-2");
+    paste(&mut app, "x");
+    tree(&mut app, r#"doc(paragraph(bold("axb")))"#);
+}
+
+#[test]
+fn pasted_text_takes_a_mark_chosen_for_the_next_text() {
+    let mut app = start(paragraphs(&["ab"]));
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    paste(&mut app, "cd");
+    // Not ProseMirror's, which takes only the marks at the selection: the
+    // bold shown on is the next text's, typed or pasted.
+    tree(&mut app, r#"doc(paragraph("ab", bold("cd")))"#);
+    see(&mut app, "Sel 5-5");
+    typed(&mut app, "e");
+    tree(&mut app, r#"doc(paragraph("ab", bold("cde")))"#);
+}
+
+#[test]
+fn pasted_text_leaves_off_a_mark_turned_off_for_the_next_text() {
+    let mut app = start_any(bold_ab());
+    focus(&mut app);
+    keys(&mut app, &["end", "mod+b"]);
+    paste(&mut app, "cd");
+    tree(&mut app, r#"doc(paragraph(bold("ab"), "cd"))"#);
+}
+
+#[test]
+fn pasted_lines_take_a_mark_chosen_for_the_next_text() {
+    let mut app = start(paragraphs(&[""]));
+    focus(&mut app);
+    keys(&mut app, &["mod+i"]);
+    paste(&mut app, "one\ntwo");
+    tree(
+        &mut app,
+        r#"doc(paragraph(italic("one")), paragraph(italic("two")))"#,
+    );
+}
+
+#[test]
+fn pasted_html_keeps_its_own_marks_over_a_chosen_one() {
+    let mut app = start(paragraphs(&[""]));
+    focus(&mut app);
+    keys(&mut app, &["mod+b"]);
+    paste_html(&mut app, "plain", "<p>plain</p>");
+    tree(&mut app, r#"doc(paragraph("plain"))"#);
+}
+
 #[test]
 fn copy_writes_markdown() {
     let mut app = start_any(json!({"type": "doc", "content": [
@@ -734,4 +795,17 @@ fn new_typing_clears_redo() {
     keys(&mut app, &["mod+shift+z"]);
     app.wait(Duration::from_millis(50)).unwrap();
     tree(&mut app, r#"doc(paragraph("c"))"#);
+}
+
+#[test]
+fn copy_after_coalesced_select_all_keeps_copy_binding_alive() {
+    let mut app = start(paragraphs(&["hello world"]));
+    focus(&mut app);
+    // Queue select-all and copy in one burst without settling between keys so
+    // the copy command still carries the binding id published while empty.
+    app.press_keys(&["mod+a", "mod+c"]).unwrap();
+    let _ = app.wait_until("coalesced copy", Duration::from_secs(2), |s| {
+        s.clipboard().is_some()
+    });
+    assert_eq!(app.screen().clipboard(), Some("hello world"));
 }

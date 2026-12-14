@@ -8,6 +8,7 @@ import BaseAccessibilityHints from "./base-accessibility-hints";
 import BaseComboboxDesktop from "./base-combobox-desktop";
 import BaseDropdownLooks from "./base-dropdown-looks";
 import BaseHoverCardDesktop from "./base-hover-card-desktop";
+import BaseMenuPressOutsideDesktop from "./base-menu-press-outside-desktop";
 import BasePopupAnchorsDesktop from "./base-popup-anchors-desktop";
 import BasePopupLooks from "./base-popup-looks";
 import BasePopupsDesktop from "./base-popups-desktop";
@@ -35,6 +36,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-hover-card-desktop": BaseHoverCardDesktop,
   "base-popup-anchors-desktop": BasePopupAnchorsDesktop,
   "base-tooltip-grace-period-desktop": BaseTooltipGracePeriodDesktop,
+  "base-menu-press-outside-desktop": BaseMenuPressOutsideDesktop,
 };
 const shown = signal("");
 

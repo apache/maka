@@ -299,11 +299,13 @@ pub(super) fn validate_command(
     }
     Ok(())
 }
+#[cfg(windows)]
 pub(super) const BATCH_SHIM_UNSUPPORTED: &str = "Unsupported Windows batch CLI shim (.cmd/.bat). Configure a native .exe, a standard npm Node.js/.exe shim, or node.exe with the CLI JavaScript entrypoint in args.";
 
 pub(super) enum Resolution<'a> {
     Native(ResolvedCommand<'a>),
     Missing,
+    #[cfg(windows)]
     UnsupportedBatch,
 }
 pub(super) struct ResolvedCommand<'a> {
@@ -320,6 +322,7 @@ impl<'a> Resolution<'a> {
             Self::Missing => Err(Error::Provider(
                 "Native executable is unavailable on the configured PATH".into(),
             )),
+            #[cfg(windows)]
             Self::UnsupportedBatch => Err(Error::Provider(BATCH_SHIM_UNSUPPORTED.into())),
         }
     }

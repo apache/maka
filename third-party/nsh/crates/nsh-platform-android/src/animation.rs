@@ -136,6 +136,8 @@ pub(crate) struct UiAnimation {
     sent_sticky: FxHashMap<u32, u32>,
     /// The shader views, whose animated slots are written here.
     pub(crate) shaders: crate::shader::Shaders,
+    /// The GPU views, whose animated props are written here.
+    pub(crate) gpu: crate::gpu::Gpu,
     /// Target Choreographer vsync timestamp (seconds) for the next capped-rate
     /// `Graph::tick_frame` call, carrying fractional phase across frames; cleared
     /// when animations or gestures mutate so new work ticks on the next frame.
@@ -167,6 +169,7 @@ impl Default for UiAnimation {
             sent: FxHashMap::default(),
             sent_sticky: FxHashMap::default(),
             shaders: crate::shader::Shaders::default(),
+            gpu: crate::gpu::Gpu::default(),
             next_tick: None,
             scratch_nodes: Vec::new(),
             scratch_views: Vec::new(),
@@ -253,14 +256,29 @@ impl UiAnimation {
     }
 
     /// Forgets the running app's state (a new app runs), keeping the
-    /// shaders' GPU device.
+    /// shaders' GPU device and the `NshView` of the GPU views (whose render
+    /// thread ends with them).
     pub(crate) fn reset(&mut self) {
         let mut shaders = std::mem::take(&mut self.shaders);
         shaders.clear();
+        let mut gpu = std::mem::take(&mut self.gpu);
+        gpu.clear();
         *self = UiAnimation {
             shaders,
+            gpu,
             ..UiAnimation::default()
         };
+    }
+
+    /// View `id`'s bound component slots are written again on the next
+    /// [`Self::outputs`].
+    fn resend_component_slots(&mut self, id: u32) {
+        if self.bindings.contains_key(&id) {
+            if let Some(sent) = self.sent.get_mut(&id) {
+                sent.component.clear();
+            }
+            self.dirty_views.insert(id);
+        }
     }
 
     pub(crate) fn apply(&mut self, item: MountItem) {
@@ -376,8 +394,23 @@ impl UiAnimation {
                 }
             }
             MountItem::NavShader { id, shader } => self.shaders.set_nav(id, shader),
+            MountItem::GpuView { id, source } => {
+                self.gpu.set(id, source);
+                // A new renderer starts from none: its animated props are
+                // written again.
+                self.resend_component_slots(id);
+            }
+            MountItem::ComponentProps { id, props } => {
+                self.gpu.props(id, &props);
+            }
+            MountItem::ComponentPropSlots { id, names } => {
+                if self.gpu.slots(id, names) {
+                    self.resend_component_slots(id);
+                }
+            }
             MountItem::Delete { id } => {
                 self.shaders.delete(id);
+                self.gpu.delete(id);
                 if let Some(old) = self.bindings.remove(&id) {
                     self.unlink_view_nodes(id, &old);
                 }
@@ -654,7 +687,9 @@ impl UiAnimation {
                                 continue;
                             }
                             sent.component.insert(k, value);
-                            if !take_component_slot(view, k, value) {
+                            if !self.gpu.animated(view, k, value)
+                                && !take_component_slot(view, k, value)
+                            {
                                 match value {
                                     AnimationValue::Color(c) => out.extend_from_slice(&[
                                         v,
@@ -720,7 +755,7 @@ impl UiAnimation {
             }
             self.scratch_views.clear();
         }
-        out[0] = if self.animating() || self.shaders.wants_frame() {
+        out[0] = if self.animating() || self.shaders.wants_frame() || self.gpu.wants_frame() {
             1.0
         } else {
             0.0

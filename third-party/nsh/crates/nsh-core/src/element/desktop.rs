@@ -1405,6 +1405,8 @@ pub fn set_launch_at_login(
 pub struct MenuItem {
     kind: Kind,
     label: String,
+    /// A second line under an action's label; see [`Self::subtitle`].
+    subtitle: Option<String>,
     role: Option<MenuRole>,
     /// The keystroke as written, checked.
     shortcut: Option<Rc<str>>,
@@ -1433,6 +1435,7 @@ impl MenuItem {
         MenuItem {
             kind,
             label,
+            subtitle: None,
             role: None,
             shortcut: None,
             when: When::Always,
@@ -1474,6 +1477,16 @@ impl MenuItem {
     /// What it shows, in place of its role's label.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
+        self
+    }
+
+    /// A second line under an action's label, on macOS 14.4 and later
+    /// (`NSMenuItem.subtitle`): how `nsh/base`'s `MenuButtonItem.subtitle`
+    /// reaches the desktops' context menu. Not part of `nsh/desktop`'s
+    /// menus; other desktops show the label alone.
+    #[doc(hidden)]
+    pub fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
         self
     }
 
@@ -1637,6 +1650,7 @@ fn decode(
                     icon: item.icon.as_ref().and_then(ImageSrc::menu_icon),
                     symbol: item.symbol,
                     destructive: item.destructive,
+                    subtitle: item.subtitle,
                 })
             }
         })

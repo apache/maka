@@ -802,7 +802,7 @@ impl Builder {
         if matches!(self.store.media, MediaBacking::Capture(_)) && message_has_media(&message) {
             let recipe = generated::message(&message);
             return self
-                .append_recipe_inner(&recipe, None, is_pinned_memory)
+                .append_recipe_inner(&recipe, None, is_pinned_memory, None)
                 .await;
         }
         self.check()?;
@@ -829,10 +829,14 @@ impl Builder {
             })
             .await?;
         drop(budget);
-        self.capture(range, None, is_pinned_memory).await
+        self.capture(range, None, is_pinned_memory, None).await
     }
-    pub async fn append_recipe(&mut self, message: &MessageRecipe) -> io::Result<()> {
-        self.append_recipe_inner(message, Some(message), message.is_pinned_memory())
+    pub async fn append_recipe(
+        &mut self,
+        message: &MessageRecipe,
+        source: Option<&dyn MessageSource>,
+    ) -> io::Result<()> {
+        self.append_recipe_inner(message, Some(message), message.is_pinned_memory(), source)
             .await
     }
     async fn append_recipe_inner(
@@ -840,6 +844,7 @@ impl Builder {
         message: &MessageRecipe,
         original: Option<&MessageRecipe>,
         is_pinned_memory: bool,
+        source: Option<&dyn MessageSource>,
     ) -> io::Result<()> {
         self.check()?;
         let budget = self.acquire_budget().await?;
@@ -875,7 +880,8 @@ impl Builder {
         let end = emit.position();
         emit.finish().await?;
         drop(budget);
-        self.capture(start..end, original, is_pinned_memory).await
+        self.capture(start..end, original, is_pinned_memory, source)
+            .await
     }
     async fn acquire_budget(&self) -> io::Result<Arc<dyn SourceBudget>> {
         tokio::select! {
@@ -896,6 +902,7 @@ impl Builder {
         range: Range<u64>,
         original: Option<&MessageRecipe>,
         is_pinned_memory: bool,
+        source: Option<&dyn MessageSource>,
     ) -> io::Result<()> {
         let budget = self.acquire_budget().await?;
         let store = self.store.clone();
@@ -926,7 +933,19 @@ impl Builder {
         record[MESSAGE_FLAGS] = (u64::from(is_pinned_memory) * PINNED_MEMORY)
             | u64::from(description.last_is_tool_result)
             | (u64::from(description.is_native_checkpoint) << 1);
-        put_digest(&mut record[11..15], description.commitment);
+        let mut logical_identity = description.commitment;
+        if description.breakdown.counts.media != 0
+            && let Some(source) = source
+        {
+            let metadata = source
+                .open_metadata(self.count)
+                .next()
+                .await?
+                .ok_or_else(invalid)?;
+            hex::decode_to_slice(metadata.logical_identity.as_bytes(), &mut logical_identity)
+                .map_err(|_| invalid())?;
+        }
+        put_digest(&mut record[11..15], logical_identity);
         self.prefix.update(description.commitment);
         put_digest(&mut record[15..19], self.prefix.clone().finalize().into());
         record[19] = self.tail;
@@ -949,7 +968,7 @@ impl Builder {
         let identity = hex::encode(self.prefix.clone().finalize());
         let breakdown = self.breakdown.clone();
         let system = if let Some(recipe) = system {
-            self.append_recipe(recipe).await?;
+            self.append_recipe(recipe, None).await?;
             Some(self.tail)
         } else {
             None
