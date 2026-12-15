@@ -56,16 +56,13 @@ type EffectReply = oneshot::Sender<Result<ReturnedToolResult, ToolError>>;
 
 enum AppendError {
     RejectedBeforeCommit(ToolError),
-    ConnectionClosed(ToolError),
     Uncertain(ToolError),
 }
 
 impl AppendError {
     fn into_tool_error(self) -> ToolError {
         match self {
-            Self::RejectedBeforeCommit(error)
-            | Self::ConnectionClosed(error)
-            | Self::Uncertain(error) => error,
+            Self::RejectedBeforeCommit(error) | Self::Uncertain(error) => error,
         }
     }
 }
@@ -384,7 +381,7 @@ impl NativeExternalEffects {
         };
         if let Err(error) = self.current(&context, key, &name, &cancellation).await {
             self.reject_before_admission(key, &cancellation, &error)
-                .await?;
+                .await;
             return Err(error);
         }
         // The prepared effect names its exact established interaction. The T1
@@ -407,12 +404,10 @@ impl NativeExternalEffects {
             Ok(revision) => revision,
             Err(AppendError::RejectedBeforeCommit(error)) => {
                 self.reject_before_admission(key, &cancellation, &error)
-                    .await?;
+                    .await;
                 return Err(error);
             }
-            Err(AppendError::ConnectionClosed(error) | AppendError::Uncertain(error)) => {
-                return Err(error);
-            }
+            Err(AppendError::Uncertain(error)) => return Err(error),
         };
         if cancellation.is_cancelled() {
             return self
@@ -931,21 +926,35 @@ impl NativeExternalEffects {
         key: ExternalEffectKey,
         cancellation: &CancellationToken,
         error: &ToolError,
-    ) -> Result<(), ToolError> {
+    ) {
         let rejection_kind = if cancellation.is_cancelled() {
             maka_agent_facts::tool_call::RejectionKind::Cancelled
         } else {
             maka_agent_facts::tool_call::RejectionKind::PreparationFailed
         };
-        self.observe(
-            vec![change(ExternalEffectEvent::Rejected {
-                key,
-                rejection_kind,
-                diagnostic: error.to_string(),
-            })],
-            vec![],
-        )
-        .await
+        // Best-effort cleanup: never retain in OwnedCall so deterministic
+        // failures cannot mask the original admission error or stall cleanup.
+        if let Err(observe_error) = self
+            .state
+            .observe(
+                self.claim.run(),
+                vec![change(ExternalEffectEvent::Rejected {
+                    key,
+                    rejection_kind,
+                    diagnostic: error.to_string(),
+                })],
+                vec![],
+            )
+            .await
+        {
+            tracing::warn!(
+                run = %self.claim.run(),
+                task = %key.task,
+                operation = %key.operation,
+                error = %observe_error,
+                "Best-effort pre-admission external effect rejection failed"
+            );
+        }
     }
 
     async fn append(
@@ -994,10 +1003,6 @@ impl NativeExternalEffects {
                 }
                 Err(error) if matches!(error.underlying(), StoreError::RevisionConflict { .. }) => {
                     continue;
-                }
-                Err(error) if matches!(error.underlying(), StoreError::ConnectionClosed) => {
-                    drop_uncommitted();
-                    return Err(AppendError::ConnectionClosed(persistence(error)));
                 }
                 Err(error)
                     if !matches!(
@@ -2326,57 +2331,8 @@ mod tests {
         }
     }
 
-    fn external_run_spec(
-        owner: &RunOwner,
-        session: &str,
-        workspace: &str,
-        permission_basis: &maka_sandbox::workspace::PermissionBasis,
-        empty: &ContentRef,
-        backend_descriptor: &ContentRef,
-        input: ContentRef,
-    ) -> RunSpec {
-        serde_json::from_value(json!({
-            "schemaVersion": SCHEMA_VERSION,
-            "sessionId": session,
-            "owner": owner,
-            "turnId": Uuid::new_v4().to_string(),
-            "origin": { "kind": "local" },
-            "trigger": { "kind": "message", "message_id": format!("m-{}", Uuid::new_v4()) },
-            "workspace": workspace,
-            "permissionBasis": permission_basis,
-            "permissionCeiling": {
-                "sandbox": { "kind": "disabled" },
-                "approval": { "kind": "never" }
-            },
-            "backend": {
-                "kind": "executor",
-                "selection": {
-                    "executor": "external",
-                    "settings": { "runtime": "antigravity" }
-                },
-                "descriptor": backend_descriptor
-            },
-            "collaboration": "agent",
-            "language": "en",
-            "toolDiscovery": false,
-            "memoryAdmission": "disabled",
-            "automaticMemoryEpoch": null,
-            "systemPrompt": empty,
-            "toolSelection": empty,
-            "input": input,
-            "budget": { "retries": 0 }
-        }))
-        .expect("external RunSpec")
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupted_unadmitted_external_effect_converges_to_rejected_without_pending_row() {
-        let host = TestHost::open().await;
-        let (session_id, _) = host.create_session("External Cancel Convergence").await;
-        let current_session = host.owner.session(&session_id).await.expect("load session");
-        let workspace = current_session.configuration.workspace.path.clone();
-        let empty = ContentBlob::json(&json!({})).expect("empty blob");
-        let input_text = MessageInput::from("run tool".to_owned());
+    fn message_input_blob(prompt: &str) -> ContentBlob {
+        let input_text = MessageInput::from(prompt.to_owned());
         let msg = RootSourceMessage {
             message: DeliveredMessage {
                 message_id: format!("m-{}", Uuid::new_v4()),
@@ -2390,68 +2346,127 @@ mod tests {
             submitted_intent: None,
             from_channel: false,
         };
-        let input_blob = ContentBlob::json(&RunInput::Message {
+        ContentBlob::json(&RunInput::Message {
             content: msg.message.content.clone(),
             request_fingerprint: None,
             source_messages: vec![msg],
         })
-        .expect("input blob");
+        .expect("input blob")
+    }
 
-        let spec = Arc::new(external_run_spec(
-            &host.owner.run_owner(),
-            &session_id,
-            &workspace,
-            &current_session.configuration.permission_basis(),
-            empty.reference(),
-            empty.reference(),
-            input_blob.reference().clone(),
-        ));
-        let run = RunId::new();
-        let head = host
-            .state
-            .admit(Admission::with_identity(
-                run,
-                (*spec).clone(),
-                UnixMillis(1_000),
-                vec![input_blob, empty],
-            ))
-            .await
-            .expect("admit run")
-            .head;
-        let claim = host.state.claim(run).await.expect("claim");
-        let task = ExternalTaskId::new();
-        let activation = Uuid::new_v4().to_string();
-        let task_desc = ContentBlob::json(&json!({
-            "protocol": "maka.native-executor-task",
-            "source": {
-                "executor_id": "external",
-                "package_id": "maka.agent.agent",
-                "entry_id": "external",
-                "activation": activation
-            },
-            "payload": {}
-        }))
-        .expect("task desc");
-        host.state
-            .append(
-                &claim,
-                head,
-                vec![
-                    Change::new(
-                        Fact::ExternalTaskPrepared {
-                            task,
-                            descriptor: task_desc.reference().clone(),
-                            live_workspace: true,
-                        },
-                        UnixMillis(1_010),
-                    ),
-                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(1_020)),
-                ],
-                vec![task_desc],
-            )
-            .await
-            .expect("admit external task");
+    impl TestHost {
+        async fn admit_external_task(
+            &self,
+            session_id: &str,
+            prompt: &str,
+            backend_desc: &ContentBlob,
+            at_ms: i64,
+        ) -> (
+            RunId,
+            Arc<RunSpec>,
+            DriverClaim,
+            Head,
+            ExternalTaskId,
+            String,
+            ContentBlob,
+        ) {
+            let empty = ContentBlob::json(&json!({})).expect("empty blob");
+            let input_blob = message_input_blob(prompt);
+            let session = self.owner.session(session_id).await.expect("load session");
+            let spec: RunSpec = serde_json::from_value(json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sessionId": session_id,
+                "owner": self.owner.run_owner(),
+                "turnId": Uuid::new_v4().to_string(),
+                "origin": { "kind": "local" },
+                "trigger": { "kind": "message", "message_id": format!("m-{}", Uuid::new_v4()) },
+                "workspace": session.configuration.workspace.path,
+                "permissionBasis": session.configuration.permission_basis(),
+                "permissionCeiling": {
+                    "sandbox": { "kind": "disabled" },
+                    "approval": { "kind": "never" }
+                },
+                "backend": {
+                    "kind": "executor",
+                    "selection": {
+                        "executor": "external",
+                        "settings": { "runtime": "antigravity" }
+                    },
+                    "descriptor": backend_desc.reference()
+                },
+                "collaboration": "agent",
+                "language": "en",
+                "toolDiscovery": false,
+                "memoryAdmission": "disabled",
+                "automaticMemoryEpoch": null,
+                "systemPrompt": empty.reference(),
+                "toolSelection": empty.reference(),
+                "input": input_blob.reference(),
+                "budget": { "retries": 0 }
+            }))
+            .expect("external RunSpec");
+            let spec = Arc::new(spec);
+            let run = RunId::new();
+            let head = self
+                .state
+                .admit(Admission::with_identity(
+                    run,
+                    (*spec).clone(),
+                    UnixMillis(at_ms),
+                    vec![input_blob, empty.clone(), backend_desc.clone()],
+                ))
+                .await
+                .expect("admit run")
+                .head;
+            let claim = self.state.claim(run).await.expect("claim");
+            let task = ExternalTaskId::new();
+            let activation = Uuid::new_v4().to_string();
+            let task_desc = ContentBlob::json(&json!({
+                "protocol": "maka.native-executor-task",
+                "source": {
+                    "executor_id": "external",
+                    "package_id": "maka.agent.agent",
+                    "entry_id": "external",
+                    "activation": activation
+                },
+                "payload": {}
+            }))
+            .expect("task desc");
+            let head = self
+                .state
+                .append(
+                    &claim,
+                    head,
+                    vec![
+                        Change::new(
+                            Fact::ExternalTaskPrepared {
+                                task,
+                                descriptor: task_desc.reference().clone(),
+                                live_workspace: true,
+                            },
+                            UnixMillis(at_ms + 10),
+                        ),
+                        Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(at_ms + 20)),
+                    ],
+                    vec![task_desc],
+                )
+                .await
+                .expect("admit external task")
+                .head;
+            (run, spec, claim, head, task, activation, empty)
+        }
+    }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_unadmitted_external_effect_converges_to_rejected_without_pending_row() {
+        let host = TestHost::open().await;
+        let (session_id, _) = host.create_session("External Cancel Convergence").await;
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let (run, spec, claim, _head, task, activation, _) = host
+            .admit_external_task(&session_id, "run tool", &empty, 1_000)
+            .await;
+
+        let current_session = host.owner.session(&session_id).await.expect("load session");
         let lease = host
             .owner
             .current_work_scope(&session_id, &current_session.configuration)
@@ -2461,13 +2476,13 @@ mod tests {
             .0;
         let access = host
             .owner
-            .run_access(spec.clone(), claim.clone(), &lease)
+            .run_access(spec, claim.clone(), &lease)
             .expect("run access");
         let workers = TaskTracker::new();
         let effects = NativeExternalEffects::new(
             host.owner.clone(),
             access.clone(),
-            claim.clone(),
+            claim,
             Evidence::default(),
             workers.clone(),
             None,
@@ -2501,7 +2516,6 @@ mod tests {
             }
         };
 
-        // Case 1: cancelled after Prepared was committed, before admission.
         let entered = Arc::new(Notify::new());
         let def_cancel = make_def("cancel_probe");
         let catalog_cancel = ToolCatalog::new(std::iter::once(maka_tools::ToolRegistration {
@@ -2561,7 +2575,6 @@ mod tests {
             Some(false)
         );
 
-        // Case 2: admission append rejected before commit after current() succeeded.
         let def_reject = make_def("reject_probe");
         let catalog_reject = ToolCatalog::new(std::iter::once(maka_tools::ToolRegistration {
             definition: def_reject.clone(),
@@ -2625,8 +2638,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn side_fork_succeeds_over_historical_unadmitted_effect_and_rejects_admitted_unsettled() {
         let host = TestHost::open().await;
-        let workspace = host._temp.path().join("ws").to_string_lossy().into_owned();
-        let empty = ContentBlob::json(&json!({})).expect("empty blob");
         let backend_desc = ContentBlob::json(&json!({
             "selection": {
                 "executor": "external",
@@ -2639,99 +2650,14 @@ mod tests {
         .expect("backend desc");
 
         let seed_cancelled_effect = |session_id: String, admitted: bool, at_ms: i64| {
-            let state = host.state.clone();
-            let owner = host.owner.run_owner();
-            let host_owner = host.owner.clone();
-            let workspace = workspace.clone();
-            let empty = empty.clone();
-            let backend_desc = backend_desc.clone();
+            let host = &host;
+            let backend_desc = &backend_desc;
             async move {
-                let basis = host_owner
-                    .session(&session_id)
-                    .await
-                    .expect("load session")
-                    .configuration
-                    .permission_basis();
-                let input_text = MessageInput::from("interrupted turn".to_owned());
-                let msg = RootSourceMessage {
-                    message: DeliveredMessage {
-                        message_id: format!("m-{}", Uuid::new_v4()),
-                        submitted_content_digest: input_text.content_digest().expect("digest"),
-                        content: input_text.clone(),
-                        origin: None,
-                    },
-                    unprepared_content: input_text,
-                    submitted_placement: Placement::CurrentTurn,
-                    disposition: MessageDisposition::Steering,
-                    submitted_intent: None,
-                    from_channel: false,
-                };
-                let input_blob = ContentBlob::json(&RunInput::Message {
-                    content: msg.message.content.clone(),
-                    request_fingerprint: None,
-                    source_messages: vec![msg],
-                })
-                .expect("input blob");
-                let spec = external_run_spec(
-                    &owner,
-                    &session_id,
-                    &workspace,
-                    &basis,
-                    empty.reference(),
-                    backend_desc.reference(),
-                    input_blob.reference().clone(),
-                );
-                let turn_id = spec.turn_id.clone();
-                let run = RunId::new();
-                let head = state
-                    .admit(Admission::with_identity(
-                        run,
-                        spec,
-                        UnixMillis(at_ms),
-                        vec![input_blob, empty.clone(), backend_desc.clone()],
-                    ))
-                    .await
-                    .expect("admit")
-                    .head;
-                let claim = state.claim(run).await.expect("claim");
-                let task = ExternalTaskId::new();
+                let (run, spec, claim, head, task, activation, empty) = host
+                    .admit_external_task(&session_id, "interrupted turn", backend_desc, at_ms)
+                    .await;
                 let operation = Uuid::new_v4();
-                let activation = Uuid::new_v4().to_string();
                 let key = ExternalEffectKey { task, operation };
-                let task_desc = ContentBlob::json(&json!({
-                    "protocol": "maka.native-executor-task",
-                    "source": {
-                        "executor_id": "external",
-                        "package_id": "maka.agent.agent",
-                        "entry_id": "external",
-                        "activation": activation
-                    },
-                    "payload": {}
-                }))
-                .expect("task desc");
-                let head = state
-                    .append(
-                        &claim,
-                        head,
-                        vec![
-                            Change::new(
-                                Fact::ExternalTaskPrepared {
-                                    task,
-                                    descriptor: task_desc.reference().clone(),
-                                    live_workspace: true,
-                                },
-                                UnixMillis(at_ms + 10),
-                            ),
-                            Change::new(
-                                Fact::ExternalTaskAdmitted { task },
-                                UnixMillis(at_ms + 20),
-                            ),
-                        ],
-                        vec![task_desc],
-                    )
-                    .await
-                    .expect("admit task")
-                    .head;
                 let tool_def = ToolDefinition {
                     name: "Shell".into(),
                     description: "shell".into(),
@@ -2746,7 +2672,7 @@ mod tests {
                     protocol: PROTOCOL.into(),
                     execution: ExecutionIdentity {
                         session_id,
-                        turn_id,
+                        turn_id: spec.turn_id.clone(),
                         run_id: run,
                     },
                     key,
@@ -2821,7 +2747,7 @@ mod tests {
                         UnixMillis(at_ms + 70),
                     ),
                 ]);
-                state
+                host.state
                     .append(&claim, head, changes, vec![def_blob, desc_blob])
                     .await
                     .expect("cancel run");
@@ -2831,94 +2757,9 @@ mod tests {
         let (src, src_rev) = host.create_session("Unadmitted History Source").await;
         seed_cancelled_effect(src.clone(), false, 1_000).await;
 
-        // Follow-up normal completed external turn on the same session.
-        let followup_text = MessageInput::from("follow up".to_owned());
-        let followup_msg = RootSourceMessage {
-            message: DeliveredMessage {
-                message_id: format!("m-{}", Uuid::new_v4()),
-                submitted_content_digest: followup_text.content_digest().expect("digest"),
-                content: followup_text.clone(),
-                origin: None,
-            },
-            unprepared_content: followup_text,
-            submitted_placement: Placement::CurrentTurn,
-            disposition: MessageDisposition::Steering,
-            submitted_intent: None,
-            from_channel: false,
-        };
-        let followup_input = ContentBlob::json(&RunInput::Message {
-            content: followup_msg.message.content.clone(),
-            request_fingerprint: None,
-            source_messages: vec![followup_msg],
-        })
-        .expect("followup input");
-        let src_basis = host
-            .owner
-            .session(&src)
-            .await
-            .expect("src session")
-            .configuration
-            .permission_basis();
-        let followup_spec = external_run_spec(
-            &host.owner.run_owner(),
-            &src,
-            &workspace,
-            &src_basis,
-            empty.reference(),
-            backend_desc.reference(),
-            followup_input.reference().clone(),
-        );
-        let followup_run = RunId::new();
-        let followup_head = host
-            .state
-            .admit(Admission::with_identity(
-                followup_run,
-                followup_spec,
-                UnixMillis(2_000),
-                vec![followup_input, empty.clone(), backend_desc.clone()],
-            ))
-            .await
-            .expect("admit followup")
-            .head;
-        let followup_claim = host.state.claim(followup_run).await.expect("claim");
-        let followup_task = ExternalTaskId::new();
-        let followup_task_desc = ContentBlob::json(&json!({
-            "protocol": "maka.native-executor-task",
-            "source": {
-                "executor_id": "external",
-                "package_id": "maka.agent.agent",
-                "entry_id": "external",
-                "activation": Uuid::new_v4().to_string()
-            },
-            "payload": {}
-        }))
-        .expect("followup task desc");
-        let followup_head = host
-            .state
-            .append(
-                &followup_claim,
-                followup_head,
-                vec![
-                    Change::new(
-                        Fact::ExternalTaskPrepared {
-                            task: followup_task,
-                            descriptor: followup_task_desc.reference().clone(),
-                            live_workspace: true,
-                        },
-                        UnixMillis(2_010),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskAdmitted {
-                            task: followup_task,
-                        },
-                        UnixMillis(2_020),
-                    ),
-                ],
-                vec![followup_task_desc],
-            )
-            .await
-            .expect("admit followup task")
-            .head;
+        let (_, _, followup_claim, followup_head, followup_task, _, _) = host
+            .admit_external_task(&src, "follow up", &backend_desc, 2_000)
+            .await;
         host.state
             .append(
                 &followup_claim,

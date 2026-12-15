@@ -474,15 +474,29 @@ impl RunView {
         })
     }
 
+    pub fn is_unadmitted_external_effect_blocker(&self, reason: &BlockerKind) -> bool {
+        matches!(
+            reason,
+            BlockerKind::ExternalEffectUnknown { task, operation }
+                if self
+                    .external
+                    .as_ref()
+                    .filter(|current| current.task == *task)
+                    .and_then(|current| current.effects.get(operation))
+                    .is_some_and(|effect| !effect.admitted)
+        )
+    }
+
     pub fn recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
         self.blockers.iter().filter_map(|(id, blocker)| {
-            (self.replans.contains_key(id)
+            ((self.replans.contains_key(id)
                 || (blocker.decision.is_none()
                     && blocker.resolved_by.is_none()
                     && !matches!(
                         blocker.reason,
                         BlockerKind::CurrentAuthorityUnavailable { .. }
                     )))
+                && !self.is_unadmitted_external_effect_blocker(&blocker.reason))
             .then_some(&blocker.reason)
         })
     }
@@ -652,7 +666,7 @@ impl RunView {
                     .as_ref()
                     .filter(|current| current.task == *task)
                     .and_then(|current| current.effects.get(operation))
-                    .is_some_and(|effect| !effect.admitted || ignore_unknown_external(effect));
+                    .is_some_and(&ignore_unknown_external);
             }
             if let BlockerKind::OriginalAdmissionUnknown { tool } = reason {
                 return self.tools.get(&tool_key(tool)).is_none_or(|tool| {

@@ -1212,17 +1212,7 @@ fn next_action(
                                     .recovery_cell(cell)
                                     .is_some_and(|cell| cell.settled_for_cancellation())
                         )
-                        && !matches!(
-                            &blocker.reason,
-                            BlockerKind::ExternalEffectUnknown {
-                                task: blocked_task,
-                                operation,
-                            } if *blocked_task == task.task
-                                && task
-                                    .effects
-                                    .get(operation)
-                                    .is_some_and(|effect| !effect.admitted)
-                        )
+                        && !view.is_unadmitted_external_effect_blocker(&blocker.reason)
                 }) {
                     return Action::Idle;
                 }
@@ -1926,30 +1916,195 @@ fn external(view: &RunView, live: &Live, _now: UnixMillis, _fenced: bool) -> Act
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maka_agent_facts::{
-        durable::{RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StopRequester, Trigger},
-        external_effects::{ExternalEffectEvent, ExternalEffectKey},
+    use crate::{
+        DriverExit, Engine, RunError,
+        ports::{
+            AdmittedModelInput, CellPorts, DispatchOutcome, DriverPorts, ExternalPorts,
+            ExternalPublicationPorts, ModelConnection, OriginalLookup, PreparedDecision,
+            PreparedStep, RecoveryEvidence, ToolValidation,
+        },
     };
-    use maka_plugin_core::operation::OperationCleanup;
+    use futures_util::future::BoxFuture;
+    use maka_agent_facts::{
+        durable::{
+            ExecutionIdentity, RunId, RunOrigin, RunOwner, RunSpec, SCHEMA_VERSION, StopRequester,
+            Trigger,
+        },
+        external_effects::{
+            ExternalEffectDescriptor, ExternalEffectEvent, ExternalEffectKey,
+            StoredExternalEffectDescriptor,
+        },
+        input::{DeliveredMessage, MessageInput, RunInput},
+        message::{MessageDisposition, Placement, RootSourceMessage},
+        tool_call::ToolOrigin,
+        tools::ToolDefinition,
+    };
+    use maka_agent_state::{Admission, Change, ContentBlob, DriverDomain, Store, fold::Tool};
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_plugin_core::operation::{OperationCleanup, OperationReply, RecoveryRef};
     use serde_json::json;
+    use std::{collections::BTreeMap, sync::Arc};
+    use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
-    fn external_stopped_view(admitted: bool) -> RunView {
-        let content = ContentRef {
-            digest: format!("sha256:{}", "0".repeat(64)),
-            bytes: 2,
-        };
-        let owner: RunOwner = serde_json::from_value(
-            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+    struct NoopPorts;
+
+    impl DriverPorts for NoopPorts {
+        fn handoff_checkpoint<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _baseline: ContentBlob,
+            _target: maka_agent_facts::configuration::ModelSelection,
+            _candidate: Option<maka_agent_facts::context::SummaryOrigin>,
+        ) -> BoxFuture<'a, Result<(), RunError>> {
+            unreachable!("no handoff expected")
+        }
+        fn external(&self) -> Option<Arc<dyn ExternalPorts>> {
+            None
+        }
+        fn cells(&self) -> Option<Arc<dyn CellPorts>> {
+            None
+        }
+        fn publication(&self) -> Option<Arc<dyn ExternalPublicationPorts>> {
+            None
+        }
+        fn now(&self) -> UnixMillis {
+            UnixMillis(2_000)
+        }
+        fn prepare_step(
+            self: Arc<Self>,
+            _view: RunView,
+            _preparation: Preparation,
+        ) -> BoxFuture<'static, Result<PreparedStep, RunError>> {
+            unreachable!("no step preparation expected")
+        }
+        fn assess_recovery<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _attempt: ModelAttemptId,
+            _request: RequestSpec,
+        ) -> BoxFuture<'a, Result<RecoveryEvidence, RunError>> {
+            unreachable!("no model recovery expected")
+        }
+        fn validate_transport_selection<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _attempt: ModelAttemptId,
+            _phase: maka_agent_facts::model::retry_transport::RetryTransportPhase,
+        ) -> BoxFuture<'a, Result<(), RunError>> {
+            unreachable!("no transport validation expected")
+        }
+        fn start_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+            _input: AdmittedModelInput,
+            _witness: crate::ModelWitness,
+        ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+            unreachable!("no model start expected")
+        }
+        fn observe_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+            _descriptor: ContentRef,
+            _after_index: u64,
+            _witness: crate::ModelWitness,
+        ) -> BoxFuture<'_, Result<ModelConnection, RunError>> {
+            unreachable!("no model observation expected")
+        }
+        fn decide_tool<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _tool: &'a Tool,
+        ) -> BoxFuture<'a, Result<PreparedDecision, RunError>> {
+            unreachable!("no tool decision expected")
+        }
+        fn validate_tool<'a>(
+            &'a self,
+            _view: &'a RunView,
+            _tool: &'a Tool,
+        ) -> BoxFuture<'a, Result<ToolValidation, RunError>> {
+            unreachable!("no tool validation expected")
+        }
+        fn lookup_original(
+            &self,
+            _run: RunId,
+            _key: ToolKey,
+        ) -> BoxFuture<'_, Result<OriginalLookup, RunError>> {
+            unreachable!("no original lookup expected")
+        }
+        fn dispatch_tool(
+            &self,
+            _run: RunId,
+            _tool: Tool,
+        ) -> BoxFuture<'_, Result<DispatchOutcome, RunError>> {
+            unreachable!("no tool dispatch expected")
+        }
+        fn observe_operation(
+            &self,
+            _reference: RecoveryRef,
+        ) -> BoxFuture<'_, Result<OperationReply, RunError>> {
+            unreachable!("no operation observation expected")
+        }
+        fn cancel_live(&self, _run: RunId) {}
+        fn cancel_model(
+            &self,
+            _run: RunId,
+            _attempt: ModelAttemptId,
+        ) -> BoxFuture<'_, Result<(), RunError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn seed_stopped_external_run(
+        root: &RootStore,
+        store: &Store,
+        owner: &RunOwner,
+        session: &str,
+        admitted: bool,
+        with_missing_return_call: bool,
+    ) -> (RunId, ExternalTaskId, Option<(Uuid, CellId)>) {
+        root.create_session(
+            session,
+            &format!("fp-{session}"),
+            &json!({"title": session, "labels": [], "pinned": false}),
+            1_000,
         )
-        .expect("owner");
+        .await
+        .expect("create session");
+        let empty = ContentBlob::json(&json!({})).expect("empty blob");
+        let text = MessageInput::from("stopped external turn".to_owned());
+        let msg = RootSourceMessage {
+            message: DeliveredMessage {
+                message_id: format!("m-{}", Uuid::new_v4()),
+                submitted_content_digest: text.content_digest().expect("digest"),
+                content: text.clone(),
+                origin: None,
+            },
+            unprepared_content: text,
+            submitted_placement: Placement::CurrentTurn,
+            disposition: MessageDisposition::Steering,
+            submitted_intent: None,
+            from_channel: false,
+        };
+        let input = ContentBlob::json(&RunInput::Message {
+            content: msg.message.content.clone(),
+            request_fingerprint: None,
+            source_messages: vec![msg],
+        })
+        .expect("input blob");
+        let turn_id = Uuid::new_v4().to_string();
         let spec: RunSpec = serde_json::from_value(json!({
             "schemaVersion": SCHEMA_VERSION,
-            "sessionId": "s_reconcile_ext",
+            "sessionId": session,
             "owner": owner,
-            "turnId": Uuid::new_v4().to_string(),
+            "turnId": turn_id,
             "origin": RunOrigin::Local,
-            "trigger": Trigger::Message { message_id: "m-1".into() },
+            "trigger": Trigger::Message { message_id: format!("m-{}", Uuid::new_v4()) },
             "workspace": "/tmp",
             "permissionBasis": {
                 "boundaryRevision": 1,
@@ -1965,98 +2120,300 @@ mod tests {
                     "executor": "external",
                     "settings": { "runtime": "antigravity" }
                 },
-                "descriptor": content
+                "descriptor": empty.reference()
             },
             "collaboration": "agent",
             "language": "en",
             "toolDiscovery": false,
             "memoryAdmission": "disabled",
             "automaticMemoryEpoch": null,
-            "systemPrompt": content,
-            "toolSelection": content,
-            "input": content,
+            "systemPrompt": empty.reference(),
+            "toolSelection": empty.reference(),
+            "input": input.reference(),
             "budget": { "retries": 0 }
         }))
         .expect("spec");
 
         let run = RunId::new();
-        let mut view = RunView::admitted(run, spec).expect("admitted view");
-        let task = ExternalTaskId::new();
-        let key = ExternalEffectKey {
-            task,
-            operation: Uuid::new_v4(),
-        };
-        let mut rev = view.revision;
-        let mut apply = |fact: Fact| {
-            rev += 1;
-            view.apply(&RecordedFact {
-                schema_version: SCHEMA_VERSION,
-                id: FactId::new(),
+        let head = store
+            .admit(Admission::with_identity(
                 run,
-                revision: rev,
-                at: UnixMillis(1_000 + rev as i64),
-                fact,
-            })
-            .expect("apply fact");
+                spec,
+                UnixMillis(1_000),
+                vec![input, empty.clone()],
+            ))
+            .await
+            .expect("admit run")
+            .head;
+        let claim = store.claim(run).await.expect("claim");
+        let task = ExternalTaskId::new();
+        let activation = Uuid::new_v4().to_string();
+        let task_desc = ContentBlob::json(&json!({
+            "protocol": "maka.native-executor-task",
+            "source": {
+                "executor_id": "external",
+                "package_id": "maka.agent.agent",
+                "entry_id": "external",
+                "activation": activation
+            },
+            "payload": {}
+        }))
+        .expect("task desc");
+        let head = store
+            .append(
+                &claim,
+                head,
+                vec![
+                    Change::new(
+                        Fact::ExternalTaskPrepared {
+                            task,
+                            descriptor: task_desc.reference().clone(),
+                            live_workspace: true,
+                        },
+                        UnixMillis(1_010),
+                    ),
+                    Change::new(Fact::ExternalTaskAdmitted { task }, UnixMillis(1_020)),
+                ],
+                vec![task_desc],
+            )
+            .await
+            .expect("admit task")
+            .head;
+
+        let tool_def = ToolDefinition {
+            name: "Shell".into(),
+            description: "shell".into(),
+            input_schema: json!({"type": "object"}),
+            output_schema: None,
+            provider: None,
+            freeform: None,
+        };
+        let def_blob = ContentBlob::json(&tool_def).expect("def blob");
+        let make_desc = |op: Uuid| {
+            let key = ExternalEffectKey {
+                task,
+                operation: op,
+            };
+            let descriptor = ExternalEffectDescriptor {
+                schema_version: SCHEMA_VERSION,
+                protocol: "maka.external-host-effect".into(),
+                execution: ExecutionIdentity {
+                    session_id: session.into(),
+                    turn_id: turn_id.clone(),
+                    run_id: run,
+                },
+                key,
+                origin: ToolOrigin::External {
+                    task,
+                    operation: op,
+                    package_id: "maka.agent.agent".into(),
+                    entry_id: "external".into(),
+                    activation: activation.clone(),
+                },
+                operation_id: format!("external:{task}:{op}"),
+                name: tool_def.name.clone(),
+                input: json!({}),
+                definition: tool_def.clone(),
+                catalog_digest: empty.reference().digest.clone(),
+                resources: vec![],
+            };
+            let stored = StoredExternalEffectDescriptor::with_definition_ref(
+                &descriptor,
+                def_blob.reference().clone(),
+            );
+            (key, ContentBlob::json(&stored).expect("desc blob"))
         };
 
-        apply(Fact::RunAdmitted {
-            spec: content.clone(),
-        });
-        apply(Fact::ExternalTaskPrepared {
-            task,
-            descriptor: content.clone(),
-            live_workspace: true,
-        });
-        apply(Fact::ExternalTaskAdmitted { task });
-        apply(Fact::ExternalEffect {
-            event: ExternalEffectEvent::Prepared {
-                key,
-                descriptor: content.clone(),
-            },
-        });
-        if admitted {
-            apply(Fact::ExternalEffect {
-                event: ExternalEffectEvent::Admitted {
+        let (key, desc_blob) = make_desc(Uuid::new_v4());
+        let mut blobs = vec![def_blob.clone(), desc_blob.clone()];
+        let mut changes = vec![Change::new(
+            Fact::ExternalEffect {
+                event: ExternalEffectEvent::Prepared {
                     key,
-                    approval: None,
+                    descriptor: desc_blob.reference().clone(),
                 },
-            });
-        }
-        apply(Fact::Blocked {
-            blocker: BlockerId::new(),
-            reason: BlockerKind::ExternalEffectUnknown {
-                task,
-                operation: key.operation,
             },
-        });
-        apply(Fact::StopRequested {
-            diagnostic: "native_interrupted".into(),
-            requester: StopRequester::User,
-        });
-        apply(Fact::ExternalTaskCleanupObserved {
-            task,
-            cleanup: OperationCleanup::Confirmed,
-        });
-        view
+            UnixMillis(1_030),
+        )];
+        if admitted {
+            changes.push(Change::new(
+                Fact::ExternalEffect {
+                    event: ExternalEffectEvent::Admitted {
+                        key,
+                        approval: None,
+                    },
+                },
+                UnixMillis(1_035),
+            ));
+        }
+        let missing = if with_missing_return_call {
+            let (call_key, call_desc) = make_desc(Uuid::new_v4());
+            let cell = CellId::for_external(run, call_key);
+            blobs.push(call_desc.clone());
+            changes.extend([
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Prepared {
+                            key: call_key,
+                            descriptor: call_desc.reference().clone(),
+                        },
+                    },
+                    UnixMillis(1_036),
+                ),
+                Change::new(
+                    Fact::ExternalEffect {
+                        event: ExternalEffectEvent::Admitted {
+                            key: call_key,
+                            approval: None,
+                        },
+                    },
+                    UnixMillis(1_037),
+                ),
+            ]);
+            Some((call_key.operation, cell))
+        } else {
+            None
+        };
+        changes.push(Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::ExternalEffectUnknown {
+                    task,
+                    operation: key.operation,
+                },
+            },
+            UnixMillis(1_040),
+        ));
+
+        changes.extend([
+            Change::new(
+                Fact::StopRequested {
+                    diagnostic: "native_interrupted".into(),
+                    requester: StopRequester::User,
+                },
+                UnixMillis(1_050),
+            ),
+            Change::new(
+                Fact::ExternalTaskCleanupObserved {
+                    task,
+                    cleanup: OperationCleanup::Confirmed,
+                },
+                UnixMillis(1_060),
+            ),
+        ]);
+        store
+            .append(&claim, head, changes, blobs)
+            .await
+            .expect("seed stopped external run");
+        (run, task, missing)
     }
 
-    #[test]
-    fn stopped_external_run_converges_past_historical_unadmitted_effect_blocker_but_blocks_admitted()
+    #[tokio::test]
+    async fn engine_drive_converges_stopped_external_run_past_unadmitted_blocker_and_blocks_admitted()
      {
-        let live = Live::default();
-        let now = UnixMillis(2_000);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &temp.path().join("root"),
+                &RootNamespaces {
+                    ownership: temp.path().join("ownership"),
+                    control: temp.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let mut migrations = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        let root = RootStore::open(root_owner, &migrations)
+            .await
+            .expect("open root");
+        let data = root.data_writer().expect("data writer");
+        let store = Store::new(
+            data.clone(),
+            DriverDomain::new(data).expect("driver domain"),
+        )
+        .expect("store");
+        let owner: RunOwner = serde_json::from_value(
+            json!({"deployment": Uuid::new_v4(), "namespace": [Uuid::new_v4()]}),
+        )
+        .expect("owner");
+        let ports: Arc<dyn DriverPorts> = Arc::new(NoopPorts);
+        let engine = Engine::new(store.clone());
 
-        let unadmitted = external_stopped_view(false);
+        let (unadmitted_run, _, _) =
+            seed_stopped_external_run(&root, &store, &owner, "s_drive_unadmitted", false, false)
+                .await;
+        let unadmitted_before = store.frontier(unadmitted_run).await.expect("frontier");
+        assert!(unadmitted_before.recovery_failure().is_none());
+        let unadmitted_claim = store.claim(unadmitted_run).await.expect("claim");
+        let exit = engine
+            .drive(unadmitted_claim, ports.clone(), CancellationToken::new())
+            .await
+            .expect("drive must terminate unadmitted historical blocker as Cancelled");
         assert!(matches!(
-            next(&unadmitted, &live, now, None, false),
-            Action::Terminate(Terminal::Cancelled)
+            exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Cancelled,
+            } if run == unadmitted_run
         ));
+        assert_eq!(
+            store
+                .frontier(unadmitted_run)
+                .await
+                .expect("persisted frontier")
+                .terminal,
+            Some(Terminal::Cancelled)
+        );
 
-        let admitted = external_stopped_view(true);
+        let (admitted_run, _, _) =
+            seed_stopped_external_run(&root, &store, &owner, "s_drive_admitted", true, false).await;
+        let admitted_before = store.frontier(admitted_run).await.expect("frontier");
+        assert!(admitted_before.recovery_failure().is_some());
         assert!(matches!(
-            next(&admitted, &live, now, None, false),
+            next(
+                &admitted_before,
+                &Live::default(),
+                UnixMillis(2_000),
+                None,
+                false,
+            ),
             Action::Idle
         ));
+        let admitted_claim = store.claim(admitted_run).await.expect("claim");
+        let admitted_exit = engine
+            .drive(admitted_claim, ports, CancellationToken::new())
+            .await
+            .expect("admitted recovery failure terminates as Failed, never Cancelled");
+        assert!(matches!(
+            admitted_exit,
+            DriverExit::Terminal {
+                run,
+                terminal: Terminal::Failed,
+            } if run == admitted_run
+        ));
+        let admitted_after = store
+            .frontier(admitted_run)
+            .await
+            .expect("admitted frontier");
+        assert_eq!(admitted_after.terminal, Some(Terminal::Failed));
+        assert!(admitted_after.blocks_followup());
+        assert!(admitted_after.blocks_continuation());
+
+        let (interrupt_ok_run, _, missing_ok) =
+            seed_stopped_external_run(&root, &store, &owner, "s_interrupt_ok", false, true).await;
+        let view_ok = store.frontier(interrupt_ok_run).await.expect("frontier");
+        let missing_ok: BTreeMap<_, _> = missing_ok.into_iter().collect();
+        assert!(view_ok.can_interrupt_host_calls(&missing_ok));
+
+        let (interrupt_blocked_run, _, missing_blocked) =
+            seed_stopped_external_run(&root, &store, &owner, "s_interrupt_blocked", true, true)
+                .await;
+        let view_blocked = store
+            .frontier(interrupt_blocked_run)
+            .await
+            .expect("frontier");
+        let missing_blocked: BTreeMap<_, _> = missing_blocked.into_iter().collect();
+        assert!(!view_blocked.can_interrupt_host_calls(&missing_blocked));
     }
 }

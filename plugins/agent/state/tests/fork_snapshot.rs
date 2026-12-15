@@ -1281,13 +1281,12 @@ impl Query for ReadPendingExternalEffect {
 }
 
 impl Fixture {
-    async fn append_cancelled_external_effect_run(
+    async fn admit_external_run(
         &self,
         session: &str,
         prompt: &str,
-        admitted: bool,
         at_ms: u64,
-    ) -> (RunId, ExternalEffectKey) {
+    ) -> (RunId, String, Head, DriverClaim) {
         let input_text = MessageInput::from(prompt.to_string());
         let msg = RootSourceMessage {
             message: DeliveredMessage {
@@ -1332,7 +1331,19 @@ impl Fixture {
             .unwrap()
             .head;
         let claim = self.store.claim(run).await.unwrap();
+        (run, turn_id, head, claim)
+    }
 
+    async fn append_external_effect_run(
+        &self,
+        session: &str,
+        prompt: &str,
+        admitted: bool,
+        terminal: Terminal,
+        with_unknown_blocker: bool,
+        at_ms: u64,
+    ) -> (RunId, ExternalEffectKey) {
+        let (run, turn_id, head, claim) = self.admit_external_run(session, prompt, at_ms).await;
         let task = ExternalTaskId::new();
         let operation = Uuid::new_v4();
         let activation = Uuid::new_v4().to_string();
@@ -1430,14 +1441,25 @@ impl Fixture {
                 UnixMillis((at_ms + 35) as i64),
             ));
         }
-        changes.extend([
-            Change::new(
+        if with_unknown_blocker {
+            changes.push(Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::ExternalEffectUnknown { task, operation },
+                },
+                UnixMillis((at_ms + 38) as i64),
+            ));
+        }
+        if terminal == Terminal::Cancelled {
+            changes.push(Change::new(
                 Fact::StopRequested {
                     diagnostic: "native_interrupted".into(),
                     requester: StopRequester::User,
                 },
                 UnixMillis((at_ms + 40) as i64),
-            ),
+            ));
+        }
+        changes.extend([
             Change::new(
                 Fact::ExternalTaskCleanupObserved {
                     task,
@@ -1448,7 +1470,7 @@ impl Fixture {
             Change::new(
                 Fact::ExternalTaskClosed {
                     task,
-                    outcome: Terminal::Cancelled,
+                    outcome: terminal.clone(),
                     diagnostic: Some("native_interrupted".into()),
                     final_message: None,
                 },
@@ -1456,7 +1478,7 @@ impl Fixture {
             ),
             Change::new(
                 Fact::RunTerminated {
-                    terminal: Terminal::Cancelled,
+                    terminal,
                     diagnostic: Some("native_interrupted".into()),
                 },
                 UnixMillis((at_ms + 70) as i64),
@@ -1469,7 +1491,6 @@ impl Fixture {
         (run, key)
     }
 }
-
 #[tokio::test]
 async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_while_admitted_blocks()
 {
@@ -1485,7 +1506,14 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
     let _side_rev = fx.create_session(side, "Side Question", t0 + 1_000).await;
 
     let (interrupted_run, unadmitted_key) = fx
-        .append_cancelled_external_effect_run(src, "Interrupted turn", false, t0 + 100)
+        .append_external_effect_run(
+            src,
+            "Interrupted turn",
+            false,
+            Terminal::Cancelled,
+            false,
+            t0 + 100,
+        )
         .await;
     let row = fx
         .root
@@ -1558,7 +1586,14 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
         .create_session(blocked, "Admitted Unsettled Source", t0 + 4_000)
         .await;
     let (blocked_run, admitted_key) = fx
-        .append_cancelled_external_effect_run(blocked, "Admitted unsettled turn", true, t0 + 4_100)
+        .append_external_effect_run(
+            blocked,
+            "Admitted unsettled turn",
+            true,
+            Terminal::Cancelled,
+            false,
+            t0 + 4_100,
+        )
         .await;
     let blocked_row = fx
         .root
@@ -1631,49 +1666,9 @@ async fn unadmitted_external_task_allows_quiescence_and_fork() {
         .create_session(src, "Unadmitted External Task Source", t0)
         .await;
 
-    let input_text = MessageInput::from("cancelled before task admission".to_string());
-    let msg = RootSourceMessage {
-        message: DeliveredMessage {
-            message_id: format!("m-{}", Uuid::new_v4()),
-            submitted_content_digest: input_text.content_digest().unwrap(),
-            content: input_text.clone(),
-            origin: None,
-        },
-        unprepared_content: input_text,
-        submitted_placement: Placement::CurrentTurn,
-        disposition: MessageDisposition::Steering,
-        submitted_intent: None,
-        from_channel: false,
-    };
-    let input = ContentBlob::json(&RunInput::Message {
-        content: msg.message.content.clone(),
-        request_fingerprint: None,
-        source_messages: vec![msg],
-    })
-    .unwrap();
-    let mut spec = fx.run_spec(src, input.reference().clone());
-    spec.backend = serde_json::from_value(json!({
-        "kind": "executor",
-        "selection": {
-            "executor": "external",
-            "settings": { "runtime": "antigravity" }
-        },
-        "descriptor": fx.empty.reference()
-    }))
-    .unwrap();
-    let run = RunId::new();
-    let head = fx
-        .store
-        .admit(Admission::with_identity(
-            run,
-            spec,
-            UnixMillis((t0 + 100) as i64),
-            vec![input, fx.empty.clone()],
-        ))
-        .await
-        .unwrap()
-        .head;
-    let claim = fx.store.claim(run).await.unwrap();
+    let (_, _, head, claim) = fx
+        .admit_external_run(src, "cancelled before task admission", t0 + 100)
+        .await;
     let task = ExternalTaskId::new();
     let task_descriptor = ContentBlob::json(&json!({
         "protocol": "maka.native-executor-task",
@@ -1749,197 +1744,6 @@ async fn unadmitted_external_task_allows_quiescence_and_fork() {
     );
 }
 
-impl Fixture {
-    async fn append_failed_external_effect_blocker_run(
-        &self,
-        session: &str,
-        admitted: bool,
-        at_ms: u64,
-    ) -> RunId {
-        let fx = self;
-        let input_text = MessageInput::from("failed with blocker".to_string());
-        let msg = RootSourceMessage {
-            message: DeliveredMessage {
-                message_id: format!("m-{}", Uuid::new_v4()),
-                submitted_content_digest: input_text.content_digest().unwrap(),
-                content: input_text.clone(),
-                origin: None,
-            },
-            unprepared_content: input_text,
-            submitted_placement: Placement::CurrentTurn,
-            disposition: MessageDisposition::Steering,
-            submitted_intent: None,
-            from_channel: false,
-        };
-        let input = ContentBlob::json(&RunInput::Message {
-            content: msg.message.content.clone(),
-            request_fingerprint: None,
-            source_messages: vec![msg],
-        })
-        .unwrap();
-        let mut spec = fx.run_spec(session, input.reference().clone());
-        spec.backend = serde_json::from_value(json!({
-            "kind": "executor",
-            "selection": {
-                "executor": "external",
-                "settings": { "runtime": "antigravity" }
-            },
-            "descriptor": fx.empty.reference()
-        }))
-        .unwrap();
-        let turn_id = spec.turn_id.clone();
-        let run = RunId::new();
-        let head = fx
-            .store
-            .admit(Admission::with_identity(
-                run,
-                spec,
-                UnixMillis(at_ms as i64),
-                vec![input, fx.empty.clone()],
-            ))
-            .await
-            .unwrap()
-            .head;
-        let claim = fx.store.claim(run).await.unwrap();
-
-        let task = ExternalTaskId::new();
-        let operation = Uuid::new_v4();
-        let activation = Uuid::new_v4().to_string();
-        let key = ExternalEffectKey { task, operation };
-        let task_descriptor = ContentBlob::json(&json!({
-            "protocol": "maka.native-executor-task",
-            "source": {
-                "executor_id": "external",
-                "package_id": "maka.agent.agent",
-                "entry_id": "external",
-                "activation": activation
-            },
-            "payload": {}
-        }))
-        .unwrap();
-        let tool_def = maka_agent_facts::tools::ToolDefinition {
-            name: "Shell".into(),
-            description: "Run shell command".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: None,
-            provider: None,
-            freeform: None,
-        };
-        let def_blob = ContentBlob::json(&tool_def).unwrap();
-        let effect_descriptor = ExternalEffectDescriptor {
-            schema_version: SCHEMA_VERSION,
-            protocol: "maka.external-host-effect".into(),
-            execution: ExecutionIdentity {
-                session_id: session.into(),
-                turn_id,
-                run_id: run,
-            },
-            key,
-            origin: ToolOrigin::External {
-                task,
-                operation,
-                package_id: "maka.agent.agent".into(),
-                entry_id: "external".into(),
-                activation,
-            },
-            operation_id: format!("external:{task}:{operation}"),
-            name: tool_def.name.clone(),
-            input: json!({"command": "echo hi"}),
-            definition: tool_def,
-            catalog_digest: fx.empty.reference().digest.clone(),
-            resources: vec![],
-        };
-        let stored_descriptor = StoredExternalEffectDescriptor::with_definition_ref(
-            &effect_descriptor,
-            def_blob.reference().clone(),
-        );
-        let descriptor_blob = ContentBlob::json(&stored_descriptor).unwrap();
-
-        let head = fx
-            .store
-            .append(
-                &claim,
-                head,
-                vec![
-                    Change::new(
-                        Fact::ExternalTaskPrepared {
-                            task,
-                            descriptor: task_descriptor.reference().clone(),
-                            live_workspace: true,
-                        },
-                        UnixMillis((at_ms + 10) as i64),
-                    ),
-                    Change::new(
-                        Fact::ExternalTaskAdmitted { task },
-                        UnixMillis((at_ms + 20) as i64),
-                    ),
-                ],
-                vec![task_descriptor],
-            )
-            .await
-            .unwrap()
-            .head;
-
-        let mut changes = vec![Change::new(
-            Fact::ExternalEffect {
-                event: ExternalEffectEvent::Prepared {
-                    key,
-                    descriptor: descriptor_blob.reference().clone(),
-                },
-            },
-            UnixMillis((at_ms + 30) as i64),
-        )];
-        if admitted {
-            changes.push(Change::new(
-                Fact::ExternalEffect {
-                    event: ExternalEffectEvent::Admitted {
-                        key,
-                        approval: None,
-                    },
-                },
-                UnixMillis((at_ms + 35) as i64),
-            ));
-        }
-        changes.extend([
-            Change::new(
-                Fact::Blocked {
-                    blocker: BlockerId::new(),
-                    reason: BlockerKind::ExternalEffectUnknown { task, operation },
-                },
-                UnixMillis((at_ms + 40) as i64),
-            ),
-            Change::new(
-                Fact::ExternalTaskCleanupObserved {
-                    task,
-                    cleanup: OperationCleanup::Confirmed,
-                },
-                UnixMillis((at_ms + 50) as i64),
-            ),
-            Change::new(
-                Fact::ExternalTaskClosed {
-                    task,
-                    outcome: Terminal::Failed,
-                    diagnostic: Some("native_interrupted".into()),
-                    final_message: None,
-                },
-                UnixMillis((at_ms + 60) as i64),
-            ),
-            Change::new(
-                Fact::RunTerminated {
-                    terminal: Terminal::Failed,
-                    diagnostic: Some("native_interrupted".into()),
-                },
-                UnixMillis((at_ms + 70) as i64),
-            ),
-        ]);
-        fx.store
-            .append(&claim, head, changes, vec![def_blob, descriptor_blob])
-            .await
-            .unwrap();
-        run
-    }
-}
-
 #[tokio::test]
 async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_blocks_admitted() {
     let fx = Fixture::open().await;
@@ -1948,8 +1752,15 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
     let unadmitted_session = "s_hist_blocker_unadmitted";
     fx.create_session(unadmitted_session, "Historical Unadmitted Blocker", t0)
         .await;
-    let unadmitted_run = fx
-        .append_failed_external_effect_blocker_run(unadmitted_session, false, t0 + 100)
+    let (unadmitted_run, _) = fx
+        .append_external_effect_run(
+            unadmitted_session,
+            "failed with blocker",
+            false,
+            Terminal::Failed,
+            true,
+            t0 + 100,
+        )
         .await;
     let unadmitted_view = fx.store.frontier(unadmitted_run).await.unwrap();
     assert!(!unadmitted_view.blocks_followup());
@@ -1965,8 +1776,15 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
     let admitted_session = "s_hist_blocker_admitted";
     fx.create_session(admitted_session, "Historical Admitted Blocker", t0 + 2_000)
         .await;
-    let admitted_run = fx
-        .append_failed_external_effect_blocker_run(admitted_session, true, t0 + 2_100)
+    let (admitted_run, _) = fx
+        .append_external_effect_run(
+            admitted_session,
+            "failed with blocker",
+            true,
+            Terminal::Failed,
+            true,
+            t0 + 2_100,
+        )
         .await;
     let admitted_view = fx.store.frontier(admitted_run).await.unwrap();
     assert!(admitted_view.blocks_followup());
@@ -2006,4 +1824,28 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
         blocked_admission,
         Err(StoreError::InvalidTransition(_))
     ));
+
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    assert!(
+        data.query(IsArchived(owner_json.clone(), unadmitted_session.into()))
+            .await
+            .unwrap(),
+        "historical unadmitted ExternalEffectUnknown blocker must not prevent cold archiving"
+    );
+    assert!(
+        !data
+            .query(IsArchived(owner_json, admitted_session.into()))
+            .await
+            .unwrap(),
+        "historical admitted ExternalEffectUnknown blocker must still block cold archiving"
+    );
 }
