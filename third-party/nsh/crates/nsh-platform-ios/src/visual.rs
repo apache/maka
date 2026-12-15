@@ -121,7 +121,7 @@ struct BackdropSpec {
 
 impl BackdropSpec {
     fn clips_to_bounds(&self, radius: f32) -> bool {
-        self.container_spacing == 0.0 || self.overflow_hidden || radius > 0.0
+        self.container_spacing <= 0.0 || self.overflow_hidden || radius > 0.0
     }
 
     /// Tint and clipping update on the existing effect view.
@@ -376,8 +376,7 @@ fn blur_animator(
 
 /// Whether `style` draws a backdrop: a blur, or glass where UIKit has it.
 pub(crate) fn has_backdrop(style: &ViewStyle) -> bool {
-    (style.glass_container_spacing.0 > 0.0 && hosts_glass(style))
-        || (style.glass_effect != GlassEffect::None && has_glass())
+    (style.glass_effect != GlassEffect::None && has_glass())
         || style.effects.as_ref().is_some_and(|e| {
             e.backdrop_filters
                 .iter()
@@ -836,7 +835,7 @@ impl Visual {
         mtm: MainThreadMarker,
     ) {
         // A blur needs a radius to draw; glass draws without one.
-        if spec.radius <= 0.0 && spec.glass == GlassEffect::None && spec.container_spacing == 0.0 {
+        if spec.radius <= 0.0 && spec.glass == GlassEffect::None && spec.container_spacing <= 0.0 {
             self.backdrop = None;
             return;
         }

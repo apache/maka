@@ -49,4 +49,5 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
 | Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
 | Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
+| Quote return and latest controls | Shift the return button toward the unbadged arrow with the normal ease-out timing; place it immediately under Reduce Motion. Reserve a separate row below the floating computer preview. |
 | Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |

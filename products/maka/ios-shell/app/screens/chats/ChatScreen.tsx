@@ -2545,6 +2545,10 @@ export function ChatScreen(
       }
       return count;
     });
+    const showJumps = () =>
+      !selection.active() &&
+      (quoteJump() !== null || (!compact() && showLatest())) &&
+      !suggestions.visible();
     const joinLatest = computed(() => !compact() && showLatest() && newMessages() === 0);
     const latestLabel = () =>
       newMessages()
@@ -3624,76 +3628,72 @@ export function ChatScreen(
           </View>
         </If>
 
-        <If
-          when={
-            !selection.active() &&
-            (quoteJump() || (!compact() && showLatest())) &&
-            !suggestions.visible()
-          }
-        >
+        <If when={computer() || showJumps()}>
           <View
             style={{
               position: 'absolute',
+              top: transcriptTop(),
+              left: left(),
               right: right(),
               bottom: composerHeight() + 8,
               marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
-              flexDirection: 'row',
-              gap: 20,
-              glassContainerSpacing: 16,
-              alignItems: 'center',
+              justifyContent: 'flex-end',
+              gap: 8,
               pointerEvents: 'box-none',
             }}
           >
-            <If when={quoteJump()?.kind === 'seeking'}>
-              <QuoteReturnButton joined={joinLatest()} seeking onPress={cancelJump} />
+            <If when={computer()}>
+              {(run) => <ComputerPreview run={run()} close={closeComputer} />}
             </If>
-            <If when={quoteJump()?.kind === 'position'}>
-              <QuoteReturnButton joined={joinLatest()} seeking={false} onPress={returnFromQuote} />
-            </If>
-            <If when={!compact() && showLatest()}>
-              <Button
-                testID="chat-latest"
-                accessibilityLabel={latestLabel()}
-                onPress={jumpToLatest}
-                activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+            <If when={showJumps()}>
+              <View
                 style={{
-                  ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
-                  minWidth: spacing.rowMinHeight,
-                  minHeight: spacing.rowMinHeight,
-                  paddingHorizontal: 10,
+                  alignSelf: 'flex-end',
                   flexDirection: 'row',
-                  gap: 6,
+                  gap: 20,
+                  glassContainerSpacing: 16,
                   alignItems: 'center',
-                  justifyContent: 'center',
+                  pointerEvents: 'box-none',
                 }}
               >
-                <If when={newMessages() > 0}>
-                  <Text style={{ ...type.subheadlineMedium, color: token('glass-accent') }}>
-                    {formatCount(newMessages())}
-                  </Text>
+                <If when={quoteJump()?.kind === 'seeking'}>
+                  <QuoteReturnButton joined={joinLatest()} seeking onPress={cancelJump} />
                 </If>
-                <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
-              </Button>
+                <If when={quoteJump()?.kind === 'position'}>
+                  <QuoteReturnButton
+                    joined={joinLatest()}
+                    seeking={false}
+                    onPress={returnFromQuote}
+                  />
+                </If>
+                <If when={!compact() && showLatest()}>
+                  <Button
+                    testID="chat-latest"
+                    accessibilityLabel={latestLabel()}
+                    onPress={jumpToLatest}
+                    activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+                    style={{
+                      ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                      minWidth: spacing.rowMinHeight,
+                      minHeight: spacing.rowMinHeight,
+                      paddingHorizontal: 10,
+                      flexDirection: 'row',
+                      gap: 6,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <If when={newMessages() > 0}>
+                      <Text style={{ ...type.subheadlineMedium, color: token('glass-foreground') }}>
+                        {formatCount(newMessages())}
+                      </Text>
+                    </If>
+                    <Icon name="arrowDown" color={token('glass-foreground')} size={20} />
+                  </Button>
+                </If>
+              </View>
             </If>
           </View>
-        </If>
-
-        <If when={computer()}>
-          {(run) => (
-            <View
-              style={{
-                position: 'absolute',
-                top: transcriptTop(),
-                bottom: composerHeight() + 8,
-                marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
-                left: left(),
-                right: right(),
-                pointerEvents: 'box-none',
-              }}
-            >
-              <ComputerPreview run={run()} close={closeComputer} />
-            </View>
-          )}
         </If>
         <BottomDock>
           <If when={draft().reply}>
