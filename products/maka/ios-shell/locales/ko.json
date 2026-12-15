@@ -498,6 +498,7 @@
   "Replace password": "비밀번호 교체",
   "Reply": "답장",
   "Previous request": "이전 요청",
+  "Request {position} of {count}": "요청 {count}개 중 {position}번째",
   "Request body": "요청 본문",
   "Request body overlay": "요청 본문 덮어쓰기",
   "Request closed": "요청 종료됨",

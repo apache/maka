@@ -498,6 +498,7 @@
   "Replace password": "Remplacer le mot de passe",
   "Reply": "Répondre",
   "Previous request": "Demande précédente",
+  "Request {position} of {count}": "Demande {position} sur {count}",
   "Request body": "Corps de la requête",
   "Request body overlay": "Champs ajoutés au corps de la requête",
   "Request closed": "Requête fermée",

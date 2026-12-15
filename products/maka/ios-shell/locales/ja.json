@@ -498,6 +498,7 @@
   "Replace password": "パスワードを置き換える",
   "Reply": "返信",
   "Previous request": "前のリクエスト",
+  "Request {position} of {count}": "全{count}件中{position}件目のリクエスト",
   "Request body": "リクエスト本文",
   "Request body overlay": "リクエスト本文の上書き",
   "Request closed": "リクエストは終了しました",

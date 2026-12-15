@@ -498,6 +498,7 @@
   "Replace password": "Sostituisci password",
   "Reply": "Rispondi",
   "Previous request": "Richiesta precedente",
+  "Request {position} of {count}": "Richiesta {position} di {count}",
   "Request body": "Corpo della richiesta",
   "Request body overlay": "Campi aggiuntivi del corpo della richiesta",
   "Request closed": "Richiesta chiusa",

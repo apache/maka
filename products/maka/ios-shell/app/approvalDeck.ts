@@ -39,6 +39,7 @@ export type DeckFocus = {
 export function createApprovalDeck(publish: (focus: DeckFocus) => void) {
   let requestId: string | null = null;
   let index = -1;
+  let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const notify = () => publish({ requestId, index, locked: timer !== undefined });
@@ -49,19 +50,22 @@ export function createApprovalDeck(publish: (focus: DeckFocus) => void) {
   }
 
   function sync(pending: readonly Request[], step: -1 | 0 | 1 = 0) {
+    if (disposed) return false;
     const count = pending.length;
     const current = pending.findIndex((row) => row.requestId === requestId);
     const next =
       current < 0 ? Math.min(Math.max(index, 0), count - 1) : (current + step + count) % count;
     const id = pending[next]?.requestId ?? null;
-    if (id === requestId && index === next) return;
-    if (id !== requestId && (requestId !== null || timer !== undefined)) {
+    if (id === requestId && index === next) return false;
+    const changed = id !== requestId;
+    if (changed && (requestId !== null || timer !== undefined)) {
       clearTimeout(timer);
       timer = setTimeout(settle, SETTLE_MS);
     }
     requestId = id;
     index = next;
     notify();
+    return changed;
   }
 
   return {
@@ -70,15 +74,23 @@ export function createApprovalDeck(publish: (focus: DeckFocus) => void) {
       return !busy && timer === undefined && id === requestId && pending[index]?.requestId === id;
     },
     dispose() {
+      disposed = true;
       clearTimeout(timer);
       requestId = null;
     },
   };
 }
 
+type Interaction = Request & { execution: { sessionId: string; runId: string; turnId: string } };
+
 export function matchingOutcome<T>(
-  requestId: string,
-  receipt: (Request & { outcome: T }) | null,
+  submitted: Interaction,
+  receipt: (Interaction & { outcome: T }) | null,
 ): T | null {
-  return receipt?.requestId === requestId ? receipt.outcome : null;
+  return receipt?.requestId === submitted.requestId &&
+    receipt.execution.sessionId === submitted.execution.sessionId &&
+    receipt.execution.runId === submitted.execution.runId &&
+    receipt.execution.turnId === submitted.execution.turnId
+    ? receipt.outcome
+    : null;
 }

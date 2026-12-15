@@ -26,9 +26,10 @@ import {
   pendingRequests,
 } from '../app/approvalDeck.ts';
 
-const a = { requestId: 'a' };
-const b = { requestId: 'b' };
-const c = { requestId: 'c' };
+const execution = { sessionId: 'chat', runId: 'run', turnId: 'turn' };
+const a = { requestId: 'a', execution };
+const b = { requestId: 'b', execution };
+const c = { requestId: 'c', execution };
 
 function mount(t: TestContext) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -147,10 +148,10 @@ test('late approval and denial receipts belong only to the submitted request', (
   deck.tick(450);
   for (const outcome of ['allow', 'deny']) {
     const receipt = { ...a, outcome };
-    assert.equal(matchingOutcome('b', receipt), null);
-    assert.equal(matchingOutcome('a', receipt), outcome);
+    assert.equal(matchingOutcome(b, receipt), null);
+    assert.equal(matchingOutcome(a, receipt), outcome);
   }
-  assert.equal(matchingOutcome('a', null), null);
+  assert.equal(matchingOutcome(a, null), null);
   assert.equal(deck.canRespond('a', [a, b], false), false);
   assert.equal(deck.canRespond('b', [a, b], false), true);
 });
@@ -163,4 +164,36 @@ test('unmount cancels pending unlock and invalidates queued actions', (t) => {
   deck.tick(1000);
   assert.equal(deck.focus().locked, true);
   assert.equal(deck.canRespond('b', [b], false), false);
+});
+
+test('the same request id cannot consume a receipt from a different chat, turn or run', () => {
+  for (const key of ['sessionId', 'turnId', 'runId']) {
+    const receipt = { ...a, execution: { ...execution, [key]: 'other' }, outcome: 'allow' };
+    assert.equal(matchingOutcome(a, receipt), null);
+  }
+});
+
+test('remote removal during a submit keeps the replacement guarded until both locks release', (t) => {
+  const deck = mount(t);
+  deck.sync([a, b]);
+  deck.sync([b]);
+  assert.equal(deck.canRespond('a', [a, b], false), false);
+  assert.equal(deck.canRespond('b', [b], true), false);
+  deck.tick(450);
+  assert.equal(deck.canRespond('b', [b], true), false);
+  assert.equal(deck.canRespond('b', [b], false), true);
+});
+
+test('reordering is silent and a disposed deck cannot be reactivated by a queued event', (t) => {
+  const deck = mount(t);
+  deck.sync([a, b]);
+  assert.equal(deck.sync([b, a]), false);
+  assert.equal(deck.sync([b, a], 1), true);
+  const last = deck.focus();
+  deck.dispose();
+  assert.equal(deck.sync([a, b], 1), false);
+  deck.tick(500);
+  assert.deepEqual(deck.focus(), last);
+  assert.equal(deck.canRespond('a', [a, b], false), false);
+  assert.equal(deck.canRespond('b', [a, b], false), false);
 });

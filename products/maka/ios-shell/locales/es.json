@@ -498,6 +498,7 @@
   "Replace password": "Reemplazar contraseña",
   "Reply": "Responder",
   "Previous request": "Solicitud anterior",
+  "Request {position} of {count}": "Solicitud {position} de {count}",
   "Request body": "Cuerpo de la solicitud",
   "Request body overlay": "Campos adicionales del cuerpo",
   "Request closed": "Solicitud cerrada",

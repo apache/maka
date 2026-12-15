@@ -498,6 +498,7 @@
   "Replace password": "Replace password",
   "Reply": "Reply",
   "Previous request": "Previous request",
+  "Request {position} of {count}": "Request {position} of {count}",
   "Request body": "Request body",
   "Request body overlay": "Request body overlay",
   "Request closed": "Request closed",

@@ -28,7 +28,6 @@ import {
   lifecycle,
   List,
   network,
-  platform,
   reduceMotion,
   safeAreaInsets,
   Scroll,
@@ -45,8 +44,7 @@ import {
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
-import { approvalOutcome } from '../../approval';
-import { matchingOutcome, pendingRequests } from '../../approvalDeck';
+import { pendingRequests } from '../../approvalDeck';
 import {
   hostQuery,
   type AgentHistoryChunk,
@@ -675,7 +673,10 @@ export function ChatScreen(
   const inlineInteractions = computed(() =>
     pendingRequests(ctrl.pendingInteractions(), feedback.outcomes()),
   );
-  const hasInteractions = () => inlineInteractions().length > 0 || feedback.outcome() !== null;
+  const hasInteractions = () =>
+    inlineInteractions().length > 0 ||
+    feedback.outcome() !== null ||
+    ctrl.interactionError() !== null;
 
   const goalOpen = signal(false);
   effect(() => {
@@ -742,6 +743,10 @@ export function ChatScreen(
   const composing = signal(false);
   const hasContent = () => ctrl.hasDraftEdits() || composing();
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  effect(() => {
+    generation();
+    feedback.clear();
+  });
   const moving = signal<number | null>(null);
   const canMove = () => !pending && canMoveToGroup(ctrl.nonBotSession());
   effect(() => {
@@ -1394,7 +1399,7 @@ export function ChatScreen(
   );
   const computer = signal<RunTarget | null>(null);
   const closeComputer = () => computer.set(null);
-  const previewRun = () =>
+  const inlineAvailable = () =>
     !pending &&
     lifecycle() === 'active' &&
     !isPairingModalOpen() &&
@@ -1409,7 +1414,10 @@ export function ChatScreen(
     !sideList() &&
     !thinkingOpen() &&
     !composerSheet() &&
-    moving() === null &&
+    moving() === null;
+  const previewRun = () =>
+    inlineAvailable() &&
+    !hasInteractions() &&
     activeHostInfo(rootId)?.endpoints.includes('computer')
       ? ctrl.runTarget()
       : null;
@@ -3370,16 +3378,37 @@ export function ChatScreen(
                 </View>
               </If>
 
+              <If when={ctrl.interactionError()}>
+                {(message) => (
+                  <View style={{ gap: 8 }}>
+                    <BannerNotice
+                      tone="warning"
+                      title={tr('Could not sync Pending')}
+                      detail={message()}
+                    />
+                    <ActionButton
+                      variant="secondary"
+                      title={tr('Retry')}
+                      disabled={!inlineAvailable()}
+                      onPress={() => void ctrl.loadInteractions()}
+                    />
+                  </View>
+                )}
+              </If>
               <ApprovalDeck
                 pending={inlineInteractions()}
                 receipts={feedback.outcomes()}
                 sourceLine={savedHosts().length > 1 ? hostName() + ' · ' + sessionTitle() : ''}
                 sessionTitle={sessionTitle()}
-                busyIds={ctrl.busyInteractionIds()}
+                disabled={
+                  !inlineAvailable() || !!computer() || !!queueEditor() || !ctrl.interactionsReady()
+                }
+                submitting={ctrl.responding() !== null}
                 onRespond={async (record, answer) => {
-                  const result = await ctrl.respondInteraction(record.requestId, answer);
-                  const accepted = approvalOutcome(matchingOutcome(record.requestId, result));
-                  if (accepted !== null) feedback.show({ record, accepted });
+                  const connection = generation();
+                  const accepted = await ctrl.respondInteraction(record, answer);
+                  if (accepted !== null && props.active() && generation() === connection)
+                    feedback.show({ record, accepted });
                 }}
               />
             </View>

@@ -498,6 +498,7 @@
   "Replace password": "取代密碼",
   "Reply": "回覆",
   "Previous request": "上一個請求",
+  "Request {position} of {count}": "第 {position} 個請求，共 {count} 個",
   "Request body": "請求本文",
   "Request body overlay": "請求本文覆寫項目",
   "Request closed": "請求已關閉",

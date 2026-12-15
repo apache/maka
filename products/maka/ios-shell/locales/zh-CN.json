@@ -498,6 +498,7 @@
   "Replace password": "替换密码",
   "Reply": "回复",
   "Previous request": "上一个请求",
+  "Request {position} of {count}": "第 {position} 个请求，共 {count} 个",
   "Request body": "请求正文",
   "Request body overlay": "请求正文覆盖项",
   "Request closed": "请求已关闭",

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, reduceMotion, signal, Text, View, token } from 'nsh';
+import { cleanup, fontScale, reduceMotion, signal, Text, View, token, windowSize } from 'nsh';
 import { spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
 import { hapticImpact } from '../state/preferences';
@@ -60,6 +60,7 @@ export function ApprovalButton(props: {
       accessibilityLabel={props.title}
       disabled={props.busy}
       onPress={() => {
+        if (props.busy) return;
         hapticImpact('light');
         props.onPress();
       }}
@@ -80,9 +81,10 @@ export function ApprovalButton(props: {
           : undefined
       }
       style={{
-        minHeight: 44,
+        minHeight: spacing.rowMinHeight,
         flex: props.floating ? props.weight : 'auto',
-        minWidth: 44,
+        minWidth: spacing.rowMinHeight,
+        maxWidth: '100%',
         paddingHorizontal: 5,
         paddingVertical: 8,
         borderRadius: props.floating ? spacing.controlRadius : 13,
@@ -121,6 +123,11 @@ export function approvalFeedback<T>() {
     for (const timer of timers) clearTimeout(timer);
   });
   return {
+    clear() {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+      outcomes.set([]);
+    },
     outcomes,
     outcome: () => outcomes().at(-1) ?? null,
     show(receipt: T) {
@@ -152,6 +159,7 @@ export function ApprovalOutcome(props: { title: string; accepted: boolean }) {
     <View
       style={{
         alignSelf: 'flex-start',
+        maxWidth: '100%',
         flexDirection: 'row',
         alignItems: 'center',
         gap: 6,
@@ -162,7 +170,7 @@ export function ApprovalOutcome(props: { title: string; accepted: boolean }) {
       }}
     >
       <Icon name={props.accepted ? 'checkCircle' : 'xCircle'} size={14} color={color()} />
-      <Text style={{ ...type.footnote, color: color() }}>{props.title}</Text>
+      <Text style={{ ...type.footnote, flexShrink: 1, color: color() }}>{props.title}</Text>
     </View>
   );
 }
@@ -177,7 +185,13 @@ export function ApprovalActions(props: {
   floating?: boolean;
 }) {
   return (
-    <View style={{ flexDirection: 'row', flexWrap: props.floating ? 'nowrap' : 'wrap', gap: 8 }}>
+    <View
+      style={{
+        flexDirection: !props.floating && windowSize().width < 340 * fontScale() ? 'column' : 'row',
+        flexWrap: props.floating ? 'nowrap' : 'wrap',
+        gap: 8,
+      }}
+    >
       <If when={props.onDeny && props.denyLabel}>
         <ApprovalButton
           title={props.denyLabel!}
@@ -258,6 +272,8 @@ export function ApprovalCard(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 6,
+                maxWidth: '100%',
+                flexShrink: 1,
                 paddingHorizontal: 8,
                 paddingVertical: 3,
                 borderRadius: 6,
@@ -270,6 +286,7 @@ export function ApprovalCard(props: {
                 style={{
                   ...type.caption,
                   fontWeight: '600',
+                  flexShrink: 1,
                   color: token('warning'),
                 }}
               >
@@ -294,8 +311,8 @@ export function ApprovalCard(props: {
               style={{
                 ...type.footnote,
                 color: token('muted-foreground'),
-                numberOfLines: 1,
-                textOverflow: 'ellipsis',
+                numberOfLines: props.inline ? undefined : 1,
+                textOverflow: props.inline ? undefined : 'ellipsis',
               }}
             >
               {props.sourceLine}
@@ -305,8 +322,8 @@ export function ApprovalCard(props: {
             style={{
               ...type.headline,
               color: token('foreground'),
-              numberOfLines: 2,
-              textOverflow: 'ellipsis',
+              numberOfLines: props.inline ? undefined : 2,
+              textOverflow: props.inline ? undefined : 'ellipsis',
             }}
           >
             {props.title}

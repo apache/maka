@@ -498,6 +498,7 @@
   "Replace password": "Заменить пароль",
   "Reply": "Ответить",
   "Previous request": "Предыдущий запрос",
+  "Request {position} of {count}": "Запрос {position} из {count}",
   "Request body": "Тело запроса",
   "Request body overlay": "Дополнительные поля тела запроса",
   "Request closed": "Запрос закрыт",

@@ -101,6 +101,7 @@ export function QuestionFields(props: {
                       selected={props.draft.answers()[index()] === option().label}
                       disabled={props.busy}
                       onPress={() => {
+                        if (props.busy || props.draft.answers()[index()] === option().label) return;
                         hapticImpact('light');
                         props.draft.set(index(), option().label);
                       }}
@@ -140,11 +141,13 @@ export function QuestionFields(props: {
                 {tr('Write your own answer')}
               </Text>
               <Input
-                accessibilityLabel={tr('Write your own answer')}
+                accessibilityLabel={question().question + ' · ' + tr('Write your own answer')}
                 value={props.draft.answers()[index()] ?? ''}
                 multiline
                 disabled={props.busy}
-                onChange={({ value }) => props.draft.set(index(), value)}
+                onChange={({ value }) => {
+                  if (!props.busy) props.draft.set(index(), value);
+                }}
                 onCompositionChange={({ composing }) =>
                   props.draft.setComposing(index(), composing)
                 }

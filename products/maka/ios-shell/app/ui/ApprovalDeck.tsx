@@ -97,10 +97,11 @@ function InlineInteractionCard(props: {
 
 export type ApprovalReceipt = { record: AgentInteractionRecord; accepted: boolean };
 
-function DeckButton(props: { step: -1 | 1; move: (step: -1 | 1) => void }) {
+function DeckButton(props: { disabled: boolean; step: -1 | 1; move: (step: -1 | 1) => void }) {
   return (
     <Button
       accessibilityLabel={props.step === -1 ? tr('Previous request') : tr('Next request')}
+      disabled={props.disabled}
       onPress={() => props.move(props.step)}
       class={
         reduceMotion()
@@ -119,7 +120,12 @@ function DeckButton(props: { step: -1 | 1; move: (step: -1 | 1) => void }) {
   );
 }
 
-function DeckHeader(props: { count: number; index: number; move: (step: -1 | 1) => void }) {
+function DeckHeader(props: {
+  disabled: boolean;
+  count: number;
+  index: number;
+  move: (step: -1 | 1) => void;
+}) {
   return (
     <View style={{ paddingTop: props.count > 2 ? 12 : 6 }}>
       <Each of={props.count > 2 ? [2, 1] : [1]}>
@@ -154,17 +160,24 @@ function DeckHeader(props: { count: number; index: number; move: (step: -1 | 1) 
           gap: 8,
         }}
       >
-        <DeckButton step={-1} move={props.move} />
         <Text
+          role="header"
           style={{
             ...type.subheadlineMedium,
+            flex: 1,
+            minWidth: 0,
+            paddingLeft: spacing.pageX,
             fontVariant: ['tabular-nums'],
             color: token('foreground'),
           }}
         >
-          {formatCount(props.index + 1) + ' / ' + formatCount(props.count)}
+          {tr('Request {position} of {count}', {
+            position: formatCount(props.index + 1),
+            count: formatCount(props.count),
+          })}
         </Text>
-        <DeckButton step={1} move={props.move} />
+        <DeckButton step={-1} disabled={props.disabled} move={props.move} />
+        <DeckButton step={1} disabled={props.disabled} move={props.move} />
       </View>
       <GroupDivider inset={0} />
     </View>
@@ -176,18 +189,20 @@ export function ApprovalDeck(props: {
   receipts: readonly ApprovalReceipt[];
   sourceLine: string;
   sessionTitle: string;
-  busyIds: Record<string, boolean>;
+  disabled: boolean;
+  submitting: boolean;
   onRespond: (record: AgentInteractionRecord, answer: Record<string, unknown>) => void;
 }) {
   const focus = signal<DeckFocus>({ requestId: null, index: -1, locked: false });
   const deck = createApprovalDeck(focus.set);
   cleanup(deck.dispose);
-  effect(() => deck.sync(props.pending));
+  effect(() => {
+    deck.sync(props.pending);
+  });
 
   const move = (step: -1 | 1) => {
-    if (props.pending.length < 2) return;
-    deck.sync(props.pending, step);
-    hapticSelection();
+    if (props.disabled || props.submitting || props.pending.length < 2) return;
+    if (deck.sync(props.pending, step)) hapticSelection();
   };
   const stacked = () => props.pending.length > 1;
   const singleReceipt = () =>
@@ -201,7 +216,7 @@ export function ApprovalDeck(props: {
     <>
       <Each of={singleReceipt() ? [] : props.receipts} key={(item) => item.record.requestId}>
         {(receipt) => (
-          <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <ApprovalFeedback accepted={receipt().accepted} />
             <Text
               style={{
@@ -219,8 +234,18 @@ export function ApprovalDeck(props: {
       </Each>
       <If when={rows().length > 0}>
         <View style={{ marginVertical: stacked() ? 8 : 0 }}>
-          <If when={stacked()}>
-            <DeckHeader count={props.pending.length} index={focus().index} move={move} />
+          <If when={props.submitting}>
+            <Text role="status" style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {tr('Sending…')}
+            </Text>
+          </If>
+          <If when={stacked() && focus().index >= 0}>
+            <DeckHeader
+              disabled={props.disabled || props.submitting}
+              count={props.pending.length}
+              index={focus().index}
+              move={move}
+            />
           </If>
           <View
             style={
@@ -239,7 +264,7 @@ export function ApprovalDeck(props: {
               {(record) => {
                 const id = record().requestId;
                 const draft = record().request.kind === 'question' ? questionDraft() : undefined;
-                const busy = () => Boolean(props.busyIds[id]);
+                const busy = () => props.disabled || props.submitting;
                 const receipt = () =>
                   singleReceipt()?.record.requestId === id ? singleReceipt() : null;
                 return (
