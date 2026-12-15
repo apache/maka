@@ -32,6 +32,13 @@ the same message commands. Keep the system back gesture free; picking a mention
 replaces the range at the caret without submitting. Use system keyboard activation
 and dismissal, and return to the composer for replies.
 
+Keep the Room’s New messages line with the first incoming row of the visit, not
+with the live read cursor. Opening uses native list positioning with context above
+the row, without animation. A drag, a specific jump or a return to latest wins.
+Read position is shared with other clients of the same Host identity. This visit is
+read-only: native visibility alone cannot prove a row behind a system menu was read.
+A watch replay, app activation or list layout must not clear desktop unread state.
+
 ## Motion inventory
 
 | Change | Motion and Reduce Motion |
