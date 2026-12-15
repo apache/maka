@@ -117,11 +117,9 @@ test('active Bot turn quote is detected as running and resolves only after turn 
   assert.equal(isRunningQuote(finishedQuote, 'bot-a', rows, 't1'), false);
   assert.equal(isRunningQuote(runningBotQuote, 'other-session', rows, 't1'), false);
 
-  // While t1 is running, positionOfQuote rejects quotes from t1.
   assert.equal(positionOfQuote(runningBotQuote, 'bot-a', rows, 't1'), null);
   assert.equal(positionOfQuote(runningMessageQuote, 'bot-a', rows, 't1'), null);
 
-  // Once t1 finishes (runningTurn = null), running state clears and positionOfQuote resolves to t1.
   assert.equal(isRunningQuote(runningBotQuote, 'bot-a', rows, null), false);
   assert.deepEqual(positionOfQuote(runningBotQuote, 'bot-a', rows, null), live(3));
   assert.deepEqual(positionOfQuote(runningMessageQuote, 'bot-a', rows, null), live(4));

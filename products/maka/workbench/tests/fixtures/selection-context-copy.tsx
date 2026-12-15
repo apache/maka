@@ -277,20 +277,6 @@ mount(() => {
   const botActionState = signal('idle');
   const botOpenedSide = signal('none');
   const botDraftQuotes = signal<QuoteRef[]>([]);
-  const botAnchorRows = [
-    {
-      position: { kind: 'live' as const, sequence: 1, fact: 'bf1', itemIndex: 0 },
-      field: 'body',
-      turnId: 't0',
-      messageId: 'u0',
-    },
-    {
-      position: { kind: 'live' as const, sequence: 2, fact: 'bf2', itemIndex: 0 },
-      field: 'tool_result',
-      turnId: 't1',
-      messageId: 'b1',
-    },
-  ];
   const botSideQuestions = [
     {
       id: 'side-matched',
@@ -808,7 +794,7 @@ mount(() => {
             canAskSelection={() =>
               assistantSideEnabled() &&
               !botDraftQuotes().some((q) =>
-                isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
               )
             }
             multiSelect={batchExport.selection}
@@ -828,7 +814,7 @@ mount(() => {
                   canAsk: () =>
                     assistantSideEnabled() &&
                     !botDraftQuotes().some((q) =>
-                      isRunningQuote(q, 's1', botAnchorRows, botActiveTurn() ? 't1' : null),
+                      isRunningQuote(q, 's1', [], botActiveTurn() ? 't1' : null),
                     ),
                   ask: (_row, passage) => {
                     if (rejectAssistantAsk()) return false;
