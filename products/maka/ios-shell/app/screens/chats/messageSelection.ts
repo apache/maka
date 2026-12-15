@@ -29,18 +29,19 @@ import {
 } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { literalText, type BodyFormat } from './bodyExport';
-import { finalReply, projectReply, shareBodyMenu } from './replyShare';
+import {
+  finalReply,
+  projectReply,
+  shareBodyMenu,
+  withinPreviewBudget,
+  type ExportMessage as Message,
+} from './replyShare';
 import { retainAvailable } from './selectionSnapshot';
 
 interface Turn {
   key: string;
   role: 'user' | 'assistant';
   bodies: readonly HistoryRow[];
-}
-
-interface Message {
-  id: string;
-  rows: readonly HistoryRow[];
 }
 
 function address(row: HistoryRow) {
@@ -53,8 +54,9 @@ function idOf(turn: Turn) {
   return turn.role === 'user' ? address(row) : (historyTurnKey(row.first) ?? '');
 }
 
-function unchanged(previous: Message, current: Message) {
+export function unchanged(previous: Message, current: Message | undefined) {
   return (
+    previous.id === current?.id &&
     previous.rows.length === current.rows.length &&
     current.rows.every((row, index) => {
       const old = previous.rows[index];
@@ -77,6 +79,7 @@ interface Selection {
 
 export function createMessageSelection(source: {
   generation(): number | undefined;
+  previewImage(rows: readonly HistoryRow[]): void;
   turns(): readonly Turn[];
   hasMoreBefore(): boolean;
   expanded(key: string): boolean;
@@ -140,7 +143,9 @@ export function createMessageSelection(source: {
     if (!current || current.busy) return;
     const picked = new Map(current.picked);
     if (!picked.delete(message.id)) {
-      if (!project(message, 'txt').trim()) {
+      // Defer large projections to the chosen text export. Picking a reply for PNG
+      // must not parse and join an unbounded document before the image size check.
+      if (withinPreviewBudget(message.rows) && !project(message, 'txt').trim()) {
         showToast(tr('No text to share.'));
         return;
       }
@@ -159,9 +164,9 @@ export function createMessageSelection(source: {
     if (!current || current.busy || !current.picked.size) return;
     const pending = { ...current, busy: true };
     state.set(pending);
-    const completed = await shareBodyMenu(tr('Share or export selection…'), (format) => {
-      if (state() !== pending || pending.generation !== source.generation()) return;
-      const { picked } = pending;
+    const { picked } = pending;
+    const single = picked.size === 1 ? picked.values().next().value : undefined;
+    const resolve = () => {
       const ordered = selectOrderedExportables(
         source.turns(),
         new Set(picked.keys()),
@@ -176,8 +181,22 @@ export function createMessageSelection(source: {
         showToast(tr('Source unavailable'));
         return;
       }
-      return ordered.map((turn) => project(picked.get(idOf(turn))!, format)).join('\n\n');
-    });
+      return ordered.map((turn) => picked.get(idOf(turn))!);
+    };
+    const completed = await shareBodyMenu(
+      tr('Share or export selection…'),
+      () => state() === pending && pending.generation === source.generation(),
+      (format) =>
+        resolve()
+          ?.map((message) => project(message, format))
+          .filter((text) => text.trim())
+          .join('\n\n'),
+      single?.rows[0].first.role === 'assistant'
+        ? () => {
+            if (resolve()) source.previewImage(single.rows);
+          }
+        : undefined,
+    );
     if (state() === pending) state.set(completed ? null : current);
   }
 
