@@ -37,6 +37,7 @@ import {
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
+import { hasLiquidGlass } from 'nsh/mobile';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { isPreviewableImage, isVideo } from '../../state/attachments';
@@ -45,6 +46,7 @@ import { Button, glassSurfaceStyle, Icon } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 
 function previewGlass(interactive = false) {
+  if (hasLiquidGlass) return glassSurfaceStyle(22, { interactive });
   return {
     ...glassSurfaceStyle(22, { interactive }),
     backgroundColor: token('image-viewer-glass'),
@@ -204,7 +206,9 @@ function PreviewBody(
             <Button
               accessibilityLabel={tr('Retry')}
               onPress={props.preview.retry}
-              activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+              activeStyle={
+                hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }
+              }
               style={{
                 ...previewGlass(true),
                 minHeight: spacing.rowMinHeight,
@@ -257,7 +261,11 @@ function PreviewBody(
                             action() === 'preview' ? tr('Loading…') : tr('Quick Look')
                           }
                           onPress={inputAction(quickLook, file())}
-                          activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+                          activeStyle={
+                            hasLiquidGlass
+                              ? undefined
+                              : { backgroundColor: token('image-viewer-pressed') }
+                          }
                           style={{
                             ...previewGlass(true),
                             minHeight: spacing.rowMinHeight,
@@ -473,7 +481,7 @@ function PreviewAction(props: {
       disabled={props.disabled}
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }}
       style={{
         ...previewGlass(true),
         minHeight: spacing.rowMinHeight,
@@ -552,7 +560,7 @@ function PreviewButton(props: { name: 'close' | 'trash'; label: string; onPress:
     <Button
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      activeStyle={{ backgroundColor: token('image-viewer-pressed') }}
+      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }}
       style={{
         ...previewGlass(true),
         width: spacing.rowMinHeight,

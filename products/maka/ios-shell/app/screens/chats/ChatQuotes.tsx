@@ -41,6 +41,7 @@ import {
   type TextViewImage,
   type TextViewImageContext,
 } from 'nsh/base';
+import { hasLiquidGlass } from 'nsh/mobile';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { formatCount, tr } from '../../locale';
@@ -54,7 +55,7 @@ import {
 import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
@@ -559,7 +560,9 @@ export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void
     <Button
       accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
       onPress={props.onPress}
-      activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+      activeStyle={
+        hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+      }
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),
         width: 44,
@@ -671,7 +674,7 @@ export function DraftQuoteStrip(props: {
             }
             disabled={props.disabled}
             onPress={() => (anchor && props.onLocate ? props.onLocate(anchor) : props.onShowAll())}
-            activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+            activeStyle={glassContentPressStyle()}
             style={{
               flex: 1,
               minWidth: 0,
@@ -694,7 +697,7 @@ export function DraftQuoteStrip(props: {
           onPress={() =>
             'reference' in item ? props.onRemoveQuote(item.id) : props.onRemoveLink(item.id)
           }
-          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+          activeStyle={glassContentPressStyle()}
           style={{
             width: 44,
             height: 44,
@@ -788,7 +791,7 @@ export function DraftQuoteStrip(props: {
         testID="chat-quote-overview"
         accessibilityLabel={tr('Quote') + ' · ' + pageLabel()}
         onPress={props.onShowAll}
-        activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        activeStyle={glassContentPressStyle()}
         style={{
           minWidth: 44,
           minHeight: 44,

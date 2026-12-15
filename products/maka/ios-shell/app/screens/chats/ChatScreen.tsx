@@ -45,7 +45,7 @@ import {
   untracked,
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
-import { InputAccessoryView } from 'nsh/mobile';
+import { hasLiquidGlass, InputAccessoryView } from 'nsh/mobile';
 import {
   approvalControls,
   approvalDetail,
@@ -125,6 +125,7 @@ import {
   ActionButton,
   ApprovalCard,
   BannerNotice,
+  glassContentPressStyle,
   glassSurfaceStyle,
   Icon,
   ScreenHeader,
@@ -3142,15 +3143,15 @@ export function ChatScreen(
           pressedAt = revision;
         }}
         onPress={pressPrimary}
-        activeStyle={{
-          backgroundColor: token(
-            glyph() === 'mic'
-              ? 'glass-pressed-bg'
-              : glyph() === 'stop'
-                ? 'glass-destructive-pressed-bg'
-                : 'glass-primary-pressed-bg',
-          ),
-        }}
+        activeStyle={
+          glyph() === 'mic'
+            ? glassContentPressStyle()
+            : {
+                backgroundColor: token(
+                  glyph() === 'stop' ? 'glass-destructive-pressed-bg' : 'glass-primary-pressed-bg',
+                ),
+              }
+        }
         style={{
           width: 36,
           height: 36,
@@ -3809,7 +3810,9 @@ export function ChatScreen(
                 testID="chat-latest"
                 accessibilityLabel={latestLabel()}
                 onPress={jumpToLatest}
-                activeStyle={{ backgroundColor: token('glass-action-pressed-bg') }}
+                activeStyle={
+                  hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+                }
                 style={{
                   ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
                   minWidth: spacing.rowMinHeight,
@@ -3894,7 +3897,9 @@ export function ChatScreen(
               <Button
                 accessibilityLabel={tr('Cancel dictation')}
                 onPress={dictation.cancel}
-                activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                activeStyle={
+                  hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                }
                 style={leadingButton()}
               >
                 <Icon name="close" size={20} color={token('glass-foreground')} />
@@ -3922,7 +3927,9 @@ export function ChatScreen(
                     void attachments?.pick(id);
                   else if (id === 'pending') openQueue();
                 }}
-                activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                activeStyle={
+                  hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                }
                 style={leadingButton()}
               >
                 <Icon
@@ -3938,7 +3945,8 @@ export function ChatScreen(
               onPress={!sideDraft?.busy() ? () => inputRef?.focus() : undefined}
               style={{
                 ...glassSurfaceStyle(24),
-                ...(sideDraft && { borderColor: token('primary'), borderWidth: 1 }),
+                ...(!hasLiquidGlass &&
+                  sideDraft && { borderColor: token('primary'), borderWidth: 1 }),
                 flex: 1,
                 minWidth: 0,
                 minHeight: composerMinHeight(),
@@ -4011,7 +4019,7 @@ export function ChatScreen(
                   <MenuButton
                     testID="chat-send-options"
                     accessibilityLabel={tr('More')}
-                    activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                    activeStyle={glassContentPressStyle()}
                     style={{
                       width: 44,
                       height: 44,
@@ -4106,7 +4114,9 @@ export function ChatScreen(
                   disabled={thinkingDisabled()}
                   onPress={() => (thinkingOpen() ? closeThinking() : openThinking())}
                   hitSlop={{ top: 4, bottom: 4 }}
-                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                  activeStyle={
+                    hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                  }
                   style={{
                     ...glassSurfaceStyle(18, { interactive: !thinkingDisabled() }),
                     minWidth: 44,
@@ -4161,7 +4171,9 @@ export function ChatScreen(
                     inputRef?.blur();
                     openFiles();
                   }}
-                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                  activeStyle={
+                    hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                  }
                   style={{
                     ...glassSurfaceStyle(18, { interactive: true }),
                     minWidth: 44,
@@ -4195,7 +4207,9 @@ export function ChatScreen(
                     closeThinking();
                     inputRef?.blur();
                   }}
-                  activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+                  activeStyle={
+                    hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }
+                  }
                   style={{
                     ...glassSurfaceStyle(18, { interactive: true }),
                     width: 36,

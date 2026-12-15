@@ -31,7 +31,7 @@ import {
 } from '../../state/attachments';
 import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
-import { Button, glassSurfaceStyle, Icon } from '../../ui';
+import { Button, glassContentPressStyle, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
 const attachmentStripGap = 8;
@@ -272,7 +272,7 @@ function AttachmentRow(props: {
           accessibilityLabel={tr('Preview {name}', { name: label() })}
           accessibilityHint={[size(), detail()].filter(Boolean).join(' · ')}
           onPress={() => props.onPreview(item(), zoomSource())}
-          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+          activeStyle={glassContentPressStyle()}
           style={{ ...summaryStyle, minHeight: 44, borderRadius: 8 }}
         >
           {summary()}
@@ -284,7 +284,7 @@ function AttachmentRow(props: {
           disabled={sharing()}
           onPress={() => void shareRecording()}
           style={buttonStyle}
-          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+          activeStyle={glassContentPressStyle()}
         >
           <Icon name="share" color={token('glass-foreground')} size={18} />
         </Button>
@@ -299,7 +299,7 @@ function AttachmentRow(props: {
             disabled={action() === 'pick' && !props.composer.canReplace()}
             onPress={() => props.composer.recover(item().key)}
             style={{ ...buttonStyle, maxWidth: 104 }}
-            activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+            activeStyle={glassContentPressStyle()}
           >
             <Text style={{ ...type.caption, color: token('glass-foreground') }}>
               {action() === 'retry' ? tr('Retry') : tr('Choose again')}
@@ -317,7 +317,7 @@ function AttachmentRow(props: {
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        activeStyle={glassContentPressStyle()}
       >
         <Icon name="close" color={token('glass-muted')} size={14} />
       </Button>
