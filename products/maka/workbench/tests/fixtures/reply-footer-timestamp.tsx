@@ -99,6 +99,20 @@ mount(() => {
     attachments: [],
   });
 
+  const localQuickAssistant = () => ({
+    key: 'a-local-quick',
+    messageId: 'a-local-quick',
+    field: 'body' as const,
+    role: 'assistant' as const,
+    text: 'Local quick reply answer',
+    timestamp: ts(19, 39),
+    replyInfo: {
+      modelId: 'local-model',
+      durationMs: 400,
+    },
+    attachments: [],
+  });
+
   const desktopBotMessages: BotTranscriptMessage[] = [
     {
       sequence: 1,
@@ -246,9 +260,23 @@ mount(() => {
           userScroll={() => {}}
           toolMaxHeight={() => 400}
         />
+        <MessageRow
+          item={localQuickAssistant}
+          ownerKey={() => 'a-local-quick'}
+          compactChat
+          localQuickReply
+          sessionId="s1"
+          through={() => 10}
+          previewImage={() => {}}
+          openLink={async () => {}}
+          userScroll={() => {}}
+          toolMaxHeight={() => 400}
+        />
         <BotReply
           messages={() => desktopBotMessages}
           sessionId="s1"
+          quote={() => true}
+          askBeside={() => true}
           openLink={async () => {}}
           userScroll={() => {}}
         />

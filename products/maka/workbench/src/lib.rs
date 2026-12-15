@@ -1558,14 +1558,36 @@ mod tests {
             !app.screen().matches("text:19:37").unwrap(),
             "empty BotReply must not render a footer timestamp"
         );
-        // Copy buttons exist for desktop assistant (1), compact assistant (1), bot text (1), bot choice (1),
-        // bot invalid-ts text (1), and compact bot (1) = 6 total; attachment-only BotReply must NOT add one.
-        app.wait_for("role:button[Copy message] >> nth=5").unwrap();
+        // Copy buttons exist for desktop assistant (1), compact assistant (1), localQuickReply (1),
+        // bot text (1), bot choice (1), bot invalid-ts text (1), and compact bot (1) = 7 total;
+        // attachment-only and empty BotReply rows must NOT add Copy/Quote/Ask beside buttons.
+        app.wait_for("role:button[Copy message] >> nth=6").unwrap();
         assert!(
             !app.screen()
-                .matches("role:button[Copy message] >> nth=6")
+                .matches("role:button[Copy message] >> nth=7")
                 .unwrap(),
             "attachment-only BotReply must not expose Copy message action"
+        );
+        app.wait_for("role:button[Quote message] >> nth=2").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Quote message] >> nth=3")
+                .unwrap(),
+            "attachment-only and empty BotReply rows must not expose Quote message action"
+        );
+        app.wait_for("role:button[Ask beside] >> nth=2").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=3")
+                .unwrap(),
+            "attachment-only and empty BotReply rows must not expose Ask beside action"
+        );
+
+        // localQuickReply renders CompactReplyFooter once without duplicating timestamps.
+        app.wait_for("text:19:39 · 0.4s · local-model").unwrap();
+        assert!(
+            !app.screen().matches("text:/19:39/ >> nth=1").unwrap(),
+            "localQuickReply must not render duplicate timestamps"
         );
 
         // Compact BotReply keeps CompactReplyFooter as the single timestamp source.

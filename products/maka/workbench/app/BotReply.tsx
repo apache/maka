@@ -35,7 +35,6 @@ import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
 import { isValidMessageTimestamp } from './messageTimeCore';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
-import { botReplyFooterVisibility } from './replyFooterCore';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
@@ -124,6 +123,7 @@ export function BotReply(props: {
           const hasText = () => isBotMessageExportable(message());
           const hasAttachments = () =>
             Boolean(props.sessionId && (message().attachments?.length ?? 0) > 0);
+          const hasContent = () => hasText() || hasAttachments() || Boolean(message().discovery);
           const timestamp = () => {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageTime(value) : '';
@@ -132,13 +132,8 @@ export function BotReply(props: {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
           };
-          const footer = () =>
-            botReplyFooterVisibility({
-              hasText: hasText(),
-              hasAttachments: hasAttachments(),
-              hasDiscoveryAction: Boolean(message().discovery && props.openInvestigation),
-              hasTimestamp: Boolean(timestamp()),
-            });
+          const showTimestamp = () => hasContent() && Boolean(timestamp());
+          const showFooter = () => hasText() || showTimestamp();
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
           const selectionId = () => botSelectionId(message().sequence);
@@ -542,7 +537,7 @@ export function BotReply(props: {
               <If
                 when={props.metrics}
                 else={
-                  <If when={footer().showFooter}>
+                  <If when={showFooter()}>
                     <View
                       class={
                         platform.idiom === 'terminal' || isTouchIdiom()
@@ -557,18 +552,16 @@ export function BotReply(props: {
                         gap: 4,
                         minWidth: 0,
                         marginLeft:
-                          platform.idiom === 'terminal' || !footer().usesCompactActionInset
-                            ? 0
-                            : compactCopyInset,
+                          platform.idiom === 'terminal' || !hasText() ? 0 : compactCopyInset,
                       }}
                     >
-                      <If when={footer().showActions}>
+                      <If when={hasText()}>
                         <LocalMessageCopy text={plainText} />
                       </If>
-                      <If when={footer().showActions && showExportButton()}>
+                      <If when={hasText() && showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
-                      <If when={footer().showActions && !!props.quote}>
+                      <If when={hasText() && !!props.quote}>
                         <IconButton
                           compact
                           label={quoteLabel()}
@@ -577,7 +570,7 @@ export function BotReply(props: {
                           {...quotePress}
                         />
                       </If>
-                      <If when={footer().showActions && !!props.askBeside}>
+                      <If when={hasText() && !!props.askBeside}>
                         <IconButton
                           compact
                           label={askLabel()}
@@ -586,10 +579,10 @@ export function BotReply(props: {
                           {...askPress}
                         />
                       </If>
-                      <If when={footer().showTimestamp}>
+                      <If when={showTimestamp()}>
                         <Text
                           tooltip={textTooltip(timestampTooltip)}
-                          style={{ color: C.muted, ...menuDetailTextStyle }}
+                          style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
                         >
                           {timestamp()}
                         </Text>

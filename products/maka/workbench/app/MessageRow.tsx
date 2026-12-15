@@ -47,7 +47,6 @@ import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
-import { formatReplyFooterMeta, shouldShowReplyFooterTimestamp } from './replyFooterCore';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { UserMessageBody } from './UserMessageBody';
 import {
@@ -622,16 +621,13 @@ export function MessageRow({
           return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
         };
         const showReplyTimestamp = () =>
-          shouldShowReplyFooterTimestamp({
-            replyActions: replyActions(),
-            quickDetails: quickDetails(),
-            compactFinalFooter: Boolean(compactChat && replyActions() && finalActions),
-          }) && Boolean(timestamp());
+          !(compactChat && replyActions() && finalActions) &&
+          (replyActions() || quickDetails()) &&
+          Boolean(timestamp());
         const replyFooterText = () =>
-          formatReplyFooterMeta([
-            showReplyTimestamp() ? timestamp() : '',
-            quickDetails() ? replyDetails(row()) : '',
-          ]);
+          [showReplyTimestamp() ? timestamp() : '', quickDetails() ? replyDetails(row()) : '']
+            .filter(Boolean)
+            .join(' · ');
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
@@ -919,7 +915,7 @@ export function MessageRow({
                                   tooltip={textTooltip(() =>
                                     showReplyTimestamp() ? timestampTooltip() : undefined,
                                   )}
-                                  style={{ color: C.muted, ...menuDetailTextStyle }}
+                                  style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
                                 >
                                   {replyFooterText()}
                                 </Text>
