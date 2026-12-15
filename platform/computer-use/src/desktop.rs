@@ -18,14 +18,20 @@
  */
 
 use maka_agent_facts::tools::ToolError;
-use maka_capabilities::computer::BrowserConnection;
+use maka_capabilities::computer::{BrowserConnection, Desktop as Destination};
 use std::{path::PathBuf, sync::OnceLock};
+#[cfg(any(target_os = "linux", all(windows, feature = "native-desktop")))]
+mod bridge;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 pub(crate) mod worker;
 pub fn bootstrap() -> Option<std::process::ExitCode> {
     #[cfg(all(feature = "native-desktop", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(worker::ENTRY)) {
         return worker::bootstrap(&std::env::args_os().skip(2).collect::<Vec<_>>());
+    }
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(bridge::ENTRY)) {
+        return Some(bridge::worker());
     }
     None
 }
@@ -112,14 +118,19 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 #[cfg(all(feature = "native-desktop", target_os = "macos"))]
 mod steps;
+#[cfg(all(feature = "native-desktop", any(windows, target_os = "linux")))]
+#[path = "desktop/native.rs"]
+mod steps;
 
 pub struct Session {
     #[cfg(feature = "native-desktop")]
     browsers: crate::browser::Browsers,
     #[cfg(feature = "native-desktop")]
     cursor: Arc<crate::cursor::Spec>,
-    #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+    #[cfg(feature = "native-desktop")]
     desktop: Arc<std::sync::Mutex<steps::Desktop>>,
+    #[cfg(target_os = "linux")]
+    bridge: bridge::Client,
     pub preview: PreviewRegistry,
     pub epoch: NativeEpochId,
 }
@@ -143,8 +154,10 @@ impl Session {
             ),
             #[cfg(feature = "native-desktop")]
             cursor,
-            #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+            #[cfg(feature = "native-desktop")]
             desktop: Default::default(),
+            #[cfg(target_os = "linux")]
+            bridge: Default::default(),
             preview,
             epoch,
         }
@@ -192,11 +205,31 @@ impl Session {
     }
     pub async fn desktop(
         &self,
+        destination: Destination,
         request: DesktopRequest,
         safety: Arc<dyn crate::Safety>,
         cancel: CancellationToken,
     ) -> Result<Value, ToolError> {
-        #[cfg(all(feature = "native-desktop", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
+        if destination == Destination::Windows {
+            return Err(failed("Windows desktop requires WSL"));
+        }
+        #[cfg(windows)]
+        let _ = destination;
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(feature = "native-desktop")]
+            let auto_windows = destination == Destination::Auto && platform_linux::is_wsl();
+            #[cfg(not(feature = "native-desktop"))]
+            let auto_windows = destination == Destination::Auto;
+            if destination == Destination::Windows || auto_windows {
+                return self
+                    .bridge
+                    .run(request, safety, cancel, &self.preview, self.epoch)
+                    .await;
+            }
+        }
+        #[cfg(feature = "native-desktop")]
         {
             let desktop = self.desktop.clone();
             let preview = self.preview.clone();
@@ -211,7 +244,7 @@ impl Session {
             .await
             .map_err(failed)?
         }
-        #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
+        #[cfg(not(feature = "native-desktop"))]
         {
             let _ = (request, safety, cancel);
             Err(failed(
@@ -221,6 +254,8 @@ impl Session {
     }
     pub async fn close(&mut self) -> Result<(), ToolError> {
         self.preview.close();
+        #[cfg(target_os = "linux")]
+        self.bridge.close().await?;
         #[cfg(feature = "native-desktop")]
         self.browsers.close(&self.cursor).await?;
         Ok(())

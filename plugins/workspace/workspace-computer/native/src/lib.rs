@@ -180,18 +180,15 @@ impl Computer {
                 return Err(failed("Run ended"));
             }
             let mut value = if name == "desktop" {
-                if self.configuration.desktop == maka_capabilities::computer::Desktop::Windows
-                    && !cfg!(target_os = "windows")
-                {
-                    return Err(failed("Windows desktop requires a Windows driver"));
-                }
                 let request: api::DesktopRequest = serde_json::from_value(input).map_err(failed)?;
                 let required = maka_computer_use::system_permission::required(&request);
                 if !required.is_empty() && maka_computer_use::system_permission::supported() {
                     system_permission::ensure(self, &call, basis, required, &operation, &cancel)
                         .await?;
                 }
-                native.desktop(request, safety, cancel.clone()).await?
+                native
+                    .desktop(self.configuration.desktop, request, safety, cancel.clone())
+                    .await?
             } else {
                 use maka_computer_use as cua;
                 let request: api::BrowserRequest = serde_json::from_value(input).map_err(failed)?;

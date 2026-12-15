@@ -20,16 +20,17 @@
 use futures_util::future::BoxFuture;
 use maka_agent_facts::tools::ToolError;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Evidence {
-    pub action: &'static str,
+    #[serde(deserialize_with = "action")]
+    pub action: Action,
     pub application: String,
     pub role: String,
     pub name: String,
     pub keys: String,
     pub secure: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Decision {
     Allow,
     Confirm,
@@ -40,3 +41,15 @@ pub trait Safety: Send + Sync {
     fn assess<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<Decision, ToolError>>;
     fn confirm<'a>(&'a self, evidence: &'a Evidence) -> BoxFuture<'a, Result<bool, ToolError>>;
 }
+
+fn action<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let action = <String as serde::Deserialize>::deserialize(d)?;
+    [
+        "open", "type", "submit", "press", "click", "scroll", "drag", "modifier",
+    ]
+    .into_iter()
+    .find(|v| *v == action)
+    .ok_or_else(|| serde::de::Error::custom("Invalid Desktop action"))
+}
+
+type Action = &'static str;

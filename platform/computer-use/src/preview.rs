@@ -19,7 +19,7 @@
 
 //! Ephemeral presentation capabilities, independent of agent observation identities.
 
-#[cfg(feature = "native-desktop")]
+#[cfg(any(feature = "native-desktop", target_os = "linux"))]
 use crate::NativeEpochId;
 use crate::{AuthorizationFuture, BrowserAccess, BrowserEffectScope};
 use maka_agent_facts::tools::ToolError;
@@ -166,9 +166,9 @@ pub(crate) trait Capture: Send + Sync {
         None
     }
 
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     fn as_any(&self) -> &dyn std::any::Any;
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     fn same_source(&self, other: &dyn Capture) -> bool;
     fn authorize(
         &self,
@@ -189,7 +189,7 @@ pub(crate) trait Capture: Send + Sync {
 }
 struct Entry {
     target: PreviewTarget,
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     epoch: NativeEpochId,
     key: String,
     capture: Arc<dyn Capture>,
@@ -236,7 +236,7 @@ impl PreviewRegistry {
     pub fn current_mode(&self) -> Option<StageMode> {
         self.state.lock().unwrap().mode
     }
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     pub(crate) fn mode(&self, mode: StageMode) {
         let mut state = self.state.lock().unwrap();
         if state.mode != Some(mode) {
@@ -262,7 +262,7 @@ impl PreviewRegistry {
         state.revision += 1;
         self.changed.send_replace(state.revision);
     }
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     pub(crate) fn register(
         &self,
         epoch: NativeEpochId,
@@ -336,7 +336,7 @@ impl PreviewRegistry {
         });
         self.publish(&mut state);
     }
-    #[cfg(feature = "native-desktop")]
+    #[cfg(any(feature = "native-desktop", target_os = "linux"))]
     pub(crate) fn remove(&self, epoch: NativeEpochId, key: &str) {
         let mut state = self.state.lock().unwrap();
         if let Some(index) = state

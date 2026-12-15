@@ -1,0 +1,895 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::*;
+use crate::{
+    Decision, Evidence, Safety,
+    preview::{self, PreviewKind, PreviewSubject},
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use maka_workspace_api::computer::{
+    Button, DesktopObserve as Include, DesktopStep as Step, DesktopTarget, StageMode, Target,
+};
+use serde_json::json;
+use std::{collections::HashMap, time::Duration};
+use tokio::runtime::Handle;
+
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod os;
+
+type Point = [i32; 2];
+#[derive(Clone, Copy, PartialEq)]
+struct Geometry {
+    origin: Point,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+impl Geometry {
+    fn local(self, [x, y]: Point) -> [f64; 2] {
+        [
+            (x - self.origin[0]) as f64 / self.scale,
+            (y - self.origin[1]) as f64 / self.scale,
+        ]
+    }
+    fn screen(self, [x, y]: [f64; 2]) -> Result<Point> {
+        ensure!(
+            x >= 0. && y >= 0. && x < self.width as f64 && y < self.height as f64,
+            "Point outside frame"
+        );
+        Ok([
+            self.origin[0] + (x * self.scale).round() as i32,
+            self.origin[1] + (y * self.scale).round() as i32,
+        ])
+    }
+    fn center(self) -> Point {
+        self.screen([self.width as f64 / 2., self.height as f64 / 2.])
+            .unwrap()
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    id: u64,
+    pid: u32,
+    app: String,
+}
+struct Window {
+    owner: Identity,
+    title: String,
+    visible: bool,
+    geometry: Geometry,
+}
+struct Element {
+    handle: os::HandleId,
+    role: String,
+    name: String,
+    secure: bool,
+    focused: bool,
+    enabled: bool,
+    bounds: [i32; 4],
+}
+impl Element {
+    fn center(&self) -> Point {
+        let [x, y, w, h] = self.bounds;
+        [x + w / 2, y + h / 2]
+    }
+    fn contains(&self, [px, py]: Point) -> bool {
+        let [x, y, w, h] = self.bounds;
+        px >= x && py >= y && px < x + w && py < y + h
+    }
+}
+impl Identity {
+    fn key(&self) -> String {
+        if self.id == 0 {
+            "screen".into()
+        } else {
+            format!("w{}", self.id)
+        }
+    }
+    fn resolve(target: Option<DesktopTarget>, current: Option<&Self>) -> Result<Self> {
+        let (app, id) = match target {
+            None => {
+                if let Some(id) = current {
+                    return Ok(id.clone());
+                }
+                (None, os::front()?)
+            }
+            Some(DesktopTarget::Name(name)) if name == "screen" => {
+                return Ok(Self {
+                    id: 0,
+                    pid: 0,
+                    app: name,
+                });
+            }
+            Some(DesktopTarget::Name(name)) => {
+                match name.strip_prefix('w').and_then(|s| s.parse().ok()) {
+                    Some(n) => (None, Some(n)),
+                    None => (Some(name), None),
+                }
+            }
+            Some(DesktopTarget::Window { app, window_id }) => (app, window_id.map(u64::from)),
+        };
+        let owner = os::windows(None)?
+            .into_iter()
+            .find(|w| {
+                id.map_or(w.visible, |id| w.owner.id == id)
+                    && app
+                        .as_ref()
+                        .is_none_or(|a| a.eq_ignore_ascii_case(&w.owner.app))
+            })
+            .context("No matching window")?
+            .owner;
+        owner.check()?;
+        Ok(owner)
+    }
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.pid != std::process::id() && !self.app.eq_ignore_ascii_case("maka"),
+            "Maka controls are protected"
+        );
+        Ok(())
+    }
+    fn geometry(&self) -> Result<Geometry> {
+        if self.id == 0 {
+            return os::screen();
+        }
+        os::geometry(self)
+    }
+    fn capture(&self, rect: Option<[u32; 4]>) -> Result<(Vec<u8>, Geometry, u32, u32)> {
+        let g = self.geometry()?;
+        let bytes = os::capture(self)?;
+        ensure!(g == self.geometry()?, "Window changed during capture");
+        let mut image = image::load_from_memory(&bytes)?;
+        if image.width() != g.width || image.height() != g.height {
+            image = image.resize_exact(g.width, g.height, image::imageops::FilterType::Triangle)
+        }
+        if let Some([x, y, w, h]) = rect {
+            ensure!(
+                w > 0
+                    && h > 0
+                    && x.checked_add(w).is_some_and(|a| a <= g.width)
+                    && y.checked_add(h).is_some_and(|a| a <= g.height),
+                "Crop outside frame"
+            );
+            image = image.crop_imm(x, y, w, h)
+        }
+        let mut jpeg = vec![];
+        let rgb = image.into_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb)?;
+        Ok((jpeg, g, rgb.width(), rgb.height()))
+    }
+}
+impl preview::Capture for Identity {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn same_source(&self, other: &dyn preview::Capture) -> bool {
+        other.as_any().downcast_ref() == Some(self)
+    }
+    fn authorize(
+        &self,
+        a: Arc<dyn preview::PreviewAuthority>,
+        stop: CancellationToken,
+    ) -> crate::AuthorizationFuture {
+        a.authorize(PreviewSubject::Native, stop)
+    }
+    fn capture(
+        &self,
+        a: Arc<dyn preview::PreviewAuthority>,
+        stop: CancellationToken,
+    ) -> preview::CaptureFuture {
+        let id = self.clone();
+        Box::pin(async move {
+            a.authorize(PreviewSubject::Native, stop.clone()).await?;
+            let (jpeg, ..) = tokio::task::spawn_blocking(move || id.capture(None))
+                .await
+                .map_err(failed)?
+                .map_err(failed)?;
+            a.authorize(PreviewSubject::Native, stop).await?;
+            preview::normalize(jpeg).await
+        })
+    }
+    fn present(
+        &self,
+        a: Arc<dyn preview::ForegroundAuthority>,
+        _: preview::PresentationArea,
+        stop: CancellationToken,
+    ) -> preview::PresentationFuture {
+        let id = self.clone();
+        Box::pin(async move {
+            a.authorize(PreviewSubject::Native, stop.clone()).await?;
+            tokio::task::spawn_blocking(move || {
+                id.geometry().map_err(failed)?;
+                if stop.is_cancelled() {
+                    return Err(failed("Presentation cancelled"));
+                }
+                if id.id != 0 {
+                    os::activate(&id).map_err(failed)?
+                }
+                Ok(preview::PresentationResult::Requested {
+                    details: json!({"pid":id.pid}),
+                })
+            })
+            .await
+            .map_err(failed)?
+        })
+    }
+}
+
+fn inventory(apps: bool) -> Result<Value> {
+    if apps {
+        return Ok(Value::Array(
+            os::apps()
+                .into_iter()
+                .map(|a| json!({"app":a.name,"id":a.bundle_id}))
+                .collect(),
+        ));
+    }
+    let windows = os::windows(None)?
+        .into_iter()
+        .map(|w| {
+            json!({
+                "app":w.owner.app, "title":w.title, "windowId":w.owner.id,
+                "target":w.owner.key(), "visible":w.visible
+            })
+        })
+        .collect();
+    Ok(Value::Array(windows))
+}
+struct ContextState {
+    front: Option<u64>,
+    siblings: Vec<u64>,
+}
+impl ContextState {
+    fn read(id: &Identity) -> Result<Self> {
+        Ok(Self {
+            front: os::front()?,
+            siblings: if id.id == 0 {
+                vec![]
+            } else {
+                os::siblings(id.pid)
+            },
+        })
+    }
+    fn change(&self, new: &Self) -> Option<&'static str> {
+        if new.siblings.iter().any(|w| !self.siblings.contains(w)) {
+            Some("dialog_opened")
+        } else if self.front != new.front {
+            Some("front_window_changed")
+        } else {
+            None
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Desktop {
+    current: Option<Identity>,
+    observation: Option<String>,
+    geometry: Option<Geometry>,
+    refs: HashMap<u64, os::HandleId>,
+    next: u64,
+    cursor: crate::cursor::Host,
+}
+struct Input {
+    evidence: Evidence,
+    point: Point,
+    end: Option<Point>,
+    geometry: Geometry,
+}
+impl Desktop {
+    fn observe(
+        &mut self,
+        id: &Identity,
+        include: Include,
+        rect: Option<[u32; 4]>,
+        reply: &mut Value,
+    ) -> Result<()> {
+        let g = if include != Include::Ax {
+            let (jpeg, g, width, height) = id.capture(rect)?;
+            reply["frame"] = json!({"width":width,"height":height,"image":STANDARD.encode(jpeg)});
+            g
+        } else {
+            id.geometry()?
+        };
+        self.refs.clear();
+        if include != Include::Screenshot && id.id != 0 {
+            let mut elements = vec![];
+            for el in os::elements(id)? {
+                let point = g.local(el.center());
+                if !el.enabled || el.bounds[2] <= 0 || el.bounds[3] <= 0 || g.screen(point).is_err()
+                {
+                    continue;
+                }
+                self.next += 1;
+                self.refs.insert(self.next, el.handle);
+                elements.push(json!({"id":format!("@{}",self.next),"role":el.role,"name":el.name,"point":point}))
+            }
+            reply["elements"] = Value::Array(elements);
+        }
+        self.geometry = Some(g);
+        self.observation = Some(uuid::Uuid::new_v4().to_string());
+        reply["observation"] = json!(self.observation);
+        Ok(())
+    }
+    fn prepare(&self, id: &Identity, g: Geometry, step: &Step, held: &[String]) -> Result<Input> {
+        let (action, keys, target, to) = match step {
+            Step::Click { target, .. } => ("click", String::new(), Some(target), None),
+            Step::Drag { from, to } => ("drag", String::new(), Some(from), Some(to)),
+            Step::Type { target, submit, .. } => (
+                if *submit { "submit" } else { "type" },
+                String::new(),
+                target.as_ref(),
+                None,
+            ),
+            Step::Scroll { target, .. } => ("scroll", String::new(), target.as_ref(), None),
+            Step::Press { keys, .. } => (
+                "press",
+                if held.is_empty() {
+                    keys.clone()
+                } else {
+                    format!("{}+{keys}", held.join("+"))
+                },
+                None,
+                None,
+            ),
+            Step::Hold { target } => {
+                let key = target.to_ascii_lowercase();
+                let action = match key.as_str() {
+                    "mouse_left" | "mouse_right" | "mouse_middle" => "click",
+                    "ctrl" | "control" | "shift" | "alt" | "option" | "cmd" | "win" | "super"
+                    | "meta" => "modifier",
+                    _ => bail!("Hold requires a modifier or mouse button"),
+                };
+                (action, key, None, None)
+            }
+            _ => unreachable!(),
+        };
+        let actual;
+        let window = if id.id == 0 {
+            let front = os::front()?;
+            let hit = match target {
+                Some(Target::Point(p)) => Some(g.screen(*p)?),
+                _ if action == "click" || action == "scroll" => Some(g.center()),
+                _ => None,
+            };
+            actual = os::windows(None)?
+                .into_iter()
+                .find(|w| {
+                    w.visible
+                        && hit.map_or(Some(w.owner.id) == front, |p| {
+                            w.geometry.screen(w.geometry.local(p)).is_ok()
+                        })
+                })
+                .context("No screen target")?
+                .owner;
+            actual.check()?;
+            &actual
+        } else {
+            id
+        };
+        let tree = os::elements(window)?;
+        let resolve = |t: &Target| -> Result<(Point, Option<&Element>)> {
+            match t {
+                Target::Point(p) => {
+                    let point = g.screen(*p)?;
+                    let el = tree.iter().rev().find(|el| el.contains(point));
+                    Ok((point, el))
+                }
+                Target::Id(_) => {
+                    let handle = t
+                        .id()
+                        .and_then(|i| self.refs.get(&i))
+                        .context("Stale element")?;
+                    let el = tree
+                        .iter()
+                        .find(|el| el.enabled && &el.handle == handle)
+                        .context("Element unavailable")?;
+                    let p = el.center();
+                    g.screen(g.local(p))?;
+                    Ok((p, Some(el)))
+                }
+            }
+        };
+        let (point, el) = match target {
+            Some(t) => resolve(t)?,
+            None if action == "click" || action == "scroll" => (
+                g.center(),
+                tree.iter().rev().find(|e| e.contains(g.center())),
+            ),
+            None => (g.center(), tree.iter().find(|e| e.focused)),
+        };
+        let evidence = Evidence {
+            action,
+            keys,
+            application: window.app.clone(),
+            role: el.map(|e| e.role.clone()).unwrap_or_default(),
+            name: el.map(|e| e.name.clone()).unwrap_or_default(),
+            secure: el.is_some_and(|e| e.secure),
+        };
+        Ok(Input {
+            evidence,
+            point,
+            end: to.map(resolve).transpose()?.map(|v| v.0),
+            geometry: g,
+        })
+    }
+}
+
+fn wait(cancel: &CancellationToken, ms: u64) -> Result<()> {
+    Handle::current().block_on(async {
+        tokio::select! {biased;
+            _=cancel.cancelled()=>bail!("Cancelled"),
+            _=tokio::time::sleep(Duration::from_millis(ms))=>Ok(())
+        }
+    })
+}
+#[derive(Default)]
+struct HeldState {
+    device: os::Device,
+    keys: Vec<String>,
+}
+impl HeldState {
+    fn down(&mut self, key: &str, point: Point) -> Result<()> {
+        ensure!(!self.keys.iter().any(|k| k == key), "Input already held");
+        self.device.edge(key, point, true)?;
+        self.keys.push(key.into());
+        Ok(())
+    }
+    fn release(&mut self, key: &str) -> Result<()> {
+        let index = self
+            .keys
+            .iter()
+            .position(|k| k == key)
+            .context("Input not held")?;
+        self.device.edge(key, [0, 0], false)?;
+        self.keys.remove(index);
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<()> {
+        let mut errors = vec![];
+        for key in self.keys.drain(..).rev() {
+            if let Err(e) = self.device.edge(&key, [0, 0], false) {
+                errors.push(e.to_string())
+            }
+        }
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        Ok(())
+    }
+    fn dispatch(&mut self, step: &Step, input: &Input, cancel: &CancellationToken) -> Result<()> {
+        let p = input.point;
+        match step {
+            Step::Click { button, count, .. } => os::click(p, *button, count.unwrap_or(1)),
+            Step::Type {
+                text,
+                clear,
+                submit,
+                target,
+            } => {
+                let front = os::front()?;
+                let check = || -> Result<()> {
+                    ensure!(!cancel.is_cancelled(), "Cancelled");
+                    ensure!(os::front()? == front, "Foreground changed during typing");
+                    Ok(())
+                };
+                if target.is_some() {
+                    os::click(p, Button::Left, 1)?;
+                    check()?;
+                }
+                if *clear {
+                    os::press("ctrl+a")?;
+                    check()?;
+                    if text.is_empty() {
+                        os::press("backspace")?
+                    }
+                }
+                if !text.is_empty() {
+                    os::type_text(text)?
+                }
+                if *submit {
+                    check()?;
+                    os::press("enter")?
+                }
+                Ok(())
+            }
+            Step::Press {
+                keys,
+                duration_ms: None,
+            } => os::press(keys),
+            Step::Press {
+                keys,
+                duration_ms: Some(ms),
+            } => {
+                let keys = keys.to_ascii_lowercase();
+                ensure!(!keys.contains("mouse_"), "Press requires a keyboard key");
+                for k in keys.split('+') {
+                    self.down(k, p)?
+                }
+                wait(cancel, *ms)?;
+                for k in keys.split('+').rev() {
+                    self.release(k)?
+                }
+                Ok(())
+            }
+            Step::Hold { target } => self.down(&target.to_ascii_lowercase(), p),
+            Step::Scroll { dx, dy, .. } => os::scroll(p, *dx, *dy),
+            Step::Drag { .. } => os::drag(p, input.end.unwrap()),
+            _ => unreachable!(),
+        }
+    }
+}
+impl Drop for HeldState {
+    fn drop(&mut self) {
+        if let Err(e) = self.clear() {
+            tracing::error!("Failed to release input: {e}")
+        }
+    }
+}
+
+static DEVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+impl Desktop {
+    pub(super) fn run(
+        &mut self,
+        mut request: DesktopRequest,
+        safety: Arc<dyn Safety>,
+        cancel: CancellationToken,
+        preview: PreviewRegistry,
+        epoch: NativeEpochId,
+        cursor: &crate::cursor::Spec,
+    ) -> Result<Value, ToolError> {
+        if request.steps.len() > 6 {
+            return Err(failed("Desktop accepts at most six steps"));
+        }
+        let rt = Handle::current();
+        let cancel = cancel.child_token();
+        let mut results = vec![];
+        let mut stop = None;
+        let mut unknown = None;
+        let mut error = None;
+        let mut include = request.observe;
+        let mut rect = None;
+        let mut held = HeldState::default();
+        let mut lock = None;
+        #[cfg(windows)]
+        let mut monitor = None;
+        let mut state = None;
+        let mut initial_geometry = None;
+        let mut target = None;
+        let mut sent = false;
+        let work = (|| -> Result<()> {
+            while let Some(step) = request.steps.pop_front() {
+                if cancel.is_cancelled() {
+                    stop = Some("cancelled");
+                    break;
+                }
+                if matches!(step, Step::Apps | Step::Windows) {
+                    results.push(inventory(matches!(step, Step::Apps))?);
+                    continue;
+                }
+                if let Step::Open { app } = step {
+                    if target.is_some() {
+                        stop = Some("open_requires_new_batch");
+                        break;
+                    }
+                    let info = os::apps()
+                        .into_iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&app) || a.bundle_id == app)
+                        .context("Unknown application")?;
+                    let evidence = Evidence {
+                        action: "open",
+                        application: info.name.clone(),
+                        role: String::new(),
+                        name: String::new(),
+                        keys: String::new(),
+                        secure: false,
+                    };
+                    if rt.block_on(safety.assess(&evidence))? != Decision::Allow {
+                        stop = Some("denied");
+                        break;
+                    }
+                    ensure!(!cancel.is_cancelled(), "Cancelled");
+                    sent = true;
+                    let pid = os::launch(&info)?;
+                    sent = false;
+                    results.push(json!({"pid":pid,"app":info.name}));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                    loop {
+                        let window = os::windows(None)?.into_iter().find(|w| {
+                            w.visible && (Some(w.owner.pid) == pid || os::owns(&info, &w.owner))
+                        });
+                        if let Some(w) = window {
+                            w.owner.check()?;
+                            results.last_mut().unwrap()["pid"] = json!(w.owner.pid);
+                            target = Some(w.owner);
+                            stop = Some("window_changed");
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            stop = Some("window_unavailable");
+                            break;
+                        }
+                        wait(&cancel, 100)?;
+                    }
+                    break;
+                }
+                if target.is_none() {
+                    let id = Identity::resolve(request.target.take(), self.current.as_ref())?;
+                    state = Some(ContextState::read(&id)?);
+                    target = Some(id);
+                    if request.observation.is_some()
+                        && (self.current != target || self.observation != request.observation)
+                    {
+                        stop = Some("stale_observation");
+                        break;
+                    }
+                }
+                let id = target.as_ref().unwrap();
+                let context = state.as_mut().unwrap();
+                let g = match id.geometry() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        stop = Some("window_closed");
+                        return Err(e);
+                    }
+                };
+                let coords = matches!(
+                    step,
+                    Step::Inspect { .. }
+                        | Step::Click {
+                            target: Target::Point(_),
+                            ..
+                        }
+                        | Step::Type {
+                            target: Some(Target::Point(_)),
+                            ..
+                        }
+                        | Step::Scroll {
+                            target: Some(Target::Point(_)),
+                            ..
+                        }
+                        | Step::Drag {
+                            from: Target::Point(_),
+                            ..
+                        }
+                        | Step::Drag {
+                            to: Target::Point(_),
+                            ..
+                        }
+                );
+                let initial = initial_geometry.get_or_insert_with(|| {
+                    if self.current.as_ref() == Some(id) {
+                        self.geometry.unwrap_or(g)
+                    } else {
+                        g
+                    }
+                });
+                if coords && *initial != g {
+                    stop = Some("geometry_changed");
+                    break;
+                }
+                match step {
+                    Step::Observe { include: i } => {
+                        include = i;
+                        rect = None;
+                    }
+                    Step::Inspect { rect: r } => {
+                        include = Include::Screenshot;
+                        rect = Some(r)
+                    }
+                    Step::Wait { ms } => wait(&cancel, ms)?,
+                    Step::Release { ref target } => held.release(&target.to_ascii_lowercase())?,
+                    _ => {
+                        if self.current.as_ref() != Some(id) {
+                            self.refs.clear()
+                        }
+                        let input = match self.prepare(id, g, &step, &held.keys) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                stop = Some("element_unavailable");
+                                return Err(e);
+                            }
+                        };
+                        match rt.block_on(safety.assess(&input.evidence))? {
+                            Decision::Deny => {
+                                stop = Some("denied");
+                                break;
+                            }
+                            Decision::HandOver => {
+                                stop = Some("hand_over");
+                                break;
+                            }
+                            Decision::Confirm => {
+                                if !held.keys.is_empty() {
+                                    stop = Some("confirmation_requires_separate_step");
+                                    break;
+                                }
+                                if !rt.block_on(safety.confirm(&input.evidence))? {
+                                    stop = Some("denied");
+                                    break;
+                                }
+                                let now = self.prepare(id, id.geometry()?, &step, &[])?;
+                                if now.evidence != input.evidence
+                                    || now.point != input.point
+                                    || now.geometry != input.geometry
+                                    || now.end != input.end
+                                {
+                                    stop = Some("target_changed");
+                                    break;
+                                }
+                            }
+                            Decision::Allow => {}
+                        }
+                        if lock.is_none() {
+                            lock = Some(rt.block_on(async {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => bail!("Cancelled"),
+                                    guard = DEVICE.lock() => Ok(guard),
+                                }
+                            })?);
+                            #[cfg(windows)]
+                            if monitor.is_none() {
+                                monitor = Some(os::listen(cancel.clone())?);
+                            }
+                        }
+                        use cursor_overlay::CursorAction as Cue;
+                        let action = match step {
+                            Step::Click { .. } => Cue::Click,
+                            Step::Type { .. } => Cue::Text,
+                            Step::Drag { .. } => Cue::Drag,
+                            Step::Scroll { .. } => Cue::Scroll,
+                            _ => Cue::Key,
+                        };
+                        if let Err(e) = rt.block_on(self.cursor.update(
+                            cursor,
+                            Some(input.point.map(f64::from)),
+                            action,
+                            (id.id != 0).then_some(id.id),
+                        )) {
+                            tracing::warn!("Cursor unavailable: {e}")
+                        }
+                        if let Some(reason) = context.change(&ContextState::read(id)?) {
+                            stop = Some(reason);
+                            break;
+                        }
+                        ensure!(!cancel.is_cancelled(), "Cancelled");
+                        if id.id != 0 && context.front != Some(id.id) {
+                            os::activate(id)?;
+                            context.front = Some(id.id);
+                        }
+                        if os::front()? != context.front {
+                            stop = Some("front_window_changed");
+                            break;
+                        }
+                        if id.geometry()? != g {
+                            stop = Some("geometry_changed");
+                            break;
+                        }
+                        ensure!(!cancel.is_cancelled(), "Cancelled");
+                        sent = true;
+                        held.dispatch(&step, &input, &cancel)?;
+                        sent = false;
+                    }
+                }
+                results.push(Value::Null);
+                if held.keys.is_empty() {
+                    lock.take();
+                }
+                if matches!(
+                    step,
+                    Step::Click { .. } | Step::Press { .. } | Step::Type { .. } | Step::Drag { .. }
+                ) {
+                    wait(&cancel, 35)?
+                }
+                if let Some(reason) = context.change(&ContextState::read(id)?) {
+                    stop = Some(reason);
+                    break;
+                }
+            }
+            if target.is_none() && results.is_empty() && stop.is_none() {
+                target = Some(Identity::resolve(
+                    request.target.take(),
+                    self.current.as_ref(),
+                )?);
+                if request.observation.is_some()
+                    && (self.current != target || self.observation != request.observation)
+                {
+                    stop = Some("stale_observation")
+                }
+            }
+            Ok(())
+        })();
+        let releases = held.clear();
+        drop(lock);
+        #[cfg(windows)]
+        let stopped = monitor.map(|m| m.close()).transpose();
+        if let Err(e) = rt.block_on(self.cursor.remove(&cursor.id)) {
+            tracing::warn!("Cursor cleanup failed: {e}")
+        }
+        releases.map_err(|e| ToolError::CleanupUnconfirmed(e.to_string()))?;
+        #[cfg(windows)]
+        stopped.map_err(ToolError::CleanupUnconfirmed)?;
+        if let Err(e) = work {
+            error = Some(e.to_string());
+            unknown = sent.then_some(results.len());
+            stop.get_or_insert(if cancel.is_cancelled() {
+                "cancelled"
+            } else if target.is_none() {
+                "window_unavailable"
+            } else {
+                "input_failed"
+            });
+        }
+        if cancel.is_cancelled() {
+            stop = Some("cancelled")
+        }
+        let executed = results.len();
+        let mut reply =
+            json!({"executed":executed,"results":results,"elements":[],"unknownStep":unknown});
+        if let Some(mut id) = target {
+            if matches!(
+                stop,
+                Some("dialog_opened" | "front_window_changed" | "window_closed")
+            ) && let Ok(front) = Identity::resolve(None, None)
+            {
+                id = front;
+                rect = None
+            }
+            if self.current.as_ref() != Some(&id) {
+                self.refs.clear();
+                self.geometry = None;
+                self.observation = None;
+            }
+            let key = id.key();
+            reply["target"] = json!(key);
+            if stop == Some("window_closed") && self.current.as_ref() == Some(&id) {
+                preview.remove(epoch, &key);
+                self.current = None;
+            } else if !matches!(stop, Some("cancelled" | "denied" | "hand_over")) {
+                preview.register(
+                    epoch,
+                    key,
+                    PreviewKind::App,
+                    id.app.clone(),
+                    Arc::new(id.clone()),
+                );
+                preview.mode(StageMode::Drive);
+                if include != Include::None
+                    && let Err(e) = self.observe(&id, include, rect, &mut reply)
+                {
+                    stop.get_or_insert("observation_failed");
+                    error = Some(match error {
+                        Some(cause) => format!("{cause}; observation: {e}"),
+                        None => e.to_string(),
+                    })
+                }
+                self.current = Some(id)
+            }
+        }
+        reply["stop"] = json!(stop.map(
+            |reason| json!({"reason":reason,"nextStep":executed+usize::from(unknown.is_some())})
+        ));
+        reply["error"] = json!(error);
+        Ok(reply)
+    }
+}
