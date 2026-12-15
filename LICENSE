@@ -415,18 +415,15 @@ Copyright 2026 Longbridge <https://longbridge.com>.
 Original license texts, the complete source inventory and local integration
 changes are recorded in third-party/nsh/{LICENSE-APACHE,upstream.json,SOURCE.md}.
 The snapshot preserves the separate licenses for its bundled icy_sixel
-sources, LLRT type definitions, browser polyfills, KaTeX fonts, sound
-fixtures, and example and test fonts.
+sources, LLRT type definitions, browser polyfills, and sound fixtures.
+Category B SIL OFL-1.1 font binaries are excluded from the ASF source tree;
+when building convenience binaries with math rendering enabled, nsh-base packs
+the KaTeX fonts at build time from the external katex npm package (their SIL
+OFL-1.1 license text is preserved in
+third-party/nsh/crates/nsh-base/fonts/katex.LICENSE.txt for binary notices).
 The vendored NsMetry JavaScript SDK from
 https://github.com/huacnlee/nsmetry at revision 35f6d75 retains its MIT
 license in third-party/nsh/website/src/lib/nsmetry/LICENSE.
-The IBM Plex Sans test font in products/maka/workbench/tests/fonts retains
-its SIL Open Font License in the adjacent OFL.txt.
-The subsetted Adwaita Sans test font in
-third-party/nsh/crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf
-is derived from GNOME Adwaita Sans / Inter and distributed under the SIL Open
-Font License 1.1; its original copyright notices and full license text are
-preserved in scripts/rust/licenses/adwaita-sans-ofl.txt.
 
 third-party/nsh-system-controls contains nsh-system-controls 0.2.0
 (Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.2.0

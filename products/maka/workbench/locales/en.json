@@ -4671,5 +4671,16 @@
   "Start task from note": "Start task from note",
   "Change note status": "Change note status",
   "Clear status": "Clear status",
-  "Current conversation cannot accept input right now": "Current conversation cannot accept input right now"
+  "Current conversation cannot accept input right now": "Current conversation cannot accept input right now",
+  "Single choice": "Single choice",
+  "Multiple choice": "Multiple choice",
+  "Decided": "Decided",
+  "Add a note (optional)": "Add a note (optional)",
+  "Submit decision": "Submit decision",
+  "Selected": "Selected",
+  "Workspace is unavailable right now. Try again.": "Workspace is unavailable right now. Try again.",
+  "Model is unavailable right now. Try again.": "Model is unavailable right now. Try again.",
+  "That option is no longer valid.": "That option is no longer valid.",
+  "Your note is too long. Shorten it and try again.": "Your note is too long. Shorten it and try again.",
+  "Could not submit your decision. Try again.": "Could not submit your decision. Try again."
 }

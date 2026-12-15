@@ -225,7 +225,6 @@ export const exclusionRules = [
         'products/maka/cli/DEPENDENCIES.rust.tsv',
         'platform/computer-use/THIRD_PARTY_NOTICES',
         'products/maka/cli/THIRD_PARTY_NOTICES.txt',
-        'products/maka/workbench/tests/fonts/OFL.txt',
         'third-party/nsh/website/src/lib/nsmetry/LICENSE',
       )(path) || path.startsWith('scripts/rust/licenses/'),
   },
@@ -239,7 +238,6 @@ export const exclusionRules = [
         'products/maka/workbench/app/lucide.ts',
         'products/maka/workbench/app/materialSymbols.ts',
         'products/maka/workbench/scripts/lucide.py',
-        'products/maka/workbench/tests/fonts/IBMPlexSans-Regular.ttf',
         // Codex Apache-2.0 adaptations; exact origins and modifications in SOURCE.md / LICENSE.
         'plugins/workspace/workspace-files/patch/src/lib.rs',
         'plugins/workspace/workspace-files/patch/src/parser.rs',

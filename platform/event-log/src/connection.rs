@@ -1448,7 +1448,13 @@ fn read_loop(
             drop(_custody);
             continue;
         }
-        let mut valid = authority.validate();
+        let mut valid = if open && connection.is_none() {
+            authority.validate()
+        } else if open {
+            authority.validate_open_read()
+        } else {
+            Ok(())
+        };
         if valid.is_ok() && open && connection.is_none() {
             valid = (|| {
                 let db = options.open()?;

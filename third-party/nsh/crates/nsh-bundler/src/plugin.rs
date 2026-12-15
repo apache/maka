@@ -1748,13 +1748,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn a_font_import_names_its_family_from_truetype_woff_and_woff2() {
-        for data in [
-            &include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf")[..],
-            &include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff")[..],
-            &include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.woff2")[..],
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/cases/layout/fonts");
+        for name in [
+            "Pacifico-Regular.ttf",
+            "Pacifico-Regular.woff",
+            "Pacifico-Regular.woff2",
         ] {
-            assert_eq!(font_family(data).as_deref(), Ok("Pacifico"));
+            let data = std::fs::read(dir.join(name)).expect("OFL font fixture");
+            assert_eq!(font_family(&data).as_deref(), Ok("Pacifico"));
         }
         assert!(has_extension(
             Path::new("fonts/Inter.WOFF2"),

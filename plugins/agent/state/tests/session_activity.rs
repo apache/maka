@@ -306,7 +306,7 @@ async fn goal_admission_waits_for_all_descendants_but_not_other_conversations() 
                         archived_only: false,
                         include_archived: false,
                     },
-                    needs_you_only: false,
+                    activity: maka_agent_state::session_catalog::ActivityFilter::All,
                     room: None,
                     side: SideQuestions::Hidden,
                     exclude_incognito: false,

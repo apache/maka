@@ -91,6 +91,9 @@ jobs:
           node-version: "26"
           package-manager-cache: false
 
+      - name: Install JavaScript build dependencies
+        run: npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+
       - name: Install Rust and iOS targets
         run: |
           rustup update stable --no-self-update
