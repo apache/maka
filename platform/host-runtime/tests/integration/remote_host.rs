@@ -842,10 +842,12 @@ async fn websocket_and_native_principals_are_isolated_and_ingress_eof_keeps_othe
     let Response::Connected(web) = ws_anchor.read().await.unwrap() else {
         panic!("active Bearer did not establish a WebSocket session");
     };
-    let mut peer_anchor = opening(&native, Request::Connect, None).await;
+    let mut peer_anchor = opening(&native, Request::Connect, claimed.clone()).await;
     let Response::Connected(binary) = peer_anchor.read().await.unwrap() else {
         panic!("granted identity did not establish a native session");
     };
+    assert!(binary.update_supported);
+    assert!(!web.update_supported);
     assert_rejected(
         opening(
             &ws,

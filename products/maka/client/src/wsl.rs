@@ -1115,6 +1115,7 @@ mod tests {
         .unwrap();
         let connected = Connected {
             version: VERSION,
+            update_supported: false,
             epoch,
             session,
             source: DeploymentRef {

@@ -914,7 +914,9 @@ impl ServerUp {
                 WebUi {
                     assets: embedded_web_assets(),
                     version: build.version,
-                    updates: if build.channel == maka_updater::Channel::Dev {
+                    updates: if build.channel == maka_updater::Channel::Dev
+                        || build.public_key.is_none()
+                    {
                         WebUpdates::Development
                     } else {
                         WebUpdates::Standalone(|| {

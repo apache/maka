@@ -1185,10 +1185,7 @@ async fn sync_directory(
         format!("maka-version:{}", build.version),
         format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
     ];
-    if build.public_key.is_some()
-        && build.channel != maka_updater::Channel::Dev
-        && host.status().generation.is_some()
-    {
+    if host.supports_host_update() {
         capabilities.push("host-update".into());
     }
     let mut request = HeartbeatRequest {

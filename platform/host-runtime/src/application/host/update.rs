@@ -29,6 +29,10 @@ pub struct Context<'a> {
 }
 
 impl Context<'_> {
+    pub fn generation(&self) -> Option<&str> {
+        self.host.options.generation.as_deref()
+    }
+
     pub fn root(&self) -> &std::path::Path {
         self.host.root.canonical_path()
     }
@@ -105,6 +109,10 @@ pub struct Status {
 }
 
 impl super::Host {
+    pub fn supports_host_update(&self) -> bool {
+        self.options.update.is_some()
+    }
+
     pub(super) async fn host_update(
         &self,
         authority: super::Authority,
@@ -119,6 +127,16 @@ impl super::Host {
         };
         drop(context.authorize().await?);
         let handle = self.options.update.ok_or("Host updates unavailable")?;
+        if matches!(
+            request,
+            Request::Apply {
+                when_idle: false,
+                ..
+            }
+        ) && self.status().active_calls > 0
+        {
+            return Err("Host has active calls; request an idle update instead".into());
+        }
         let mut status = handle(context, request).await?;
         status.active_calls = self.status().active_calls;
         Ok(status)

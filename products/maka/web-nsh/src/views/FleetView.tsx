@@ -33,6 +33,7 @@ import {
 import { C, captionTextStyle, fontSizes, fontWeights } from '../../../workbench/app/ui';
 import type { IssuedInvite, ServerDeviceEntry, ServerHostEntry } from '../lib/api';
 import { buildServerInviteLink } from '../lib/crypto';
+import { HostOfflineError } from '../lib/webRpc';
 import { copyBrowserText } from '../webBridge';
 import { webHostRuntime } from '../webHost';
 
@@ -445,6 +446,10 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
             name={target().name}
             rootId={target().rootId}
             send={(request) => webHostRuntime.hostUpdate(target(), request)}
+            disconnected={(cause) =>
+              cause instanceof TypeError ||
+              (cause instanceof HostOfflineError && cause.code !== 'host_revoked')
+            }
             close={() => updateTarget.set(null)}
           />
         )}

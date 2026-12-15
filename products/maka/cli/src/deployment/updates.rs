@@ -202,6 +202,134 @@ mod tests {
     use maka_event_log::root::{self, RootNamespaces};
 
     #[tokio::test]
+    async fn busy_update_keeps_old_scheduler_until_cut_then_new_executor_records_start_failure() {
+        let old = &store::MIGRATIONS[..1];
+        for mode in [policy::Policy::Manual, policy::Policy::SignedNightly] {
+            let temp = tempfile::tempdir().unwrap();
+            let namespaces = RootNamespaces {
+                ownership: temp.path().join("ownership"),
+                control: temp.path().join("control"),
+            };
+            let root = temp.path().join("root");
+            let owner = RootOwner::create(&root, &namespaces).unwrap();
+            let directory = temp.path().join("deployment");
+            root::private_directory(&directory).unwrap();
+            let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock")).unwrap());
+            let current = Deployment {
+                deployment_id: uuid::Uuid::new_v4(),
+                config_revision: 1,
+                root_id: owner.root_id().into(),
+                root_path: owner.canonical_path().into(),
+                executable: package::path(&directory, &"a".repeat(64)),
+                sha256: "a".repeat(64),
+                mode: Mode::Supervised,
+                websocket: "127.0.0.1:0".parse().unwrap(),
+                admission: super::super::Admission::Active,
+            };
+            store::install_with(
+                &directory,
+                lease.clone(),
+                Arc::new(owner),
+                current.clone(),
+                old,
+            )
+            .await
+            .unwrap();
+            let target = Pending {
+                deployment: Deployment {
+                    config_revision: 2,
+                    executable: package::path(&directory, &"b".repeat(64)),
+                    sha256: "b".repeat(64),
+                    ..current.clone()
+                },
+            };
+            let initial = policy::read(&directory).await.unwrap();
+            let waiting = initial
+                .change(
+                    mode,
+                    Some(policy::Intent::Waiting {
+                        version: "1.0.0-nightly.1".into(),
+                        sha256: target.deployment.sha256.clone(),
+                    }),
+                )
+                .unwrap();
+            policy::write(&directory, lease.clone(), &current, &initial, &waiting)
+                .await
+                .unwrap();
+            assert_eq!(
+                policy::worker::resolve_dispatch_with(
+                    &directory,
+                    &current.root_id,
+                    &current.executable,
+                    old
+                )
+                .await
+                .unwrap(),
+                policy::worker::Dispatch::Local {
+                    current: current.clone(),
+                    pending: None
+                },
+            );
+            let reopened = policy::read(&directory).await.unwrap();
+            assert_eq!(reopened, waiting);
+            let canceled = reopened.change(mode, None).unwrap();
+            policy::write(&directory, lease.clone(), &current, &reopened, &canceled)
+                .await
+                .unwrap();
+            let retry = canceled.change(mode, waiting.intent).unwrap();
+            policy::write(&directory, lease.clone(), &current, &canceled, &retry)
+                .await
+                .unwrap();
+            prepare(
+                &directory,
+                lease.clone(),
+                current.clone(),
+                target.clone(),
+                Some(retry.revision),
+            )
+            .await
+            .unwrap();
+            let owner = Arc::new(RootOwner::open(&root, &namespaces).unwrap());
+            commit(
+                &directory,
+                lease.clone(),
+                owner,
+                current.clone(),
+                target.clone(),
+            )
+            .await
+            .unwrap();
+            let result = super::super::update::activation_result(
+                &directory,
+                lease,
+                &target.deployment,
+                Some(retry.revision),
+                Err("Host startup failed".into()),
+            )
+            .await;
+            assert_eq!(result.err().unwrap().to_string(), "Host startup failed");
+            assert_eq!(
+                policy::worker::resolve_dispatch_with(
+                    &directory,
+                    &current.root_id,
+                    &current.executable,
+                    old
+                )
+                .await
+                .unwrap(),
+                policy::worker::Dispatch::Handoff {
+                    executable: target.deployment.executable,
+                    root_id: current.root_id
+                },
+            );
+            let failed = policy::read(&directory).await.unwrap();
+            assert_eq!(failed.policy, mode);
+            assert_eq!(failed.intent, None);
+            assert_eq!(failed.last_error.as_deref(), Some("Host startup failed"));
+        }
+    }
+
+    #[tokio::test]
     async fn pending_intent_survives_reopen_and_cut_is_atomic_under_the_real_root_owner() {
         let temporary = tempfile::tempdir().unwrap();
         let namespaces = RootNamespaces {

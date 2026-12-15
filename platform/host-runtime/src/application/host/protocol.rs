@@ -286,6 +286,8 @@ pub enum SessionControl {
 #[serde(deny_unknown_fields)]
 pub struct Connected {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_supported: bool,
     pub epoch: Uuid,
     pub session: Uuid,
     pub source: DeploymentRef,

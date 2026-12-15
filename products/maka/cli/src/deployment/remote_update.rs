@@ -21,13 +21,17 @@ use super::{Deployment, directory, policy, query, service, store};
 use maka_event_log::root::{self, FileLease};
 use maka_host_runtime::{
     HostError,
-    application::host::update::{Context, Phase, Policy, Request, Status, Target},
+    application::host::update::{Context, Handler, Phase, Policy, Request, Status, Target},
 };
 use maka_updater::{AvailableUpdate, BuildInfo, Channel, Installation};
 use std::sync::Arc;
 
+fn signed_channel(info: &BuildInfo) -> bool {
+    info.channel != Channel::Dev && info.public_key.is_some()
+}
+
 pub(super) async fn check(info: &BuildInfo) -> Result<Option<AvailableUpdate>, HostError> {
-    if info.channel == Channel::Dev || info.public_key.is_none() {
+    if !signed_channel(info) {
         return Err("this Host build has no signed update channel".into());
     }
     let update = maka_updater::check(info).await?;
@@ -56,12 +60,14 @@ pub(super) async fn execute(update: &AvailableUpdate, args: &[String]) -> Result
     let staged = maka_updater::stage(installation, archive).await?;
     let executable = staged.scratch_dir().join(folder).join(binary);
     let result = policy::worker::execute(&executable, args).await;
-    tokio::task::spawn_blocking(move || {
+    let cleanup = tokio::task::spawn_blocking(move || {
         drop(staged);
         temp.close()
     })
-    .await??;
-    result
+    .await;
+    result?;
+    cleanup??;
+    Ok(())
 }
 
 fn target(current: &Deployment, record: &policy::Record) -> Target {
@@ -72,7 +78,20 @@ fn target(current: &Deployment, record: &policy::Record) -> Target {
     }
 }
 
-pub(crate) async fn handle(context: Context<'_>, request: Request) -> Result<Status, HostError> {
+pub(crate) fn handler(deployment: &Deployment) -> Option<Handler> {
+    if deployment.mode != super::Mode::Supervised || !signed_channel(&BuildInfo::current()) {
+        return None;
+    }
+    Some(|context, request| {
+        Box::pin(async move {
+            handle(context, request)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    })
+}
+
+async fn handle(context: Context<'_>, request: Request) -> Result<Status, HostError> {
     let root = context.root().to_owned();
     let (root, directory) = tokio::task::spawn_blocking(move || {
         let root = root::resolve(&root)?;
@@ -85,8 +104,13 @@ pub(crate) async fn handle(context: Context<'_>, request: Request) -> Result<Sta
     };
     current.validate(&root, &directory)?;
     current.require_active()?;
+    if current.mode != super::Mode::Supervised
+        || context.generation() != Some(current.generation().as_str())
+    {
+        return Err("Host is not the active supervised deployment".into());
+    }
     let info = BuildInfo::current();
-    let nightly_supported = info.channel == Channel::Nightly && info.public_key.is_some();
+    let nightly_supported = info.channel == Channel::Nightly;
     let mut record = policy::read(&directory).await?;
     let require_target = |expected| -> Result<(), HostError> {
         if expected != target(&current, &record) {
@@ -179,12 +203,12 @@ pub(crate) async fn handle(context: Context<'_>, request: Request) -> Result<Sta
     let can_cancel = !pending
         && record.intent.is_some()
         && !tokio::task::spawn_blocking(move || FileLease::is_held(&lock)).await??;
-    let phase = if record.last_error.is_some() {
-        Phase::Failed
-    } else if pending || matches!(record.intent, Some(policy::Intent::Waiting { .. })) {
+    let phase = if pending || matches!(record.intent, Some(policy::Intent::Waiting { .. })) {
         Phase::Waiting
     } else if record.intent.is_some() {
         Phase::Updating
+    } else if record.last_error.is_some() {
+        Phase::Failed
     } else {
         Phase::Idle
     };

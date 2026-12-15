@@ -597,7 +597,7 @@ class WebHostRuntime {
         (h) => h.rootId === target.rootId && h.peerId === target.peerId && h.revokedAtMs === null,
       )
     ) {
-      throw new HostOfflineError('disconnected', 'Selected Host changed or was revoked.');
+      throw new HostOfflineError('host_revoked', 'Selected Host changed or was revoked.');
     }
     const rpc = await this.getRpc(target.rootId);
     return rpc.hostUpdate(request);

@@ -17,14 +17,14 @@
  * under the License.
  */
 
-use super::{Deployment, Mode, RootId, activation, directory, package, store, updates};
+use super::{Deployment, Mode, RootId, activation, directory, package, policy, store, updates};
 use crate::host_client::RetirementResult;
 use crate::host_client::{HostClient, LiveHost};
 use clap::Args;
 use maka_event_log::root::{self, FileLease, RootNamespaces, RootOwner};
 use maka_host_runtime::HostError;
 use serde::Serialize;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -269,13 +269,44 @@ impl Expected {
         }
         // The executor is already held. Calling the public activate command here
         // would acquire it twice. A Ready failure never restores older code.
-        crate::operation::check()?;
-        crate::operation::progress(crate::operation::Phase::Activate, None, None);
-        let (client, host) = activation::connect_or_launch(&deployment, lease.clone()).await?;
-        lease.validate()?;
-        drop(client);
+        let result = async {
+            crate::operation::check()?;
+            crate::operation::progress(crate::operation::Phase::Activate, None, None);
+            let (_client, host) = activation::connect_or_launch(&deployment, lease.clone()).await?;
+            lease.validate()?;
+            Ok(host)
+        }
+        .await;
+        let host = activation_result(
+            &directory,
+            lease,
+            &deployment,
+            self.expected_policy_revision,
+            result,
+        )
+        .await?;
         Ok(Outcome::Ready { deployment, host })
     }
+}
+
+pub(super) async fn activation_result(
+    directory: &Path,
+    lease: Arc<FileLease>,
+    deployment: &Deployment,
+    revision: Option<u64>,
+    result: Result<LiveHost, HostError>,
+) -> Result<LiveHost, HostError> {
+    if let (Some(revision), Err(error)) = (revision, &result) {
+        let previous = policy::read(directory).await?;
+        if previous.revision == revision {
+            let mut failed = previous.clone();
+            failed.last_error = Some(error.to_string().chars().take(2048).collect());
+            policy::write(directory, lease, deployment, &previous, &failed)
+                .await
+                .map_err(|save| format!("{error}; failed to record activation error: {save}"))?;
+        }
+    }
+    result
 }
 
 /// Reopening observes the existing intent; it never prepares a second update.
