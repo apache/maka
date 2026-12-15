@@ -1817,6 +1817,8 @@
   "Maintenance": "Maintenance",
   "Maka Bot": "Maka Bot",
   "Maka Bot could not be opened": "Maka Bot could not be opened",
+  "Update Maka Desktop to update this server.": "Update Maka Desktop to update this server.",
+  "On the server, stop Maka Server, run maka update, then restart it with the same command.": "On the server, stop Maka Server, run maka update, then restart it with the same command.",
   "Maka Server": "Maka Server",
   "Maka Server URL": "Maka Server URL",
   "Maka could not confirm that the run stopped. Try Stop again.": "Maka could not confirm that the run stopped. Try Stop again.",

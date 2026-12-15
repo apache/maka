@@ -33,7 +33,7 @@ use maka_remote_pairing::DeviceIdentity;
 use maka_remote_transport::{
     maka_server::{
         InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerInviter,
-        WebGatewayLimits,
+        WebGatewayLimits, WebUi, WebUpdates,
     },
     network::{
         DetectedHostAddress, ServerAddressKind, classify_ip, detect_reachable_addresses,
@@ -680,7 +680,11 @@ pub(super) async fn start(
         limits: Default::default(),
         web_origins: config.web_origins.clone(),
         web_limits: WebGatewayLimits::default(),
-        web_ui: config.web_enabled.then(embedded_web_assets),
+        web_ui: config.web_enabled.then(|| WebUi {
+            assets: embedded_web_assets(),
+            version: maka_updater::BuildInfo::current().version,
+            updates: WebUpdates::Builtin,
+        }),
         allow_insecure_http,
     })
     .await?;

@@ -56,6 +56,36 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const isAdmin = () => whoami()?.role === 'admin';
   const busy = signal(false);
   const error = signal('');
+  const update = signal<
+    | { kind: 'idle' | 'checking' }
+    | { kind: 'checked'; version: string | null }
+    | { kind: 'failed'; error: string }
+  >({ kind: 'idle' });
+  const checking = () => update().kind === 'checking';
+  const checkServerUpdate = async () => {
+    const api = webHostRuntime.apiClient();
+    if (!api || checking()) return;
+    update.set({ kind: 'checking' });
+    try {
+      const version = await api.checkServerUpdate();
+      if (alive && api === webHostRuntime.apiClient()) {
+        update.set({ kind: 'checked', version });
+      }
+    } catch (cause) {
+      if (alive && api === webHostRuntime.apiClient()) {
+        update.set({ kind: 'failed', error: String(cause) });
+      }
+    }
+  };
+  const updateMessage = () => {
+    const result = update();
+    if (result.kind === 'failed') return `${tr('Update check failed.')} ${result.error}`;
+    if (result.kind === 'checked') {
+      return result.version
+        ? tr('Version {version} is available for manual download.', { version: result.version })
+        : tr('Already up to date.');
+    }
+  };
   const updateTarget = signal<{
     authRevision: number;
     rootId: string;
@@ -170,6 +200,49 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
 
   return (
     <SettingsBody accessibilityLabel={tr('Fleet')}>
+      <If when={whoami()?.server}>
+        {(server) => (
+          <SettingsSection
+            title={server().mode === 'builtin' ? tr('Built-in Maka Server') : tr('Maka Server')}
+            trailing={
+              <If when={server().mode === 'standalone'}>
+                <SettingsButton
+                  label={checking() ? tr('Checking for updates…') : tr('Check for updates')}
+                  disabled={checking()}
+                  onPress={() => void checkServerUpdate()}
+                />
+              </If>
+            }
+          >
+            <SettingsRow
+              label={tr('Version {version}', { version: server().version })}
+              description={
+                server().mode === 'builtin'
+                  ? tr('Update Maka Desktop to update this server.')
+                  : server().mode === 'development'
+                    ? tr('Automatic updates are disabled for local development builds.')
+                    : tr(
+                        'On the server, stop Maka Server, run maka update, then restart it with the same command.',
+                      )
+              }
+              detail={
+                <If when={updateMessage()}>
+                  {(message) => (
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: update().kind === 'failed' ? C.danger : C.muted,
+                      }}
+                    >
+                      {message()}
+                    </Text>
+                  )}
+                </If>
+              }
+            />
+          </SettingsSection>
+        )}
+      </If>
       <If when={Boolean(error())}>
         <SettingsProblem message={error()} retry={() => void refresh()} />
       </If>

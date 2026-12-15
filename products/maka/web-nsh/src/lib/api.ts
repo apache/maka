@@ -25,6 +25,7 @@ import type {
 export type CallerRole = 'admin' | 'control' | 'device';
 
 export interface WhoAmI {
+  server?: { version: string; mode: 'standalone' | 'builtin' | 'development' };
   role: CallerRole;
   peerId?: string;
   displayName?: string;
@@ -214,6 +215,10 @@ export class MakaServerApi {
 
   whoami(): Promise<WhoAmI> {
     return this.request<WhoAmI>('/api/v1/whoami');
+  }
+
+  checkServerUpdate(): Promise<string | null> {
+    return this.request<string | null>('/api/v1/web/server-update', { method: 'POST' });
   }
 
   directory(): Promise<DirectorySnapshot> {

@@ -1817,6 +1817,8 @@
   "Maintenance": "유지 관리",
   "Maka Bot": "Maka Bot",
   "Maka Bot could not be opened": "Maka Bot을 열 수 없습니다",
+  "Update Maka Desktop to update this server.": "이 서버를 업데이트하려면 Maka Desktop을 업데이트하세요.",
+  "On the server, stop Maka Server, run maka update, then restart it with the same command.": "서버에서 Maka Server를 중지하고 maka update를 실행한 다음 기존 시작 명령으로 Maka Server를 다시 시작하세요.",
   "Maka Server": "Maka Server",
   "Maka Server URL": "Maka Server URL",
   "Maka could not confirm that the run stopped. Try Stop again.": "실행이 중지되었는지 확인할 수 없습니다. 중지를 다시 시도하세요.",

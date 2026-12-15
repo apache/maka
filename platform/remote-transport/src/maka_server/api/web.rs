@@ -19,7 +19,7 @@
 
 use super::{Api, ApiResult, Error, TimedJson, bearer};
 use crate::maka_server::{
-    WebGatewayLimits,
+    WebGatewayLimits, WebUpdates,
     directory::{self, TokenHash},
     wire::*,
 };
@@ -370,6 +370,7 @@ pub(super) fn router(
         .merge(
             Router::new()
                 .route(WEB_TICKET_PATH, post(issue))
+                .route("/api/v1/web/server-update", post(check_server_update))
                 .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/v1/web/ws", get(websocket))
@@ -495,6 +496,7 @@ fn accepts_encoding(accept: &str, encoding: &str) -> bool {
 async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let eligible = path == WEB_TICKET_PATH
+        || path == "/api/v1/web/server-update"
         || path == "/api/v1/whoami"
         || path == "/api/v1/directory"
         || path == "/api/v1/invites"
@@ -532,6 +534,21 @@ async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next)
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
+}
+
+async fn check_server_update(
+    State(api): State<Api>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Option<String>>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    api.store
+        .transaction(move |db, _| directory::web::whoami(db, token))
+        .await?;
+    let Some(WebUpdates::Standalone(check)) = api.public.web_ui.as_ref().map(|ui| &ui.updates)
+    else {
+        return Err(Error::Unavailable("This server cannot check for updates"));
+    };
+    Ok(Json(check().await.map_err(Error::Internal)?))
 }
 
 async fn issue(
@@ -962,7 +979,11 @@ mod tests {
                 handshakes: NonZeroUsize::new(1).unwrap(),
                 ..Default::default()
             },
-            web_ui: Some(test_web_ui().0),
+            web_ui: Some(crate::maka_server::WebUi {
+                assets: test_web_ui().0,
+                version: "1.0.0".into(),
+                updates: WebUpdates::Standalone(|| Box::pin(async { Ok(Some("1.1.0".into())) })),
+            }),
             allow_insecure_http: false,
         })
         .await
@@ -994,6 +1015,36 @@ mod tests {
         let http = reqwest::Client::new();
         let admin = "a".repeat(64);
         let base = ready.server_url.trim_end_matches('/');
+        let info = http
+            .get(format!("{base}/api/v1/whoami"))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            info["server"],
+            serde_json::json!({"version":"1.0.0","mode":"standalone"})
+        );
+        let check = format!("{base}/api/v1/web/server-update");
+        assert_eq!(
+            http.post(&check).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let version = http
+            .post(&check)
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<String>()
+            .await
+            .unwrap();
+        assert_eq!(version, "1.1.0");
         let ticket_url = format!("{base}/api/v1/web/ticket");
         let ws_url = format!("{base}/api/v1/web/ws");
 
