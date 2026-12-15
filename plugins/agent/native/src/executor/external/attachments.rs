@@ -216,9 +216,8 @@ pub(super) async fn prepare(
                     let mut output = match media {
                         Media::InlineText => None,
                         Media::Image(extension) => {
-                            let root = ensure_directory(&mut materials.directory, &material_root)?
-                                .canonicalize()
-                                .map_err(io_error)?;
+                            let root =
+                                canonical_material_dir(&mut materials.directory, &material_root)?;
                             let path =
                                 root.join(format!("{}.{}", materials.images.len(), extension));
                             let file = std::fs::File::create_new(&path).map_err(io_error)?;
@@ -341,15 +340,21 @@ fn ensure_directory<'a>(
     Ok(directory.as_deref().expect("material directory"))
 }
 
+fn canonical_material_dir(
+    directory: &mut Option<PathBuf>,
+    material_root: &std::path::Path,
+) -> Result<PathBuf, Error> {
+    let dir = ensure_directory(directory, material_root)?;
+    maka_sandbox::canonical_policy_path(dir).map_err(io_error)
+}
+
 fn create_local_file(
     directory: &mut Option<PathBuf>,
     material_root: &std::path::Path,
     index: usize,
     original_name: &str,
 ) -> Result<(std::fs::File, PathBuf, String), Error> {
-    let root = ensure_directory(directory, material_root)?
-        .canonicalize()
-        .map_err(io_error)?;
+    let root = canonical_material_dir(directory, material_root)?;
     let files_dir = root.join("files");
     match std::fs::create_dir(&files_dir) {
         Ok(()) => {}
@@ -439,4 +444,25 @@ fn clear_readonly_tree(path: &std::path::Path) {
 
 fn io_error(error: std::io::Error) -> Error {
     Error::Provider(format!("External agent attachment I/O failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materialized_local_file_path_omits_windows_verbatim_prefix() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut dir = None;
+        let (_file, path, utf8) =
+            create_local_file(&mut dir, root.path(), 0, "report.pdf").expect("create_local_file");
+        assert!(
+            !utf8.starts_with(r"\\?\"),
+            "materialized attachment path must not contain Windows verbatim prefix: {utf8}"
+        );
+        assert!(path.is_file());
+        if let Some(materialized) = dir.as_deref() {
+            remove_materialized_dir(materialized).expect("cleanup");
+        }
+    }
 }
