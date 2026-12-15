@@ -17,12 +17,12 @@
  * under the License.
  */
 
-import { cleanup, openUrl, Scroll, Text, View, windowSize } from 'nsh';
+import { cleanup, effect, openUrl, Scroll, Text, untracked, View, windowSize } from 'nsh';
 import { TextView } from 'nsh/base';
 import { PANEL_INSET } from './chrome';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import {
   actionFocusStyle,
@@ -51,14 +51,24 @@ export type WhatsNewOverlayProps = {
 export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   const controller = props.controller ?? whatsNew;
   const off = controller.init();
-  cleanup(off);
+  cleanup(() => {
+    controller.cancelTranslation();
+    off();
+  });
 
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
   const previousVersion = () => snap()?.previousVersion ?? null;
   const notes = () => snap()?.notes?.trim() ?? '';
+  const translation = () =>
+    controller.translationView({
+      version: version(),
+      notes: notes(),
+      uiLocale: currentLocale(),
+    });
+  const displayNotes = () => translation().displayNotes;
   const highlights = () =>
-    summarizeReleaseNotes(notes(), 2).map((text, index) => ({
+    summarizeReleaseNotes(displayNotes(), 2).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));
@@ -72,6 +82,21 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
 
   const showCornerCard = () => controller.bannerVisible() && !hasOpenModalSurface();
   const showPanel = () => controller.panelOpen() && snap() !== null;
+
+  effect(() => {
+    const visible = showCornerCard() || showPanel();
+    const ver = version();
+    const raw = notes();
+    const locale = currentLocale();
+    untracked(() => {
+      void controller.syncTranslation({
+        visible,
+        version: ver,
+        notes: raw,
+        uiLocale: locale,
+      });
+    });
+  });
 
   return (
     <>
@@ -156,49 +181,66 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              justifyContent: 'flex-end',
-              gap: 6,
+              justifyContent: 'space-between',
+              gap: 8,
             }}
           >
-            <Button
-              accessibilityLabel={tr('Got it')}
-              onPress={controller.dismiss}
-              style={{
-                ...interactiveTransition(),
-                height: 26,
-                paddingHorizontal: 10,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Got it')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr("What's New")}
-              onPress={controller.openFromBanner}
-              style={{
-                ...interactiveTransition(),
-                height: 26,
-                paddingHorizontal: 10,
-                borderRadius: radius(PILL),
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: C.action,
-              }}
-              hoverStyle={{ backgroundColor: C.actionHover }}
-              focusStyle={actionFocusStyle()}
-              activeStyle={{ opacity: 0.85 }}
-            >
-              <Text
-                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <If when={translation().translating}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                  <LoadingIndicator size={11} label={tr('Translating…')} />
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.muted, flexShrink: 1 },
+                      { numberOfLines: 1 },
+                    ]}
+                  >
+                    {tr('Translating…')}
+                  </Text>
+                </View>
+              </If>
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <Button
+                accessibilityLabel={tr('Got it')}
+                onPress={controller.dismiss}
+                style={{
+                  ...interactiveTransition(),
+                  height: 26,
+                  paddingHorizontal: 10,
+                  borderRadius: radius(PILL),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
               >
-                {tr("What's New")}
-              </Text>
-            </Button>
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Got it')}</Text>
+              </Button>
+              <Button
+                accessibilityLabel={tr("What's New")}
+                onPress={controller.openFromBanner}
+                style={{
+                  ...interactiveTransition(),
+                  height: 26,
+                  paddingHorizontal: 10,
+                  borderRadius: radius(PILL),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: C.action,
+                }}
+                hoverStyle={{ backgroundColor: C.actionHover }}
+                focusStyle={actionFocusStyle()}
+                activeStyle={{ opacity: 0.85 }}
+              >
+                <Text
+                  style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
+                >
+                  {tr("What's New")}
+                </Text>
+              </Button>
+            </View>
           </View>
         </View>
       </If>
@@ -210,14 +252,69 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
           accessibilityLabel={tr("What's New in {version}", { version: version() })}
           onCancel={controller.closePanel}
         >
-          <DialogHeader
-            title={tr("What's New in {version}", { version: version() })}
-            detail={
-              previousVersion()
-                ? tr('Updated from {version}', { version: previousVersion()! })
-                : undefined
-            }
-          />
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <DialogHeader
+                title={tr("What's New in {version}", { version: version() })}
+                detail={
+                  previousVersion()
+                    ? tr('Updated from {version}', { version: previousVersion()! })
+                    : undefined
+                }
+              />
+            </View>
+            <If when={translation().translating}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingTop: 2,
+                  flexShrink: 0,
+                }}
+              >
+                <LoadingIndicator size={12} label={tr('Translating…')} />
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Translating…')}</Text>
+              </View>
+            </If>
+            <If when={translation().isTranslated}>
+              <Button
+                accessibilityLabel={
+                  translation().showingOriginal ? tr('View translation') : tr('View original')
+                }
+                onPress={() =>
+                  controller.toggleOriginalNotes({
+                    version: version(),
+                    notes: notes(),
+                    uiLocale: currentLocale(),
+                  })
+                }
+                style={{
+                  ...interactiveTransition(),
+                  height: 26,
+                  paddingHorizontal: 10,
+                  borderRadius: radius(PILL),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexShrink: 0,
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  {translation().showingOriginal ? tr('View translation') : tr('View original')}
+                </Text>
+              </Button>
+            </If>
+          </View>
 
           <Scroll style={{ maxHeight: Math.min(360, Math.max(160, windowSize().height - 280)) }}>
             <View style={{ gap: 12 }}>
@@ -227,7 +324,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
                 </View>
               </If>
               <If
-                when={Boolean(notes())}
+                when={Boolean(displayNotes())}
                 else={
                   <If when={!controller.loadingNotes()}>
                     <Text style={{ ...bodyTextStyle, color: C.secondary }}>
@@ -241,7 +338,7 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
               >
                 <TextView
                   selectable
-                  markdown={notes()}
+                  markdown={displayNotes()}
                   options={{
                     html: false,
                     images: false,

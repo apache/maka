@@ -4682,5 +4682,8 @@
   "Model is unavailable right now. Try again.": "Модель сейчас недоступна. Попробуйте снова.",
   "That option is no longer valid.": "Этот вариант больше не действителен.",
   "Your note is too long. Shorten it and try again.": "Заметка слишком длинная. Сократите её и попробуйте снова.",
-  "Could not submit your decision. Try again.": "Не удалось отправить решение. Попробуйте снова."
+  "Could not submit your decision. Try again.": "Не удалось отправить решение. Попробуйте снова.",
+  "Translating…": "Перевод…",
+  "View original": "Показать оригинал",
+  "View translation": "Показать перевод"
 }

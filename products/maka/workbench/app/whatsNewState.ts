@@ -17,10 +17,27 @@
  * under the License.
  */
 
-import { platform, signal } from 'nsh';
+import { host as nativeHost } from 'maka/host';
+import { platform, Storage, signal } from 'nsh';
 import { appUpdater, type WhatsNewSnapshot } from './appUpdater';
+import {
+  createWhatsNewTranslator,
+  type WhatsNewSampleInput,
+  type WhatsNewSampleMutation,
+  type WhatsNewTranslationStorage,
+} from './whatsNewTranslationCore';
 
 const AUTO_BANNER_SETTLE_MS = 1800;
+
+async function defaultBeginSample(input: WhatsNewSampleInput): Promise<WhatsNewSampleMutation> {
+  if (typeof nativeHost.beginMutation !== 'function') {
+    throw new Error('agent_sample_unavailable');
+  }
+  if (typeof nativeHost.hasService === 'function' && !(await nativeHost.hasService('agent'))) {
+    throw new Error('agent_sample_unavailable');
+  }
+  return (await nativeHost.beginMutation('agent', 'sample', input)) as WhatsNewSampleMutation;
+}
 
 export function createWhatsNewController(options?: {
   updater?: Pick<
@@ -29,10 +46,19 @@ export function createWhatsNewController(options?: {
   >;
   isTerminal?: () => boolean;
   settleMs?: number;
+  translationStorage?: WhatsNewTranslationStorage;
+  beginSample?: (input: WhatsNewSampleInput) => Promise<WhatsNewSampleMutation>;
+  translationTimeoutMs?: number;
 }) {
   const updater = options?.updater ?? appUpdater;
   const isTerminal = options?.isTerminal ?? (() => platform.idiom === 'terminal');
   const settleMs = options?.settleMs ?? AUTO_BANNER_SETTLE_MS;
+  const translator = createWhatsNewTranslator({
+    createSignal: signal,
+    storage: options?.translationStorage ?? Storage,
+    beginSample: options?.beginSample ?? defaultBeginSample,
+    timeoutMs: options?.translationTimeoutMs,
+  });
 
   const panelOpen = signal(false);
   const loadingNotes = signal(false);
@@ -53,9 +79,12 @@ export function createWhatsNewController(options?: {
     return () => {
       off();
       activeConsumers = Math.max(0, activeConsumers - 1);
-      if (activeConsumers === 0 && settleTimer !== null) {
-        clearTimeout(settleTimer);
-        settleTimer = null;
+      if (activeConsumers === 0) {
+        if (settleTimer !== null) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
+        }
+        translator.cancel();
       }
     };
   };
@@ -86,11 +115,13 @@ export function createWhatsNewController(options?: {
   const dismiss = () => {
     dismissedLocally.set(true);
     panelOpen.set(false);
+    translator.cancel();
     void updater.dismissWhatsNew();
   };
 
   const closePanel = () => {
     panelOpen.set(false);
+    translator.cancel();
     if (snapshot()?.shouldPresent) {
       dismissedLocally.set(true);
       void updater.dismissWhatsNew();
@@ -107,6 +138,10 @@ export function createWhatsNewController(options?: {
     openFromBanner: openPanel,
     dismiss,
     closePanel,
+    syncTranslation: translator.sync,
+    translationView: translator.resolveView,
+    toggleOriginalNotes: translator.toggleOriginal,
+    cancelTranslation: translator.cancel,
   };
 }
 
