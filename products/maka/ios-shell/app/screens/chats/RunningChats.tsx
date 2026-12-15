@@ -172,7 +172,7 @@ export function RunningChatsAccessory(props: {
             justifyContent: 'center',
           }}
         >
-          <Icon name="returnToReading" size={22} color={token('glass-accent')} />
+          <Icon name="chevronRight" size={22} color={token('glass-accent')} />
         </Button>
       </If>
       <Dialog

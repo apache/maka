@@ -5466,7 +5466,7 @@ impl Mounter {
             return;
         };
         tabs.contain();
-        if self.tree_changed || tabs.stacks.is_empty() {
+        if self.tree_changed || tabs.stacks.is_empty() || tabs.needs_accessory() {
             let mut wrappers = self.controller_wrappers(id);
             if let Some(accessory) = wrappers.pop() {
                 let wanted: Vec<_> = wrappers

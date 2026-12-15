@@ -333,10 +333,20 @@ impl TabHost {
     }
 
     fn set_bottom_accessory(&self, accessory: Option<&AnyObject>, animated: bool) {
+        let animated = animated
+            && self
+                .controller
+                .viewIfLoaded()
+                .and_then(|view| view.window())
+                .is_some();
         // SAFETY: callers checked the setter and supply a UITabAccessory or nil.
         let _: () = unsafe {
             msg_send![&*self.controller, setBottomAccessory: accessory, animated: animated]
         };
+    }
+
+    pub(crate) fn needs_accessory(&self) -> bool {
+        self.wants_accessory && self.accessory.is_none()
     }
 
     pub(crate) fn sync_accessory(&mut self, wrapper: &UIView) {
