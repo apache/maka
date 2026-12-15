@@ -20,10 +20,10 @@
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
+    Size, ViewKind,
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
-    Size, ViewKind,
 };
 
 #[nsh_core::element::class]
