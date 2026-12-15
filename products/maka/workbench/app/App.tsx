@@ -176,6 +176,7 @@ import {
   type WslEnvironmentInfo,
 } from './scopedRoots';
 import { ensurePredictionPreferences } from './messagePrediction';
+import { watchNotificationPress } from './notifications';
 import { errorText, renderText, UiError } from './text';
 import { collectUnread, runWithConcurrency } from './unread';
 
@@ -1608,6 +1609,23 @@ function App(
     }
   };
   const openSession = (id: string | null): Promise<boolean> => openSessionOn(rootId(), id);
+  if (ownTitleBar) {
+    const pressed = signal<{ rootId: string; sessionId: string } | null>(null);
+    watchNotificationPress((rootId, sessionId) => {
+      mainWindow?.focus();
+      pressed.set({ rootId, sessionId });
+    });
+    effect(() => {
+      const target = pressed();
+      if (!target || !runtime.ready() || blocked()) return;
+      pressed.set(null);
+      untracked(() => {
+        void openSessionOn(target.rootId, target.sessionId).then((opened) => {
+          if (opened) session()?.revealConversation?.();
+        });
+      });
+    });
+  }
   const openScoped = async (ref: ScopedSessionRef) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
