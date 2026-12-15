@@ -95,10 +95,49 @@ export function extractPreUpdateHighlights(
   return summarizeReleaseNotes(source.highlights, maxItems);
 }
 
+const GITHUB_RELEASE_TAG_PATH_RE = /^\/[^/]+\/[^/]+\/releases\/tag\/([^/]+)\/?$/;
+const ROLLING_RELEASE_TAGS = new Set(['nightly', 'nightly-previous', 'latest']);
+
+function isReleaseTagPinnedToVersion(tag: string, version: string): boolean {
+  const trimmedTag = tag.trim();
+  const normalizedVersion = version.trim().replace(/^v/i, '');
+  if (!trimmedTag || !normalizedVersion) return false;
+  if (ROLLING_RELEASE_TAGS.has(trimmedTag.toLowerCase())) return false;
+  const normalizedTag = trimmedTag.replace(/^v/i, '');
+  if (normalizedTag === normalizedVersion) return true;
+  if (!normalizedVersion.includes('-') && normalizedTag === `${normalizedVersion}-incubating`) {
+    return true;
+  }
+  return false;
+}
+
+export type PreUpdateReleaseUrlSource = {
+  version?: string | null;
+  releaseUrl?: string | null;
+};
+
+/**
+ * Returns a safe external release notes URL only when it is pinned to an immutable
+ * release tag matching the offered `version`. Rolling tags (such as `nightly`,
+ * `nightly-previous`, or `/releases/latest`) and mismatched tags return `null`
+ * so the action never opens a different release than the one ready to install.
+ */
 export function extractPreUpdateReleaseUrl(
-  source: { releaseUrl?: string | null } | null | undefined,
+  source: PreUpdateReleaseUrlSource | null | undefined,
 ): string | null {
-  return sanitizeWhatsNewExternalUrl(source?.releaseUrl);
+  const safe = sanitizeWhatsNewExternalUrl(source?.releaseUrl);
+  if (!safe) return null;
+  const version = typeof source?.version === 'string' ? source.version.trim() : '';
+  if (!version) return null;
+  try {
+    const parsed = new URL(safe);
+    const match = GITHUB_RELEASE_TAG_PATH_RE.exec(parsed.pathname);
+    if (!match) return null;
+    const tag = decodeURIComponent(match[1]!);
+    return isReleaseTagPinnedToVersion(tag, version) ? safe : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function openSafeWhatsNewUrl(

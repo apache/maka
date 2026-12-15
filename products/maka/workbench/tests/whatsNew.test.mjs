@@ -78,17 +78,27 @@ test('extractPreUpdateHighlights reads highlights only, cleans markdown, and cap
   );
 });
 
-test('extractPreUpdateHighlights ignores notes when highlights is absent or empty while keeping releaseUrl', () => {
+test('extractPreUpdateHighlights ignores notes when highlights is absent or empty', () => {
   const nightly = {
+    version: '0.3.0-nightly.20261211.82',
     highlights: null,
     notes:
       'Unofficial developer nightly build 0.3.0-nightly.20261211.82 (abcdef123456). Not an official Apache Software Foundation release.',
     releaseUrl: 'https://github.com/apache/maka/releases/tag/nightly',
   };
   assert.deepEqual(extractPreUpdateHighlights(nightly), []);
+  assert.equal(extractPreUpdateReleaseUrl(nightly), null);
+
+  const releaseWithoutHighlights = {
+    version: '0.4.0',
+    highlights: null,
+    notes: 'Apache Maka 0.4.0 (incubating) (abcdef123456)',
+    releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+  };
+  assert.deepEqual(extractPreUpdateHighlights(releaseWithoutHighlights), []);
   assert.equal(
-    extractPreUpdateReleaseUrl(nightly),
-    'https://github.com/apache/maka/releases/tag/nightly',
+    extractPreUpdateReleaseUrl(releaseWithoutHighlights),
+    'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
   );
 
   assert.deepEqual(
@@ -157,16 +167,118 @@ test('openSafeWhatsNewUrl handles opened true, opened false, rejections, and uns
   assert.equal(unsafeCalled, false);
 });
 
-test('extractPreUpdateReleaseUrl allows safe https URLs and filters unsafe schemes', () => {
+test('extractPreUpdateReleaseUrl pins to offered version, hides rolling tags, and filters unsafe schemes', () => {
+  // Staged Nightly .87 snapshot keeps its .87 highlights while hiding rolling release URLs
+  // that can drift to .88 (or another build).
+  const stagedNightly87 = {
+    version: '0.4.0-nightly.20261214.87',
+    highlights: '- Faster cold start\n- New diff copy button',
+    releaseUrl: 'https://github.com/apache/maka/releases/tag/nightly',
+  };
+  assert.deepEqual(extractPreUpdateHighlights(stagedNightly87, 3), [
+    'Faster cold start',
+    'New diff copy button',
+  ]);
+  assert.deepEqual(extractPreUpdateHighlights(stagedNightly87, 2), [
+    'Faster cold start',
+    'New diff copy button',
+  ]);
+  assert.equal(extractPreUpdateReleaseUrl(stagedNightly87), null);
   assert.equal(
     extractPreUpdateReleaseUrl({
+      version: '0.4.0-nightly.20261214.87',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/nightly-previous',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0-nightly.20261214.87',
+      releaseUrl: 'https://github.com/apache/maka/releases/latest',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0-nightly.20261214.87',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/latest',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0-nightly.20261214.87',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-nightly.20261214.88',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0-nightly.20261214.87',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-nightly.20261214.87',
+    }),
+    'https://github.com/apache/maka/releases/tag/v0.4.0-nightly.20261214.87',
+  );
+
+  // Immutable release tags matching the offered version are preserved.
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0',
       releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
     }),
     'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
   );
-  assert.equal(extractPreUpdateReleaseUrl({ releaseUrl: 'http://github.com/apache/maka' }), null);
-  assert.equal(extractPreUpdateReleaseUrl({ releaseUrl: 'javascript:alert(1)' }), null);
-  assert.equal(extractPreUpdateReleaseUrl({ releaseUrl: 'file:///tmp/notes.md' }), null);
-  assert.equal(extractPreUpdateReleaseUrl({ releaseUrl: null }), null);
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0',
+    }),
+    'https://github.com/apache/maka/releases/tag/v0.4.0',
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0-incubating',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+    }),
+    'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+  );
+
+  // Mismatched tags, missing version, or unsafe URLs are rejected.
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.1-incubating',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0',
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-rc.1',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({
+      version: '0.4.0',
+      releaseUrl: 'http://github.com/apache/maka/releases/tag/v0.4.0',
+    }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({ version: '0.4.0', releaseUrl: 'javascript:alert(1)' }),
+    null,
+  );
+  assert.equal(
+    extractPreUpdateReleaseUrl({ version: '0.4.0', releaseUrl: 'file:///tmp/notes.md' }),
+    null,
+  );
+  assert.equal(extractPreUpdateReleaseUrl({ version: '0.4.0', releaseUrl: null }), null);
   assert.equal(extractPreUpdateReleaseUrl(undefined), null);
 });
