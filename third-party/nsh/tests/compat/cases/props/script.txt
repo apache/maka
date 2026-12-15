@@ -115,6 +115,7 @@ prop scroll:text:"Tail 9" contentOffset y=300
 scroll scroll:text:"Reply 0" 0 200
 tap id:grow
 prop scroll:text:"Reply 9" contentOffset y=400
+expect Viewable: 1
 covers [props] alignment
 covers [props] maintainVisibleContentPosition
 covers [props] viewabilityConfig

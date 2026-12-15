@@ -545,17 +545,19 @@ export function createAttachmentComposer(
       }
     }
   };
+  const pickerAvailable = () => active() && !dictating() && !picking();
+  const canReplace = () => generation() !== undefined && pickerAvailable();
   const pick = async (picker: PickerKind, replace?: number) => {
     const bound = generation();
     const pickingLease = lease;
-    if (bound === undefined || !active() || !pickingLease || picking()) return;
+    if (bound === undefined || !pickingLease || !pickerAvailable()) return;
     const slots = () =>
       attachmentLimit -
       items().length +
       Number(replace !== undefined && items().some(({ key }) => key === replace));
     const limit = replace === undefined ? slots() : Math.min(1, slots());
     if (limit <= 0) return;
-    if (picker === 'scan' && (!scanAvailable() || dictating() || lifecycle() !== 'active')) {
+    if (picker === 'scan' && (!scanAvailable() || lifecycle() !== 'active')) {
       showToast(tr('Could not select attachments.'));
       return;
     }
@@ -685,7 +687,8 @@ export function createAttachmentComposer(
       );
       return true;
     },
-    canPick: () => generation() !== undefined && !picking() && items().length < attachmentLimit,
+    canReplace,
+    canPick: () => canReplace() && items().length < attachmentLimit,
     pick,
     remove: (key: number) => remove(owner, key),
     recover: (key: number) => {
