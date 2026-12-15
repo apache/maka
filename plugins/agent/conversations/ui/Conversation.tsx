@@ -272,12 +272,10 @@ import {
   sideTitle,
 } from '../../../../products/maka/workbench/app/sideQuestions';
 import {
-  canAskDraftQuotes as canAskDraftQuotesAt,
   isRunningQuote as isRunningQuoteAt,
   positionOfQuote as positionOfQuoteAt,
   positionOfTurn as positionOfTurnAt,
   quoteFromSession,
-  resolveDraftQuotesAnchor,
   turnHasPosition as turnHasPositionAt,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
@@ -1400,18 +1398,6 @@ export function Conversation(props: ConversationProps) {
             ];
             askAbout(latestOf(positions), combined);
             return true;
-          },
-          canAskDraftQuotes: () => canAskDraftQuotesAt(quotes(), sessionId, rows(), runTurn()),
-          askDraftQuotes: () => {
-            const currentQuotes = quotes();
-            const anchor = resolveDraftQuotesAnchor(
-              currentQuotes,
-              sessionId,
-              rows(),
-              runTurn(),
-              latestOf,
-            );
-            if (anchor) askAbout(anchor, currentQuotes);
           },
           askBot: (turnId: string, message: BotTranscriptMessage, passage: string | null) => {
             if (turnId === runTurn()) return false;
@@ -6061,8 +6047,6 @@ export function Conversation(props: ConversationProps) {
     setQuoteNote,
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
-    askSideWithQuotes: sideActions ? () => sideActions.askDraftQuotes() : undefined,
-    canAskSideWithQuotes: sideActions ? () => sideActions.canAskDraftQuotes() : undefined,
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,
