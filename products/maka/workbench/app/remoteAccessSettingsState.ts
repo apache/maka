@@ -162,6 +162,8 @@ export type ServerHostEntry = {
   lastHeartbeatAtMs: number | null;
   joinedAtMs: number;
   online: boolean;
+  version: string | null;
+  contractMismatch: boolean;
 };
 export type ServerDeviceEntry = {
   peerId: string;

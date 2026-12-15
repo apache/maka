@@ -1363,13 +1363,31 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
             {(item) => {
               const isSelfHost = () =>
                 Boolean(selfHostPeerId()) && item().peerId === selfHostPeerId();
+              const warning = () => {
+                if (!item().online) return;
+                if (!item().version) return tr('Unknown version. Update this Host manually.');
+                if (item().contractMismatch)
+                  return tr('Agent API differs. Check for updates on both devices.');
+              };
               return (
                 <SettingsRow
                   label={item().displayName}
                   description={[
                     item().online ? tr('Online') : tr('Offline'),
+                    item().online && item().version
+                      ? tr('Version {version}', { version: item().version! })
+                      : null,
                     isSelfHost() ? tr('This computer') : shortPeerId(item().rootId),
-                  ].join(' · ')}
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                  detail={
+                    <If when={warning()}>
+                      {(message) => (
+                        <Text style={{ ...captionTextStyle, color: C.warning }}>{message()}</Text>
+                      )}
+                    </If>
+                  }
                   trailing={
                     <If when={canRevoke()}>
                       <SettingsButton

@@ -138,6 +138,7 @@ pub struct Status {
 pub struct Record {
     pub metadata: SessionRecord,
     pub is_room: bool,
+    pub room_revision: Option<u64>,
     pub has_active_children: bool,
     pub ancestor_ids: Vec<String>,
     pub parent_title: Option<String>,
@@ -272,6 +273,29 @@ impl SessionCatalog {
             })
         })
         .await
+    }
+    pub(crate) fn id_scan_scope_and_filter(id_prefix: Option<String>) -> (CatalogScope, Filter) {
+        let scope = match id_prefix {
+            Some(prefix) => CatalogScope::IdPrefix(prefix),
+            None => CatalogScope::Profile,
+        };
+        let filter = Filter {
+            base: CatalogFilter {
+                roots_only: false,
+                archived_only: false,
+                include_archived: true,
+            },
+            activity: ActivityFilter::All,
+            room: None,
+            side: SideQuestions::Any,
+            exclude_incognito: false,
+            grouped_only: false,
+        };
+        (scope, filter)
+    }
+    pub async fn revision_by_id(&self, id_prefix: Option<String>) -> Result<String, StoreError> {
+        let (scope, filter) = Self::id_scan_scope_and_filter(id_prefix);
+        self.revision(scope, filter).await
     }
     pub async fn page_by_id(
         &self,

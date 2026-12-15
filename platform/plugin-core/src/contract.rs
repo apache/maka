@@ -261,6 +261,14 @@ pub enum Availability {
 }
 
 impl Contract {
+    pub fn digest(&self) -> Result<String, Error> {
+        use sha2::{Digest, Sha256};
+        let mut value = serde_json::to_value(self).map_err(|e| Error::Contract(e.to_string()))?;
+        value.sort_all_objects();
+        let bytes = serde_json::to_vec(&value).map_err(|e| Error::Contract(e.to_string()))?;
+        Ok(format!("sha256-{}", hex::encode(Sha256::digest(bytes))))
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         crate::name(&self.name)?;
         if self.version == 0 {
