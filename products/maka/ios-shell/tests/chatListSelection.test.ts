@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  beginBatch,
   planBatch,
   reconcile,
   selectableChats,
@@ -180,4 +181,74 @@ test('a chat already in the destination is not reported as a successful write', 
   assert.equal(result.succeeded, 1);
   assert.equal(result.unchanged, 1);
   assert.equal(result.failed.size, 0);
+});
+
+test('leaving Chats suppresses both success and failure feedback even before selection resets', () => {
+  const selection = selectableChats([chat], hosts, false);
+  const [target] = selection.values();
+  let active = true;
+  const batch = beginBatch(
+    () => active,
+    () => 1,
+    () => selection,
+  );
+  active = false;
+  assert.equal(batch.current(), false);
+  assert.equal(batch.settle([{ target, kind: 'changed' }]), undefined);
+  assert.equal(batch.settle([{ target, kind: 'failed', error: 'offline' }]), undefined);
+});
+
+test('returning to Chats cannot apply an earlier batch to a new selection of the same chats', () => {
+  const selection = selectableChats([chat, other], hosts, false);
+  const [first, second] = selection.values();
+  let epoch = 1;
+  const batch = beginBatch(
+    () => true,
+    () => epoch,
+    () => selection,
+  );
+  epoch++;
+  assert.equal(batch.current(), false);
+  assert.equal(
+    batch.settle([
+      { target: first, kind: 'changed' },
+      { target: second, kind: 'failed', error: 'busy' },
+    ]),
+    undefined,
+  );
+});
+
+test('an active batch reports every failure but reselects only still-eligible failures', () => {
+  let selection = selectableChats([chat, room, other], hosts, false);
+  const [first, second, third] = selection.values();
+  const batch = beginBatch(
+    () => true,
+    () => 1,
+    () => selection,
+  );
+  selection = reconcile(selection, selectableChats([chat, room], hosts, false));
+  const result = batch.settle([
+    { target: first, kind: 'changed' },
+    { target: second, kind: 'failed', error: 'busy' },
+    { target: third, kind: 'failed', error: 'offline' },
+  ]);
+  assert.ok(result);
+  assert.equal(result.succeeded, 1);
+  assert.deepEqual([...result.errors.keys()], ['a: busy', 'b: offline']);
+  assert.ok(result.remaining);
+  assert.deepEqual([...result.remaining.keys()], [room.key]);
+});
+
+test('refresh removing the last selected row still allows an active success summary', () => {
+  let selection = selectableChats([chat], hosts, false);
+  const [target] = selection.values();
+  const batch = beginBatch(
+    () => true,
+    () => 1,
+    () => selection,
+  );
+  selection = new Map();
+  const result = batch.settle([{ target, kind: 'changed' }]);
+  assert.equal(result?.succeeded, 1);
+  assert.equal(result?.remaining, null);
 });

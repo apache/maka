@@ -700,11 +700,6 @@ export function ChatListScreen(props: {
     positions.clear();
   });
   effect(() => {
-    catalogScope();
-    props.active();
-    selectionEpoch++;
-  });
-  effect(() => {
     pagingScope();
     pagingDrag = undefined;
   });
@@ -798,10 +793,15 @@ export function ChatListScreen(props: {
     );
     return selectableChats(visibleRows(), generations, showingArchivedSessions(), limit);
   };
-  const selection = createChatSelection(choices, props.active, catalogScope);
-  const beginSelection = () => {
+  const selection = createChatSelection(choices, props.active, () => selectionEpoch);
+  effect(() => {
+    catalogScope();
+    props.active();
     selectionEpoch++;
-    selection.begin();
+    selection.reset();
+  });
+  const beginSelection = () => {
+    if (selection.begin()) selectionEpoch++;
   };
   const title = () =>
     selection.editing()

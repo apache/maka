@@ -133,3 +133,23 @@ export function summarizeBatch(results: readonly Outcome[]) {
   }
   return { succeeded: results.length - failed.size - unchanged, unchanged, failed, errors };
 }
+
+export function beginBatch(
+  active: () => boolean,
+  epoch: () => number,
+  selected: () => Selection | null,
+) {
+  const start = epoch();
+  const current = () => start === epoch() && active();
+  return {
+    current,
+    settle(results: readonly Outcome[]) {
+      if (!current()) return;
+      const selection = selected();
+      if (!selection) return;
+      const summary = summarizeBatch(results);
+      const remaining = reconcile(summary.failed, selection);
+      return { ...summary, remaining: remaining.size ? remaining : null };
+    },
+  };
+}

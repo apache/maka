@@ -50,12 +50,12 @@ import {
 } from '../../ui';
 import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import {
+  beginBatch,
   type ChatAction,
   type Outcome,
   planBatch,
   reconcile,
   type Selection,
-  summarizeBatch,
   type Target,
   toggleAll,
   toggleChat,
@@ -73,7 +73,7 @@ type Picker = Pick<Target, 'rootId' | 'hostName'>;
 export function createChatSelection(
   readChoices: (limit?: number) => Selection,
   active: () => boolean,
-  scope: () => string,
+  epoch: () => number,
 ) {
   const selected = signal<Selection | null>(null);
   const editing = computed(() => selected() !== null);
@@ -88,33 +88,30 @@ export function createChatSelection(
   };
   const reset = () => {
     selected.set(null);
-    if (moving()) phase.set('idle');
+    phase.set('idle');
   };
-  effect(() => {
-    scope();
-    active();
-    untracked(reset);
-  });
   cleanup(reset);
   effect(() => {
     const available = choices();
     untracked(() => {
       const before = selected();
-      if (!before) return;
+      if (!before || !active()) return;
       const kept = reconcile(before, available);
       if (kept.size === before.size) return;
-      if (phase() !== 'saving') {
+      const saving = phase() === 'saving';
+      if (!saving) {
         if (moving()) phase.set('idle');
         showToast(tr('Some chats changed or are unavailable. Review your selection.'));
       }
-      selected.set(available.size ? kept : null);
+      selected.set(available.size || saving ? kept : null);
     });
   });
 
   const begin = () => {
-    if (!active() || !canBegin()) return;
+    if (!active() || !canBegin()) return false;
     animateEditing();
     selected.set(new Map());
+    return true;
   };
   const done = () => {
     if (busy()) return;
@@ -150,6 +147,7 @@ export function createChatSelection(
       phase.set({ rootId, hostName });
       return;
     }
+    const batch = beginBatch(active, epoch, selected);
     try {
       if (action === 'delete') {
         phase.set('confirming');
@@ -169,7 +167,7 @@ export function createChatSelection(
             { id: 'delete', label: tr('Delete'), role: 'destructive' },
           ],
         });
-        if (response.action !== 'delete' || selected() !== snapshot || !active()) return;
+        if (response.action !== 'delete' || !batch.current() || selected() !== snapshot) return;
         if (reconcile(snapshot, choices()).size !== snapshot.size) {
           showToast(tr('Some chats changed or are unavailable. Review your selection.'));
           return;
@@ -198,12 +196,10 @@ export function createChatSelection(
           return outcomes;
         }),
       );
-      const { succeeded, unchanged, failed, errors } = summarizeBatch(results.flat());
-      const current = selected();
-      if (current) {
-        const remaining = reconcile(failed, current);
-        selected.set(remaining.size ? remaining : null);
-      }
+      const result = batch.settle(results.flat());
+      if (!result) return;
+      const { succeeded, unchanged, failed, errors, remaining } = result;
+      selected.set(remaining);
       const title = tr('Completed: {done} of {total}', {
         done: formatCount(succeeded),
         total: formatCount(snapshot.size),
@@ -219,9 +215,10 @@ export function createChatSelection(
           actions: [{ id: 'done', label: tr('Done') }],
         });
     } catch (cause) {
-      showToast(message(cause));
+      if (batch.current()) showToast(message(cause));
+      else console.warn('Background chat batch failed', cause);
     } finally {
-      phase.set('idle');
+      if (batch.current()) phase.set('idle');
     }
   };
   return {
@@ -229,6 +226,7 @@ export function createChatSelection(
     busy,
     count,
     begin,
+    reset,
     done,
     toggle,
     run,
