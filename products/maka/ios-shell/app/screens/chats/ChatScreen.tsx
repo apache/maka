@@ -41,6 +41,7 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  type ViewRef,
   untracked,
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
@@ -193,11 +194,12 @@ import {
   QuoteReturnButton,
   MessageBody,
   ReplyActions,
+  type ReplyOutline,
 } from './ChatQuotes';
 import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
-import { createReadingDrag } from './readingDrag';
+import { createReadingDrag, firstVisibleReplyKey } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
 import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './ComposerPendingDock';
@@ -848,6 +850,7 @@ export function ChatScreen(
       moving.set(null);
   });
   const dictation = createDictation(
+    rootId,
     () =>
       props.active() && !sideDraft && !ctrl.isRoom() && !ctrl.sending() ? generation() : undefined,
     (text) => {
@@ -1532,6 +1535,26 @@ export function ChatScreen(
     }
   });
 
+  const visibleRange = signal<readonly [number, number]>();
+  const topReplyKey = computed(() =>
+    props.active() && !ctrl.isRoom() ? firstVisibleReplyKey(turns(), visibleRange()) : undefined,
+  );
+  const outline = signal<ReplyOutline & { row: ViewRef }>();
+  const sectionOrigin = signal<{ key: string; viewOffset: number }>();
+  const readingWidth = signal(0);
+  let sectionRequest = 0;
+  const clearSections = () => {
+    sectionRequest++;
+    sectionOrigin.set(undefined);
+  };
+  effect(() => {
+    generation();
+    props.active();
+    readingWidth();
+    fontScale();
+    clearSections();
+  });
+
   type QuoteJump =
     | { kind: 'seeking'; anchor: SideAnchor; generation: number | undefined }
     | { kind: 'position'; key: string; offset: number; fromEnd: boolean };
@@ -1541,6 +1564,7 @@ export function ChatScreen(
     openedTranscript = true;
     ctrl.leaveRoomWindow();
     cancelJump();
+    clearSections();
     followLatest.set(true);
     transcriptRef()?.scrollToEnd({ animated });
     awaySince.set(null);
@@ -1587,6 +1611,11 @@ export function ChatScreen(
     });
   const expandedTurns = signal<ReadonlySet<string>>(new Set());
   const activityReads = signal<Record<string, ActivityRead | undefined>>({});
+  effect(() => {
+    expandedTurns();
+    expandedUserMessages();
+    clearSections();
+  });
   const turnPages = new Map<
     string,
     {
@@ -1678,6 +1707,7 @@ export function ChatScreen(
     unbindComposerSend();
     closeThinking();
     composerSheet.set(null);
+    sectionRequest++;
     selection.enter(initial);
   };
   const readFoldedTurn = (
@@ -1923,10 +1953,23 @@ export function ChatScreen(
     row: HistoryRow;
     projected: boolean;
     share?: ReplyShare;
+    publishOutline?: (value: ReplyOutline) => () => void;
     onSelectMessages?: () => void;
   }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
+        publishOutline={
+          props.publishOutline &&
+          topReplyKey() === props.row.key &&
+          isCompleteHistoryRow(props.row) &&
+          !(
+            props.row.last.position.kind === 'live' &&
+            props.row.last.timing &&
+            !props.row.last.timing.finished
+          )
+            ? props.publishOutline
+            : undefined
+        }
         rootId={rootId}
         row={props.row}
         inlineImage={attachmentPreview.inlineImage}
@@ -2054,6 +2097,12 @@ export function ChatScreen(
     share?: ReplyShare;
     onSelectMessages?: () => void;
   }) => {
+    let row: ViewRef;
+    const publishOutline = (value: ReplyOutline) => {
+      const target = { ...value, row };
+      outline.set(target);
+      return () => outline.update((active) => (active === target ? undefined : active));
+    };
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
@@ -2074,6 +2123,7 @@ export function ChatScreen(
         when={props.turn.role === 'user'}
         else={
           <View
+            ref={(node) => (row = node)}
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
             style={{ width: '100%', gap: 4 }}
           >
@@ -2119,6 +2169,13 @@ export function ChatScreen(
                   row={row()}
                   projected
                   share={props.share}
+                  publishOutline={
+                    props.turn.bodies.length === 1 &&
+                    !expanded() &&
+                    (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                      ? publishOutline
+                      : undefined
+                  }
                   onSelectMessages={props.onSelectMessages}
                 />
               )}
@@ -2517,6 +2574,11 @@ export function ChatScreen(
     effect(() => availableHeight.set(pageHeight() - insets().top - bottomInset()));
     const left = () => Math.max(spacing.pageX, insets().left);
     const right = () => Math.max(spacing.pageX, insets().right);
+    effect(() => {
+      left();
+      right();
+      clearSections();
+    });
     const queueCount = () => ctrl.queuedMessages().length;
     const hasPendingDock = () => !sideDraft && (hasQueueDock() || hasDeliveryDock());
     const pendingDockLabel = () =>
@@ -2543,7 +2605,7 @@ export function ChatScreen(
     });
     const showJumps = () =>
       !selection.active() &&
-      (quoteJump() !== null || (!compact() && showLatest())) &&
+      (quoteJump() || sectionOrigin() || sections() || (!compact() && showLatest())) &&
       !suggestions.visible();
     const joinLatest = computed(() => !compact() && showLatest() && newMessages() === 0);
     const latestLabel = () =>
@@ -2650,16 +2712,17 @@ export function ChatScreen(
         props.active() &&
         transcriptRef() === list;
       const unavailable = () => showToast(tr('Source unavailable'));
-      const latest = !showLatest();
+      const keepOrigin = !!sectionOrigin() || showLatest();
       pagingDrag = undefined;
       composerSheet.set(null);
+      sectionRequest++;
       quoteJump.set(pending);
       try {
         const rows = turns();
-        const position = latest ? null : await list.measureScrollPosition();
+        const position = keepOrigin ? await list.measureScrollPosition() : null;
         if (!current()) return;
         const origin = position && rows[position.index];
-        if (!latest && (!position || !origin || origin.key !== turns()[position.index]?.key))
+        if (keepOrigin && (!position || !origin || origin.key !== turns()[position.index]?.key))
           return unavailable();
 
         // Older pages can extend the first turn above its existing text.
@@ -2712,13 +2775,65 @@ export function ChatScreen(
       const index = turns().findIndex((turn) => turn.key === jump.key);
       const list = transcriptRef();
       if (index < 0 || !list) return showToast(tr('Source unavailable'));
-      followLatest.set(false);
+      followLatest.set(!ctrl.loadingEarlier());
       list.scrollToIndex({
         index,
         viewPosition: jump.fromEnd ? 1 : 0,
         viewOffset: -jump.offset - (jump.fromEnd ? pageHeight() : 0),
         animated: !reduceMotion(),
       });
+    };
+
+    const sections = () =>
+      !quoteJump() && !compact() && !keyboardHeight() && !ctrl.loadingEarlier()
+        ? outline()
+        : undefined;
+    const visitSection = async (id: string) => {
+      const target = sections();
+      if (!target) return;
+      const list = transcriptRef();
+      const heading = target.headings.find((h) => target.key + ':' + h.blockIndex === id);
+      if (!list || !heading || !props.active()) return;
+      const request = ++sectionRequest;
+      const current = () =>
+        request === sectionRequest && props.active() && transcriptRef() === list;
+      const unavailable = () => showToast(tr('Source unavailable'));
+      try {
+        const [viewport, row, body, y] = await Promise.all([
+          list.measure(),
+          target.row.measure(),
+          target.view.node.measure(),
+          target.view.headingOffset(heading.blockIndex),
+        ]);
+        if (!current() || sections() !== target) return;
+        const index = turns().findIndex((turn) => turn.key === target.key);
+        if (index < 0 || !viewport || !row || !body || y === null) return unavailable();
+        pagingDrag = undefined;
+        followLatest.set(true);
+        if (sectionOrigin()?.key !== target.key)
+          sectionOrigin.set({
+            key: target.key,
+            viewOffset: row.pagePosition.y - viewport.pagePosition.y,
+          });
+        const depth = body.pagePosition.y - row.pagePosition.y + y;
+        list.scrollToIndex({
+          index,
+          viewOffset: transcriptTop() - depth,
+          animated: !reduceMotion(),
+        });
+      } catch (cause) {
+        if (current()) showToast(cause instanceof Error ? cause.message : String(cause));
+      }
+    };
+    const returnFromSection = () => {
+      const origin = sectionOrigin();
+      const list = transcriptRef();
+      clearSections();
+      if (!origin || !list) return;
+      const index = turns().findIndex((turn) => turn.key === origin.key);
+      if (index < 0) return showToast(tr('Source unavailable'));
+      followLatest.set(!ctrl.loadingEarlier());
+      list.scrollToIndex({ index, viewOffset: origin.viewOffset, animated: !reduceMotion() });
     };
 
     const narrow = () => mainDraft() && windowSize().width - insets().left - insets().right < 640;
@@ -2776,6 +2891,7 @@ export function ChatScreen(
       if (measured?.compact === compact()) return measured.height;
       return compact() ? composerMinHeight() + bottomGap() : 92;
     };
+    const transcriptBottom = () => composerHeight() + bottomInset();
     // List keeps a gap even before its empty footer slot. Reuse that space on short pages.
     const tailGap = () =>
       compact() && !hasLivePreview() && !inlineInteractions().length ? 4 - transcriptGap : 8;
@@ -3085,6 +3201,7 @@ export function ChatScreen(
         onExpandedChange={queueExpanded.set}
         running={isRunning()}
         generation={generation()}
+        dictating={dictation.active()}
         onPreview={openRemotePreview}
         focusComposer={() => {
           composerSheet.set(null);
@@ -3252,15 +3369,27 @@ export function ChatScreen(
           }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
-          onLayout={({ bounds }) =>
-            folded.set(reading.viewportHeight(folded(), bounds.size.height))
-          }
-          onContentSizeChange={({ size }) =>
-            folded.set(reading.contentHeight(folded(), size.height))
-          }
+          viewabilityConfig={{
+            viewportInset: { top: transcriptTop(), bottom: transcriptBottom() },
+          }}
+          onViewableItemsChange={({ viewableItems }) => {
+            visibleRange.set(
+              viewableItems.length
+                ? [viewableItems[0].index, viewableItems.at(-1)!.index]
+                : undefined,
+            );
+          }}
+          onLayout={({ bounds }) => {
+            readingWidth.set(bounds.size.width - left() - right());
+            folded.set(reading.viewportHeight(folded(), bounds.size.height));
+          }}
+          onContentSizeChange={({ size }) => {
+            folded.set(reading.contentHeight(folded(), size.height));
+          }}
           onScrollDragStart={({ offset }) => {
             if (ctrl.isRoom()) openedTranscript = true;
             if (props.active() && showContext()) reading.start();
+            sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
               ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
@@ -3283,9 +3412,8 @@ export function ChatScreen(
                   : (ctrl.historyFence()?.through ?? 0),
               );
             }
-            if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && !nearEnd) followLatest.set(false);
-            if (delta.y > 0 && nearEnd) followLatest.set(true);
+            if (nearEnd && !ctrl.loadingEarlier()) followLatest.set(true);
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
           onScrollEnd={() => {
@@ -3296,7 +3424,7 @@ export function ChatScreen(
             paddingRight: right(),
             // Keep the start gutter stable when the pill hides so reading position doesn't move.
             paddingTop: transcriptTop(),
-            paddingBottom: composerHeight() + bottomInset() + tailGap(),
+            paddingBottom: transcriptBottom() + tailGap(),
             gap: transcriptGap,
           }}
           empty={
@@ -3656,6 +3784,38 @@ export function ChatScreen(
                   pointerEvents: 'box-none',
                 }}
               >
+                <If when={sections()}>
+                  {(active) => (
+                    <MenuButton
+                      accessibilityLabel={tr('Reply sections')}
+                      items={active().headings.map((h, index) => ({
+                        id: active().key + ':' + h.blockIndex,
+                        label: formatCount(index + 1) + '. ' + h.text,
+                      }))}
+                      onSelect={({ id }) => void visitSection(id)}
+                    >
+                      <View
+                        testID="chat-reply-sections"
+                        style={{
+                          ...glassSurfaceStyle(spacing.pillRadius, { interactive: true }),
+                          width: spacing.rowMinHeight,
+                          height: spacing.rowMinHeight,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Icon name="sections" color={token('glass-foreground')} size={20} />
+                      </View>
+                    </MenuButton>
+                  )}
+                </If>
+                <If when={!quoteJump() && sectionOrigin()}>
+                  <QuoteReturnButton
+                    joined={joinLatest()}
+                    seeking={false}
+                    onPress={returnFromSection}
+                  />
+                </If>
                 <If when={quoteJump()?.kind === 'seeking'}>
                   <QuoteReturnButton joined={joinLatest()} seeking onPress={cancelJump} />
                 </If>
