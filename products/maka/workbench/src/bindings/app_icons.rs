@@ -857,9 +857,29 @@ mod tests {
         let icons = list(&empty)?;
         assert_eq!(icons.len(), 40);
         assert_eq!(icons[0].id, "default");
-        let native = if cfg!(windows) { 96 } else { 1024 };
-        for (_, art, thumb) in BUILT_INS {
-            assert_eq!(image::load_from_memory(art)?.dimensions(), (native, native));
+        let native = if cfg!(windows) { 256 } else { 1024 };
+        for (id, art, thumb) in BUILT_INS {
+            let native_img = image::load_from_memory(art)?;
+            assert_eq!(native_img.dimensions(), (native, native));
+            if cfg!(windows) {
+                let rgba = native_img.to_rgba8();
+                let (mut min_x, mut min_y, mut max_x, mut max_y) = (native, native, 0u32, 0u32);
+                for (x, y, pixel) in rgba.enumerate_pixels() {
+                    if pixel[3] > 0 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+                assert!(
+                    max_x >= min_x
+                        && max_x - min_x + 1 >= 230
+                        && max_y >= min_y
+                        && max_y - min_y + 1 >= 230,
+                    "Windows icon {id} should crop macOS outer margin to fill >=90% of 256px canvas",
+                );
+            }
             assert_eq!(image::load_from_memory(thumb)?.dimensions(), (96, 96));
         }
         let sky = BUILT_INS
@@ -900,7 +920,8 @@ mod tests {
         let resolved = resolve_applied_png(TARGET, BUILT_INS, &custom_dir, &id)?
             .expect("imported JPEG resolves to PNG bytes");
         let decoded = image::load_from_memory(&resolved)?;
-        assert_eq!(decoded.dimensions(), (native, native));
+        let custom_native = if cfg!(windows) { 96 } else { 1024 };
+        assert_eq!(decoded.dimensions(), (custom_native, custom_native));
         if cfg!(windows) {
             assert_eq!(decoded.color(), image::ColorType::Rgba8);
         }

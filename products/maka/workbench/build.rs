@@ -178,15 +178,24 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &s
         println!("cargo:rerun-if-changed={}", path.display());
         let id = path.file_stem().unwrap().to_str().unwrap();
         let thumb = output.join(format!("app-icon-{id}.png"));
-        if !is_up_to_date(&path, &thumb) {
-            image::open(&path)
-                .expect("valid app icon")
-                .thumbnail(96, 96)
-                .save(&thumb)
-                .expect("write app icon preview");
+        let win_native = output.join(format!("app-icon-{id}-win.png"));
+        let need_thumb = !is_up_to_date(&path, &thumb);
+        let need_win = os == "windows" && !is_up_to_date(&path, &win_native);
+        if need_thumb || need_win {
+            let source = image::open(&path).expect("valid app icon");
+            if need_thumb {
+                source
+                    .thumbnail(96, 96)
+                    .save(&thumb)
+                    .expect("write app icon preview");
+            }
+            if need_win {
+                write_windows_app_icon(&source, &win_native);
+            }
         }
-        // Win32 needs window-sized images, not the full 1024px Dock artwork.
-        let native = if os == "windows" { &thumb } else { &path };
+        // Win32 taskbar icons do not use macOS's 10% transparent margin; use a
+        // cropped 256px frame so Windows icons match normal taskbar sizing.
+        let native = if os == "windows" { &win_native } else { &path };
         catalog.push_str(&format!(
             "({id:?}, include_bytes!({native:?}), include_bytes!({thumb:?})),\n"
         ));
@@ -194,6 +203,41 @@ fn embed_app_icons(crate_dir: &std::path::Path, output: &std::path::Path, os: &s
     catalog.push(']');
     maka_ui_build::write_if_changed(&output.join("app-icons.rs"), catalog.as_bytes())
         .expect("write app icon catalog");
+}
+
+fn write_windows_app_icon(source: &image::DynamicImage, target: &std::path::Path) {
+    use image::{ImageBuffer, Rgba, imageops};
+    const CANVAS: u32 = 256;
+    const MARGIN: u32 = 6;
+    const INNER: u32 = CANVAS - 2 * MARGIN;
+
+    let rgba = source.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0u32, 0u32);
+    for (x, y, pixel) in rgba.enumerate_pixels() {
+        if pixel[3] > 0 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    let cropped = if min_x <= max_x && min_y <= max_y {
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let side = bw.max(bh).min(width).min(height);
+        let cx = min_x + bw / 2;
+        let cy = min_y + bh / 2;
+        let left = cx.saturating_sub(side / 2).min(width - side);
+        let top = cy.saturating_sub(side / 2).min(height - side);
+        imageops::crop_imm(&rgba, left, top, side, side).to_image()
+    } else {
+        rgba
+    };
+    let resized = imageops::resize(&cropped, INNER, INNER, imageops::FilterType::Lanczos3);
+    let mut canvas = ImageBuffer::from_pixel(CANVAS, CANVAS, Rgba([0, 0, 0, 0]));
+    imageops::overlay(&mut canvas, &resized, i64::from(MARGIN), i64::from(MARGIN));
+    canvas.save(target).expect("write Windows app icon");
 }
 
 fn is_up_to_date(source: &std::path::Path, target: &std::path::Path) -> bool {
