@@ -46,6 +46,7 @@ import {
 import { isAvailable, TabBar, type TabBarItem } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { ChatListScreen } from './screens/chats/ChatListScreen';
+import type { Selection } from './screens/chats/chatListSelection';
 import { RunningChats } from './screens/chats/RunningChats';
 import { ChatScreen } from './screens/chats/ChatScreen';
 import {
@@ -308,18 +309,23 @@ function MainTabShell() {
   });
 
   const insets = safeAreaInsets();
-  const tabHeight = signal(0);
+  const chatSelection = signal<Selection | null>(null);
+  const tabHeight = signal(isAvailable ? 0 : 54);
   const accessoryHeight = signal<number>(spacing.rowMinHeight);
   const atRoot = () =>
     (activeTab() === 0 && chatsNav.routes().length === 1) ||
     (activeTab() === 1 && inboxNav.routes().length === 1) ||
     (activeTab() === 2 && settingsNav.routes().length === 1);
   const showAccessory = () =>
-    atRoot() && !keyboardFrame().height && !isPairingModalOpen() && tabHeight() > 0;
+    atRoot() &&
+    !(activeTab() === 0 && chatSelection()) &&
+    !keyboardFrame().height &&
+    !isPairingModalOpen() &&
+    tabHeight() > 0;
 
   const accessoryVisible = () => isAvailable && showAccessory() && runningChats().length > 0;
-  const rootBottomPadding = (minimum: number = spacing.tabBarClearance) => {
-    const clearance = insets().bottom + minimum;
+  const rootBottomPadding = () => {
+    const clearance = insets().bottom + spacing.tabBarClearance;
     return accessoryVisible()
       ? Math.max(clearance, tabHeight() + accessoryHeight() + 8)
       : clearance;
@@ -734,7 +740,10 @@ function MainTabShell() {
               <ChatListScreen
                 active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                 bottomPadding={rootBottomPadding()}
-                selectionBarBottom={rootBottomPadding(64)}
+                selectedChats={chatSelection}
+                selectionBarBottom={
+                  Math.max(tabHeight(), insets().bottom, keyboardFrame().height) + 8
+                }
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(item.rootId, item.session.id, item.hostName, item, {
@@ -1129,7 +1138,7 @@ function MainTabShell() {
               left: 0,
               right: 0,
               bottom: 0,
-              height: 54,
+              height: tabHeight(),
               backgroundColor: token('surface'),
               borderTopWidth: 0.5,
               borderTopColor: token('separator'),

@@ -24,7 +24,9 @@ import {
   fontScale,
   LayoutAnimation,
   reduceMotion,
+  safeAreaInsets,
   Scroll,
+  type Signal,
   signal,
   Text,
   token,
@@ -71,24 +73,24 @@ function animateEditing() {
 type Picker = Pick<Target, 'rootId' | 'hostName'>;
 
 export function createChatSelection(
+  selected: Signal<Selection | null>,
   readChoices: (limit?: number) => Selection,
   active: () => boolean,
   epoch: () => number,
 ) {
-  const selected = signal<Selection | null>(null);
   const editing = computed(() => selected() !== null);
   const choices = computed(() => (editing() ? readChoices() : new Map<string, Target>()));
   const count = computed(() => selected()?.size ?? 0);
   const phase = signal<'idle' | 'confirming' | 'saving' | Picker>('idle');
-  const busy = () => phase() !== 'idle';
-  const canBegin = computed(() => !editing() && !busy() && readChoices(1).size > 0);
+  const busy = () => editing() && phase() !== 'idle';
+  const canBegin = computed(() => !editing() && phase() === 'idle' && readChoices(1).size > 0);
   const moving = () => {
     const value = phase();
     return typeof value === 'object' ? value : null;
   };
   const reset = () => {
     selected.set(null);
-    phase.set('idle');
+    if (untracked(moving)) phase.set('idle');
   };
   cleanup(reset);
   effect(() => {
@@ -167,8 +169,8 @@ export function createChatSelection(
             { id: 'delete', label: tr('Delete'), role: 'destructive' },
           ],
         });
-        if (response.action !== 'delete' || !batch.current() || selected() !== snapshot) return;
-        if (reconcile(snapshot, choices()).size !== snapshot.size) {
+        if (response.action !== 'delete' || !batch.current()) return;
+        if (!batch.canConfirm(choices())) {
           showToast(tr('Some chats changed or are unavailable. Review your selection.'));
           return;
         }
@@ -218,7 +220,7 @@ export function createChatSelection(
       if (batch.current()) showToast(message(cause));
       else console.warn('Background chat batch failed', cause);
     } finally {
-      if (batch.current()) phase.set('idle');
+      phase.set('idle');
     }
   };
   return {
@@ -331,8 +333,8 @@ function Tool(props: {
       }}
       style={{
         flex: 1,
-        minWidth: 44,
-        minHeight: 44,
+        minWidth: spacing.rowMinHeight,
+        minHeight: spacing.rowMinHeight,
         alignItems: 'center',
         justifyContent: 'center',
         borderRadius: spacing.panelRadius - 4,
@@ -341,10 +343,17 @@ function Tool(props: {
       }}
     >
       <If
-        when={windowSize().width >= 300 * fontScale()}
+        when={windowSize().width >= 360 * fontScale()}
         else={<Icon name={props.icon} color={color()} size={20} />}
       >
-        <Text style={{ ...type.subheadlineMedium, color: color(), textAlign: 'center' }}>
+        <Text
+          style={{
+            ...type.subheadlineMedium,
+            maxWidth: '100%',
+            color: color(),
+            textAlign: 'center',
+          }}
+        >
           {props.title}
         </Text>
       </If>
@@ -359,6 +368,7 @@ export function ChatListSelectionBar(props: {
   onHeight: (height: number) => void;
 }) {
   const selection = props.selection;
+  const insets = safeAreaInsets();
   const disabled = () => !selection.count() || selection.busy();
   return (
     <View
@@ -368,8 +378,8 @@ export function ChatListSelectionBar(props: {
       style={{
         ...glassSurfaceStyle(spacing.panelRadius),
         position: 'absolute',
-        left: spacing.pageX,
-        right: spacing.pageX,
+        left: Math.max(spacing.pageX, insets().left),
+        right: Math.max(spacing.pageX, insets().right),
         bottom: props.bottom,
         padding: 4,
       }}

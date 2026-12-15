@@ -27,6 +27,7 @@ import {
   reduceMotion,
   type Bounds,
   type ScrollRef,
+  type Signal,
   safeAreaInsets,
   Scroll,
   signal,
@@ -106,7 +107,7 @@ import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
-import { selectableChats } from './chatListSelection';
+import { selectableChats, type Selection } from './chatListSelection';
 import {
   ChatListSelectionBar,
   type ChatSelection,
@@ -666,6 +667,7 @@ function SessionSection(props: {
 export function ChatListScreen(props: {
   active: () => boolean;
   bottomPadding: number;
+  selectedChats: Signal<Selection | null>;
   selectionBarBottom: number;
   onOpenMirror(rootId?: string): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
@@ -730,7 +732,7 @@ export function ChatListScreen(props: {
   let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
-  const barHeight = signal(0);
+  const barHeight = signal(spacing.rowMinHeight + 8);
   const bottomPadding = () =>
     selection.editing()
       ? props.selectionBarBottom + barHeight() + spacing.pageX
@@ -798,7 +800,12 @@ export function ChatListScreen(props: {
     );
     return selectableChats(visibleRows(), generations, showingArchivedSessions(), limit);
   };
-  const selection = createChatSelection(choices, props.active, () => selectionEpoch);
+  const selection = createChatSelection(
+    props.selectedChats,
+    choices,
+    props.active,
+    () => selectionEpoch,
+  );
   effect(() => {
     catalogScope();
     props.active();

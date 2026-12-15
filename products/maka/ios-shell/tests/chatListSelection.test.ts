@@ -252,3 +252,28 @@ test('refresh removing the last selected row still allows an active success summ
   assert.equal(result?.succeeded, 1);
   assert.equal(result?.remaining, null);
 });
+
+test('a delete confirmation binds the exact selection, revision and connection, not just the count', () => {
+  let selection = selectableChats([chat], hosts, false);
+  let epoch = 1;
+  const batch = beginBatch(
+    () => true,
+    () => epoch,
+    () => selection,
+  );
+  assert.ok(batch.canConfirm(selection));
+  assert.equal(
+    batch.canConfirm(selectableChats([row('a', 'shared', { revision: 2 })], hosts, false)),
+    false,
+  );
+  assert.equal(batch.canConfirm(selectableChats([chat], new Map([['a', 2]]), false)), false);
+  selection = selectableChats([room], hosts, false);
+  assert.equal(batch.canConfirm(selection), false);
+  const next = beginBatch(
+    () => true,
+    () => epoch,
+    () => selection,
+  );
+  epoch++;
+  assert.equal(next.canConfirm(selection), false);
+});

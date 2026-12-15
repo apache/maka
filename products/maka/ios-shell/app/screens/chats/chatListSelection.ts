@@ -140,9 +140,18 @@ export function beginBatch(
   selected: () => Selection | null,
 ) {
   const start = epoch();
+  const snapshot = selected();
   const current = () => start === epoch() && active();
   return {
     current,
+    canConfirm(choices: Selection) {
+      return (
+        current() &&
+        !!snapshot?.size &&
+        snapshot === selected() &&
+        reconcile(snapshot, choices).size === snapshot.size
+      );
+    },
     settle(results: readonly Outcome[]) {
       if (!current()) return;
       const selection = selected();
