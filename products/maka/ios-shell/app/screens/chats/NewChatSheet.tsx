@@ -346,7 +346,6 @@ export function NewChatSheet(props: {
   };
   const finish = (created: ScopedSession) => {
     lastUsedRootId = created.rootId;
-    hapticNotification('success');
     reset();
     props.onCreated(created);
   };
@@ -434,10 +433,13 @@ export function NewChatSheet(props: {
           memberSessionIds: sessionIds,
         });
       }
+      if (props.open && activeHostInfo(rootId)?.generation === generation)
+        hapticNotification('success');
       finish(created);
     } catch (cause) {
       if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
-      hapticNotification('error');
+      if (props.open && activeHostInfo(rootId)?.generation === generation)
+        hapticNotification('error');
       error.set(cause instanceof Error ? cause.message : String(cause));
     } finally {
       creating.set(false);

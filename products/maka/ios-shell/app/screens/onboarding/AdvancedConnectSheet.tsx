@@ -57,13 +57,14 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
 
   const handlePaste = async () => {
     try {
+      const previous = uri();
       const text = await Clipboard.readText();
-      if (!text) return;
+      if (!text || !isAdvancedSheetOpen() || uri() !== previous) return;
       const next = text.trim();
       hapticSelection(uri(), next);
       uri.set(next);
-    } catch {
-      // Clipboard empty or denied.
+    } catch (cause) {
+      console.warn('Could not read clipboard', cause);
     }
   };
 

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, setColorScheme, signal, Storage } from 'nsh';
+import { effect, lifecycle, setColorScheme, signal, Storage } from 'nsh';
 import { Haptics } from 'nsh/mobile';
 import { createHapticFeedback } from './haptics';
 
@@ -58,7 +58,7 @@ export function installPreferences() {
     },
     (cause) => {
       console.warn('Could not read haptic preference', cause);
-      if (haptics() === undefined) haptics.set(true);
+      if (haptics() === undefined) haptics.set(false);
     },
   );
 }
@@ -76,12 +76,12 @@ export async function saveHapticsEnabled(next: boolean) {
   haptics.set(next);
   try {
     await Storage.setItem(HAPTICS_KEY, next ? 'true' : 'false');
-  } catch {
-    // Preference already took effect in memory.
+  } catch (cause) {
+    console.warn('Could not persist haptic preference', cause);
   }
 }
 
 export const { hapticSelection, hapticImpact, hapticNotification } = createHapticFeedback(
-  haptics,
+  () => haptics() && lifecycle() === 'active',
   Haptics,
 );

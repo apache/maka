@@ -885,13 +885,13 @@ export async function sendDraft(
   rootId: string,
   sessionId: string,
   backend: AgentBackendPreference | null,
-  delivery: SendDelivery = 'steer',
+  active: () => boolean,
 ): Promise<boolean> {
   const snapshot = captureDraft(rootId, sessionId);
   if (!snapshot || getDraft(rootId, sessionId).sending || !hasContent(snapshot)) return false;
   updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
   const fail = (message: string) => {
-    hapticNotification('error');
+    if (active()) hapticNotification('error');
     showToast(message);
     return false;
   };
@@ -910,7 +910,7 @@ export async function sendDraft(
         false,
         snapshot,
         { backend: selected, expectedRunId: null },
-        delivery,
+        'steer',
         crypto.randomUUID(),
       );
     } catch (cause) {
@@ -923,7 +923,7 @@ export async function sendDraft(
     }
     if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
     consumeDraft(rootId, sessionId, snapshot);
-    if (activeHostInfo(rootId)?.generation === connection.generation) hapticImpact('light');
+    if (active()) hapticImpact();
     void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
     return true;
   } catch (cause) {
@@ -2153,14 +2153,16 @@ export function createConversationController(
     const content = room ? { ...snapshot, quotes: [], links: [] } : snapshot;
     if (sending() || !hasContent(content)) return false;
     error.set(null);
+    const connection = activeHostInfo(rootId);
+    const foreground = () =>
+      !disposed && active() && activeHostInfo(rootId)?.generation === connection?.generation;
     const failPreflight = (message: string) => {
-      hapticNotification('error');
+      if (foreground()) hapticNotification('error');
       if (!disposed && retryId === undefined) error.set(message);
       showToast(message);
       return false;
     };
 
-    const connection = activeHostInfo(rootId);
     if (!connection) return failPreflight(tr('Computer is offline'));
     const { generation } = connection;
     updateDraft(rootId, sessionId, (draft) => ({ ...draft, sending: true }));
@@ -2200,7 +2202,7 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail })) hapticNotification('error');
+        if (keep({ ...send, state: 'failed', detail }) && foreground()) hapticNotification('error');
         return false;
       };
 
@@ -2263,7 +2265,10 @@ export function createConversationController(
           cause instanceof MutationRejected ||
           (!pending && cause instanceof MutationNotSubmitted)
         ) {
-          if (settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }))
+          if (
+            settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }) &&
+            foreground()
+          )
             hapticNotification('error');
         } else {
           if (
@@ -2273,7 +2278,8 @@ export function createConversationController(
               detail: unconfirmedSend(),
               messageId: preparedMessageId,
               attempt,
-            })
+            }) &&
+            foreground()
           )
             hapticNotification('warning');
         }
@@ -2281,12 +2287,11 @@ export function createConversationController(
       }
       const terminal = settledSend(send, startsRun, result);
       if (terminal.state === 'failed') {
-        if (settle(terminal)) hapticNotification('error');
+        if (settle(terminal) && foreground()) hapticNotification('error');
         return false;
       }
-      settle(terminal);
+      if (settle(terminal) && foreground()) hapticImpact();
       if (isCurrent(generation)) {
-        if (active()) hapticImpact('light');
         void loadObserve();
         void loadHistory();
         if (result.kind === 'queued') void refreshQueue(generation);
@@ -2607,8 +2612,8 @@ export function createConversationController(
       if (receipt.kind === 'rejected') {
         if (verifiedContinuation()?.runId === source.runId) verifiedContinuation.set(null);
         showToast(tr(continuationRejected[receipt.reason]));
-        hapticNotification('error');
-      } else hapticSelection();
+        if (active()) hapticNotification('error');
+      } else if (active()) hapticSelection();
       void loadHistory();
       void refreshQueue(source.generation);
       await loadObserve();
@@ -2623,11 +2628,11 @@ export function createConversationController(
             : tr('Could not continue the reply. Try again.'),
         );
         if (unknown) {
-          hapticNotification('warning');
+          if (active()) hapticNotification('warning');
           void loadHistory();
           void refreshQueue(source.generation);
           await loadObserve();
-        } else hapticNotification('error');
+        } else if (active()) hapticNotification('error');
       }
     } finally {
       if (continuationRequest()?.source === source) continuationRequest.set(null);
@@ -2655,7 +2660,7 @@ export function createConversationController(
         if (!observation()) await loadObserve(false);
         if (disposed || activeHostInfo(rootId)?.generation !== generation) return false;
         if (!observation()) throw new Error(error() ?? tr('Select model'));
-        if (alreadySelected()) return true;
+        if (alreadySelected()) return false;
         const result = await hostMutate<AgentMetadataResult>(
           'agent',
           'selectBackend',
@@ -2733,7 +2738,7 @@ export function createConversationController(
       if (!isCurrent(generation)) return false;
       if (result.kind === 'committed') {
         committed = result.revision;
-        hapticSelection();
+        if (active() && committed !== expectedRevision) hapticSelection();
         return true;
       }
       reportQueueError(
@@ -2803,21 +2808,25 @@ export function createConversationController(
         'agent',
         'respond',
         { sessionId, requestId, answer },
-        { rootId },
+        { rootId, generation },
       );
       if (result.kind === 'rejected') {
         void loadInteractions();
         throw approvalRejectionError(result.reason);
       }
-      if (activeHostInfo(rootId)?.generation === generation)
-        dismissInboxRequest(rootId, sessionId, requestId);
-      hapticNotification(approvalOutcome(result.record.outcome) === false ? 'warning' : 'success');
+      if (generation === undefined || !isCurrent(generation)) return null;
+      dismissInboxRequest(rootId, sessionId, requestId);
+      if (active())
+        hapticNotification(
+          approvalOutcome(result.record.outcome) === false ? 'warning' : 'success',
+        );
       const hostName = hostById(rootId)?.hostName ?? rootId;
       refreshHostInbox(rootId);
       await Promise.all([loadInteractions(), loadObserve(), refreshHostSessions(rootId, hostName)]);
       return result.record;
     } catch (cause) {
-      hapticNotification('error');
+      if (generation !== undefined && isCurrent(generation) && active())
+        hapticNotification('error');
       showToast(cause instanceof Error ? cause.message : String(cause));
       return null;
     } finally {

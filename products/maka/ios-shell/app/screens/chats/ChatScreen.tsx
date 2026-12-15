@@ -28,7 +28,6 @@ import {
   lifecycle,
   List,
   network,
-  platform,
   reduceMotion,
   safeAreaInsets,
   Scroll,
@@ -1363,7 +1362,13 @@ export function ChatScreen(
     const match = ctrl.models().find((model) => backendKey(model.selection) === id);
     if (match && match !== selectedModel()) {
       closeThinking();
-      if (await ctrl.selectModel(match.selection)) hapticSelection();
+      if (
+        (await ctrl.selectModel(match.selection)) &&
+        props.active() &&
+        selectedModel() &&
+        backendKey(selectedModel()!.selection) === id
+      )
+        hapticSelection();
     }
   };
 
@@ -1842,8 +1847,8 @@ export function ChatScreen(
   };
 
   const openFiles = () => {
-    hapticSelection();
-    props.onOpenProjectFiles?.({
+    if (!props.onOpenProjectFiles) return;
+    props.onOpenProjectFiles({
       ...props.item,
       session: ctrl.observation()?.session ?? props.item.session,
     });

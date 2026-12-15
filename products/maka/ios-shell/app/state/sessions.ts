@@ -736,9 +736,10 @@ export async function changeSessionArchive(
       } satisfies Change['input'],
       { rootId, generation },
     );
-    if (result.kind === 'changed') hapticNotification('success');
-    else {
-      hapticNotification('error');
+    if (result.kind === 'changed') {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('success');
+    } else {
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
       showToast(
         result.kind === 'revision_conflict'
           ? tr('Refresh and try again.')
@@ -747,7 +748,7 @@ export async function changeSessionArchive(
       if (result.kind === 'rejected' && result.reason !== 'session_unavailable') return;
     }
   } catch (cause) {
-    hapticNotification('error');
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     if (cause instanceof MutationNotSubmitted) return;
   }
@@ -755,6 +756,8 @@ export async function changeSessionArchive(
 }
 
 export async function togglePinSession(item: ScopedSession): Promise<boolean> {
+  const { rootId } = item;
+  const generation = activeHostInfo(rootId)?.generation;
   try {
     const res = await hostMutate<{ kind: string; reason?: unknown }>(
       'agent',
@@ -766,7 +769,7 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
         labels: item.session.labels ?? [],
         pinned: !item.session.pinned,
       },
-      { rootId: item.rootId },
+      { rootId, generation },
     );
     if (res.kind === 'revision_conflict') {
       await refreshHostSessions(item.rootId, item.hostName, 'mutation');
@@ -774,11 +777,11 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
     }
     if (res.kind === 'rejected')
       throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
-    hapticSelection();
+    if (activeHostInfo(rootId)?.generation === generation) hapticSelection();
     await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
-    hapticNotification('error');
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return false;
   }
@@ -787,6 +790,8 @@ export async function togglePinSession(item: ScopedSession): Promise<boolean> {
 export async function renameSession(item: ScopedSession, nextTitle: string): Promise<boolean> {
   const trimmed = nextTitle.trim();
   if (!trimmed) return false;
+  const { rootId } = item;
+  const generation = activeHostInfo(rootId)?.generation;
   try {
     const res = await hostMutate<{ kind: string; reason?: unknown }>(
       'agent',
@@ -798,7 +803,7 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
         labels: item.session.labels ?? [],
         pinned: item.session.pinned,
       },
-      { rootId: item.rootId },
+      { rootId, generation },
     );
     if (res.kind === 'revision_conflict') {
       await refreshHostSessions(item.rootId, item.hostName, 'mutation');
@@ -806,11 +811,12 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
     }
     if (res.kind === 'rejected')
       throw new Error(tr('Could not update the conversation.'), { cause: res.reason });
-    hapticNotification('success');
+    if (activeHostInfo(rootId)?.generation === generation && trimmed !== item.session.title)
+      hapticNotification('success');
     await refreshHostSessions(item.rootId, item.hostName, 'mutation');
     return true;
   } catch (cause) {
-    hapticNotification('error');
+    if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
     showToast(cause instanceof Error ? cause.message : String(cause));
     return false;
   }
@@ -859,13 +865,14 @@ export async function deleteSession(
     );
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) {
-      hapticNotification('error');
+      if (activeHostInfo(rootId)?.generation === generation) hapticNotification('error');
       showToast(cause.message);
       return;
     }
     console.warn('Could not confirm conversation deletion', cause);
   }
-  hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
+  if (activeHostInfo(rootId)?.generation === generation)
+    hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
   if (res?.kind === 'rejected') {
     showToast(deleteRejection(res.reason));
     if (res.reason !== 'session_unavailable') return;

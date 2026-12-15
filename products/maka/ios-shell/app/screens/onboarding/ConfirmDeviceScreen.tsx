@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Clipboard, safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
+import { safeAreaInsets, Scroll, signal, Text, View, token } from 'nsh';
 import { Input, NavPage } from 'nsh/base';
 import { isAvailable } from 'nsh/mobile';
 import { pathLabel } from '../../bridge';
@@ -30,14 +30,14 @@ import {
   currentPendingTicket,
   isPairingBusy,
   setDeviceLabel,
-  showToast,
 } from '../../state/hostPool';
-import { hapticSelection } from '../../state/preferences';
+import { createTextCopy } from '../../copyText';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, Icon, InsetGroup, ScreenHeader } from '../../ui';
 
 export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirmed: () => void }) {
   const insets = safeAreaInsets();
+  const copy = createTextCopy();
   const ticket = () => currentPendingTicket();
   const editedName = signal<string | null>(null);
   const computerName = () => editedName() ?? ticket()?.hostName ?? '';
@@ -164,9 +164,7 @@ export function ConfirmDeviceScreen(props: { onCancelled: () => void; onConfirme
                 onPress={() => {
                   const code = ticket()?.sasCode;
                   if (!code) return;
-                  hapticSelection();
-                  void Clipboard.writeText(code);
-                  showToast(tr('Verification code copied'));
+                  void copy(code, tr('Verification code copied'));
                 }}
                 class="active:bg-row-pressed"
                 style={{

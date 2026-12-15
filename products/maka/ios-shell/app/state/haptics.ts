@@ -17,7 +17,9 @@
  * under the License.
  */
 
-import type { HapticImpact, HapticNotification, HapticsModule } from 'nsh/mobile';
+import type { Haptics } from 'nsh/mobile';
+
+type HapticsModule = Pick<typeof Haptics, 'impact' | 'selection' | 'notification'>;
 
 type Selection = string | number | null;
 
@@ -26,10 +28,10 @@ export function createHapticFeedback(enabled: () => boolean | undefined, output:
     hapticSelection(...change: [] | [from: Selection, to: Selection]) {
       if (enabled() && (!change.length || change[0] !== change[1])) output.selection();
     },
-    hapticImpact(style: HapticImpact = 'light') {
+    hapticImpact(style: Parameters<HapticsModule['impact']>[0] = 'light') {
       if (enabled()) output.impact(style);
     },
-    hapticNotification(kind: HapticNotification = 'success') {
+    hapticNotification(kind: Parameters<HapticsModule['notification']>[0] = 'success') {
       if (enabled()) output.notification(kind);
     },
   };

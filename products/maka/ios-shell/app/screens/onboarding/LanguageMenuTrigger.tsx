@@ -58,8 +58,10 @@ export function currentLanguageDisplayName(): string {
 
 export function onSelectLanguageId(id: string) {
   if (!isLanguagePreference(id) || languagePreferenceBusy()) return;
-  hapticSelection(languagePreference(), id);
-  void saveLanguagePreference(id);
+  const previous = languagePreference();
+  void saveLanguagePreference(id).then(() => {
+    if (languagePreference() === id) hapticSelection(previous, id);
+  });
 }
 
 /** Discrete language switcher button for Onboarding navigation header. */

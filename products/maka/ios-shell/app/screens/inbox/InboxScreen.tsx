@@ -56,6 +56,7 @@ import { ListSkeleton } from '../../ui/Skeleton';
 type CategoryFilter = 'all' | 'approvals' | 'questions';
 
 export function InboxScreen(props: {
+  active: () => boolean;
   bottomPadding: number;
   onOpenItem: (item: InboxItem) => void;
 }) {
@@ -91,13 +92,9 @@ export function InboxScreen(props: {
     allCaughtUp() || (pullRefreshing() && pullKeepCaughtUp() && !anyHostUnhealthy());
 
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
-  const respond = async (
-    item: InboxItem,
-    answer: Record<string, unknown>,
-    kind: 'success' | 'warning',
-  ) => {
+  const respond = async (item: InboxItem, answer: Record<string, unknown>) => {
     const index = allInboxItems().findIndex(({ key }) => key === item.key);
-    const result = await respondInboxItem(item, answer);
+    const result = await respondInboxItem(item, answer, props.active);
     const accepted = approvalOutcome(result?.outcome);
     if (accepted !== null) feedback.show({ item, index, accepted });
   };
@@ -251,15 +248,11 @@ export function InboxScreen(props: {
                           : undefined
                       }
                       onAllowSession={
-                        allowSession()
-                          ? () => void respond(item(), allowSession()!, 'success')
-                          : undefined
+                        allowSession() ? () => void respond(item(), allowSession()!) : undefined
                       }
                       denyLabel={deny() ? tr('Deny') : undefined}
-                      onAllow={
-                        allow() ? () => void respond(item(), allow()!.answer, 'success') : undefined
-                      }
-                      onDeny={deny() ? () => void respond(item(), deny()!, 'warning') : undefined}
+                      onAllow={allow() ? () => void respond(item(), allow()!.answer) : undefined}
+                      onDeny={deny() ? () => void respond(item(), deny()!) : undefined}
                       onPress={
                         feedback.outcome()?.item.key === item().key
                           ? undefined
