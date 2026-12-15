@@ -41,6 +41,12 @@ import {
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
 } from './markdownCodec';
+import type { DailyNoteClient, DailyNoteDocument } from '../../../shared/dailyNote.ts';
+import {
+  createNoteTaskIndex,
+  DEFAULT_TASK_SCAN_CONCURRENCY,
+  type ParsedMarkdownTask,
+} from '../../../shared/noteTasks.ts';
 import {
   createWorkspaceMarkdownCache,
   normalizeNoteStatus,
@@ -147,6 +153,11 @@ export function createPersonalNotesStore(host: Host) {
   const folders = signal<readonly string[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
+  const taskIndex = createNoteTaskIndex();
+  const taskIndexVersion = signal(0);
+  const taskIndexLoading = signal(false);
+  let taskSyncInFlight: Promise<void> | null = null;
+  let taskSyncQueued = false;
   const assetDataUriCache = new Map<string, string>();
   const assetPlaybackUrlCache = new Map<string, string>();
   let activeVault: DraftVault = createDraftVault();
@@ -200,8 +211,10 @@ export function createPersonalNotesStore(host: Host) {
         while (watchSub === sub) {
           const event = (await sub.next()) as NotesWatchEvent | null;
           if (!event) break;
+          let tasksChanged = false;
           if (event.kind === 'deleted') {
             contentCache.delete(event.id);
+            tasksChanged = taskIndex.remove(event.id);
           } else if (event.kind === 'moved') {
             activeVault.migratePersonalId(event.fromId, event.toId);
             const prev = contentCache.get(event.fromId);
@@ -211,6 +224,7 @@ export function createPersonalNotesStore(host: Host) {
             } else {
               contentCache.delete(event.toId);
             }
+            tasksChanged = taskIndex.move(event.fromId, event.toId, event.revision);
           } else if (event.kind === 'folder_moved') {
             for (const moved of event.movedNotes) {
               activeVault.migratePersonalId(moved.fromId, moved.toId);
@@ -221,12 +235,22 @@ export function createPersonalNotesStore(host: Host) {
               } else {
                 contentCache.delete(moved.toId);
               }
+              if (taskIndex.move(moved.fromId, moved.toId, moved.revision)) {
+                tasksChanged = true;
+              }
             }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {
               contentCache.delete(event.id);
             }
+            const indexed = taskIndex.get(event.id);
+            if (indexed && indexed.revision !== event.revision) {
+              tasksChanged = taskIndex.invalidate([event.id]);
+            }
+          }
+          if (tasksChanged) {
+            taskIndexVersion.set(taskIndexVersion() + 1);
           }
           void refresh();
           for (const listener of watchers) {
@@ -255,11 +279,42 @@ export function createPersonalNotesStore(host: Host) {
     };
   };
 
-  const readNote = async (id: string): Promise<NoteDocument | null> => {
+  const recordTaskContent = (id: string, revision: string, content: string) => {
+    taskIndex.updateFromContent(id, revision, content);
+    taskIndexVersion.set(taskIndexVersion() + 1);
+  };
+
+  const registerParentFolders = (noteId: string) => {
+    const slash = noteId.lastIndexOf('/');
+    if (slash <= 0) return;
+    const folderPath = noteId.slice(0, slash);
+    const currentFolders = folders();
+    const parts = folderPath.split('/').filter(Boolean);
+    const next = new Set(currentFolders);
+    let added = false;
+    for (let i = 1; i <= parts.length; i += 1) {
+      const ancestor = parts.slice(0, i).join('/');
+      if (!next.has(ancestor)) {
+        next.add(ancestor);
+        added = true;
+      }
+    }
+    if (added) folders.set([...next].sort());
+  };
+
+  const readNoteRaw = async (id: string): Promise<NoteDocument | null> => {
     const res = await host.query('notes', 'read', { id });
     const doc = res?.note ?? null;
     if (doc) {
       contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+    }
+    return doc;
+  };
+
+  const readNote = async (id: string): Promise<NoteDocument | null> => {
+    const doc = await readNoteRaw(id);
+    if (doc) {
+      recordTaskContent(doc.id, doc.revision, doc.content);
       const mapped = docToPersonal(doc);
       notes.set(
         [mapped, ...notes().filter((n) => n.id !== doc.id)].sort(
@@ -267,6 +322,27 @@ export function createPersonalNotesStore(host: Host) {
         ),
       );
     }
+    return doc;
+  };
+
+  const createNoteWithId = async (
+    id: string,
+    title: string,
+    content?: string,
+  ): Promise<NoteDocument> => {
+    const attempt = await host.mutation('notes', 'create', {
+      id,
+      title,
+      ...(content !== undefined ? { content } : {}),
+    });
+    const out = unwrapMutationReply<{ note: NoteDocument }>(attempt);
+    if (!out?.note) throw new Error('Unable to create note on Host.');
+    const doc = out.note;
+    contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+    recordTaskContent(doc.id, doc.revision, doc.content);
+    const created = docToPersonal(doc);
+    notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
+    registerParentFolders(doc.id);
     return doc;
   };
 
@@ -288,11 +364,10 @@ export function createPersonalNotesStore(host: Host) {
     if (!out?.note) throw new Error('Unable to create note on Host.');
     const doc = out.note;
     contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+    recordTaskContent(doc.id, doc.revision, doc.content);
     const created = docToPersonal(doc);
     notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
-    if (cleanFolder && !folders().includes(cleanFolder)) {
-      folders.set([...folders(), cleanFolder].sort());
-    }
+    if (cleanFolder) registerParentFolders(`${cleanFolder}/_`);
     return created;
   };
 
@@ -326,11 +401,14 @@ export function createPersonalNotesStore(host: Host) {
     const attempt = await host.mutation('notes', 'moveFolder', { path, targetPath });
     const out = unwrapMutationReply<ServiceMethods['notes']['moveFolder']['output']>(attempt);
     if (!out?.path) throw new Error('Unable to move note folder on Host.');
+    let tasksMoved = false;
     for (const item of out.movedNotes) {
       const cached = contentCache.get(item.fromId);
       contentCache.delete(item.fromId);
       if (cached) contentCache.set(item.toId, cached);
+      if (taskIndex.move(item.fromId, item.toId, item.revision)) tasksMoved = true;
     }
+    if (tasksMoved) taskIndexVersion.set(taskIndexVersion() + 1);
     await refresh();
     return out;
   };
@@ -340,7 +418,9 @@ export function createPersonalNotesStore(host: Host) {
     const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
     if (!out?.note) throw new Error('Unable to move note on Host.');
     contentCache.delete(id);
+    taskIndex.remove(id);
     contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+    recordTaskContent(out.note.id, out.note.revision, out.note.content);
     const moved = docToPersonal(out.note);
     notes.set([moved, ...notes().filter((n) => n.id !== id && n.id !== moved.id)]);
     void refresh();
@@ -361,6 +441,7 @@ export function createPersonalNotesStore(host: Host) {
     if (!out) throw new Error('Unable to save note on Host.');
     if (out.kind === 'updated') {
       contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+      recordTaskContent(out.note.id, out.note.revision, out.note.content);
       const updated = docToPersonal(out.note);
       notes.set([updated, ...notes().filter((n) => n.id !== out.note.id)]);
     }
@@ -372,7 +453,65 @@ export function createPersonalNotesStore(host: Host) {
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
     if (!out) throw new Error('Unable to delete note on Host.');
     contentCache.delete(id);
+    if (taskIndex.remove(id)) {
+      taskIndexVersion.set(taskIndexVersion() + 1);
+    }
     notes.set(notes().filter((n) => n.id !== id));
+  };
+
+  const syncTasks = async (options?: { concurrency?: number }): Promise<void> => {
+    if (taskSyncInFlight) {
+      taskSyncQueued = true;
+      return taskSyncInFlight;
+    }
+    taskIndexLoading.set(true);
+    const run = (async () => {
+      try {
+        do {
+          taskSyncQueued = false;
+          await ready;
+          const result = await taskIndex.syncNotes(
+            notes(),
+            async (id) => {
+              const doc = await readNoteRaw(id);
+              return doc ? { revision: doc.revision, content: doc.content } : null;
+            },
+            {
+              concurrency: options?.concurrency ?? DEFAULT_TASK_SCAN_CONCURRENCY,
+              knownContent: (id, revision) => {
+                const cached = contentCache.get(id);
+                return cached && cached.revision === revision ? cached.content : undefined;
+              },
+            },
+          );
+          if (result.changed) {
+            taskIndexVersion.set(taskIndexVersion() + 1);
+          }
+        } while (taskSyncQueued);
+      } finally {
+        taskSyncInFlight = null;
+        taskIndexLoading.set(false);
+      }
+    })();
+    taskSyncInFlight = run;
+    return run;
+  };
+
+  const taskSnapshot = (): ReadonlyMap<string, readonly ParsedMarkdownTask[]> => {
+    taskIndexVersion();
+    return taskIndex.snapshot();
+  };
+
+  const dailyNoteClient: DailyNoteClient = {
+    read: async (id): Promise<DailyNoteDocument | null> => readNote(id),
+    create: async (input): Promise<DailyNoteDocument> =>
+      createNoteWithId(input.id, input.title, input.content),
+    edit: async (input) => {
+      const out = await editNote(input.id, input.content, input.expectedRevision);
+      if (out.kind === 'updated') return { kind: 'updated', note: out.note };
+      if (out.kind === 'conflict') return { kind: 'conflict', current: out.current };
+      return { kind: 'not_found' };
+    },
   };
 
   const SINGLE_SHOT_UPLOAD_LIMIT = 4 * 1024 * 1024;
@@ -688,6 +827,12 @@ export function createPersonalNotesStore(host: Host) {
     onWatch,
     readNote,
     createNote,
+    createNoteWithId,
+    dailyNoteClient,
+    taskIndexVersion,
+    taskIndexLoading,
+    taskSnapshot,
+    syncTasks,
     createFolder,
     deleteFolder,
     moveFolder,

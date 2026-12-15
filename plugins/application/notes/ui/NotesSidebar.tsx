@@ -63,6 +63,12 @@ export interface NotesDocListProps {
   workspaceDocs: () => readonly WorkspaceMarkdownFile[];
   isPersonalSelected: (id: string) => boolean;
   isWorkspaceSelected: (label: string) => boolean;
+  todayDate?: () => string;
+  isTodaySelected?: () => boolean;
+  isTasksSelected?: () => boolean;
+  openTaskCount?: () => number;
+  onOpenToday?: () => void;
+  onOpenTasks?: () => void;
   onCreateNew: (folder?: string) => void;
   onCreateFolder?: (path: string) => Promise<void> | void;
   onDeleteFolder?: (path: string) => Promise<void> | void;
@@ -530,6 +536,110 @@ export function NotesDocList(props: NotesDocListProps) {
           };
         }}
       />
+      <If when={Boolean(props.onOpenToday || props.onOpenTasks)}>
+        <View style={{ gap: 2 }}>
+          <If when={Boolean(props.onOpenToday)}>
+            <Button
+              accessibilityLabel={tr("Open today's note")}
+              onPress={() => props.onOpenToday?.()}
+              style={{
+                minHeight: 28,
+                paddingHorizontal: 8,
+                borderRadius: radius(6),
+                backgroundColor: props.isTodaySelected?.() ? stateLayer('selected') : 'transparent',
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <Icon
+                name="note"
+                size={13}
+                color={props.isTodaySelected?.() ? C.accentText : C.secondary}
+              />
+              <Text
+                style={[
+                  {
+                    ...captionTextStyle,
+                    color: props.isTodaySelected?.() ? C.accentText : C.text,
+                    fontWeight: props.isTodaySelected?.()
+                      ? fontWeights.medium
+                      : fontWeights.regular,
+                    flex: 1,
+                  },
+                  { numberOfLines: 1 },
+                ]}
+              >
+                {tr('Today')}
+              </Text>
+              <If when={Boolean(props.todayDate?.())}>
+                <Text style={{ ...captionTextStyle, fontSize: 11, color: C.muted }}>
+                  {props.todayDate?.().slice(5) ?? ''}
+                </Text>
+              </If>
+            </Button>
+          </If>
+          <If when={Boolean(props.onOpenTasks)}>
+            <Button
+              accessibilityLabel={tr('Tasks')}
+              onPress={() => props.onOpenTasks?.()}
+              style={{
+                minHeight: 28,
+                paddingHorizontal: 8,
+                borderRadius: radius(6),
+                backgroundColor: props.isTasksSelected?.() ? stateLayer('selected') : 'transparent',
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <Icon
+                name="statusSuccess"
+                size={13}
+                color={props.isTasksSelected?.() ? C.accentText : C.secondary}
+              />
+              <Text
+                style={[
+                  {
+                    ...captionTextStyle,
+                    color: props.isTasksSelected?.() ? C.accentText : C.text,
+                    fontWeight: props.isTasksSelected?.()
+                      ? fontWeights.medium
+                      : fontWeights.regular,
+                    flex: 1,
+                  },
+                  { numberOfLines: 1 },
+                ]}
+              >
+                {tr('Tasks')}
+              </Text>
+              <If when={(props.openTaskCount?.() ?? 0) > 0}>
+                <View
+                  style={{
+                    minWidth: 18,
+                    height: 16,
+                    paddingHorizontal: 5,
+                    borderRadius: radius(999),
+                    backgroundColor: props.isTasksSelected?.() ? stateLayer('selected') : C.card,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      fontSize: 10,
+                      color: props.isTasksSelected?.() ? C.accentText : C.secondary,
+                    }}
+                  >
+                    {String(props.openTaskCount?.() ?? 0)}
+                  </Text>
+                </View>
+              </If>
+            </Button>
+          </If>
+        </View>
+      </If>
       <View
         style={{
           flexDirection: 'row',
@@ -1475,6 +1585,12 @@ export function NotesFullscreenSidebar(props: NotesFullscreenSidebarProps) {
           folders={props.folders}
           workspaceDocs={props.workspaceDocs}
           isPersonalSelected={props.isPersonalSelected}
+          todayDate={props.todayDate}
+          isTodaySelected={props.isTodaySelected}
+          isTasksSelected={props.isTasksSelected}
+          openTaskCount={props.openTaskCount}
+          onOpenToday={props.onOpenToday}
+          onOpenTasks={props.onOpenTasks}
           scrollViewport={scrollViewport}
           scrollTick={scrollTick}
           isWorkspaceSelected={props.isWorkspaceSelected}
