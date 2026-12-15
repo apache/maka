@@ -20,10 +20,27 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub type Handler = fn(
-    std::path::PathBuf,
-    Request,
-) -> futures_util::future::BoxFuture<'static, super::Result<Status>>;
+pub type Handler =
+    for<'a> fn(Context<'a>, Request) -> futures_util::future::BoxFuture<'a, super::Result<Status>>;
+
+pub struct Context<'a> {
+    host: &'a super::Host,
+    peer_id: super::PeerId,
+}
+
+impl Context<'_> {
+    pub fn root(&self) -> &std::path::Path {
+        self.host.root.canonical_path()
+    }
+
+    pub async fn authorize(&self) -> super::Result<tokio::sync::MutexGuard<'_, ()>> {
+        let gate = self.host.access_gate.lock().await;
+        if self.host.peer_grant(&self.peer_id).await? != Some(super::PeerGrant::Device) {
+            return Err("Host update access denied".into());
+        }
+        Ok(gate)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
@@ -96,13 +113,13 @@ impl super::Host {
         let super::Authority::AuthenticatedPeer { peer_id } = authority else {
             return Err("Host updates require an authenticated device".into());
         };
-        let gate = self.access_gate.lock().await;
-        if self.peer_grant(&peer_id).await? != Some(super::PeerGrant::Device) {
-            return Err("Host update access denied".into());
-        }
-        drop(gate);
+        let context = Context {
+            host: self,
+            peer_id,
+        };
+        drop(context.authorize().await?);
         let handle = self.options.update.ok_or("Host updates unavailable")?;
-        let mut status = handle(self.root.canonical_path().to_owned(), request).await?;
+        let mut status = handle(context, request).await?;
         status.active_calls = self.status().active_calls;
         Ok(status)
     }

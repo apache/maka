@@ -21,10 +21,10 @@ use super::{Deployment, directory, policy, query, service, store};
 use maka_event_log::root::{self, FileLease};
 use maka_host_runtime::{
     HostError,
-    application::host::update::{Phase, Policy, Request, Status, Target},
+    application::host::update::{Context, Phase, Policy, Request, Status, Target},
 };
 use maka_updater::{AvailableUpdate, BuildInfo, Channel, Installation};
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 pub(super) async fn check(info: &BuildInfo) -> Result<Option<AvailableUpdate>, HostError> {
     if info.channel == Channel::Dev || info.public_key.is_none() {
@@ -72,8 +72,8 @@ fn target(current: &Deployment, record: &policy::Record) -> Target {
     }
 }
 
-pub(crate) async fn handle(root: &Path, request: Request) -> Result<Status, HostError> {
-    let root = root.to_owned();
+pub(crate) async fn handle(context: Context<'_>, request: Request) -> Result<Status, HostError> {
+    let root = context.root().to_owned();
     let (root, directory) = tokio::task::spawn_blocking(move || {
         let root = root::resolve(&root)?;
         let path = directory(root.root_id())?;
@@ -149,7 +149,9 @@ pub(crate) async fn handle(root: &Path, request: Request) -> Result<Status, Host
         let path = lock.clone();
         let lease =
             Arc::new(tokio::task::spawn_blocking(move || FileLease::acquire(&path)).await??);
+        let grant = context.authorize().await?;
         policy::write(&directory, lease.clone(), &current, &record, &next).await?;
+        drop(grant);
         let mut projection = service::schedule(current.clone(), next.enabled(), lease).await;
         if start && projection.is_ok() {
             projection = service::kick_update(current.clone()).await;
