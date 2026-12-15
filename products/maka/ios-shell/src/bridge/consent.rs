@@ -48,8 +48,8 @@ impl Scope {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Basis {
-    pub connection_id: String,
-    pub revision: u64,
+    connection_id: String,
+    revision: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -184,10 +184,20 @@ impl Bridge {
             let server = &state.server.as_ref().unwrap().connection;
             (server.clone(), state.grants[root].scope.clone())
         };
-        let directory = server.directory().await.map_err(|_| "unavailable")?;
-        if directory.device_denial(&self.identity).is_some()
-            || !directory.hosts.iter().any(|host| {
+        let snapshot = server.snapshot().await.map_err(|_| "unavailable")?;
+        let peer = self.identity.public_key().to_string();
+        if snapshot.revoked_peers.iter().any(|id| id.as_str() == peer)
+            || !snapshot
+                .devices
+                .iter()
+                .any(|device| device.peer_id.as_str() == peer && device.revoked_at_ms.is_none())
+            || snapshot
+                .revoked_hosts
+                .iter()
+                .any(|host| host.root_id.as_str() == root)
+            || !snapshot.hosts.iter().any(|host| {
                 host.root_id.as_str() == root
+                    && host.revoked_at_ms.is_none()
                     && Scope::directory(server.enrollment_id(), host).as_ref() == Some(&scope)
             })
         {

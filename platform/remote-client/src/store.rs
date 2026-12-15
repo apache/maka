@@ -61,6 +61,7 @@ impl HostProfile {
         }
     }
 
+    /// Identifies one pairing, independent of reconnects and local Host renames.
     pub fn pairing_id(&self) -> Uuid {
         self.pairing_id
     }

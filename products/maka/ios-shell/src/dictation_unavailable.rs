@@ -24,6 +24,7 @@ struct IosDictation;
 
 #[nsh_core::element::class]
 impl IosDictation {
+    /// Reports that native dictation is unavailable outside iOS.
     pub fn open(
         &self,
         _root: String,

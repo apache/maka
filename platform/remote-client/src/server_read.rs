@@ -421,6 +421,7 @@ struct DirectoryEndpoint {
 }
 
 impl ServerConnection {
+    /// Identifies this device enrollment across restarts and server endpoint changes.
     pub fn enrollment_id(&self) -> Uuid {
         self.enrollment_id
     }

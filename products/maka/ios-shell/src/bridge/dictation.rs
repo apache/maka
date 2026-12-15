@@ -40,6 +40,7 @@ pub(crate) fn registry(bridge: Option<&HostBridge>) -> Registry {
 
 #[nsh_core::element::class]
 impl IosDictation {
+    /// Prepares a single-use session without opening the microphone.
     pub fn open(
         &self,
         root: String,
@@ -88,13 +89,17 @@ impl Drop for DictationSession {
 
 #[nsh_core::element::class]
 impl DictationSession {
+    /// Ends capture and requests transcription of the recorded audio.
     pub fn stop(&self) {
         self.stop.cancel();
     }
+
+    /// Cancels the session without submitting any pending audio.
     pub fn abort(&self) {
         self.abort.cancel();
     }
 
+    /// Starts capture and resolves with the transcript if consent remains valid.
     pub fn run(&mut self, started: Callback<()>) -> Later<String> {
         let target = self.target.take();
         let stop = self.stop.clone();

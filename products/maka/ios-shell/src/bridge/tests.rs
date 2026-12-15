@@ -68,6 +68,24 @@ async fn directory_fixture(
     status: u16,
     directory: &Value,
 ) -> Value {
+    with_directory(
+        listener,
+        status,
+        directory,
+        200,
+        bridge.dispatch(method, input),
+    )
+    .await
+    .unwrap()
+}
+
+async fn with_directory<T>(
+    listener: &TcpListener,
+    status: u16,
+    directory: &Value,
+    health_status: u16,
+    call: impl Future<Output = T>,
+) -> T {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let serve = async {
@@ -92,7 +110,7 @@ async fn directory_fixture(
             socket.read_exact(&mut vec![0; length]).await.unwrap();
             let (code, body) = match request.split_whitespace().nth(1).unwrap() {
                 "/api/v1/devices/join" => (200, json!({"deviceToken": "device-secret"})),
-                "/api/v1/health" => (200, json!({"ok": true, "relayUrls": []})),
+                "/api/v1/health" => (health_status, json!({"ok": true, "relayUrls": []})),
                 "/api/v1/directory" => (status, directory.clone()),
                 path => panic!("unexpected request: {path}"),
             };
@@ -105,7 +123,7 @@ async fn directory_fixture(
         }
     };
     tokio::select! {
-        result = bridge.dispatch(method, input) => result.unwrap(),
+        result = call => result,
         _ = serve => unreachable!(),
     }
 }
@@ -1415,6 +1433,79 @@ async fn dictation_survives_reconnect_but_not_same_peer_redemption_or_cold_opt_o
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn dictation_checks_live_directory_grants_even_when_health_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let attached = HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let bridge = &attached.bridge;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = "a".repeat(64);
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let mut allowed = roster(bridge, &root, &peer, false);
+    allowed["hosts"][0]["authorizationId"] = json!(Uuid::new_v4());
+    let join = json!({"serverUrl":format!("http://{}", listener.local_addr().unwrap()),
+        "inviteToken":"one-time","deviceName":"Phone"});
+    let joined =
+        directory_fixture(bridge, &listener, "ios.enrollServer", join, 200, &allowed).await;
+    directory_fixture(
+        bridge,
+        &listener,
+        "ios.refreshServer",
+        json!({"generation":joined["server"]["generation"]}),
+        200,
+        &allowed,
+    )
+    .await;
+    let (generation, _, anchor) = dictation_anchor(bridge, &root, Authority::Server).await;
+    let cloud = json!({"connectionId":"deepseek","revision":7});
+    bridge
+        .dispatch(
+            "ios.setDictation",
+            json!({"rootId":root, "generation":generation, "basis":cloud}),
+        )
+        .await
+        .unwrap();
+
+    let check = async |directory: &Value, status| {
+        with_directory(
+            &listener,
+            status,
+            directory,
+            500,
+            bridge.verify_dictation(&root, generation, "deepseek", 7),
+        )
+        .await
+    };
+    check(&allowed, 200).await.unwrap();
+    assert_eq!(check(&allowed, 503).await, Err("unavailable"));
+    for (key, value) in [
+        ("devices", json!([])),
+        ("revokedPeers", json!([bridge.peer_id])),
+        ("hosts", json!([])),
+        (
+            "revokedHosts",
+            json!([{"rootId":root,"peerId":peer,"revokedAtMs":2,"revision":2}]),
+        ),
+    ] {
+        let mut denied = allowed.clone();
+        denied[key] = value;
+        assert_eq!(check(&denied, 200).await, Err("unavailable"), "{key}");
+    }
+    for key in ["devices", "hosts"] {
+        let mut denied = allowed.clone();
+        denied[key][0]["revokedAtMs"] = json!(2);
+        assert_eq!(check(&denied, 200).await, Err("unavailable"), "{key}");
+    }
+    let mut rotated = allowed.clone();
+    rotated["hosts"][0]["authorizationId"] = json!(Uuid::new_v4());
+    assert_eq!(check(&rotated, 200).await, Err("unavailable"));
+    check(&allowed, 200).await.unwrap();
+    drop(anchor);
+    attached.close().await.unwrap();
 }
 
 #[cfg(not(target_os = "ios"))]
