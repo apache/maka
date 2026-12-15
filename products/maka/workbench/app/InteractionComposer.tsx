@@ -28,8 +28,22 @@ import {
   type UiText,
   message as uiMessage,
 } from './text';
+import { AgentLoader } from './Loading';
 import { tr } from './locale';
-import { cleanup, computed, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
+import {
+  cleanup,
+  computed,
+  createAnimatedValue,
+  Easing,
+  effect,
+  inputAction,
+  platform,
+  reduceMotion,
+  signal,
+  Scroll,
+  Text,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
@@ -785,6 +799,17 @@ export function InteractionComposer({
         }[current.kind]
       : tr('Review request');
   };
+  const enterOpacity = createAnimatedValue(reduceMotion() ? 1 : 0);
+  const enterY = createAnimatedValue(reduceMotion() ? 0 : 16);
+  if (!reduceMotion()) {
+    const timing = { duration: 320, easing: Easing.bezier(0, 0, 0.2, 1) };
+    void enterOpacity.timing(1, timing);
+    void enterY.timing(0, timing);
+  }
+  cleanup(() => {
+    enterOpacity.stop();
+    enterY.stop();
+  });
   return (
     <View
       focusable
@@ -795,6 +820,8 @@ export function InteractionComposer({
         minHeight: 0,
         flexShrink: 1,
         paddingBottom: 8,
+        opacity: enterOpacity,
+        transform: [{ translateY: enterY }],
       }}
     >
       <View
@@ -816,16 +843,7 @@ export function InteractionComposer({
             flexShrink: 0,
           }}
         >
-          <If
-            when={
-              sessionApprovalRequest() ||
-              approvalRequest() ||
-              permissionsRequest() ||
-              capabilityRequest()
-            }
-          >
-            <Icon name="shield" color={C.secondary} />
-          </If>
+          <AgentLoader state={() => 'waiting'} size={18} surface={() => C.card} nudgeY={0} />
           <Text
             style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.semibold }}
           >

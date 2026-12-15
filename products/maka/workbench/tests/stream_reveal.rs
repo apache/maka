@@ -192,3 +192,24 @@ fn side_header_equal_length_replace_updates_under_reduced_motion_and_wait_reentr
         live_app.screen().texts()
     );
 }
+
+#[test]
+fn soft_edge_async_thinking_and_five_state_loader_transition_cleanly() {
+    let mut app = start_demo(false);
+    app.wait_for("role:button[SoftEdge async]").unwrap();
+    app.press("role:button[SoftEdge async]").unwrap();
+    for _ in 0..8 {
+        app.run_for(Duration::from_millis(120)).unwrap();
+    }
+    app.wait_for("text:/思考异步解析验证/").unwrap();
+    for _ in 0..6 {
+        app.run_for(Duration::from_millis(120)).unwrap();
+    }
+    app.wait_for("text:/追加尾字/").unwrap();
+
+    app.press("role:button[Cycle loader]").unwrap();
+    for _ in 0..10 {
+        app.run_for(Duration::from_millis(120)).unwrap();
+    }
+    app.wait_for("text:Loader: done").unwrap();
+}

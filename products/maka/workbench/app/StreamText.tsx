@@ -69,7 +69,6 @@ export function StreamText(props: {
   fontSize?: number;
   color?: () => string;
   style?: object;
-  textProps?: object;
 }) {
   const speed = props.speed ?? STREAM_TOKENS.speedCharsPerSec;
   const fontSize = props.fontSize ?? 14;
@@ -453,7 +452,6 @@ export function StreamText(props: {
   return (
     <Text
       accessibilityState={{ busy: Boolean(props.active?.()) || shownLen() < raw().length }}
-      {...(props.textProps ?? {})}
       style={[props.style ?? {}, { color: props.color?.() ?? C.text }]}
     >
       <If when={animating()} else={() => raw().slice(0, shownLen())}>

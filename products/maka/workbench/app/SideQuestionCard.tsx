@@ -41,7 +41,7 @@ import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
 import { STREAM_TOKENS } from './streamPacing';
 import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { tr } from './locale';
 import { RoomReactionBurst } from './RoomReactions';
 import { sessionStatusCaption } from './sessionStatus';
@@ -588,12 +588,20 @@ export function SideNotes(props: {
               </Text>
               {/* The same states the sidebar shows for a conversation. */}
               <If when={item().activity === 'waiting'}>
-                <Text style={{ ...captionTextStyle, color: C.warning, flexShrink: 0 }}>
-                  {sessionStatusCaption.waiting}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                  <AgentLoader
+                    state={() => 'waiting'}
+                    size={13}
+                    surface={() => C.card}
+                    nudgeY={0}
+                  />
+                  <Text style={{ ...captionTextStyle, color: C.warning }}>
+                    {sessionStatusCaption.waiting}
+                  </Text>
+                </View>
               </If>
               <If when={item().activity === 'working'}>
-                <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
               </If>
               <If
                 when={

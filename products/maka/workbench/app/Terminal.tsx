@@ -710,8 +710,7 @@ export function Terminal(props: { model: TerminalModel }) {
                 effect="decode"
                 unit="letter"
                 color={() => SURFACE.text}
-                style={codeTextStyle}
-                textProps={{ userSelect: 'text' }}
+                style={{ ...codeTextStyle, userSelect: 'text' }}
               />
             </Scroll>
           </If>

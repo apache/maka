@@ -41,7 +41,7 @@ import {
 } from './botWorkerStatus';
 import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { tr } from './locale';
 import {
   pinnedPromptPillState,
@@ -563,28 +563,15 @@ export function BotWorkerPills(props: {
               >
                 <View style={{ flexShrink: 0 }}>
                   <If
-                    when={worker().activity === 'working'}
-                    else={
-                      <View
-                        style={
-                          isWaitingActivity(worker().activity) &&
-                          platform.idiom !== 'terminal' &&
-                          !reduceMotion()
-                            ? {
-                                animationName: 'pulse',
-                                animationDuration: 2000,
-                                animationTimingFunction: 'ease-in-out',
-                                animationIterationCount: 'infinite',
-                                animationFrameRate: 24,
-                              }
-                            : undefined
-                        }
-                      >
-                        <Icon name={marker().name} size={13} color={marker().color} />
-                      </View>
-                    }
+                    when={worker().activity === 'working' || isWaitingActivity(worker().activity)}
+                    else={<Icon name={marker().name} size={13} color={marker().color} />}
                   >
-                    <LoadingIndicator size={13} color={C.accentText} label={status()} />
+                    <AgentLoader
+                      state={() => (isWaitingActivity(worker().activity) ? 'waiting' : 'working')}
+                      size={14}
+                      surface={() => C.card}
+                      nudgeY={0}
+                    />
                   </If>
                 </View>
                 <If when={hasTitle()}>

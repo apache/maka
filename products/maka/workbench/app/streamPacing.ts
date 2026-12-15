@@ -17,8 +17,6 @@
  * under the License.
  */
 
-import type { CanvasRenderingContext2D } from 'nsh';
-
 export type StreamEffectKind = 'softEdge' | 'decode' | 'blurIn' | 'rise';
 export type StreamUnitKind = 'letter' | 'word' | 'phrase';
 
@@ -58,13 +56,8 @@ export const STREAM_TOKENS = {
     enterMs: 280,
     enterScale: 0.9,
     exitMs: 200,
-    shimmerCycleMs: 1600,
+    shimmerCycleMs: 2200,
     sizeRatio: 1.5,
-    markGrid: 16,
-    markGuideAlpha: 0.24,
-    markGuideWidth: 1.35,
-    markCycleMs: 1800,
-    markTrailSteps: 40,
   },
 } as const;
 
@@ -318,116 +311,6 @@ export function mixHexWithOklch(
   return oklabToRgbaCss(bL + (L - bL) * w, bA + (aA - bA) * w, bB + (aB - bB) * w, alpha);
 }
 
-const WAIT_CROWN: readonly [number, number, number, number] = [6.1, 1.3, 9.9, 1.3];
-const WAIT_OUTER_PEAK: readonly (readonly [number, number])[] = [
-  [1.35, 14.35],
-  [8, 3.55],
-  [14.65, 14.35],
-];
-const WAIT_INNER_FOLD: readonly (readonly [number, number])[] = [
-  [11.05, 8.5],
-  [8, 13.6],
-  [4.95, 8.5],
-];
-// Closed clockwise loop along existing strokes: apex -> right waist -> valley -> left waist -> apex.
-const WAIT_CLOSED_LOOP: readonly (readonly [number, number])[] = [
-  [8, 3.55],
-  [11.05, 8.5],
-  [8, 13.6],
-  [4.95, 8.5],
-];
-
-const CLOSED_LOOP_EDGES = (() => {
-  const segs: { x0: number; y0: number; x1: number; y1: number; len: number; acc: number }[] = [];
-  let total = 0;
-  for (let i = 0; i < WAIT_CLOSED_LOOP.length; i++) {
-    const a = WAIT_CLOSED_LOOP[i]!;
-    const b = WAIT_CLOSED_LOOP[(i + 1) % WAIT_CLOSED_LOOP.length]!;
-    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    segs.push({ x0: a[0], y0: a[1], x1: b[0], y1: b[1], len, acc: total });
-    total += len;
-  }
-  return { segs, total };
-})();
-
-function sampleClosedLoop(phase: number): [number, number] {
-  const d = (((phase % 1) + 1) % 1) * CLOSED_LOOP_EDGES.total;
-  for (let i = CLOSED_LOOP_EDGES.segs.length - 1; i >= 0; i--) {
-    const seg = CLOSED_LOOP_EDGES.segs[i]!;
-    if (d >= seg.acc) {
-      const u = (d - seg.acc) / seg.len;
-      return [seg.x0 + (seg.x1 - seg.x0) * u, seg.y0 + (seg.y1 - seg.y0) * u];
-    }
-  }
-  return [WAIT_CLOSED_LOOP[0]![0], WAIT_CLOSED_LOOP[0]![1]];
-}
-
-export function drawWaitMark(
-  ctx: CanvasRenderingContext2D,
-  size: number,
-  phase: number,
-  inkColor: string,
-  still: boolean,
-): void {
-  const { markGrid, markGuideAlpha, markGuideWidth, markTrailSteps } = STREAM_TOKENS.wait;
-  const scale = size / markGrid;
-  const p = ((phase % 1) + 1) % 1;
-
-  ctx.save();
-  ctx.scale(scale, scale);
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = inkColor;
-
-  // Guide layer: complete 5-stroke Maka geometric mark in restrained ink.
-  ctx.globalAlpha = still ? 0.85 : markGuideAlpha;
-  ctx.lineWidth = markGuideWidth;
-  ctx.beginPath();
-  ctx.moveTo(WAIT_CROWN[0], WAIT_CROWN[1]);
-  ctx.lineTo(WAIT_CROWN[2], WAIT_CROWN[3]);
-  ctx.moveTo(WAIT_OUTER_PEAK[0]![0], WAIT_OUTER_PEAK[0]![1]);
-  ctx.lineTo(WAIT_OUTER_PEAK[1]![0], WAIT_OUTER_PEAK[1]![1]);
-  ctx.lineTo(WAIT_OUTER_PEAK[2]![0], WAIT_OUTER_PEAK[2]![1]);
-  ctx.moveTo(WAIT_INNER_FOLD[0]![0], WAIT_INNER_FOLD[0]![1]);
-  ctx.lineTo(WAIT_INNER_FOLD[1]![0], WAIT_INNER_FOLD[1]![1]);
-  ctx.lineTo(WAIT_INNER_FOLD[2]![0], WAIT_INNER_FOLD[2]![1]);
-  ctx.stroke();
-
-  if (!still) {
-    // Single continuous closed-loop comet (tail s = 0 to head s = 1, spanning 55% of the loop).
-    const trailSpan = 0.55;
-    let prevX = 0;
-    let prevY = 0;
-    for (let i = 0; i <= markTrailSteps; i++) {
-      const s = i / markTrailSteps;
-      const [x, y] = sampleClosedLoop(p - (1 - s) * trailSpan);
-      if (i > 0) {
-        ctx.globalAlpha = Math.pow(s, 1.8) * 0.96;
-        ctx.lineWidth = 0.45 + 1.35 * Math.pow(s, 0.9);
-        ctx.beginPath();
-        ctx.moveTo(prevX, prevY);
-        ctx.lineTo(x, y);
-        ctx.stroke();
-      }
-      prevX = x;
-      prevY = y;
-    }
-
-    // Crown bar gently brightens each time the comet returns to the apex (p = 0 / 1).
-    const apexDist = Math.min(p, 1 - p);
-    if (apexDist < 0.25) {
-      const pulse = 0.5 * (1 + Math.cos((apexDist / 0.25) * Math.PI));
-      ctx.globalAlpha = markGuideAlpha + (0.95 - markGuideAlpha) * pulse;
-      ctx.lineWidth = markGuideWidth + 0.25 * pulse;
-      ctx.beginPath();
-      ctx.moveTo(WAIT_CROWN[0], WAIT_CROWN[1]);
-      ctx.lineTo(WAIT_CROWN[2], WAIT_CROWN[3]);
-      ctx.stroke();
-    }
-  }
-  ctx.restore();
-}
-
 export interface PacerStepInput {
   raw: string;
   active: boolean;
@@ -448,7 +331,6 @@ export interface PacerStepResult {
   endedAtMs: number | null;
 }
 
-/** Pure pacing step shared across TS streaming surfaces and unit tests. */
 export function stepStreamPacer(input: PacerStepInput): PacerStepResult {
   let { shown, rate, carry, endedAtMs } = input;
   const backlog = input.raw.length - shown;

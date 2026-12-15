@@ -35,7 +35,15 @@ import {
 import { appearance } from './appearance';
 import { delayed } from './delayed';
 import { tr } from './locale';
-import { drawWaitMark, STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
+import {
+  createAgentLoaderEngine,
+  drawAgentLoader,
+  LOADER_TOKENS,
+  setAgentLoaderState,
+  stepAgentLoader,
+  type AgentLoaderState,
+} from './agentLoader';
+import { STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
 import { StreamText } from './StreamText';
 import { durations, easeOut, C, captionTextStyle, radius } from './ui';
 import { Icon } from './Icon';
@@ -524,48 +532,104 @@ export function FadingText(props: {
   );
 }
 
-let markOriginMs: number | null = null;
+export type { AgentLoaderState };
 
-export function ThinkingMark(props: { size?: number; labelSize?: number }) {
-  const size = () =>
-    props.size ?? Math.round((props.labelSize ?? 13) * STREAM_TOKENS.wait.sizeRatio);
+export function AgentLoader(props: {
+  state?: () => AgentLoaderState;
+  size?: number;
+  labelSize?: number;
+  surface?: () => string;
+  color?: () => string;
+  nudgeY?: number;
+}) {
+  const state = () => props.state?.() ?? 'thinking';
+  const size = () => props.size ?? Math.round((props.labelSize ?? 13) * LOADER_TOKENS.sizeRatio);
   const still = () => platform.idiom === 'terminal' || reduceMotion();
-  const phase = signal(0);
+  const engine = createAgentLoaderEngine(untracked(state));
+  const tick = signal(0);
+  let unsub: (() => void) | null = null;
+
+  const stop = () => {
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  const ensureRunning = () => {
+    if (still() || unsub) return;
+    unsub = subscribeStreamFrame((nowMs) => {
+      const alive = stepAgentLoader(engine, nowMs, still());
+      tick.set(nowMs);
+      if (!alive) unsub = null;
+      return alive;
+    });
+  };
 
   effect(() => {
-    if (still()) return;
-    const stop = subscribeStreamFrame((nowMs) => {
-      if (markOriginMs === null) markOriginMs = nowMs;
-      phase.set(
-        ((nowMs - markOriginMs) % STREAM_TOKENS.wait.markCycleMs) / STREAM_TOKENS.wait.markCycleMs,
-      );
-      return true;
-    });
-    cleanup(stop);
+    const next = state();
+    const isStill = still();
+    setAgentLoaderState(engine, next, isStill);
+    tick.set(untracked(tick) + 1);
+    if (isStill) {
+      stop();
+    } else {
+      ensureRunning();
+    }
   });
 
-  if (platform.idiom === 'terminal') return <Icon name="thinking" color={C.text} />;
+  cleanup(stop);
 
+  if (platform.idiom === 'terminal') {
+    const icon = () => (state() === 'error' ? 'statusError' : 'thinking');
+    const tone = () => (state() === 'error' ? C.danger : (props.color?.() ?? C.text));
+    return <Icon name={icon()} color={tone()} />;
+  }
+
+  const nudge = props.nudgeY ?? 1;
   return (
     <Canvas
       accessibilityElementsHidden
-      style={[{ width: size(), height: size(), flexShrink: 0 }, { pointerEvents: 'none' }]}
+      style={[
+        {
+          width: size(),
+          height: size(),
+          flexShrink: 0,
+          marginTop: nudge,
+        },
+        { pointerEvents: 'none' },
+      ]}
       draw={(cx) => {
-        drawWaitMark(cx, size(), phase(), C.text, still());
+        tick();
+        drawAgentLoader(
+          cx,
+          size(),
+          engine,
+          props.color?.() ?? C.text,
+          props.surface?.() ?? C.panel,
+          still(),
+        );
       }}
     />
   );
 }
 
-/**
- * Unified waiting indicator: traced Maka geometric mark + 1.6s shimmering label,
- * skipped if the first chunk arrives within 300ms, entering over 280ms from
- * scale 0.9 and fading out over 200ms when text starts.
- */
+export function ThinkingMark(props: {
+  state?: () => AgentLoaderState;
+  size?: number;
+  labelSize?: number;
+  surface?: () => string;
+  color?: () => string;
+}) {
+  return <AgentLoader {...props} />;
+}
+
 function WaitIndicatorBody(props: {
   exiting: () => boolean;
+  state: () => AgentLoaderState;
   label: () => string;
   labelSize: number;
+  surface?: () => string;
   style?: object;
   onExited: () => void;
 }) {
@@ -631,8 +695,25 @@ function WaitIndicatorBody(props: {
         when={platform.idiom === 'terminal'}
         else={
           <>
-            <ThinkingMark labelSize={props.labelSize} />
-            <ShimmerText text={props.label()} style={captionTextStyle} />
+            <AgentLoader state={props.state} labelSize={props.labelSize} surface={props.surface} />
+            <If
+              when={props.state() === 'thinking' || props.state() === 'working'}
+              else={
+                <Text
+                  style={[
+                    {
+                      ...captionTextStyle,
+                      color: props.state() === 'error' ? C.danger : C.muted,
+                    },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {props.label()}
+                </Text>
+              }
+            >
+              <ShimmerText text={props.label()} style={captionTextStyle} />
+            </If>
           </>
         }
       >
@@ -647,12 +728,15 @@ function WaitIndicatorBody(props: {
 
 export function WaitIndicator(props: {
   active?: () => boolean;
+  state?: () => AgentLoaderState;
   label?: () => string;
   labelSize?: number;
+  surface?: () => string;
   skipDelayMs?: number;
   style?: object;
 }) {
   const active = () => props.active?.() ?? true;
+  const state = () => props.state?.() ?? 'thinking';
   const label = () => props.label?.() ?? tr('Thinking');
   const labelSize = props.labelSize ?? 13;
   const skipMs = props.skipDelayMs ?? STREAM_TOKENS.wait.skipThresholdMs;
@@ -693,8 +777,10 @@ export function WaitIndicator(props: {
     <If when={visible()}>
       <WaitIndicatorBody
         exiting={exiting}
+        state={state}
         label={label}
         labelSize={labelSize}
+        surface={props.surface}
         style={props.style}
         onExited={() => {
           if (!untracked(active)) visible.set(false);
@@ -807,8 +893,7 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
           effect="softEdge"
           unit="letter"
           color={() => C.muted}
-          style={{ ...captionTextStyle, lineHeight: PEEK_LINE }}
-          textProps={{ userSelect: 'none' }}
+          style={{ ...captionTextStyle, lineHeight: PEEK_LINE, userSelect: 'none' }}
         />
       </View>
       <View

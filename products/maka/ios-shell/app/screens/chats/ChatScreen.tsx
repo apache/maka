@@ -466,8 +466,27 @@ function CollapsibleActivity(props: {
               </Text>
             }
           >
-            <ThinkingMark size={20} />
-            <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+            <ThinkingMark
+              size={20}
+              surface="inline-card"
+              state={() =>
+                props.live?.waiting
+                  ? 'waiting'
+                  : (props.live?.runningTools ?? 0) > 0
+                    ? 'working'
+                    : 'thinking'
+              }
+            />
+            <If
+              when={!props.live?.waiting}
+              else={
+                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                  {summaryText()}
+                </Text>
+              }
+            >
+              <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+            </If>
           </If>
           <If when={canExpand()}>
             <Icon

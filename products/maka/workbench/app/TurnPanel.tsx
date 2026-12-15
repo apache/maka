@@ -19,7 +19,7 @@
 
 import { formatDuration } from './duration';
 import { executorUsageSummary } from './TurnUsage';
-import { FadingText, LoadingIndicator, ThinkingMark, ThinkingPeek } from './Loading';
+import { AgentLoader, FadingText, ThinkingPeek, type AgentLoaderState } from './Loading';
 import { createText, errorText } from './text';
 import { displayText, tr } from './locale';
 import {
@@ -188,8 +188,6 @@ function activityCountLabel({
     .join(' · ');
 }
 
-const thinkingMark = () => <ThinkingMark />;
-
 export function canonicalCallForTool(
   tool: ToolActivity,
   groups: readonly ProcessGroup[],
@@ -254,6 +252,7 @@ export function TurnSummary(props: {
   doing?: () => string | null;
   /** The turn at work waits for the user: its header says so even with its work open. */
   waiting?: () => boolean;
+  loaderState?: () => AgentLoaderState;
   toggle(open: boolean): void;
   /** Folded work keeps its images in reach; open work shows them on each tool. */
   images?: {
@@ -280,10 +279,46 @@ export function TurnSummary(props: {
     const turn = props.turn();
     return !running() && turn.finalOutputIds.length === 0 ? turn.timing?.executorUsage : null;
   };
-  // On the desktop the row of a turn at work is where the Maka mark is: one
-  // row that stays in its place from the moment the message is sent, whatever
-  // the groups under it do.
-  const marked = computed(() => platform.idiom !== 'terminal' && running());
+  const terminalMark = signal<'done' | 'error' | null>(null);
+  let clearTerminalTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearTerminal = () => {
+    if (clearTerminalTimer !== null) {
+      clearTimeout(clearTerminalTimer);
+      clearTerminalTimer = null;
+    }
+  };
+  cleanup(clearTerminal);
+  let prevRunning = untracked(running);
+  effect(() => {
+    const nowRunning = running();
+    if (nowRunning) {
+      clearTerminal();
+      terminalMark.set(null);
+    } else if (prevRunning) {
+      const outcome = turnOutcome(props.turn());
+      const nextMark = outcome === 'failed' ? 'error' : 'done';
+      terminalMark.set(nextMark);
+      clearTerminal();
+      clearTerminalTimer = setTimeout(
+        () => {
+          clearTerminalTimer = null;
+          terminalMark.set(null);
+        },
+        nextMark === 'error' ? 1600 : 1200,
+      );
+    }
+    prevRunning = nowRunning;
+  });
+  const loaderState = computed<AgentLoaderState>(() => {
+    const finished = terminalMark();
+    if (finished) return finished;
+    if (props.loaderState) return props.loaderState();
+    return props.waiting?.() ? 'waiting' : 'thinking';
+  });
+  const marked = computed(
+    () => platform.idiom !== 'terminal' && (running() || terminalMark() !== null),
+  );
+  const renderTurnMark = () => <AgentLoader state={loaderState} />;
   const activeTitle = computed(() =>
     props.waiting?.()
       ? tr('Waiting for your response')
@@ -365,7 +400,7 @@ export function TurnSummary(props: {
         open={props.expanded()}
         foldable={props.canFold()}
         reserveChevron={false}
-        mark={marked() ? thinkingMark : undefined}
+        mark={marked() ? renderTurnMark : undefined}
         terminalInset={controlStyle().paddingHorizontal}
         onPress={inputAction(choose, {
           turnKey: props.turn().turnKey,
@@ -384,13 +419,19 @@ export function TurnSummary(props: {
         }
       >
         <If
-          when={marked()}
+          when={platform.idiom !== 'terminal' && running()}
           else={
             <Text
               style={[
                 {
                   ...disclosureTitleStyle,
-                  color: running() ? C.secondary : C.muted,
+                  color:
+                    turnOutcome(props.turn()) === 'failed'
+                      ? C.danger
+                      : running()
+                        ? C.secondary
+                        : C.muted,
+                  fontVariant: ['tabular-nums'],
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
@@ -400,16 +441,24 @@ export function TurnSummary(props: {
           }
         >
           <View
+            role="status"
             style={{ flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 4 }}
           >
             <FadingText
               text={stableDoing()}
               style={captionTextStyle}
               color={C.secondary}
-              shimmer={!props.waiting?.()}
+              shimmer={loaderState() === 'thinking' || loaderState() === 'working'}
             />
             <If when={elapsedLabel() !== null}>
-              <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: C.muted,
+                  flexShrink: 0,
+                  fontVariant: ['tabular-nums'],
+                }}
+              >
                 {`· ${elapsedLabel()!}`}
               </Text>
             </If>
@@ -1164,7 +1213,14 @@ function GroupHeader(props: TurnPanelProps) {
       })}
     >
       <If when={active()}>
-        <LoadingIndicator label={stableTitle()} />
+        <AgentLoader
+          size={16}
+          state={() => {
+            const live = props.activity();
+            if (live.kind === 'waiting_for_user' || live.kind === 'retrying') return 'waiting';
+            return props.toolActivity() ? 'working' : 'thinking';
+          }}
+        />
       </If>
       <Text
         style={[
@@ -1175,7 +1231,7 @@ function GroupHeader(props: TurnPanelProps) {
         {active() ? stableTitle() : desiredTitle()}
       </Text>
       <If when={active()}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>
+        <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
           {duration(props.turn(), clock())}
         </Text>
       </If>

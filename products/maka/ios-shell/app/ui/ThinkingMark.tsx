@@ -26,13 +26,20 @@ import {
   signal,
   Text,
   token,
+  untracked,
   View,
 } from 'nsh';
 import {
-  drawWaitMark,
-  STREAM_TOKENS,
-  subscribeStreamFrame,
-} from '../../../workbench/app/streamPacing';
+  createAgentLoaderEngine,
+  drawAgentLoader,
+  LOADER_TOKENS,
+  setAgentLoaderState,
+  stepAgentLoader,
+  type AgentLoaderState,
+} from '../../../workbench/app/agentLoader';
+import { STREAM_TOKENS, subscribeStreamFrame } from '../../../workbench/app/streamPacing';
+
+export type { AgentLoaderState };
 
 export function ShimmerText(props: {
   text: string;
@@ -90,31 +97,67 @@ export function ShimmerText(props: {
   );
 }
 
-let iosMarkOriginMs: number | null = null;
-
-export function ThinkingMark(props: { size?: number; labelSize?: number }) {
-  const size = () =>
-    props.size ?? Math.round((props.labelSize ?? 13) * STREAM_TOKENS.wait.sizeRatio);
+export function ThinkingMark(props: {
+  state?: () => AgentLoaderState;
+  size?: number;
+  labelSize?: number;
+  surface?: 'grouped-bg' | 'surface' | 'inline-card' | 'canvas';
+}) {
+  const state = () => props.state?.() ?? 'thinking';
+  const size = () => props.size ?? Math.round((props.labelSize ?? 13) * LOADER_TOKENS.sizeRatio);
   const still = () => reduceMotion();
-  const phase = signal(0);
-  effect(() => {
-    if (still()) return;
-    const stop = subscribeStreamFrame((nowMs) => {
-      if (iosMarkOriginMs === null) iosMarkOriginMs = nowMs;
-      phase.set(
-        ((nowMs - iosMarkOriginMs) % STREAM_TOKENS.wait.markCycleMs) /
-          STREAM_TOKENS.wait.markCycleMs,
-      );
-      return true;
+  const engine = createAgentLoaderEngine(untracked(state));
+  const tick = signal(0);
+  let unsub: (() => void) | null = null;
+
+  const stop = () => {
+    if (unsub) {
+      unsub();
+      unsub = null;
+    }
+  };
+
+  const ensureRunning = () => {
+    if (still() || unsub) return;
+    unsub = subscribeStreamFrame((nowMs) => {
+      const alive = stepAgentLoader(engine, nowMs, still());
+      tick.set(nowMs);
+      if (!alive) unsub = null;
+      return alive;
     });
-    cleanup(stop);
+  };
+
+  effect(() => {
+    const next = state();
+    const isStill = still();
+    setAgentLoaderState(engine, next, isStill);
+    tick.set(untracked(tick) + 1);
+    if (isStill) {
+      stop();
+    } else {
+      ensureRunning();
+    }
   });
+
+  cleanup(stop);
+
   return (
     <Canvas
       accessibilityElementsHidden
-      style={[{ width: size(), height: size(), flexShrink: 0 }, { pointerEvents: 'none' }]}
+      style={[
+        { width: size(), height: size(), flexShrink: 0, marginTop: 1 },
+        { pointerEvents: 'none' },
+      ]}
       draw={(cx) => {
-        drawWaitMark(cx, size(), phase(), token('foreground'), still());
+        tick();
+        drawAgentLoader(
+          cx,
+          size(),
+          engine,
+          token('foreground'),
+          token(props.surface ?? 'grouped-bg'),
+          still(),
+        );
       }}
     />
   );

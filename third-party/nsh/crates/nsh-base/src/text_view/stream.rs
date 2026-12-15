@@ -614,12 +614,17 @@ impl StreamController {
 
             let Some(cfg) = cfg_opt.filter(|_| !terminal) else {
                 let mut st = eff_inner.borrow_mut();
+                let text_changed = !st.initialized || raw != st.raw;
                 st.raw = raw.clone();
                 st.shown_bytes = raw.len();
-                st.needs_initial_settle = true;
+                st.needs_initial_settle = text_changed;
                 st.awaiting_render_frames = 0;
                 st.front_chars = st.doc_visible_chars as f64;
-                st.settled_before = usize::MAX;
+                st.settled_before = if text_changed {
+                    usize::MAX
+                } else {
+                    st.doc_visible_chars
+                };
                 st.births.clear();
                 st.config = None;
                 st.initialized = true;
@@ -735,25 +740,28 @@ impl StreamController {
             let prev_chars = st.doc_visible_chars;
             st.doc_visible_chars = total_visible_chars;
             st.parse_pending = pending;
-            if !pending {
-                if st.needs_initial_settle {
+            if st.needs_initial_settle {
+                if !pending {
                     st.needs_initial_settle = false;
                     st.settled_before = total_visible_chars;
                     st.front_chars = total_visible_chars as f64;
-                } else if st.config.is_some() {
-                    if total_visible_chars > prev_chars {
-                        if st.settled_before >= prev_chars
-                            || st.front_chars < total_visible_chars as f64
-                        {
-                            st.front_chars = total_visible_chars as f64;
-                        }
-                        st.awaiting_render_frames = st.awaiting_render_frames.max(1);
-                        should_wake = true;
-                    } else if st.was_active
-                        && (st.awaiting_render_frames > 0 || !st.config.is_some_and(|c| c.active))
+                }
+            } else if st.config.is_some() {
+                // Worker publishes parsed document before clearing pending; advance
+                // front_chars immediately so front-driven effects stay visible mid-stream.
+                if total_visible_chars > prev_chars {
+                    if st.settled_before >= prev_chars
+                        || st.front_chars < total_visible_chars as f64
                     {
-                        should_wake = true;
+                        st.front_chars = total_visible_chars as f64;
                     }
+                    st.awaiting_render_frames = st.awaiting_render_frames.max(1);
+                    should_wake = true;
+                } else if !pending
+                    && st.was_active
+                    && (st.awaiting_render_frames > 0 || !st.config.is_some_and(|c| c.active))
+                {
+                    should_wake = true;
                 }
             }
         }
@@ -855,8 +863,8 @@ pub(super) fn render_stream_text(
     }
 
     match frame.config.effect {
-        StreamEffect::SoftEdge => render_soft_edge(frame, base_offset, s, fg),
-        StreamEffect::Decode => render_decode(frame, base_offset, s, fg),
+        StreamEffect::SoftEdge => render_soft_edge(frame, base_offset, settled_before, s, fg),
+        StreamEffect::Decode => render_decode(frame, base_offset, settled_before, s, fg),
         StreamEffect::BlurIn => render_blur_in(ctrl, frame, base_offset, s, fg),
         StreamEffect::Rise => render_rise(ctrl, frame, base_offset, s, font_size, fg),
     }
@@ -905,6 +913,7 @@ fn render_reduced_fade(
 fn render_soft_edge(
     frame: RevealFrame,
     base_offset: usize,
+    settled_before: usize,
     s: &str,
     fg: AdaptiveColor,
 ) -> AnyElement {
@@ -920,7 +929,7 @@ fn render_soft_edge(
     for (i, (byte_idx, ch)) in s.char_indices().enumerate() {
         let pos = base_offset + i;
         let dist = (frame.front_chars - pos as f64).max(0.0);
-        if dist >= clear {
+        if pos < settled_before || dist >= clear {
             if in_settled {
                 settled_end_byte = byte_idx + ch.len_utf8();
             } else {
@@ -964,7 +973,13 @@ fn render_soft_edge(
     text("").children(children).into_element()
 }
 
-fn render_decode(frame: RevealFrame, base_offset: usize, s: &str, fg: AdaptiveColor) -> AnyElement {
+fn render_decode(
+    frame: RevealFrame,
+    base_offset: usize,
+    settled_before: usize,
+    s: &str,
+    fg: AdaptiveColor,
+) -> AnyElement {
     let tail = frame.config.tail.max(1.0) as f64;
     let flicker_ms = frame.config.flicker_ms.max(16.0) as f64;
     let strength = frame.config.strength.clamp(0.0, 1.0) as f64;
@@ -977,7 +992,7 @@ fn render_decode(frame: RevealFrame, base_offset: usize, s: &str, fg: AdaptiveCo
     for (i, (byte_idx, ch)) in s.char_indices().enumerate() {
         let pos = base_offset + i;
         let dist = (frame.front_chars - pos as f64).max(0.0);
-        if dist >= tail || ch.is_whitespace() {
+        if pos < settled_before || dist >= tail || ch.is_whitespace() {
             if in_settled {
                 settled_end_byte = byte_idx + ch.len_utf8();
             } else {

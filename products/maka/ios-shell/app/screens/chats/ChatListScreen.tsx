@@ -391,8 +391,12 @@ function SessionRow(props: {
           <If when={s().kind === 'room'}>
             <Icon name="users" color={token('muted-foreground')} size={14} />
           </If>
-          <If when={s().activity === 'working' || workerRunning()}>
-            <ThinkingMark size={14} />
+          <If when={s().activity === 'working' || s().activity === 'waiting' || workerRunning()}>
+            <ThinkingMark
+              size={14}
+              surface="surface"
+              state={() => (s().activity === 'waiting' ? 'waiting' : 'working')}
+            />
           </If>
           <If when={!s().archived && s().pinned && s().activity === 'idle'}>
             <Icon name="pin" color={token('primary')} size={13} />
@@ -981,8 +985,17 @@ export function ChatListScreen(props: {
                         subtitle={bot().outbox?.preview || undefined}
                         chevron
                         leading={
-                          bot().session?.session.activity === 'working' ? (
-                            <ThinkingMark />
+                          bot().session?.session.activity === 'working' ||
+                          bot().session?.session.activity === 'waiting' ? (
+                            <ThinkingMark
+                              size={18}
+                              surface="surface"
+                              state={() =>
+                                bot().session?.session.activity === 'waiting'
+                                  ? 'waiting'
+                                  : 'working'
+                              }
+                            />
                           ) : (
                             <Icon name="sparkles" color={token('primary')} size={16} />
                           )
@@ -1043,7 +1056,13 @@ export function ChatListScreen(props: {
                             )
                           }
                         >
-                          <ThinkingMark size={14} />
+                          <ThinkingMark
+                            size={14}
+                            surface="surface"
+                            state={() =>
+                              bot().session?.session.activity === 'waiting' ? 'waiting' : 'working'
+                            }
+                          />
                         </If>
                         <Text
                           style={{

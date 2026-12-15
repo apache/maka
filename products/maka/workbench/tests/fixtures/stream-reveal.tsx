@@ -20,7 +20,7 @@
 import { cleanup, mount, Scroll, setColorScheme, signal, Text, View } from 'nsh';
 
 import type { Row } from '../../app/history';
-import { ThinkingPeek, WaitIndicator } from '../../app/Loading';
+import { AgentLoader, ThinkingPeek, WaitIndicator, type AgentLoaderState } from '../../app/Loading';
 import { MarkdownBody } from '../../app/MarkdownBody';
 import { SideHeader } from '../../app/SideQuestionCard';
 import { StreamText } from '../../app/StreamText';
@@ -64,6 +64,9 @@ function StreamRevealDemo() {
   const secondReplyStreaming = signal(false);
   const sideTitle = signal('Side question');
   const waitInstant = signal(false);
+  const loaderState = signal<AgentLoaderState>('thinking');
+  const softEdgeMd = signal('');
+  const softEdgeStreaming = signal(false);
   const timers: ReturnType<typeof setTimeout>[] = [];
 
   const clearTimers = () => {
@@ -186,6 +189,38 @@ function StreamRevealDemo() {
     schedule(160, () => waitInstant.set(true));
   };
 
+  const startSoftEdgeAsyncTest = () => {
+    clearTimers();
+    softEdgeStreaming.set(true);
+    softEdgeMd.set(
+      '思考异步解析验证一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥',
+    );
+    schedule(900, () => {
+      softEdgeMd.set(
+        '思考异步解析验证一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥追加尾字',
+      );
+    });
+  };
+
+  const cycleLoaderStates = () => {
+    clearTimers();
+    loaderState.set('thinking');
+    schedule(150, () => loaderState.set('working'));
+    schedule(300, () => loaderState.set('waiting'));
+    schedule(450, () => loaderState.set('error'));
+    schedule(700, () => loaderState.set('done'));
+  };
+
+  const softEdgeRow = (): Row => ({
+    key: 'soft-edge-thinking',
+    messageId: 'soft-edge-msg',
+    role: 'thinking',
+    field: 'thinking',
+    text: softEdgeMd(),
+    prefix: true,
+    closedAt: softEdgeStreaming() ? null : 1,
+  });
+
   const firstRow = (): Row => ({
     key: 'first-reply',
     messageId: 'first-msg',
@@ -288,12 +323,32 @@ function StreamRevealDemo() {
           <Button accessibilityLabel="Wait reentry" onPress={startWaitReentryTest}>
             <Text style={captionTextStyle}>WaitReentry</Text>
           </Button>
+          <Button accessibilityLabel="SoftEdge async" onPress={startSoftEdgeAsyncTest}>
+            <Text style={captionTextStyle}>SoftAsync</Text>
+          </Button>
+          <Button accessibilityLabel="Cycle loader" onPress={cycleLoaderStates}>
+            <Text style={captionTextStyle}>CycleLoader</Text>
+          </Button>
         </View>
       </View>
 
       <Scroll style={{ flex: 1 }} contentStyle={{ gap: 16 }}>
         <WaitIndicator active={waiting} />
-        <WaitIndicator active={waitInstant} skipThresholdMs={0} label={() => 'Reentry thinking'} />
+        <WaitIndicator active={waitInstant} skipDelayMs={0} label={() => 'Reentry thinking'} />
+        <View role="status" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <AgentLoader state={loaderState} size={20} />
+          <Text style={captionTextStyle}>{`Loader: ${loaderState()}`}</Text>
+        </View>
+        <If when={softEdgeMd().length > 0}>
+          <MarkdownBody
+            row={softEdgeRow}
+            sourceId="soft-edge-source"
+            sessionId="demo-session"
+            compact
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </If>
         <SideHeader title={sideTitle} close={() => {}} />
         <If when={showFirstReply()}>
           <MarkdownBody
@@ -347,7 +402,7 @@ function StreamRevealDemo() {
               effect="decode"
               unit="letter"
               color={() => C.text}
-              style={codeTextStyle}
+              style={{ ...codeTextStyle, userSelect: 'text' }}
             />
           </View>
         </If>

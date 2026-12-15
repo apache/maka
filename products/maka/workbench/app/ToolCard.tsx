@@ -81,7 +81,7 @@ import {
   textTooltip,
 } from './ui';
 import { delayed } from './delayed';
-import { LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
+import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, ShimmerText } from './Loading';
 import { toolActivitySummary, type ToolActivity } from './toolActivity';
 import { Icon } from './Icon';
 import { viewRuntimeContext } from './plugins/viewContext';
@@ -157,10 +157,16 @@ function Status(props: { label: string; kind?: StatusKind }) {
     >
       <If when={!silent()}>
         <If
-          when={active()}
+          when={active() || props.kind === 'error' || props.kind === 'rejected'}
           else={<Icon name={statusIcons[props.kind as keyof typeof statusIcons]} color={color()} />}
         >
-          <LoadingIndicator label={props.label} color={color()} />
+          <AgentLoader
+            state={() => (active() ? 'working' : 'error')}
+            size={14}
+            surface={() => C.panel}
+            color={() => (active() ? C.text : color())}
+            nudgeY={0}
+          />
         </If>
       </If>
     </View>

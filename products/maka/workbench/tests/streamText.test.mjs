@@ -20,7 +20,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  drawWaitMark,
+  createAgentLoaderEngine,
+  drawAgentLoader,
+  LOADER_TOKENS,
+  mixHexOpaque,
+  setAgentLoaderState,
+  stepAgentLoader,
+} from '../app/agentLoader.ts';
+import {
   easeOutCubicBezier,
   mixHexWithOklch,
   nextStreamUnitEnd,
@@ -103,33 +110,68 @@ test('Decode stand-ins match width class and ease-out/OKLab helpers stay bounded
   assert.match(mixHexWithOklch('#12161c', 0.62, 0.21, 300, 0.85, 0.5), /^rgba\(/);
 });
 
-test('Wait mark periodic ink wave has no discontinuity across the 1 -> 0 cycle seam', () => {
-  const sampleInkEnergy = (phase) => {
-    let total = 0;
-    const ctx = {
-      globalAlpha: 1,
-      lineWidth: 1,
-      lineCap: 'butt',
-      lineJoin: 'miter',
-      strokeStyle: '',
-      save() {},
-      restore() {},
-      scale() {},
-      beginPath() {},
-      moveTo() {},
-      lineTo() {},
-      stroke() {
-        total += this.globalAlpha * this.lineWidth;
-      },
-    };
-    drawWaitMark(ctx, 20, phase, '#ffffff', false);
-    return total;
+test('AgentLoader curves stay within radius 26, morph continuously, mix opaquely, and auto-stop on Done/Error', () => {
+  const engine = createAgentLoaderEngine('thinking');
+  assert.equal(engine.currentCurve.length, LOADER_TOKENS.samples * 2);
+  const maxRadius = (pts) => {
+    let peak = 0;
+    for (let i = 0; i < pts.length; i += 2) {
+      peak = Math.max(peak, Math.hypot(pts[i], pts[i + 1]));
+    }
+    return peak;
   };
-  const beforeSeam = sampleInkEnergy(0.999);
-  const afterSeam = sampleInkEnergy(0.001);
-  assert.ok(beforeSeam > 1, `expected active ink energy before seam, got ${beforeSeam}`);
-  assert.ok(
-    Math.abs(beforeSeam - afterSeam) < 0.25,
-    `cycle seam jump too large: before=${beforeSeam.toFixed(3)} after=${afterSeam.toFixed(3)}`,
-  );
+  assert.ok(maxRadius(engine.currentCurve) <= 26.01);
+
+  // Morph thinking -> working -> waiting smoothly with no out-of-bounds points.
+  setAgentLoaderState(engine, 'working', false);
+  let now = 0;
+  for (let i = 0; i < 40; i++) {
+    now += 16;
+    assert.equal(stepAgentLoader(engine, now, false), true);
+    assert.ok(maxRadius(engine.currentCurve) <= 26.01);
+  }
+  assert.ok(engine.speed > 75 && engine.spin > 0.5);
+
+  setAgentLoaderState(engine, 'waiting', false);
+  for (let i = 0; i < 40; i++) {
+    now += 16;
+    assert.equal(stepAgentLoader(engine, now, false), true);
+  }
+  assert.ok(engine.speed < 40 && engine.guide < 0.7);
+
+  // Drawing uses opaque rgb() tones mixed against the surface, never alpha.
+  const strokes = [];
+  const ctx = {
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    strokeStyle: '',
+    save() {},
+    restore() {},
+    scale() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    closePath() {},
+    stroke() {
+      strokes.push(String(this.strokeStyle));
+    },
+  };
+  drawAgentLoader(ctx, 20, engine, '#ffffff', '#12161c', false);
+  assert.ok(strokes.length > 10);
+  assert.ok(strokes.every((c) => /^rgb\(\d+, \d+, \d+\)$/.test(c)));
+  assert.equal(mixHexOpaque('#000000', '#ffffff', 0.5), 'rgb(128, 128, 128)');
+
+  // Error writes cross, shakes, and stops rAF once settled.
+  setAgentLoaderState(engine, 'error', false);
+  let alive = true;
+  for (let i = 0; i < 120 && alive; i++) {
+    now += 16;
+    alive = stepAgentLoader(engine, now, false);
+  }
+  assert.equal(alive, false);
+
+  // Reduced motion settles immediately with zero frame work.
+  setAgentLoaderState(engine, 'done', true);
+  assert.equal(stepAgentLoader(engine, now + 16, true), false);
 });

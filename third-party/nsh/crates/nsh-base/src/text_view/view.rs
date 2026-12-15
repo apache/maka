@@ -768,6 +768,22 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     let stream = super::stream::StreamController::new(props.markdown, props.stream_reveal);
     let parsed = super::parse::document(props, stream.markdown, plugins.clone(), cx);
     let source_document = parsed.document;
+    let was_announced = std::cell::Cell::new(false);
+    effect({
+        let announced = stream.announced;
+        move || {
+            let now = announced.get();
+            if now && !was_announced.replace(now) {
+                let text = source_document.with_untracked(|p| p.document.plain_text());
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    announce_for_accessibility(trimmed.to_owned());
+                }
+            } else if !now {
+                was_announced.set(false);
+            }
+        }
+    });
     #[derive(Clone, Copy)]
     struct DisplayDocument {
         source: Signal<Projection>,
@@ -919,18 +935,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 stream.sync_document(total, pending);
             }
         });
-        effect({
-            let announced = stream.announced;
-            move || {
-                if announced.get() {
-                    let text = document.source.with_untracked(|p| p.document.plain_text());
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        announce_for_accessibility(trimmed.to_owned());
-                    }
-                }
-            }
-        });
+
         let first_active_block = computed({
             let stream = stream.clone();
             move || {
@@ -2488,6 +2493,25 @@ impl Cx {
                 _ => vec![0],
             })
         });
+        let first_active_item = computed({
+            let cx = self.clone();
+            move || {
+                if !cx.stream_active.is_some_and(|a| a.get()) {
+                    return None;
+                }
+                cx.stream.frame.get()?;
+                let base = cx.stream_block_start.map_or(0, |s| s.get());
+                let settled = cx.stream.settled_before().saturating_sub(base);
+                item_offsets.with(|offsets| {
+                    let count = offsets.len().saturating_sub(1);
+                    if count == 0 {
+                        return None;
+                    }
+                    let idx = offsets[1..].partition_point(|&end| end <= settled);
+                    (idx < count).then_some(idx)
+                })
+            }
+        });
         let key = key.to_owned();
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2496,17 +2520,10 @@ impl Cx {
             |r| r.index,
             move |item, _| {
                 let r_index = item.with_untracked(|r| r.index);
-                let item_active = computed({
-                    let cx = cx.clone();
-                    move || {
-                        if !cx.stream_active.is_some_and(|a| a.get()) {
-                            return false;
-                        }
-                        let base = cx.stream_block_start.map_or(0, |s| s.get());
-                        let end =
-                            base + item_offsets.with(|o| o.get(r_index + 1).copied().unwrap_or(0));
-                        cx.stream.frame.get().is_some() && end > cx.stream.settled_before()
-                    }
+                let item_active = computed(move || {
+                    first_active_item
+                        .get()
+                        .is_some_and(|first| r_index >= first)
                 });
                 let cx = cx.clone();
                 let key = key.clone();

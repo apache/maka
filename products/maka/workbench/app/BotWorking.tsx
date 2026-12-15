@@ -17,10 +17,21 @@
  * under the License.
  */
 
-import { WaitIndicator } from './Loading';
+import { WaitIndicator, type AgentLoaderState } from './Loading';
 import { tr } from './locale';
 
-export function BotWorking(props: { detail: () => string; active?: () => boolean }) {
+export function BotWorking(props: {
+  detail: () => string;
+  active?: () => boolean;
+  state?: () => AgentLoaderState;
+}) {
   const text = () => (props.detail() ? `${tr('Thinking')} · ${props.detail()}` : tr('Thinking'));
-  return <WaitIndicator active={props.active} label={text} style={{ paddingVertical: 8 }} />;
+  return (
+    <WaitIndicator
+      active={props.active}
+      state={props.state}
+      label={text}
+      style={{ paddingVertical: 8 }}
+    />
+  );
 }
