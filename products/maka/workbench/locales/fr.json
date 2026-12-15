@@ -4682,5 +4682,11 @@
   "Model is unavailable right now. Try again.": "Le modèle est indisponible pour le moment. Réessayez.",
   "That option is no longer valid.": "Cette option n’est plus valide.",
   "Your note is too long. Shorten it and try again.": "Votre note est trop longue. Raccourcissez-la et réessayez.",
-  "Could not submit your decision. Try again.": "Impossible d’envoyer votre décision. Réessayez."
+  "Could not submit your decision. Try again.": "Impossible d’envoyer votre décision. Réessayez.",
+  "Highlights in {version}": "Points forts de {version}",
+  "Toggle window": "Afficher ou masquer",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Affiche ou masque la fenêtre Maka au clic principal. Clic droit ou Contrôle-clic pour ouvrir le menu ci-dessous.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Affiche ou masque le Lanceur rapide au clic principal. Clic droit ou Contrôle-clic pour ouvrir le menu ci-dessous.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Affiche ou masque le Lanceur rapide au clic principal et ouvre le menu au clic secondaire.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Les outils rapides sont désactivés : un clic ouvre donc le menu ci-dessous jusqu’à leur réactivation."
 }
