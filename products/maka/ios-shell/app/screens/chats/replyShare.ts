@@ -25,7 +25,10 @@ import { historyTurnKey, isCompleteHistoryRow, type HistoryRow } from '../../sta
 import { showToast } from '../../state/hostPool';
 import { literalText, projectBody, type BodyFormat } from './bodyExport';
 
-export async function shareBodyMenu(title: string, content: (format: BodyFormat) => string) {
+export async function shareBodyMenu(
+  title: string,
+  content: (format: BodyFormat) => string | undefined,
+) {
   try {
     const { action } = await AlertDialog.show({
       presentation: 'actionSheet',
@@ -37,14 +40,16 @@ export async function shareBodyMenu(title: string, content: (format: BodyFormat)
         { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
       ],
     });
-    if (action !== 'share' && action !== 'md' && action !== 'txt') return;
+    if (action !== 'share' && action !== 'md' && action !== 'txt') return false;
     const text = content(action === 'share' ? 'txt' : action);
+    if (text === undefined) return false;
     if (!text.trim()) showToast(tr('No text to share.'));
-    else if (action === 'share') await Share.show({ text });
-    else await iosAttachments.exportText(action, text);
+    else if (action === 'share') return (await Share.show({ text })).action === 'shared';
+    else return await iosAttachments.exportText(action, text);
   } catch {
     showToast(tr('Could not share text.'));
   }
+  return false;
 }
 
 export function shareSelection(text: string) {
@@ -63,7 +68,7 @@ export function isFinalBody({ first }: HistoryRow) {
   );
 }
 
-export function replyShare(bodies: readonly HistoryRow[]) {
+export function finalReply(bodies: readonly HistoryRow[]) {
   const rows = bodies.filter(isFinalBody);
   if (!rows.length) return;
   const turn = historyTurnKey(rows[0].first);
@@ -73,15 +78,26 @@ export function replyShare(bodies: readonly HistoryRow[]) {
   )
     return;
   if (!rows.some((row) => row.text.trim())) return;
+  return { id: turn, rows };
+}
+
+export function projectReply(rows: readonly HistoryRow[], format: BodyFormat) {
+  return rows
+    .map((row) => projectBody(TextView.parse(row.text).blocks, format))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function replyShare(bodies: readonly HistoryRow[]) {
+  const reply = finalReply(bodies);
+  if (!reply) return;
   return {
-    id: 'share:' + turn,
-    onSelect: () =>
-      shareBodyMenu(tr('Share or export full reply…'), (format) =>
-        rows
-          .map((row) => projectBody(TextView.parse(row.text).blocks, format))
-          .filter(Boolean)
-          .join('\n\n'),
-      ),
+    id: 'share:' + reply.id,
+    onSelect: async () => {
+      await shareBodyMenu(tr('Share or export full reply…'), (format) =>
+        projectReply(reply.rows, format),
+      );
+    },
   };
 }
 
