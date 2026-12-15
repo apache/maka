@@ -283,6 +283,7 @@ import {
   collectUnread,
   filterNotificationSessions,
   isBotFamilySession,
+  runWithConcurrency,
   watchNotifications,
   type BotHead,
   type UnreadSummary,
@@ -3286,7 +3287,6 @@ export function createConversationUi(
     if (targets.length === 0 && !bot) return;
     markingRead.set(true);
     void (async () => {
-      let firstError: unknown = null;
       const tasks: Array<() => Promise<void>> = targets.map(
         (session) => () => markOneSessionRead(session),
       );
@@ -3296,18 +3296,7 @@ export function createConversationUi(
           returned('markBotRead', reply.reply);
         });
       }
-      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
-        for (;;) {
-          const task = tasks.shift();
-          if (!task || !alive) return;
-          try {
-            await task();
-          } catch (reason) {
-            if (firstError === null) firstError = reason;
-          }
-        }
-      });
-      await Promise.all(workers);
+      const firstError = await runWithConcurrency(tasks, 4, () => alive);
       if (!alive) return;
       markingRead.set(false);
       if (firstError !== null) {

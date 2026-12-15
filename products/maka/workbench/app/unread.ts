@@ -26,6 +26,7 @@ export type UnreadSessionLike = {
   parentSessionId?: string | null;
   ancestorIds?: readonly string[];
   pinned?: boolean;
+  groupId?: string | null;
   activity?: 'idle' | 'working' | 'waiting';
 };
 
@@ -107,7 +108,8 @@ export function collectUnread<T extends UnreadSessionLike>(
     if (
       session.parentSessionId != null &&
       session.pinned !== true &&
-      session.activity !== 'waiting'
+      session.activity !== 'waiting' &&
+      session.groupId == null
     ) {
       continue;
     }
@@ -122,4 +124,25 @@ export function collectUnread<T extends UnreadSessionLike>(
     bot: unreadBot,
     count: unreadSessions.length + (unreadBot ? 1 : 0),
   };
+}
+
+export async function runWithConcurrency(
+  tasks: Array<() => Promise<void>>,
+  limit: number,
+  isAlive: () => boolean,
+): Promise<unknown> {
+  let firstError: unknown = null;
+  const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+    for (;;) {
+      const task = tasks.shift();
+      if (!task || !isAlive()) return;
+      try {
+        await task();
+      } catch (reason) {
+        if (firstError === null) firstError = reason;
+      }
+    }
+  });
+  await Promise.all(workers);
+  return firstError;
 }

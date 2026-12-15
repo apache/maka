@@ -177,6 +177,7 @@ import {
 } from './scopedRoots';
 import { ensurePredictionPreferences } from './messagePrediction';
 import { errorText, renderText, UiError } from './text';
+import { collectUnread, runWithConcurrency } from './unread';
 
 type Configuration = {
   navigation: UiTarget;
@@ -2689,24 +2690,73 @@ function App(
       }
     },
     markingRead: () => fleetMarkingRead(),
-    markReadTargets: async (targets) => {
-      if (!alive || fleetMarkingRead() || targets.length === 0) return;
+    markReadTargets: async (targets, options) => {
+      if (!alive || fleetMarkingRead()) return;
+      const expandRoots = options?.expandUnreadRoots ?? [];
+      if (targets.length === 0 && expandRoots.length === 0) return;
       fleetMarkingRead.set(true);
-      let firstError: unknown = null;
-      const tasks: Array<() => Promise<void>> = [];
-      for (const target of targets) {
-        if (target.kind === 'session') {
-          tasks.push(async () => {
-            const reply = await mutateRoot(
-              rootWrite(target.rootId, 'markRead', { sessionId: target.sessionId }),
-            );
-            if (reply.kind === 'rejected') throw new Error(reply.error);
-            if (reply.value.kind === 'rejected') {
-              throw new UiError('Read confirmation rejected: {reason}', {
-                reason: reply.value.reason,
-              });
+      const merged: FleetMarkReadTarget[] = [...targets];
+      const seenSessions = new Set(
+        targets
+          .filter(
+            (t): t is Extract<FleetMarkReadTarget, { kind: 'session' }> => t.kind === 'session',
+          )
+          .map((t) => `${t.rootId}\0${t.sessionId}`),
+      );
+      for (const targetRootId of expandRoots) {
+        if (!alive) break;
+        const botId = rootCatalog.botStates().get(targetRootId)?.sessionId ?? null;
+        try {
+          let after: string | null = null;
+          const seenCursors = new Set<string>();
+          for (;;) {
+            const page: import('./host').Output<'agent', 'list'> = await rootClient(
+              targetRootId,
+            ).query('agent', 'list', {
+              kind: 'agent' as const,
+              filter: 'active_or_unread' as const,
+              rootsOnly: false,
+              includeArchived: false,
+              scope: { kind: 'all' as const },
+              position: after
+                ? { kind: 'after' as const, cursor: after }
+                : { kind: 'start' as const },
+            });
+            if (!alive) break;
+            const eligible = collectUnread(page.sessions, {
+              isBot: false,
+              sessionId: botId,
+              through: 0,
+              readThrough: 0,
+            }).sessions;
+            for (const session of eligible) {
+              if (!session.tailMessageId) continue;
+              const key = `${targetRootId}\0${session.id}`;
+              if (seenSessions.has(key)) continue;
+              seenSessions.add(key);
+              merged.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
             }
+            if (!page.after || seenCursors.has(page.after)) break;
+            seenCursors.add(page.after);
+            after = page.after;
+          }
+        } catch {
+          // Older Hosts without active_or_unread still clear the already-loaded targets.
+        }
+      }
+      const markSession = async (targetRootId: string, sessionId: string) => {
+        const reply = await mutateRoot(rootWrite(targetRootId, 'markRead', { sessionId }));
+        if (reply.kind === 'rejected') throw new Error(reply.error);
+        if (reply.value.kind === 'rejected') {
+          throw new UiError('Read confirmation rejected: {reason}', {
+            reason: reply.value.reason,
           });
+        }
+      };
+      const tasks: Array<() => Promise<void>> = [];
+      for (const target of merged) {
+        if (target.kind === 'session') {
+          tasks.push(() => markSession(target.rootId, target.sessionId));
         } else {
           tasks.push(async () => {
             const reply = await mutateRoot(
@@ -2718,32 +2768,11 @@ function App(
             if (reply.kind === 'rejected') throw new Error(reply.error);
           });
           if (target.markSessionRead) {
-            tasks.push(async () => {
-              const reply = await mutateRoot(
-                rootWrite(target.rootId, 'markRead', { sessionId: target.sessionId }),
-              );
-              if (reply.kind === 'rejected') throw new Error(reply.error);
-              if (reply.value.kind === 'rejected') {
-                throw new UiError('Read confirmation rejected: {reason}', {
-                  reason: reply.value.reason,
-                });
-              }
-            });
+            tasks.push(() => markSession(target.rootId, target.sessionId));
           }
         }
       }
-      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
-        for (;;) {
-          const task = tasks.shift();
-          if (!task || !alive) return;
-          try {
-            await task();
-          } catch (reason) {
-            if (firstError === null) firstError = reason;
-          }
-        }
-      });
-      await Promise.all(workers);
+      const firstError = await runWithConcurrency(tasks, 4, () => alive);
       if (!alive) return;
       fleetMarkingRead.set(false);
       if (firstError !== null) {

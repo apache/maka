@@ -774,23 +774,6 @@ export function resolveMultiComputerTargetRoot(input: {
   );
 }
 
-/** Append off-page unread remote rows without duplicating already-loaded rows. */
-export function mergeRemoteUnreadRows(
-  loaded: readonly ScopedCatalogRow[],
-  unread: readonly ScopedCatalogRow[],
-): readonly ScopedCatalogRow[] {
-  if (unread.length === 0) return loaded;
-  const seen = new Set(loaded.map((row) => remoteRowKey(row.ref)));
-  const extra: ScopedCatalogRow[] = [];
-  for (const row of unread) {
-    const key = remoteRowKey(row.ref);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    extra.push(row);
-  }
-  return extra.length > 0 ? [...loaded, ...extra] : loaded;
-}
-
 /**
  * Single source of truth for multi-computer mark-all-read targets across the
  * local Host and connected remote/WSL Roots, respecting the active computer filter.
@@ -808,6 +791,7 @@ export function collectMultiComputerUnreadTargets<
   readonly includeLocal: boolean;
   readonly localSessions: readonly T[];
   readonly localBot: { readonly sessionId: string; readonly through: number } | null;
+  readonly remoteRootIds: readonly string[];
   readonly remoteTargets: readonly FleetMarkReadTarget[];
   readonly hasAny: boolean;
 } {
@@ -858,7 +842,59 @@ export function collectMultiComputerUnreadTargets<
     includeLocal,
     localSessions,
     localBot,
+    remoteRootIds: [...connectedRemoteRoots],
     remoteTargets,
     hasAny: localSessions.length > 0 || localBot !== null || remoteTargets.length > 0,
   };
+}
+
+/**
+ * Collect connected remote unread sessions owned by a project group, including
+ * pinned sessions whose workspace belongs to any of the group's remote checkouts.
+ */
+export function collectRemoteProjectUnreadTargets(input: {
+  group: Pick<UnifiedSidebarGroup, 'sessions' | 'checkouts'>;
+  localRootId: string | null;
+  roots: readonly RootInfo[];
+  remoteRows: readonly ScopedCatalogRow[];
+  botStates: ReadonlyMap<string, RootBotSummary>;
+}): FleetMarkReadTarget[] {
+  const { group, localRootId, roots, remoteRows, botStates } = input;
+  const connected = new Set(
+    roots
+      .filter(
+        (root) =>
+          root.connected &&
+          root.endpoints.includes('agent') &&
+          (localRootId === null || root.rootId !== localRootId),
+      )
+      .map((root) => root.rootId),
+  );
+  const groupKeys = new Set(group.sessions.filter(isRemoteRowKey));
+  const checkouts = group.checkouts.filter((checkout) => connected.has(checkout.rootId));
+  const seen = new Set<string>();
+  const targets: FleetMarkReadTarget[] = [];
+  for (const row of remoteRows) {
+    const rootId = row.ref.rootId;
+    if (!connected.has(rootId)) continue;
+    const session = row.session;
+    if (session.archived || !session.hasUnread || !session.tailMessageId) continue;
+    const botId = botStates.get(rootId)?.sessionId ?? null;
+    if (isBotFamilySession(session, botId)) continue;
+    const key = remoteRowKey(row.ref);
+    if (seen.has(key)) continue;
+    const matchesCheckout =
+      groupKeys.has(key) ||
+      checkouts.some(
+        (checkout) =>
+          checkout.rootId === rootId &&
+          (checkout.projectId != null
+            ? session.workspace.projectId === checkout.projectId
+            : session.workspace.projectId == null && checkoutPath(session) === checkout.path),
+      );
+    if (!matchesCheckout) continue;
+    seen.add(key);
+    targets.push({ kind: 'session', rootId, sessionId: row.ref.sessionId });
+  }
+  return targets;
 }

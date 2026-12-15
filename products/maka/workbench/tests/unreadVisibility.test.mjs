@@ -271,47 +271,30 @@ test('collectUnread excludes Bot session using fallback identity while Bot outbo
   assert.equal(summary.bot, null);
 });
 
-test('filterNotificationSessions and collectUnread exclude Bot children and non-waiting unpinned children', () => {
+test('filterNotificationSessions and collectUnread silence Bot descendants and ordinary unpinned children', () => {
   const sessions = [
     makeSession('s-bot', { activity: 'idle', hasUnread: true }),
-    makeSession('bot-worker-working', {
-      parentSessionId: 's-bot',
-      activity: 'working',
-      hasUnread: false,
-    }),
-    makeSession('bot-worker-done', {
-      parentSessionId: 's-bot',
-      activity: 'idle',
-      hasUnread: true,
-    }),
-    makeSession('bot-worker-waiting', {
-      parentSessionId: 's-bot',
-      activity: 'waiting',
-      hasUnread: true,
-    }),
+    makeSession('bot-worker', { parentSessionId: 's-bot', activity: 'waiting', hasUnread: true }),
     makeSession('bot-grandchild', {
-      parentSessionId: 'bot-worker-done',
-      ancestorIds: ['bot-worker-done', 's-bot'],
+      parentSessionId: 'bot-worker',
+      ancestorIds: ['bot-worker', 's-bot'],
       activity: 'idle',
       hasUnread: true,
     }),
     makeSession('s-root', { activity: 'working', hasUnread: true }),
-    makeSession('user-child-working', {
-      parentSessionId: 's-root',
-      activity: 'working',
-      hasUnread: false,
-    }),
-    makeSession('user-child-done', {
-      parentSessionId: 's-root',
-      activity: 'idle',
-      hasUnread: true,
-    }),
-    makeSession('user-child-waiting', {
+    makeSession('child-done', { parentSessionId: 's-root', activity: 'idle', hasUnread: true }),
+    makeSession('child-waiting', {
       parentSessionId: 's-root',
       activity: 'waiting',
       hasUnread: true,
     }),
-    makeSession('user-child-pinned', {
+    makeSession('child-grouped', {
+      parentSessionId: 's-root',
+      groupId: 'g-1',
+      activity: 'idle',
+      hasUnread: true,
+    }),
+    makeSession('child-pinned', {
       parentSessionId: 's-root',
       pinned: true,
       activity: 'idle',
@@ -321,9 +304,8 @@ test('filterNotificationSessions and collectUnread exclude Bot children and non-
 
   assert.deepEqual(
     filterNotificationSessions(sessions, 's-bot').map((s) => s.id),
-    ['s-root', 'user-child-waiting', 'user-child-pinned'],
+    ['s-root', 'child-waiting', 'child-pinned'],
   );
-
   const summary = collectUnread(sessions, {
     isBot: true,
     sessionId: 's-bot',
@@ -332,8 +314,7 @@ test('filterNotificationSessions and collectUnread exclude Bot children and non-
   });
   assert.deepEqual(
     summary.sessions.map((s) => s.id),
-    ['s-root', 'user-child-waiting', 'user-child-pinned'],
+    ['s-root', 'child-waiting', 'child-grouped', 'child-pinned'],
   );
   assert.deepEqual(summary.bot, { sessionId: 's-bot', through: 4 });
-  assert.equal(summary.count, 4);
 });

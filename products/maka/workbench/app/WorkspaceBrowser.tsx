@@ -93,11 +93,11 @@ import {
   buildSessionSubtitle,
   collectMultiComputerBotWorkers,
   collectMultiComputerUnreadTargets,
+  collectRemoteProjectUnreadTargets,
   hasAnyBotUnread,
   isAnyBotSelected,
   isRemoteRowKey,
   mergeMultiComputerSidebar,
-  mergeRemoteUnreadRows,
   remoteRowKey,
   type FleetMarkReadTarget,
   type MultiComputerBotWorker,
@@ -414,15 +414,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       computerFilter: fleet.computerFilter(),
     });
   });
+  const hasLocalSurface = () => !props.fleet || props.fleet.localRootId !== null;
   const isMarkingRead = () =>
     Boolean(props.markingRead?.()) || Boolean(props.fleet?.markingRead?.());
   const canMarkAllRead = () => {
     const plan = multiComputerUnread();
     if (plan && props.fleet?.markReadTargets) {
       if (plan.includeLocal) {
-        if (!props.markAllRead) return plan.remoteTargets.length > 0;
-        if (props.unreadReady && !props.unreadReady()) return false;
+        if (props.markAllRead && props.unreadReady && !props.unreadReady()) return false;
+        if (!props.markAllRead) {
+          return (props.fleet.catalog.unreadReady?.() ?? true) && plan.remoteTargets.length > 0;
+        }
       }
+      if (!(props.fleet.catalog.unreadReady?.() ?? true)) return false;
       return plan.hasAny;
     }
     if (!props.markAllRead) return false;
@@ -438,8 +442,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       if (plan.includeLocal && (plan.localSessions.length > 0 || plan.localBot !== null)) {
         props.markAllRead?.();
       }
-      if (plan.remoteTargets.length > 0) {
-        void props.fleet.markReadTargets(plan.remoteTargets);
+      if (plan.remoteTargets.length > 0 || plan.remoteRootIds.length > 0) {
+        void props.fleet.markReadTargets(plan.remoteTargets, {
+          expandUnreadRoots: plan.remoteRootIds,
+        });
       }
       return;
     }
@@ -478,9 +484,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     const fleet = props.fleet;
     if (fleet) {
-      for (const row of fleet.catalog.unreadSessions?.() ?? []) {
-        if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
-      }
       for (const row of fleet.catalog.merged().rows) {
         if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
       }
@@ -806,14 +809,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       localGroups: localGroups(),
       localSessionsById: sessionsById(),
       localWorkspaceLabel,
-      remoteRows: useFleetData
-        ? browser.filter() === 'all'
-          ? mergeRemoteUnreadRows(
-              fleet.catalog.merged().rows,
-              fleet.catalog.unreadSessions?.() ?? [],
-            )
-          : fleet.catalog.merged().rows
-        : [],
+      remoteRows: useFleetData ? fleet.catalog.merged().rows : [],
       remoteProjectGroups: useFleetData ? fleet.catalog.groups() : [],
       repoIdentity: (rId, p) => fleet.catalog.repoIdentity(rId, p),
       computerFilter: fleet.computerFilter(),
@@ -2489,11 +2485,35 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     const afterGroupsSection = () =>
                       rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
                     const groupUnread = () =>
-                      projectUnreadSessions(group(), [
+                      hasLocalSurface()
+                        ? projectUnreadSessions(group(), [
+                            ...unreadSummary().sessions,
+                            ...sessionsById().values(),
+                          ])
+                        : [];
+                    const groupRemoteUnread = (): FleetMarkReadTarget[] => {
+                      if (hasLocalSurface()) return [];
+                      const targets = remoteUnreadInGroup(group());
+                      const activeRootId = props.fleet?.activeRootId() ?? null;
+                      if (!activeRootId || !isFleetRootConnected(activeRootId)) return targets;
+                      const seen = new Set(
+                        targets.map((target) => `${target.rootId}\0${target.sessionId}`),
+                      );
+                      for (const session of projectUnreadSessions(group(), [
                         ...unreadSummary().sessions,
                         ...sessionsById().values(),
-                      ]);
-                    const groupRemoteUnread = () => remoteUnreadInGroup(group());
+                      ])) {
+                        const key = `${activeRootId}\0${session.id}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        targets.push({
+                          kind: 'session',
+                          rootId: activeRootId,
+                          sessionId: session.id,
+                        });
+                      }
+                      return targets;
+                    };
                     const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                     const canMarkRead = () =>
                       (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
@@ -2663,11 +2683,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   const canRemove = () =>
                     projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
                   const groupUnread = () =>
-                    projectUnreadSessions(group(), [
-                      ...unreadSummary().sessions,
-                      ...sessionsById().values(),
-                    ]);
-                  const groupRemoteUnread = () => remoteUnreadInGroup(group());
+                    hasLocalSurface()
+                      ? projectUnreadSessions(group(), [
+                          ...unreadSummary().sessions,
+                          ...sessionsById().values(),
+                        ])
+                      : [];
+                  const groupRemoteUnread = () => {
+                    const fleet = props.fleet;
+                    if (!fleet) return [];
+                    return collectRemoteProjectUnreadTargets({
+                      group: group(),
+                      localRootId: fleet.localRootId,
+                      roots: fleet.roots(),
+                      remoteRows: fleet.catalog.merged().rows,
+                      botStates: fleet.catalog.botStates(),
+                    });
+                  };
                   const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                   const canMarkRead = () =>
                     projectRow() &&

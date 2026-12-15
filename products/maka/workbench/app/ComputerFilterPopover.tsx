@@ -76,7 +76,10 @@ export type WorkspaceBrowserFleet = {
   openOfflineMirror(root: RootInfo): void;
   searchAcrossComputers?(): void;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;
-  markReadTargets?(targets: readonly FleetMarkReadTarget[]): Promise<void>;
+  markReadTargets?(
+    targets: readonly FleetMarkReadTarget[],
+    options?: { readonly expandUnreadRoots?: readonly string[] },
+  ): Promise<void>;
   markingRead?(): boolean;
 };
 

@@ -29,9 +29,10 @@ import {
   collectUnread as collectUnreadCore,
   filterNotificationSessions,
   isBotFamilySession,
+  runWithConcurrency,
   type UnreadSummary as GenericUnreadSummary,
 } from './unread';
-export { filterNotificationSessions, isBotFamilySession };
+export { filterNotificationSessions, isBotFamilySession, runWithConcurrency };
 
 export type BotHead = Pick<
   Output<'agent', 'watchBotOutbox'>,
