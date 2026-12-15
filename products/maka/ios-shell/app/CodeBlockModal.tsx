@@ -34,26 +34,35 @@ import { Button, glassSurfaceStyle, Icon } from './ui';
 
 type Reader = ReturnType<typeof codeBlockReader>;
 const reading = signal<Reader | null>(null);
+export const codeBlockOpen = () => reading() !== null;
+const copying = signal(false);
 
 type CopyResult = 'Copied' | 'Copy failed';
 
-async function copyCode(code: string): Promise<CopyResult> {
+async function copyCode(code: string): Promise<CopyResult | undefined> {
+  if (!code || copying()) return;
+  copying.set(true);
   try {
     await Clipboard.writeText(code);
   } catch (cause) {
     console.warn('Could not copy code block', cause);
     return 'Copy failed';
+  } finally {
+    copying.set(false);
   }
   hapticImpact('light');
   return 'Copied';
 }
 
 function codeAction({ id, code }: TextViewCodeActionEvent) {
+  if (codeBlockOpen()) return;
   if (id === 'expand') {
     hapticSelection();
     reading.set(codeBlockReader(code));
-  } else if (id === 'copyCode' && code.code) {
-    void copyCode(code.code).then((result) => showToast(tr(result)));
+  } else if (id === 'copyCode') {
+    void copyCode(code.code).then((result) => {
+      if (result) showToast(tr(result));
+    });
   }
 }
 
@@ -117,7 +126,7 @@ function ReaderBody(props: { block: Reader }) {
 
   const copy = async () => {
     const result = await copyCode(props.block.code);
-    if (disposed) return;
+    if (disposed || !result) return;
     feedback.set(result);
     announce(tr(result));
     clearTimeout(timer);
@@ -241,7 +250,7 @@ function ReaderBody(props: { block: Reader }) {
         <View style={{ flex: 1 }} />
         <Button
           accessibilityLabel={tr('Copy code block')}
-          disabled={!props.block.code}
+          disabled={!props.block.code || copying()}
           activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
           onPress={copy}
           style={{

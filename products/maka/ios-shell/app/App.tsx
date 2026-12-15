@@ -1288,7 +1288,9 @@ export function App() {
           >
             <View style={{ flex: 1 }}>
               <MainTabShell />
-              <CodeBlockModal />
+              <If when={!isPairingModalOpen()}>
+                <CodeBlockModal />
+              </If>
             </View>
             <Dialog
               open={isPairingModalOpen()}

@@ -19,17 +19,15 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { codeBlockReader, splitCodeLines } from '../app/codeBlockReader.ts';
+import { codeBlockReader } from '../app/codeBlockReader.ts';
 
 test('line numbers count logical lines including trailing blank lines', () => {
   const code = 'one\r\ntwo\rthree\n\n';
-  assert.deepEqual([...splitCodeLines(code)], ['one', 'two', 'three', '', '']);
   assert.equal(codeBlockReader({ code }).lineCount, 5);
   assert.equal(codeBlockReader({ code: 'one' }).lineCount, 1);
 });
 
 test('an empty block has no lines and an unnamed language uses the localized plain text label', () => {
-  assert.deepEqual([...splitCodeLines('')], []);
   assert.deepEqual(codeBlockReader({ code: '' }), { code: '', language: null, lineCount: 0 });
   assert.equal(codeBlockReader({ code: ' ', language: ' \t' }).language, null);
   assert.equal(codeBlockReader({ code: ' ', language: ' PlainText ' }).language, null);
@@ -40,7 +38,12 @@ test('Copy keeps indentation, Unicode, mixed line endings and trailing whitespac
   const code = '\t  你好 👋\r\n\t\r  x  \n';
   const reader = codeBlockReader({ code, language: 'ts' });
   assert.equal(reader.code, code);
-  assert.deepEqual([...splitCodeLines(reader.code)], ['\t  你好 👋', '\t', '  x  ', '']);
+  assert.equal(reader.lineCount, 4);
+});
+
+test('a blank line and consecutive Windows line endings keep their empty rows', () => {
+  assert.equal(codeBlockReader({ code: ' ' }).lineCount, 1);
+  assert.equal(codeBlockReader({ code: '\r\n\r\n' }).lineCount, 3);
 });
 
 test('large blocks retain every line and the entire unbroken tail for copying', () => {

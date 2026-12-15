@@ -19,20 +19,10 @@
 
 type CodeBlock = { readonly code: string; readonly language?: string };
 
-export function* splitCodeLines(code: string) {
-  if (!code) return;
-  const breaks = /\r\n?|\n/g;
-  let start = 0;
-  for (let match = breaks.exec(code); match; match = breaks.exec(code)) {
-    yield code.slice(start, match.index);
-    start = breaks.lastIndex;
-  }
-  yield code.slice(start);
-}
-
 export function codeBlockReader({ code, language }: CodeBlock) {
-  let lineCount = 0;
-  for (const _ of splitCodeLines(code)) lineCount++;
+  const breaks = /\r\n?|\n/g;
+  let lineCount = code ? 1 : 0;
+  while (breaks.test(code)) lineCount++;
   const name = language?.trim();
   return {
     code,
