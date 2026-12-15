@@ -647,6 +647,29 @@ test('settled summary joins multi-select with middle dot and disambiguates dupli
     ),
     ['Approve (a)', 'Approve (c)', 'Reject'],
   );
+
+  // Cross-field collision (item 1 has id="default" with no description; item 2 has
+  // description="default" with id="custom"): group-level policy falls back to id for the whole group.
+  const crossFieldCollision = {
+    id: 'cross_field',
+    prompt: 'Deploy strategy',
+    mode: 'multi',
+    options: [
+      { id: 'default', label: 'Deploy' },
+      { id: 'custom', label: 'Deploy', description: 'default' },
+    ],
+  };
+  assert.equal(
+    formatChoiceResolutionSummary(
+      {
+        selectedOptionIds: ['default', 'custom'],
+        selectedLabels: ['Deploy', 'Deploy'],
+        resolvedAt: 1700000000000,
+      },
+      crossFieldCollision,
+    ),
+    'Deploy (default) · Deploy (custom)',
+  );
 });
 
 test('keyboard state machine enforces two-step Enter confirmation in single and multi modes', () => {

@@ -535,8 +535,10 @@ fn queue_preview_text(content: &maka_agent_facts::input::MessageInput) -> &str {
 }
 
 fn apply_queue_message_edit(content: &mut maka_agent_facts::input::MessageInput, message: String) {
-    content.text = message;
-    content.display_text = None;
+    if content.text != message {
+        content.text = message;
+        content.display_text = None;
+    }
 }
 
 #[cfg(test)]
@@ -545,17 +547,24 @@ mod tests {
     use maka_agent_facts::input::MessageInput;
 
     #[test]
-    fn queue_preview_prefers_display_text_and_update_clears_stale_display_text() {
-        let mut content = MessageInput::from(
-            "[Decision D12] Deploy to production?\nSelected: Canary 10% (canary)\nNote: Watch p99"
-                .to_owned(),
-        );
+    fn queue_preview_prefers_display_text_and_update_only_clears_on_real_change() {
+        let raw =
+            "[Decision D12] Deploy to production?\nSelected: Canary 10% (canary)\nNote: Watch p99";
+        let mut content = MessageInput::from(raw.to_owned());
         content.display_text = Some("Canary 10%\n— Watch p99".to_owned());
 
         assert_eq!(queue_preview_text(&content), "Canary 10%\n— Watch p99");
 
-        // Editing a queued decision replaces text and clears stale display_text so
-        // previews and subsequent history display the edited message cleanly.
+        // No-op save with unchanged text must preserve the clean display_text.
+        apply_queue_message_edit(&mut content, raw.to_owned());
+        assert_eq!(
+            content.display_text.as_deref(),
+            Some("Canary 10%\n— Watch p99")
+        );
+        assert_eq!(queue_preview_text(&content), "Canary 10%\n— Watch p99");
+
+        // Real edit replaces text and clears stale display_text so previews and
+        // subsequent history display the edited message cleanly.
         apply_queue_message_edit(&mut content, "Hold rollout until tomorrow".to_owned());
         assert_eq!(content.display_text, None);
         assert_eq!(queue_preview_text(&content), "Hold rollout until tomorrow");

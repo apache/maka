@@ -337,31 +337,39 @@ pub(super) fn format_bot_choice_user_message(
 }
 
 /// Format selected option labels for human-facing display.
-/// When multiple options on the same card share a label, disambiguates with the
-/// option's `description` if unique among the duplicates, otherwise falls back to `id`.
+/// Disambiguation is decided per duplicate-label group: a group uses `description`
+/// only when every option in that group has a non-empty, pairwise-distinct
+/// `description`; otherwise the entire group falls back to `id`.
 pub(super) fn format_bot_choice_display_labels(
     prompt: &BotChoicePrompt,
     selected_ids: &[String],
     selected_labels: &[String],
 ) -> Vec<String> {
-    let mut label_counts: HashMap<String, usize> = HashMap::with_capacity(prompt.options.len());
-    let mut label_desc_counts: HashMap<(String, String), usize> =
+    let mut groups: HashMap<String, Vec<&BotChoiceOption>> =
         HashMap::with_capacity(prompt.options.len());
     let mut by_id: HashMap<&str, &BotChoiceOption> = HashMap::with_capacity(prompt.options.len());
 
     for option in &prompt.options {
         let norm_label = normalize_single_line(&option.label);
-        *label_counts.entry(norm_label.clone()).or_insert(0) += 1;
-        if let Some(desc) = option
-            .description
-            .as_deref()
-            .map(normalize_single_line)
-            .filter(|d| !d.is_empty())
-        {
-            *label_desc_counts.entry((norm_label, desc)).or_insert(0) += 1;
-        }
+        groups.entry(norm_label).or_default().push(option);
         by_id.insert(option.id.as_str(), option);
     }
+
+    let group_uses_description: HashMap<String, bool> = groups
+        .iter()
+        .filter(|(_, members)| members.len() > 1)
+        .map(|(label, members)| {
+            let mut seen = HashSet::with_capacity(members.len());
+            let all_unique_non_empty = members.iter().all(|opt| {
+                opt.description
+                    .as_deref()
+                    .map(normalize_single_line)
+                    .filter(|d| !d.is_empty())
+                    .is_some_and(|d| seen.insert(d))
+            });
+            (label.clone(), all_unique_non_empty)
+        })
+        .collect();
 
     selected_ids
         .iter()
@@ -376,19 +384,14 @@ pub(super) fn format_bot_choice_display_labels(
             if label.is_empty() {
                 return None;
             }
-            let duplicate = label_counts.get(&label).copied().unwrap_or(0) > 1;
-            if !duplicate {
+            let Some(&use_description) = group_uses_description.get(&label) else {
                 return Some(label);
-            }
-            if let Some(desc) = option
-                .and_then(|opt| opt.description.as_deref())
-                .map(normalize_single_line)
-                .filter(|d| !d.is_empty())
-                && label_desc_counts
-                    .get(&(label.clone(), desc.clone()))
-                    .copied()
-                    .unwrap_or(0)
-                    == 1
+            };
+            if use_description
+                && let Some(desc) = option
+                    .and_then(|opt| opt.description.as_deref())
+                    .map(normalize_single_line)
+                    .filter(|d| !d.is_empty())
             {
                 return Some(format!("{label} ({desc})"));
             }
@@ -1430,6 +1433,39 @@ mod tests {
             )
             .as_deref(),
             Some("Approve (a) · Approve (c) · Reject")
+        );
+
+        // Cross-field collision (item 1 has id="default" with no description, item 2 has
+        // description="default" with id="custom"): group-level policy falls back to id for
+        // the entire group so rendered labels stay distinct and consistent.
+        let cross_field = BotChoicePrompt {
+            id: "cross_field".into(),
+            prompt: "Deploy strategy".into(),
+            mode: BotChoiceMode::Multi,
+            options: vec![
+                BotChoiceOption {
+                    id: "default".into(),
+                    label: "Deploy".into(),
+                    description: None,
+                },
+                BotChoiceOption {
+                    id: "custom".into(),
+                    label: "Deploy".into(),
+                    description: Some("default".into()),
+                },
+            ],
+            allow_other: false,
+            resolution: None,
+        };
+        assert_eq!(
+            format_bot_choice_display_text(
+                &cross_field,
+                &["default".into(), "custom".into()],
+                &["Deploy".into(), "Deploy".into()],
+                None,
+            )
+            .as_deref(),
+            Some("Deploy (default) · Deploy (custom)")
         );
 
         // Note-only display_text keeps the note verbatim without framing noise.

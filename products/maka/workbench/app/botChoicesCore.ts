@@ -154,8 +154,9 @@ function collapseSingleLine(value: string): string {
 
 /**
  * Format settled option labels consistently with backend `MessageInput.display_text`:
- * disambiguates duplicate labels on the same card using a unique `description` first,
- * falling back to `id` when descriptions are missing or also collide.
+ * disambiguation is decided per duplicate-label group — a group uses `description` only
+ * when every option in that group has a non-empty, pairwise-distinct `description`;
+ * otherwise the entire group falls back to `id`.
  */
 export function formatChoiceOptionDisplayLabels(
   resolution: Pick<BotChoiceResolutionLike, 'selectedOptionIds' | 'selectedLabels'>,
@@ -165,19 +166,34 @@ export function formatChoiceOptionDisplayLabels(
     return resolution.selectedLabels.map(collapseSingleLine).filter((label) => label.length > 0);
   }
 
-  const labelCounts = new Map<string, number>();
-  const labelDescCounts = new Map<string, number>();
+  const groups = new Map<string, BotChoiceOptionLike[]>();
   const byId = new Map<string, BotChoiceOptionLike>();
 
   for (const option of prompt.options) {
     const normLabel = collapseSingleLine(option.label);
-    labelCounts.set(normLabel, (labelCounts.get(normLabel) ?? 0) + 1);
-    const desc = option.description ? collapseSingleLine(option.description) : '';
-    if (desc) {
-      const descKey = `${normLabel}\u0000${desc}`;
-      labelDescCounts.set(descKey, (labelDescCounts.get(descKey) ?? 0) + 1);
+    const members = groups.get(normLabel);
+    if (members) {
+      members.push(option);
+    } else {
+      groups.set(normLabel, [option]);
     }
     byId.set(option.id, option);
+  }
+
+  const groupUsesDescription = new Map<string, boolean>();
+  for (const [label, members] of groups) {
+    if (members.length <= 1) continue;
+    const seen = new Set<string>();
+    let allUniqueNonEmpty = true;
+    for (const member of members) {
+      const desc = member.description ? collapseSingleLine(member.description) : '';
+      if (!desc || seen.has(desc)) {
+        allUniqueNonEmpty = false;
+        break;
+      }
+      seen.add(desc);
+    }
+    groupUsesDescription.set(label, allUniqueNonEmpty);
   }
 
   const rendered: string[] = [];
@@ -187,12 +203,13 @@ export function formatChoiceOptionDisplayLabels(
     const rawLabel = resolution.selectedLabels[i] ?? option?.label ?? '';
     const label = collapseSingleLine(rawLabel);
     if (!label) continue;
-    if ((labelCounts.get(label) ?? 0) <= 1) {
+    const useDescription = groupUsesDescription.get(label);
+    if (useDescription === undefined) {
       rendered.push(label);
       continue;
     }
     const desc = option?.description ? collapseSingleLine(option.description) : '';
-    if (desc && labelDescCounts.get(`${label}\u0000${desc}`) === 1) {
+    if (useDescription && desc) {
       rendered.push(`${label} (${desc})`);
     } else {
       rendered.push(`${label} (${id})`);
