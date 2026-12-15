@@ -75,6 +75,8 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
             limits: Default::default(),
             web_origins: Vec::new(),
             web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: maka_remote_transport::maka_server::ServerUpdates::Development,
             web_ui: None,
             allow_insecure_http: false,
         })

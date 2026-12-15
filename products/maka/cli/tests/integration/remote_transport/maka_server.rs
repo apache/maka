@@ -810,6 +810,8 @@ fn local_options(path: &Path) -> MakaServerConfig {
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     }

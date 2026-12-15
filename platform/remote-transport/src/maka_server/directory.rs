@@ -742,7 +742,7 @@ pub(super) fn join_device(
     Ok(())
 }
 
-fn require_control(db: &Connection, token: TokenHash) -> DbResult<()> {
+pub(super) fn require_control(db: &Connection, token: TokenHash) -> DbResult<()> {
     if !matches!(
         authenticate(db, token)?,
         Principal::Admin | Principal::Device(ServerDeviceRole::Control)

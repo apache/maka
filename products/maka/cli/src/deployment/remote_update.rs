@@ -26,9 +26,9 @@ use maka_host_runtime::{
 use maka_updater::{AvailableUpdate, BuildInfo, Channel, Installation};
 use std::sync::Arc;
 
-pub(super) async fn check(info: &BuildInfo) -> Result<Option<AvailableUpdate>, HostError> {
+pub(crate) async fn check(info: &BuildInfo) -> Result<Option<AvailableUpdate>, HostError> {
     if info.channel == Channel::Dev || info.public_key.is_none() {
-        return Err("this Host build has no signed update channel".into());
+        return Err("this build has no signed update channel".into());
     }
     let update = maka_updater::check(info).await?;
     if update

@@ -1928,6 +1928,8 @@ async fn storage_management_enforces_retention_pause_exclusions_orphans_and_comp
             limits: Default::default(),
             web_origins: Vec::new(),
             web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: maka_remote_transport::maka_server::ServerUpdates::Development,
             web_ui: None,
             allow_insecure_http: false,
         })
@@ -2686,6 +2688,8 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                     limits: Default::default(),
                     web_origins: Vec::new(),
                     web_limits: Default::default(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    updates: maka_remote_transport::maka_server::ServerUpdates::Development,
                     web_ui: None,
                     allow_insecure_http: false,
                 })
@@ -3550,6 +3554,8 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
             limits: Default::default(),
             web_origins: Vec::new(),
             web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: maka_remote_transport::maka_server::ServerUpdates::Development,
             web_ui: None,
             allow_insecure_http: false,
         })
@@ -4010,6 +4016,8 @@ async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
         limits: MakaServerLimits::default(),
         web_origins: Vec::new(),
         web_limits: WebGatewayLimits::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: true,
     })
@@ -4041,6 +4049,8 @@ async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
         limits: MakaServerLimits::default(),
         web_origins: Vec::new(),
         web_limits: WebGatewayLimits::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     })
@@ -4192,6 +4202,8 @@ async fn multi_channel_relay_projection_and_unspecified_host_rejection() {
         limits: MakaServerLimits::default(),
         web_origins: Vec::new(),
         web_limits: WebGatewayLimits::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: true,
     })
@@ -4253,6 +4265,8 @@ async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
         limits: MakaServerLimits::default(),
         web_origins: Vec::new(),
         web_limits: WebGatewayLimits::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     })
@@ -4389,6 +4403,8 @@ async fn multi_endpoint_enrollment_happy_eyeballs_and_roaming_failover() {
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        updates: maka_remote_transport::maka_server::ServerUpdates::Development,
         web_ui: None,
         allow_insecure_http: false,
     })
@@ -4804,6 +4820,8 @@ async fn legacy_wildcard_relay_url_in_membership_heals_on_restart() {
             limits: Default::default(),
             web_origins: Vec::new(),
             web_limits: Default::default(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            updates: maka_remote_transport::maka_server::ServerUpdates::Development,
             web_ui: None,
             allow_insecure_http: false,
         })

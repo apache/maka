@@ -20,6 +20,7 @@
 import { Clipboard, openUrl, platform, signal } from 'nsh';
 import { host } from 'maka/host';
 import { parseServerInviteLink } from '../../../../plugins/shared/makaServer';
+import type { ServerUpdateRequest, ServerUpdateStatus } from './ServerUpdates';
 import type { HostUpdateRequest, HostUpdateStatus } from './HostUpdates';
 import { tr } from './locale';
 import { pairingQr } from './pairingQr';
@@ -674,6 +675,9 @@ export function createRemoteAccessSettings() {
     status,
     devices,
     updateSelection,
+    async serverUpdate(instanceId: string, request: ServerUpdateRequest) {
+      return (await host.serverUpdate(instanceId, request)) as ServerUpdateStatus;
+    },
     async hostUpdate({ scope, instanceId, computer }: UpdateSelection, request: HostUpdateRequest) {
       return (await host.hostUpdate(
         scope,
