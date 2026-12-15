@@ -63,6 +63,7 @@ import {
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
+import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { QuestionForm } from '../../ui/QuestionForm';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
@@ -471,8 +472,27 @@ function CollapsibleActivity(props: {
               </Text>
             }
           >
-            <ThinkingMark size={14} />
-            <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+            <ThinkingMark
+              size={20}
+              surface="inline-card"
+              state={() =>
+                props.live?.waiting
+                  ? 'waiting'
+                  : (props.live?.runningTools ?? 0) > 0
+                    ? 'working'
+                    : 'thinking'
+              }
+            />
+            <If
+              when={!props.live?.waiting}
+              else={
+                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                  {summaryText()}
+                </Text>
+              }
+            >
+              <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+            </If>
           </If>
           <If when={canExpand()}>
             <Icon
@@ -524,16 +544,28 @@ function CollapsibleActivity(props: {
                   <>
                     <If when={thought()}>
                       {(thought) => (
-                        <Text
-                          style={{
-                            ...type.footnote,
-                            color: token('muted-foreground'),
-                            lineHeight: 19,
-                            minWidth: 0,
+                        <TextView
+                          markdown={thought().text}
+                          options={{
+                            streaming: Boolean(props.live),
+                            preserveLineBreaks: true,
                           }}
-                        >
-                          {thought().text}
-                        </Text>
+                          streamReveal={
+                            props.live ? { ...THINKING_STREAM_PRESET, active: true } : undefined
+                          }
+                          styles={{
+                            root: {
+                              ...type.footnote,
+                              color: token('muted-foreground'),
+                              lineHeight: 19,
+                            },
+                            paragraph: {
+                              ...type.footnote,
+                              color: token('muted-foreground'),
+                              lineHeight: 19,
+                            },
+                          }}
+                        />
                       )}
                     </If>
                     <If when={tool()}>
@@ -3097,6 +3129,14 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}
+                      options={{
+                        streaming: true,
+                        preserveLineBreaks: true,
+                      }}
+                      streamReveal={{
+                        ...CHAT_STREAM_PRESET,
+                        active: isRunning(),
+                      }}
                       classes={{ codeBlockHeader: 'px-3 text-foreground' }}
                       codeBlockActions={[{ id: 'copy', label: tr('Copy') }]}
                       selectable

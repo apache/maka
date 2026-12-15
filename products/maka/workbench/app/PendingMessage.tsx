@@ -24,7 +24,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { MessageQuotes } from './MessageQuotes';
 import { Icon } from './Icon';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { tr } from './locale';
 import {
   Button,
@@ -80,9 +80,18 @@ export function PendingMessage(props: {
           {props.message.attachments.map((file) => file.name).join(', ')}
         </Text>
       </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+      <View
+        role={props.message.busy ? 'status' : undefined}
+        style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}
+      >
         <If when={props.message.busy}>
-          <LoadingIndicator color={C.muted} />
+          <AgentLoader
+            state={() => 'waiting'}
+            size={14}
+            surface={() => C.card}
+            color={() => C.muted}
+            nudgeY={0}
+          />
         </If>
         <Text
           style={{

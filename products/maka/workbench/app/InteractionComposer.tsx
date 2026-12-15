@@ -28,6 +28,7 @@ import {
   type UiText,
   message as uiMessage,
 } from './text';
+import { AgentLoader, createRiseMotion } from './Loading';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, platform, signal, Scroll, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
@@ -785,6 +786,8 @@ export function InteractionComposer({
         }[current.kind]
       : tr('Review request');
   };
+  const enter = createRiseMotion({ distance: 16, durationMs: 320, initialVisible: false });
+  enter.play();
   return (
     <View
       focusable
@@ -795,6 +798,8 @@ export function InteractionComposer({
         minHeight: 0,
         flexShrink: 1,
         paddingBottom: 8,
+        opacity: enter.opacity,
+        transform: [{ translateY: enter.translateY }],
       }}
     >
       <View
@@ -816,16 +821,7 @@ export function InteractionComposer({
             flexShrink: 0,
           }}
         >
-          <If
-            when={
-              sessionApprovalRequest() ||
-              approvalRequest() ||
-              permissionsRequest() ||
-              capabilityRequest()
-            }
-          >
-            <Icon name="shield" color={C.secondary} />
-          </If>
+          <AgentLoader state={() => 'waiting'} size={18} surface={() => C.card} nudgeY={0} />
           <Text
             style={{ ...bodyTextStyle, flex: 1, color: C.text, fontWeight: fontWeights.semibold }}
           >

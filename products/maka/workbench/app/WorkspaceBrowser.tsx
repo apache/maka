@@ -18,7 +18,7 @@
  */
 
 import { delayed } from './delayed';
-import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
+import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
   Button,
   radius,
@@ -3099,14 +3099,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const current = () => highlightedId() === key();
                 const updatedAt = () => session()?.updatedAt;
                 const lane = () =>
-                  activityKnown() &&
-                  (session()?.activity === 'working' || session()?.hasActiveChildren)
-                    ? 'working'
-                    : session()?.hasUnread
-                      ? 'unread'
-                      : !isBubble() && isValidRelativeTimestamp(updatedAt())
-                        ? 'time'
-                        : null;
+                  activityKnown() && session()?.activity === 'waiting'
+                    ? 'waiting'
+                    : activityKnown() &&
+                        (session()?.activity === 'working' || session()?.hasActiveChildren)
+                      ? 'working'
+                      : session()?.hasUnread
+                        ? 'unread'
+                        : !isBubble() && isValidRelativeTimestamp(updatedAt())
+                          ? 'time'
+                          : null;
                 const nestedOffset = () => (inProject() ? projectIndent : 0);
                 const row = (
                   <View
@@ -3176,16 +3178,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
                       >
                         <Button
-                          accessibilityLabel={
-                            isRemote() && entry()?.root
-                              ? tr('{title} on {computer}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                  computer: entry()!.root!.name,
-                                })
-                              : tr('Open conversation {title}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                })
-                          }
+                          accessibilityLabel={(() => {
+                            const base =
+                              isRemote() && entry()?.root
+                                ? tr('{title} on {computer}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                    computer: entry()!.root!.name,
+                                  })
+                                : tr('Open conversation {title}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                  });
+                            const activeLane = lane();
+                            if (activeLane === 'waiting')
+                              return `${base} · ${sessionStatusCaption.waiting}`;
+                            if (activeLane === 'working')
+                              return `${base} · ${sessionStatusCaption.working}`;
+                            return base;
+                          })()}
                           disabled={!session()}
                           selected={highlightedId() === key()}
                           tooltip={
@@ -3412,7 +3421,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               ]}
                             >
                               <If
-                                when={lane() === 'working'}
+                                when={lane() === 'working' || lane() === 'waiting'}
                                 else={
                                   <View
                                     style={{
@@ -3424,7 +3433,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   />
                                 }
                               >
-                                <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                                <AgentLoader
+                                  state={() => (lane() === 'waiting' ? 'waiting' : 'working')}
+                                  size={14}
+                                  surface={() => C.chrome}
+                                  nudgeY={0}
+                                />
                               </If>
                             </View>
                           }

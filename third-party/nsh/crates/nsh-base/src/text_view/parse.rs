@@ -157,6 +157,7 @@ impl SourceOrigin {
 
 pub(super) fn document(
     props: TextViewProps,
+    markdown_source: Signal<Option<SharedString>>,
     plugins: MarkdownPlugins,
     scope: Scope<TextViewEvent>,
 ) -> DocumentState {
@@ -171,7 +172,7 @@ pub(super) fn document(
     let incremental = stored(super::markdown::Incremental::default());
     effect(move || {
         let request = Request {
-            input: if let Some(source) = props.markdown.get() {
+            input: if let Some(source) = markdown_source.get() {
                 Input::Markdown(source)
             } else if let Some(source) = props.html.get() {
                 Input::Html(source)
