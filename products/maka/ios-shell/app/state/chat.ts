@@ -71,6 +71,7 @@ import {
   type RoomAction,
   type RoomState,
 } from './sessions';
+import { type BoundaryPosition, locateRoomVisit, type RoomPlacement } from './roomVisit';
 import {
   historyRoomParticipants,
   mergeRoomParticipants,
@@ -1124,7 +1125,10 @@ export function createConversationController(
   // Never hide a Room post. The bridge supplies our exact ID before confirming
   // the mutation; handoff can then use identity even before the final receipt.
   type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
-  const roomWindow = signal<{ anchor: string; page: RoomPage } | null>(null);
+  let roomTailLength = 0;
+  const roomWindow = signal<{ anchor: string; page: RoomPage; position?: BoundaryPosition } | null>(
+    null,
+  );
   const roomParticipants = signal<NonNullable<RoomPage['participants']>>([]);
   const visibleRoomMessages = computed(() => roomWindow()?.page.items ?? roomMessages() ?? []);
   const roomState = signal<RoomState | null>(null);
@@ -1360,12 +1364,17 @@ export function createConversationController(
     }
   };
 
-  const around = async (messageId: string) => {
-    const result = await queryHistory({ kind: 'around_message', messageId }, null);
-    if (result.kind !== 'room' || !result.page.items.some((item) => item.id === messageId))
+  const readRoomPage = async (position: BoundaryPosition, through: number | null) => {
+    const result = await queryHistory(position, through);
+    if (
+      result.kind !== 'room' ||
+      (position.kind === 'around_message' &&
+        !result.page.items.some((item) => item.id === position.messageId))
+    )
       throw new Error(tr('Could not load conversation history.'));
     return result.page;
   };
+  const around = (messageId: string) => readRoomPage({ kind: 'around_message', messageId }, null);
 
   const jumping = signal(false);
   let jumpId = 0;
@@ -1405,9 +1414,10 @@ export function createConversationController(
       roomState.set(state);
       roomError.set(null);
       if (window && roomWindow() === window) {
-        const page = await around(window.anchor);
-        if (isCurrent(generation) && roomWindow() === window)
-          roomWindow.set({ anchor: window.anchor, page });
+        const page = window.position
+          ? await readRoomPage(window.position, null)
+          : await around(window.anchor);
+        if (isCurrent(generation) && roomWindow() === window) roomWindow.set({ ...window, page });
       }
     } catch (cause) {
       if (isCurrent(generation))
@@ -1478,6 +1488,7 @@ export function createConversationController(
           isRoom.set(true);
           const { items: tail, before, through, participants } = page.page;
           const pageMembers = historyRoomParticipants(tail, participants ?? []);
+          roomTailLength = tail.length;
           const existing = roomMessages() ?? [];
           // Room sequences need not be consecutive. A shared message proves overlap.
           const overlaps = tail.length > 0 && existing.some((item) => item.id === tail[0].id);
@@ -1686,6 +1697,24 @@ export function createConversationController(
     })();
     observeFlight = flight;
     return flight.promise;
+  };
+
+  const beginRoomVisit = async (generation: number, placement: RoomPlacement) => {
+    const snapshot = await loadObserve(false);
+    if (!snapshot || !isCurrent(generation)) return;
+    await historyFlight;
+    const fence = historyFence();
+    if (!isCurrent(generation) || fence?.generation !== generation || fence.through == null) return;
+    const { session } = snapshot;
+    // Only inspect the current page, even if the user paged back during observation.
+    const window = roomWindow();
+    const messages = roomMessages();
+    if (!messages) return;
+    const rows = window?.page.items ?? messages.slice(messages.length - roomTailLength);
+    const startLoaded = window
+      ? window.page.before == null
+      : earlierHistory() === null && messages.length === roomTailLength;
+    return locateRoomVisit(session, rows, startLoaded, fence.through, placement, readRoomPage);
   };
 
   const syncIdleTail = (snapshot: AgentObservation) => {
@@ -3057,6 +3086,7 @@ export function createConversationController(
     replyTo,
     roomWindow,
     jumping,
+    beginRoomVisit,
     openRoomWindow,
     leaveRoomWindow,
     historyLoaded: () => chunks() !== null || roomMessages() !== null,

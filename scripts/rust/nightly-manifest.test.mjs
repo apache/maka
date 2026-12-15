@@ -248,4 +248,29 @@ test('release channel signs versioned latest.json, omits nightly-meta.json, and 
   const signedBytes = await readFile(join(dir, 'latest.json'));
   const signedSig = await readFile(join(dir, 'latest.json.sig'), 'utf8');
   assert.equal(verifyManifest(keys.publicKey, signedBytes, signedSig), true);
+  assert.equal('highlightsLocalized' in withHighlights.manifest, false);
+  const englishOnlyNotes = await readFile(join(dir, 'RELEASE_NOTES.md'), 'utf8');
+  assert.doesNotMatch(englishOnlyNotes, /^## Notes \(简体中文\)$/m);
+
+  // Bilingual release: writes sanitized highlightsLocalized into signed latest.json
+  // and appends a dedicated ## Notes (简体中文) block with demoted subheadings in RELEASE_NOTES.md.
+  const bilingual = await generateNightlyMetadata({
+    ...options,
+    extraNotes: '### Highlights\n\n- Faster startup\n- Improved Channels routing',
+    highlightsLocalized: {
+      zh_cn: '## 更新亮点\n- 启动更快\n- 优化频道路由\u0000',
+      ja: '   ',
+      'invalid key!': '- ignored',
+    },
+  });
+  assert.deepEqual(bilingual.manifest.highlightsLocalized, {
+    'zh-CN': '## 更新亮点\n- 启动更快\n- 优化频道路由',
+  });
+  const bilingualBytes = await readFile(join(dir, 'latest.json'));
+  const bilingualSig = await readFile(join(dir, 'latest.json.sig'), 'utf8');
+  assert.equal(verifyManifest(keys.publicKey, bilingualBytes, bilingualSig), true);
+  const bilingualNotes = await readFile(join(dir, 'RELEASE_NOTES.md'), 'utf8');
+  assert.match(bilingualNotes, /## Notes\n\n### Highlights\n\n- Faster startup/);
+  assert.match(bilingualNotes, /## Notes \(简体中文\)\n\n### 更新亮点\n- 启动更快\n- 优化频道路由/);
+  assert.ok(bilingualNotes.indexOf('## Notes (简体中文)') < bilingualNotes.indexOf('## Downloads'));
 });

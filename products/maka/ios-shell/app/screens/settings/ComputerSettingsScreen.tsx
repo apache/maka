@@ -24,12 +24,14 @@ import type { HostSettingDomain } from './hostSettingDomains';
 export function ComputerSettingsScreen(props: {
   rootId: string;
   onBack: () => void;
+  onOpenNotes: (rootId: string) => void;
   onOpen: (domain: HostSettingDomain, rootId: string) => void;
 }) {
   return (
     <DeviceDetailScreen
       rootId={props.rootId}
       onBack={props.onBack}
+      onOpenNotes={props.onOpenNotes}
       settings={<HostSettingsRows rootId={props.rootId} onOpen={props.onOpen} />}
     />
   );
