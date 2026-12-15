@@ -275,7 +275,7 @@ const COLD_DECISION_HEADER_RE = /^\[Decision D([1-9]\d*)(?: \/ [A-Za-z0-9_-]{1,2
 const COLD_TRAILING_OPTION_ID_RE = /^(.+) \(([^()\r\n]{1,48})\)$/;
 const COLD_STRICT_MID_OPTION_ID_RE = / \(([A-Za-z0-9][A-Za-z0-9_.:/-]{0,47})\), /g;
 const PLAIN_ASCII_WORD_RE = /^[A-Za-z]+$/;
-const STRUCTURED_MACHINE_ID_RE = /[_.:/-]|\d/;
+const TITLE_CASE_ASCII_WORD_RE = /^[A-Z][a-z]+$/;
 
 /**
  * Human-readable body for a settled Bot choice reply bubble:
@@ -305,7 +305,6 @@ function parseColdSelectedLine(body: string): string[] | null {
   const lastId = (trailing[2] ?? '').trim();
   if (!lastId || !collapseSingleLine(prefix)) return null;
 
-  const lastIsStructuredId = STRUCTURED_MACHINE_ID_RE.test(lastId);
   const labels: string[] = [];
   let segmentStart = 0;
 
@@ -318,14 +317,15 @@ function parseColdSelectedLine(body: string): string[] | null {
     const afterSeparator = prefix.slice(match.index + match[0].length).trimStart();
     if (!candidateLabel || !afterSeparator) continue;
 
-    // Conservative ambiguity guard: when an interior `(<word>), ` looks like a natural-language
-    // parenthetical inside a single option label (e.g. `Deploy (fast), then verify (opt_fast)`
-    // or `Deploy (fast), then verify (verify)`), preserve the full wording rather than silently
-    // stripping the parenthetical and splitting one option in two.
+    // Conservative local ambiguity guard: when an interior `(<word>), ` looks like a
+    // natural-language parenthetical inside a single option label (e.g. `Deploy (fast),
+    // then verify (opt_fast)` or `Deploy (Recommended), Rollback Ready (opt_1)`), preserve
+    // the full wording rather than silently stripping the parenthetical and splitting one
+    // option in two, without letting another option's ID style break mixed-ID multi-choice.
     if (PLAIN_ASCII_WORD_RE.test(midId)) {
       const continuesLowercaseClause =
         /^[A-Z]/.test(candidateLabel) && /^[a-z]/.test(afterSeparator);
-      if (lastIsStructuredId || continuesLowercaseClause) {
+      if (continuesLowercaseClause || TITLE_CASE_ASCII_WORD_RE.test(midId)) {
         continue;
       }
     }

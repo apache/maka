@@ -769,7 +769,7 @@ test('cold-history fallback cleanly strips protocol framing and preserves tricky
     }),
     'Canary (10%), then full',
   );
-  // Genuine multi-choice with plain word IDs and capitalized option labels still splits cleanly
+  // Genuine multi-choice with plain word IDs and mixed plain + structured IDs still splits cleanly
   assert.equal(
     formatBotChoiceUserDisplayText({
       messageId: 'cold-multi-plain-ids',
@@ -777,6 +777,30 @@ test('cold-history fallback cleanly strips protocol framing and preserves tricky
       text: '[Decision D27 / qa_targets] Which test suites should run?\nSelected: Unit tests (unit), Lint & format (lint)',
     }),
     'Unit tests · Lint & format',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-multi-mixed-e2e',
+      quotes: [{ sourceMessageId: 'bot/28' }],
+      text: '[Decision D28 / qa_targets] Which test suites should run?\nSelected: Unit tests (unit), End-to-end tests (e2e)',
+    }),
+    'Unit tests · End-to-end tests',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-multi-mixed-prod-v2',
+      quotes: [{ sourceMessageId: 'bot/29' }],
+      text: '[Decision D29] Which targets should roll out?\nSelected: Canary (canary), Prod v2 (prod_v2)',
+    }),
+    'Canary · Prod v2',
+  );
+  assert.equal(
+    formatBotChoiceUserDisplayText({
+      messageId: 'cold-multi-mixed-zh-api-v2',
+      quotes: [{ sourceMessageId: 'bot/30' }],
+      text: '[Decision D30] 需要同时发布哪些模块？\nSelected: 前端 (web), 后端 v2 (api_v2)',
+    }),
+    '前端 · 后端 v2',
   );
 
   // Cold HistoryQuote with mismatched prompt or user comment note must NOT match
