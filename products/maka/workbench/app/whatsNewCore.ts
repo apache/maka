@@ -92,18 +92,19 @@ export type WhatsNewBannerPlacementInput = {
 };
 
 export const WHATS_NEW_SIDEBAR_MIN_WIDTH = 180;
-export const WHATS_NEW_SIDEBAR_MIN_WINDOW_HEIGHT = 420;
+export const WHATS_NEW_SIDEBAR_MIN_WINDOW_HEIGHT = 540;
 
 export const WHATS_NEW_FLOATING_MAX_WIDTH = 356;
 export const WHATS_NEW_FLOATING_FALLBACK_WIDTH = 260;
-export const WHATS_NEW_FLOATING_DEFAULT_TOP = 56;
+/** Matches macOS TOASTER_TOP (PANEL_INSET 8 + TITLE_BAR_HEIGHT 48 + 8). */
+export const WHATS_NEW_FLOATING_DEFAULT_TOP = 64;
 export const WHATS_NEW_FLOATING_DEFAULT_RIGHT = 24;
 export const WHATS_NEW_FLOATING_COMPACT_RIGHT = 12;
 export const WHATS_NEW_FLOATING_COMPACT_BREAKPOINT = 360;
 export const WHATS_NEW_FLOATING_MIN_TOP = 8;
 export const WHATS_NEW_FLOATING_HEIGHT_RESERVE = 160;
 
-export const WHATS_NEW_MODAL_SCROLL_MIN_HEIGHT = 160;
+export const WHATS_NEW_MODAL_SCROLL_FALLBACK_HEIGHT = 160;
 export const WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT = 560;
 export const WHATS_NEW_MODAL_CHROME_RESERVE = 240;
 
@@ -194,12 +195,34 @@ export function computeWhatsNewTopRightLayout(
   return { top, right, width };
 }
 
+export type WhatsNewFloatingVisibilityInput = {
+  placement: WhatsNewBannerPlacement;
+  bannerVisible: boolean;
+  hasOpenModal: boolean;
+  hasActiveToasts: boolean;
+  mobileDrawerOpen: boolean;
+};
+
+/**
+ * Top-right fallback card yields to open modals, active toasts (such as connection warnings
+ * with Retry actions), and open compact/mobile navigation drawers.
+ */
+export function shouldShowWhatsNewFloatingCard(input: WhatsNewFloatingVisibilityInput): boolean {
+  return (
+    input.placement === 'top-right' &&
+    input.bannerVisible &&
+    !input.hasOpenModal &&
+    !input.hasActiveToasts &&
+    !input.mobileDrawerOpen
+  );
+}
+
 export function computeWhatsNewModalScrollMaxHeight(
   windowHeight: number,
   options?: { safeTop?: number; safeBottom?: number },
 ): number {
   if (!Number.isFinite(windowHeight) || windowHeight <= 0) {
-    return WHATS_NEW_MODAL_SCROLL_MIN_HEIGHT;
+    return WHATS_NEW_MODAL_SCROLL_FALLBACK_HEIGHT;
   }
   const safeTop = Math.max(
     0,
@@ -212,8 +235,5 @@ export function computeWhatsNewModalScrollMaxHeight(
   const available = Math.floor(
     windowHeight - WHATS_NEW_MODAL_CHROME_RESERVE - safeTop - safeBottom,
   );
-  return Math.min(
-    WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT,
-    Math.max(WHATS_NEW_MODAL_SCROLL_MIN_HEIGHT, available),
-  );
+  return Math.max(0, Math.min(WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT, available));
 }

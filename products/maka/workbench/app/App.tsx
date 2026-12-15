@@ -2070,21 +2070,31 @@ function App(
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () =>
     sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+  const conversationSidebarDockedNow = () =>
+    sidebarExpanded() &&
+    canDockBrowser(
+      previewShown() && !previewFullscreen(),
+      previewFullscreen() ? 0 : sideCardBudget(),
+    );
   const whatsNewPlacement = () => {
     const size = windowSize();
     return resolveWhatsNewBannerPlacement({
       sidebarDockedVisible:
-        !settingsOpened() &&
-        workspaceMode() === 'conversations' &&
-        sidebarExpanded() &&
-        canDockBrowser(
-          previewShown() && !previewFullscreen(),
-          previewFullscreen() ? 0 : sideCardBudget(),
-        ),
+        !settingsOpened() && workspaceMode() === 'conversations' && conversationSidebarDockedNow(),
       windowWidth: size.width,
       windowHeight: size.height,
       sidebarWidth: sidebarWidth(),
     });
+  };
+  const whatsNewMobileDrawerOpen = () => {
+    if (settingsOpened() || !isCompactViewport()) return false;
+    if (workspaceMode() === 'conversations') {
+      return sidebarExpanded() && !conversationSidebarDockedNow() && !previewFullscreen();
+    }
+    if (workspaceMode() === 'rooms') {
+      return roomWorkspace()?.sidebar?.shown() ?? sidebarExpanded();
+    }
+    return false;
   };
   const sidebarHover = createSidebarHover(
     () =>
@@ -3529,7 +3539,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay placement={whatsNewPlacement} />
+      <WhatsNewOverlay placement={whatsNewPlacement} mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
   );
 }

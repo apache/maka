@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { cleanup, keyboardFrame, openUrl, safeArea, Scroll, Text, View, windowSize } from 'nsh';
+import {
+  cleanup,
+  keyboardFrame,
+  openUrl,
+  safeArea,
+  Scroll,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from 'nsh';
 import { TextView } from 'nsh/base';
 import { PANEL_INSET, TOASTER_TOP } from './chrome';
 import { Icon } from './Icon';
@@ -42,10 +52,12 @@ import {
   radius,
   sheetStyle,
 } from './ui';
+import { getToastStore, type ToastStore } from './toastStore';
 import {
   computeWhatsNewModalScrollMaxHeight,
   computeWhatsNewTopRightLayout,
   sanitizeWhatsNewExternalUrl,
+  shouldShowWhatsNewFloatingCard,
   summarizeReleaseNotes,
   type WhatsNewBannerPlacement,
 } from './whatsNewCore';
@@ -61,6 +73,10 @@ export type WhatsNewOverlayProps = {
   controller?: ReturnType<typeof createWhatsNewController>;
   /** Active reminder placement; defaults to `'top-right'` for standalone hosts and fixtures. */
   placement?: () => WhatsNewBannerPlacement;
+  /** Whether a compact/mobile navigation drawer currently covers the viewport. */
+  mobileDrawerOpen?: () => boolean;
+  /** Toast store observed so top-right fallback cards yield to active toasts. */
+  toastStore?: ToastStore;
 };
 
 function WhatsNewReminderCard(props: {
@@ -79,10 +95,10 @@ function WhatsNewReminderCard(props: {
       text,
     }));
 
-  const floatingLayout = () => {
+  const floatingCardStyle = () => {
     const size = windowSize();
     const insets = safeArea();
-    return computeWhatsNewTopRightLayout({
+    const layout = computeWhatsNewTopRightLayout({
       windowWidth: size.width,
       windowHeight: size.height,
       topOffset: TOASTER_TOP,
@@ -90,6 +106,20 @@ function WhatsNewReminderCard(props: {
       safeTop: insets.top,
       safeRight: insets.right,
     });
+    return [
+      {
+        ...floatingStyle(),
+        position: 'absolute' as const,
+        top: layout.top,
+        right: layout.right,
+        zIndex: 78,
+        width: layout.width,
+        paddingHorizontal: 14,
+        paddingVertical: 12,
+        gap: 10,
+      },
+      { pointerEvents: 'auto' as const },
+    ];
   };
 
   return (
@@ -106,20 +136,7 @@ function WhatsNewReminderCard(props: {
               paddingVertical: 10,
               gap: 8,
             }
-          : [
-              {
-                ...floatingStyle(),
-                position: 'absolute',
-                top: floatingLayout().top,
-                right: floatingLayout().right,
-                zIndex: 84,
-                width: floatingLayout().width,
-                paddingHorizontal: 14,
-                paddingVertical: 12,
-                gap: 10,
-              },
-              { pointerEvents: 'auto' },
-            ]
+          : floatingCardStyle()
       }
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: isSidebar ? 6 : 8 }}>
@@ -277,6 +294,13 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   const off = controller.init();
   cleanup(off);
 
+  const toastStore = props.toastStore ?? getToastStore();
+  const hasActiveToasts = signal(toastStore.snapshot().length > 0);
+  const offToast = toastStore.subscribe(() => {
+    hasActiveToasts.set(toastStore.snapshot().length > 0);
+  });
+  cleanup(offToast);
+
   const placement = props.placement ?? (() => 'top-right' as const);
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
@@ -300,7 +324,13 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   };
 
   const showFloatingCard = () =>
-    placement() === 'top-right' && controller.bannerVisible() && !hasOpenModalSurface();
+    shouldShowWhatsNewFloatingCard({
+      placement: placement(),
+      bannerVisible: controller.bannerVisible(),
+      hasOpenModal: hasOpenModalSurface(),
+      hasActiveToasts: hasActiveToasts(),
+      mobileDrawerOpen: props.mobileDrawerOpen?.() ?? false,
+    });
   const showPanel = () => controller.panelOpen() && snap() !== null;
 
   return (
