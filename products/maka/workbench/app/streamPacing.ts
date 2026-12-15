@@ -58,18 +58,20 @@ let frameHandle: number | null = null;
 
 function runSharedFrame(nowMs: number) {
   frameHandle = null;
-  for (const cb of [...frameSubscribers]) {
-    if (!frameSubscribers.has(cb)) continue;
-    let keep = false;
-    try {
-      keep = cb(nowMs);
-    } catch {
-      keep = false;
+  try {
+    for (const cb of [...frameSubscribers]) {
+      if (!frameSubscribers.has(cb)) continue;
+      let keep = false;
+      try {
+        keep = cb(nowMs);
+      } finally {
+        if (!keep) frameSubscribers.delete(cb);
+      }
     }
-    if (!keep) frameSubscribers.delete(cb);
-  }
-  if (frameSubscribers.size > 0) {
-    frameHandle = requestAnimationFrame(runSharedFrame);
+  } finally {
+    if (frameSubscribers.size > 0 && frameHandle === null) {
+      frameHandle = requestAnimationFrame(runSharedFrame);
+    }
   }
 }
 

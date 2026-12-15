@@ -930,6 +930,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         effect({
             let stream = stream.clone();
             move || {
+                source_document.with(|_| ());
                 let total = block_offsets.with(|o| o.last().copied().unwrap_or(0));
                 let pending = parsed.pending.get();
                 stream.sync_document(total, pending);

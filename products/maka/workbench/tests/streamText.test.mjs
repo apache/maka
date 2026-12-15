@@ -157,5 +157,33 @@ test('AgentLoader curves stay within radius 26, morph continuously, mix opaquely
   driver.sync('working', false);
   driver.sync('done', true);
   assert.deepEqual(settled, ['error', 'done']);
+
+  // Enabling reduced motion mid-transition settles leavingMark/angle even when state stays working.
+  driver.sync('working', false);
+  now += 16;
+  if (frameCb) frameCb(now);
+  assert.ok(driver.engine.leavingMark !== null);
+  driver.sync('working', true);
+  assert.equal(driver.engine.leavingMark, null);
+  assert.equal(driver.engine.loaderAlpha, 1);
+  assert.equal(driver.engine.angle, 0);
   driver.stop();
+
+  // An already-settled terminal loader (e.g. historical failed tool card) does not spin an idle rAF.
+  let subCalls = 0;
+  const settledHistorical = [];
+  const historical = createAgentLoaderDriver({
+    initialState: 'error',
+    isStill: () => false,
+    subscribeFrame: () => {
+      subCalls += 1;
+      return () => {};
+    },
+    onFrame: () => {},
+    onSettled: (s) => settledHistorical.push(s),
+  });
+  historical.sync('error', false);
+  assert.equal(subCalls, 0);
+  assert.deepEqual(settledHistorical, ['error']);
+  historical.stop();
 });

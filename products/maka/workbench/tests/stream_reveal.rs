@@ -23,7 +23,7 @@ use nsh_core::{
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::px,
-    Size,
+    Size, ViewKind,
 };
 
 #[nsh_core::element::class]
@@ -132,7 +132,14 @@ fn unmounting_earlier_markdown_does_not_freeze_draining_reply() {
     let mut app = start_demo(false);
     app.wait_for("role:button[Owner handoff]").unwrap();
     app.press("role:button[Owner handoff]").unwrap();
-    for _ in 0..12 {
+    // Advance past the 200ms unmount of the initial host_owner while the second reply is still pacing.
+    app.run_for(Duration::from_millis(220)).unwrap();
+    assert_eq!(
+        app.screen().matches("text:/finish after owner handoff!/"),
+        Ok(false),
+        "second reply should still be pacing at 220ms when first host unmounts"
+    );
+    for _ in 0..14 {
         app.run_for(Duration::from_millis(150)).unwrap();
     }
     app.wait_for("text:/finish after owner handoff!/").unwrap();
@@ -143,7 +150,15 @@ fn fenced_code_block_and_following_text_appear_while_stream_stays_open() {
     let mut app = start_demo(false);
     app.wait_for("role:button[Live code fence]").unwrap();
     app.press("role:button[Live code fence]").unwrap();
-    for _ in 0..12 {
+    // At 120ms the appended code fence and trailing text must still be pacing rather than snapping in.
+    app.run_for(Duration::from_millis(120)).unwrap();
+    assert_eq!(
+        app.screen()
+            .matches("text:/After fence visible while open/"),
+        Ok(false),
+        "trailing text after code fence should still be pacing at 120ms"
+    );
+    for _ in 0..14 {
         app.run_for(Duration::from_millis(150)).unwrap();
     }
     app.wait_for("text:/let x = 1;/").unwrap();
@@ -197,19 +212,56 @@ fn side_header_equal_length_replace_updates_under_reduced_motion_and_wait_reentr
 fn soft_edge_async_thinking_and_five_state_loader_transition_cleanly() {
     let mut app = start_demo(false);
     app.wait_for("role:button[SoftEdge async]").unwrap();
+    assert!(
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .any(|n| { n.kind == ViewKind::Canvas && !n.hidden && n.bounds.size.width.0 > 0.0 }),
+        "expected visible AgentLoader Canvas node"
+    );
+
     app.press("role:button[SoftEdge async]").unwrap();
-    for _ in 0..8 {
-        app.run_for(Duration::from_millis(120)).unwrap();
-    }
-    app.wait_for("text:/思考异步解析验证/").unwrap();
-    for _ in 0..6 {
-        app.run_for(Duration::from_millis(120)).unwrap();
+    // Mid-stream check: async SoftEdge must reveal visible non-transparent characters while still pacing.
+    app.run_for(Duration::from_millis(320)).unwrap();
+    assert_eq!(
+        app.screen().matches("text:/戌亥/"),
+        Ok(false),
+        "long CJK thinking stream should still be pacing at 320ms"
+    );
+    let mid_alpha = app
+        .screen()
+        .span_style("text:异步")
+        .map(|s| (s.color.0 & 0xff) as u8)
+        .unwrap_or(0);
+    assert!(
+        mid_alpha > 0,
+        "expected async SoftEdge thinking text to be visible (alpha > 0) mid-stream, got {mid_alpha}"
+    );
+
+    for _ in 0..12 {
+        app.run_for(Duration::from_millis(150)).unwrap();
     }
     app.wait_for("text:/追加尾字/").unwrap();
+    let settled_alpha = app
+        .screen()
+        .span_style("text:追加尾字")
+        .map(|s| (s.color.0 & 0xff) as u8)
+        .unwrap_or(0);
+    assert!(
+        settled_alpha >= 240,
+        "expected settled SoftEdge trailing text to reach full opacity, got {settled_alpha}"
+    );
 
     app.press("role:button[Cycle loader]").unwrap();
     for _ in 0..10 {
         app.run_for(Duration::from_millis(120)).unwrap();
     }
     app.wait_for("text:Loader: done").unwrap();
+    assert!(
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .any(|n| { n.kind == ViewKind::Canvas && !n.hidden && n.bounds.size.width.0 > 0.0 }),
+        "expected AgentLoader Canvas node to remain mounted through done state"
+    );
 }

@@ -215,12 +215,21 @@ export function createAgentLoaderEngine(initial: AgentLoaderState): AgentLoaderE
   };
 }
 
+function isTerminalSettled(engine: AgentLoaderEngine): boolean {
+  if (engine.state !== 'done' && engine.state !== 'error') return false;
+  const totalMs =
+    engine.state === 'error'
+      ? TERMINAL_SETTLED_MS
+      : LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs;
+  return (engine.terminalElapsedMs ?? 0) >= totalMs && engine.loaderAlpha <= 0.001;
+}
+
 export function setAgentLoaderState(
   engine: AgentLoaderEngine,
   next: AgentLoaderState,
   reducedMotion: boolean,
 ): void {
-  if (engine.state === next) return;
+  if (engine.state === next && !reducedMotion) return;
   const prev = engine.state;
   engine.state = next;
 
@@ -549,20 +558,26 @@ export function createAgentLoaderDriver(options: {
   const ensureRunning = () => {
     if (options.isStill() || unsub) return;
     unsub = options.subscribeFrame((nowMs) => {
-      const alive = stepAgentLoader(engine, nowMs, options.isStill());
-      options.onFrame(nowMs);
-      if (!alive) {
-        unsub = null;
-        notifySettled(engine.state);
+      let alive = false;
+      let threw = true;
+      try {
+        alive = stepAgentLoader(engine, nowMs, options.isStill());
+        options.onFrame(nowMs);
+        threw = false;
+        return alive;
+      } finally {
+        if (!alive) {
+          unsub = null;
+          if (!threw) notifySettled(engine.state);
+        }
       }
-      return alive;
     });
   };
 
   const sync = (next: AgentLoaderState, isStill: boolean) => {
     if (next !== 'done' && next !== 'error') settledReported = null;
     setAgentLoaderState(engine, next, isStill);
-    if (isStill) {
+    if (isStill || isTerminalSettled(engine)) {
       stop();
       notifySettled(next);
     } else {

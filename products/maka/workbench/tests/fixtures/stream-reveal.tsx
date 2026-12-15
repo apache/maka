@@ -123,13 +123,20 @@ function StreamRevealHarness() {
   const startOwnerHandoff = () => {
     clearTimers();
     showFirstReply.set(true);
-    firstReplyText.set('First reply streaming body');
+    firstReplyText.set('First ');
     firstReplyStreaming.set(true);
     showSecondReply.set(true);
     secondReplyText.set('Start ');
     secondReplyStreaming.set(true);
+    schedule(20, () =>
+      firstReplyText.set(
+        'First reply keeps the shared stream clock subscribed as the initial host owner while streaming.',
+      ),
+    );
     schedule(80, () =>
-      secondReplyText.set('Start remaining content should finish after owner handoff!'),
+      secondReplyText.set(
+        'Start remaining content is long enough to still be pacing when the first host unmounts and must finish after owner handoff!',
+      ),
     );
     schedule(160, () => secondReplyStreaming.set(false));
     schedule(200, () => showFirstReply.set(false));
@@ -138,7 +145,12 @@ function StreamRevealHarness() {
   const startCodeFenceLive = () => {
     clearTimers();
     answerStreaming.set(true);
-    answerText.set('Intro\n\n```rs\nlet x = 1;\n```\n\nAfter fence visible while open');
+    answerText.set('Intro\n\n');
+    schedule(40, () =>
+      answerText.set(
+        'Intro\n\n```rs\nlet x = 1;\nlet y = x + 2;\n```\n\nAfter fence visible while open',
+      ),
+    );
   };
 
   const startLivePauseAndEmoji = () => {
@@ -160,12 +172,15 @@ function StreamRevealHarness() {
   const startSoftEdgeAsync = () => {
     clearTimers();
     softEdgeStreaming.set(true);
-    softEdgeMd.set(
-      '思考异步解析验证一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥',
-    );
-    schedule(900, () =>
+    softEdgeMd.set('思考：');
+    schedule(40, () =>
       softEdgeMd.set(
-        '思考异步解析验证一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥追加尾字',
+        '思考：异步解析验证一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥',
+      ),
+    );
+    schedule(1000, () =>
+      softEdgeMd.set(
+        '思考：异步解析验证一二三四五六七八九十甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥追加尾字',
       ),
     );
   };
