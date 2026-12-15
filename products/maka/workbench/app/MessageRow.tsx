@@ -18,6 +18,7 @@
  */
 
 import { messageDateTime, messageTime } from './localDayClock';
+import { isValidMessageTimestamp } from './messageTimeCore';
 import { tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
 import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
@@ -611,10 +612,23 @@ export function MessageRow({
         const compact = () => thinking() || isTool();
         const user = () => row().role === 'user';
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
-        const timestamp = () => {
+        const timestamp = computed(() => {
           const value = row().timestamp;
-          return typeof value === 'number' ? messageTime(value) : '';
+          return isValidMessageTimestamp(value) ? messageTime(value) : '';
+        });
+        const timestampTooltip = () => {
+          const value = row().timestamp;
+          return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
         };
+        const showReplyTimestamp = () =>
+          !(compactChat && replyActions() && finalActions) &&
+          (replyActions() || quickDetails()) &&
+          isValidMessageTimestamp(row().timestamp);
+        const replyFooterText = computed(() =>
+          [showReplyTimestamp() ? timestamp() : '', quickDetails() ? replyDetails(row()) : '']
+            .filter(Boolean)
+            .join(' · '),
+        );
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
@@ -631,7 +645,9 @@ export function MessageRow({
         }
         const revealed =
           menu && !isTouchIdiom()
-            ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+            ? reduceMotion()
+              ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]'
             : undefined;
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });
@@ -897,9 +913,14 @@ export function MessageRow({
                                   onPress={toggleSource()}
                                 />
                               </If>
-                              <If when={quickDetails()}>
-                                <Text style={{ color: C.muted, ...captionTextStyle }}>
-                                  {replyDetails(row())}
+                              <If when={replyFooterText()}>
+                                <Text
+                                  tooltip={textTooltip(() =>
+                                    showReplyTimestamp() ? timestampTooltip() : undefined,
+                                  )}
+                                  style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
+                                >
+                                  {replyFooterText()}
                                 </Text>
                               </If>
                             </View>
@@ -1144,12 +1165,7 @@ export function MessageRow({
                     >
                       <If when={timestamp()}>
                         <Text
-                          tooltip={textTooltip(() => {
-                            const value = row().timestamp;
-                            return typeof value === 'number' && Number.isFinite(value)
-                              ? messageDateTime(value)
-                              : undefined;
-                          })}
+                          tooltip={textTooltip(timestampTooltip)}
                           style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}

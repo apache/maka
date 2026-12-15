@@ -281,6 +281,8 @@ import {
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
   collectUnread,
+  isBotFamilySession,
+  runWithConcurrency,
   watchNotifications,
   type BotHead,
   type UnreadSummary,
@@ -2720,37 +2722,24 @@ export function createConversationUi(
         activeOrUnread.ready() ? activeOrUnread() : null,
       );
       notificationSessionsRef.set(notificationSessions);
-      notificationRootSessionsRef.set(() =>
-        activeOrUnread.ready()
-          ? activeOrUnread().filter((row) => row.parentSessionId === null || row.pinned)
-          : null,
-      );
-      const pressed = signal<string | null>(null);
-      effect(() => {
-        const id = pressed();
-        const surface = shell();
-        if (!id || !surface || reloading()) return;
-        pressed.set(null);
-        untracked(() => {
-          withAutomationsLeave(() => {
-            void surface
-              .openSession(id)
-              .then((opened) => {
-                if (opened) {
-                  closeAutomations();
-                  overlay.set(null);
-                  if (resources.fullscreen()) resources.setFullscreen(false);
-                }
-              })
-              .catch(report);
-          });
-        });
+      notificationRootSessionsRef.set(() => {
+        if (!activeOrUnread.ready()) return null;
+        const rows = activeOrUnread();
+        const botId = botHead()?.sessionId ?? botSession() ?? null;
+        const parents = botId
+          ? new Map(rows.map((row) => [row.id, row.parentSessionId ?? null]))
+          : undefined;
+        return rows.filter(
+          (row) =>
+            (row.parentSessionId === null || row.pinned) &&
+            !isBotFamilySession(row, botId, parents),
+        );
       });
       watchNotifications({
         sessions: notificationSessions,
         bot: botHead,
         viewing: (id) => viewing(id) || window.sideViewing(id),
-        open: (id) => pressed.set(id),
+        rootId: host.rootId,
         readSession: (sessionId) =>
           host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
@@ -3268,7 +3257,6 @@ export function createConversationUi(
     if (targets.length === 0 && !bot) return;
     markingRead.set(true);
     void (async () => {
-      let firstError: unknown = null;
       const tasks: Array<() => Promise<void>> = targets.map(
         (session) => () => markOneSessionRead(session),
       );
@@ -3278,18 +3266,7 @@ export function createConversationUi(
           returned('markBotRead', reply.reply);
         });
       }
-      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
-        for (;;) {
-          const task = tasks.shift();
-          if (!task || !alive) return;
-          try {
-            await task();
-          } catch (reason) {
-            if (firstError === null) firstError = reason;
-          }
-        }
-      });
-      await Promise.all(workers);
+      const firstError = await runWithConcurrency(tasks, 4, () => alive);
       if (!alive) return;
       markingRead.set(false);
       if (firstError !== null) {
@@ -3698,6 +3675,11 @@ export function createConversationUi(
           }}
         />
       ),
+    revealConversation() {
+      closeAutomations();
+      overlay.set(null);
+      if (resources.fullscreen()) resources.setFullscreen(false);
+    },
     async kind(sessionId) {
       const known = untracked(() =>
         resolveKnownSessionKind(sessionId, {
@@ -5428,8 +5410,6 @@ function projectComposerSession(
     setQuoteNote: owner.setQuoteNote,
     focusedQuote: owner.focusedQuote,
     focusQuote: owner.focusQuote,
-    askSideWithQuotes: owner.askSideWithQuotes,
-    canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
     openAttachment: owner.openAttachment,
     editable: owner.editable,

@@ -73,8 +73,8 @@ let cachedRefAt = Number.NaN;
 let cachedRefZone = '';
 let cachedRefKey = '';
 
-function isValidTimestamp(at: number): boolean {
-  return Number.isFinite(at) && Math.abs(at) <= MAX_DATE_MS;
+export function isValidMessageTimestamp(at: unknown): at is number {
+  return typeof at === 'number' && Number.isFinite(at) && Math.abs(at) <= MAX_DATE_MS;
 }
 
 function zoneCacheKey(timeZone?: string): string {
@@ -150,7 +150,7 @@ function dayKeyFormatterFor(timeZone?: string): Intl.DateTimeFormat {
 }
 
 export function calendarDayKey(at: number, timeZone?: string): string {
-  if (!isValidTimestamp(at)) return '';
+  if (!isValidMessageTimestamp(at)) return '';
   return dayKeyFormatterFor(timeZone).format(at);
 }
 
@@ -204,7 +204,7 @@ export function formatMessageTime(
   now: number,
   options: MessageTimeFormatOptions = {},
 ): string {
-  if (!isValidTimestamp(at)) return '';
+  if (!isValidMessageTimestamp(at)) return '';
   const targetKey = calendarDayKey(at, options.timeZone);
   const refKey = referenceDayKey(now, options.timeZone);
   const formatters = formattersFor(options);
@@ -218,7 +218,7 @@ export function formatMessageTime(
 }
 
 export function formatMessageDateTime(at: number, options: MessageTimeFormatOptions = {}): string {
-  if (!isValidTimestamp(at)) return '';
+  if (!isValidMessageTimestamp(at)) return '';
   return formattersFor(options).full.format(at);
 }
 
@@ -227,7 +227,7 @@ export function formatDayDividerLabel(
   now: number,
   options: MessageTimeFormatOptions = {},
 ): DayDividerLabel {
-  if (!isValidTimestamp(at)) return { short: null, long: '' };
+  if (!isValidMessageTimestamp(at)) return { short: null, long: '' };
   const targetKey = calendarDayKey(at, options.timeZone);
   const refKey = referenceDayKey(now, options.timeZone);
   const formatters = formattersFor(options);
