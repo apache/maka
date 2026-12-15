@@ -92,6 +92,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   the numeric `font-weight-*` test added in the 0.9 sync.
 - **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
+  The iOS shell also reuses the Rust audio session and interruption observers for explicit Host dictation without invoking Speech recognition.
   Its iOS backend rejects recognizers without on-device support, requires
   on-device recognition, reports stop failures/timeouts instead of promoting partial
   text, and restores the prior audio session configuration after recording.
@@ -128,8 +129,12 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
+  `TextView.headingOffset` reports the laid-out top of a heading by block
+  index without switching the document to a virtual list.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
+  List `viewabilityConfig.viewportInset` excludes floating chrome from the
+  reported range and coverage threshold without changing layout or scrolling.
   List geometry replays pending instant scrolls without projecting animated
   targets; end-follow tolerates platform rounding without quantizing reading
   anchors or native overscroll. End-follow applies a shrinking content clamp

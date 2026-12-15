@@ -66,3 +66,13 @@ export function createReadingDrag() {
     },
   };
 }
+
+export function firstVisibleReplyKey(
+  turns: readonly { key: string; role: 'user' | 'assistant' }[],
+  range: readonly [number, number] | undefined,
+) {
+  if (!range) return;
+  for (let i = range[0]; i <= range[1] && i < turns.length; i++) {
+    if (turns[i].role === 'assistant') return turns[i].key;
+  }
+}

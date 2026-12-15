@@ -17,10 +17,15 @@
  * under the License.
  */
 
+mod consent;
+#[cfg(target_os = "ios")]
+pub(crate) mod dictation;
 mod operation;
 #[cfg(target_os = "ios")]
 pub(crate) mod preview;
 mod preview_stream;
+#[cfg(any(target_os = "ios", test))]
+mod wav;
 
 use maka_remote_client::{
     DeviceIdentity, FleetRouter, HostProfile, MirrorRequest, PairingNameError,
@@ -69,6 +74,7 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.removeHost",
     "ios.networkChange",
     "ios.renameHost",
+    "ios.setDictation",
     "ios.hostQuery",
     "ios.hostMutate",
     "ios.ackMutationProgress",
@@ -226,6 +232,8 @@ struct Pending {
 }
 
 struct ActiveHost {
+    dictation_scope: Option<consent::Scope>,
+    dictation: CancellationToken,
     authority: Authority,
     image_slots: Arc<Semaphore>,
     receipt_scope: Option<ReceiptScope>,
@@ -425,6 +433,7 @@ struct State {
     connections: BTreeMap<String, ActiveHost>,
     admissions: BTreeMap<String, Admission>,
     profiles: BTreeMap<String, HostProfile>,
+    grants: BTreeMap<String, consent::Grant>,
     server: Option<JoinedServer>,
     paused_directory_hosts: BTreeMap<String, String>,
     credentials: BTreeMap<String, Arc<RelayCredential>>,
@@ -548,6 +557,7 @@ struct Bridge {
     peer_id: Arc<str>,
     saved: Arc<SyncMutex<SavedHosts>>,
     profile_path: PathBuf,
+    dictation_path: PathBuf,
     paused_directory_path: PathBuf,
     server_path: PathBuf,
     server_enrollment: Mutex<()>,
@@ -585,12 +595,14 @@ impl HostBridge {
         chat_mutation_timeout: Duration,
     ) -> Result<Self, String> {
         let profile_path = support_dir.join("hosts.json");
+        let dictation_path = support_dir.join("dictation.json");
         let paused_directory_path = support_dir.join("paused-directory-hosts.json");
         let server_path = support_dir.join("maka-server.json");
         let server = ServerConnection::load(&server_path).await.map_err(error)?;
-        let (identity, saved, paused_directory_hosts) = tokio::task::spawn_blocking({
+        let (identity, saved, paused_directory_hosts, grants) = tokio::task::spawn_blocking({
             let support_dir = support_dir.clone();
             let profile_path = profile_path.clone();
+            let dictation_path = dictation_path.clone();
             let paused_directory_path = paused_directory_path.clone();
             move || {
                 std::fs::create_dir_all(&support_dir).map_err(error)?;
@@ -601,7 +613,7 @@ impl HostBridge {
                     Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
                     Err(cause) => return Err(error(cause)),
                 };
-                Ok::<_, String>((identity, saved, paused))
+                Ok::<_, String>((identity, saved, paused, consent::load(&dictation_path)?))
             }
         })
         .await
@@ -616,6 +628,7 @@ impl HostBridge {
         let bridge = Arc::new(Bridge {
             state: Mutex::new(State {
                 profiles,
+                grants,
                 paused_directory_hosts,
                 server: server.map(|connection| JoinedServer::new(connection, 0)),
                 ..State::default()
@@ -626,6 +639,7 @@ impl HostBridge {
             identity,
             saved: Arc::new(SyncMutex::new(saved)),
             profile_path,
+            dictation_path,
             paused_directory_path,
             server_path,
             server_enrollment: Mutex::new(()),
@@ -743,6 +757,10 @@ impl Bridge {
             return;
         }
 
+        if name == "ios.setDictation" {
+            call.reply(self.dispatch(name, data).await);
+            return;
+        }
         self.shutdown
             .run_until_cancelled(async {
                 if name != "ios.subscribe" {
@@ -755,7 +773,7 @@ impl Bridge {
                     _ = caller.closed() => return,
                     result = tokio::time::timeout(
                         Duration::from_secs(30),
-                        self.open_subscription(data, caller.clone()),
+                        Box::pin(self.open_subscription(data, caller.clone())),
                     ) => result.unwrap_or_else(|_| Ok(SubscriptionSetup::Interrupted(
                         "Host subscription setup timed out".into(),
                     ))),
@@ -809,6 +827,9 @@ impl Bridge {
                     .or_else(|| state.profiles.get(root).map(HostProfile::host_name))
                     .unwrap_or("WebSocket")
             );
+            if active.dictation_scope.is_some() {
+                status["connection"]["dictation"] = json!(state.dictation_choice(root, active));
+            }
             connections.insert(root.clone(), status);
         }
         let mut hosts: Vec<_> = state
@@ -983,6 +1004,7 @@ impl Bridge {
                 }
                 Ok(Value::Null)
             }
+            "ios.setDictation" => self.set_dictation(decode(data)?).await,
             "ios.renameHost" => self
                 .rename(decode(data)?)
                 .await
@@ -1002,7 +1024,7 @@ impl Bridge {
                         image,
                     )
                 };
-                let query = calls.query(&rpc.endpoint, &rpc.method, rpc.input);
+                let query = Box::pin(calls.query(&rpc.endpoint, &rpc.method, rpc.input));
                 let value = if let Some((slots, retired)) = image {
                     // Bound actual remote streams across overlapping/replaced previews.
                     // A JS host.call timeout alone doesn't drop the native query.
@@ -1106,14 +1128,16 @@ impl Bridge {
             .as_millis()
             .try_into()
             .map_err(error)?;
+        // In debug builds, inline dial futures can overflow small iOS thread
+        // stacks through nested cancellation and dispatch frames.
         let pairing = cancel
-            .run_until_cancelled(PendingPairing::begin(
+            .run_until_cancelled(Box::pin(PendingPairing::begin(
                 &self.identity,
                 uri.trim(),
                 now,
                 credential.as_deref().map(RelayCredential::authorization),
                 &saved,
-            ))
+            )))
             .await
             .ok_or("connection cancelled")?
             .map_err(error)?;
@@ -1208,9 +1232,7 @@ impl Bridge {
         sas: &str,
         label: &str,
     ) -> Result<Value, String> {
-        let redeemed = pending
-            .pairing
-            .redeem(sas, Some(label.to_owned()))
+        let redeemed = Box::pin(pending.pairing.redeem(sas, Some(label.to_owned())))
             .await
             .map_err(error)?;
         self.save_redeemed(id, redeemed.profile().clone(), pending.credential)
@@ -1219,7 +1241,7 @@ impl Bridge {
             return Err("pairing saved; connection cancelled".into());
         }
         let (_, connection) = cancel
-            .run_until_cancelled(redeemed.admit())
+            .run_until_cancelled(Box::pin(redeemed.admit()))
             .await
             .ok_or("pairing saved; connection cancelled")?
             .map_err(error)?;
@@ -1233,7 +1255,7 @@ impl Bridge {
         credential: Option<Arc<RelayCredential>>,
     ) -> Result<(), String> {
         // Redeem spends the invite. Save even after cancellation, unless unpaired.
-        let root = profile.root_id().to_owned();
+        let root = profile.root_id().parse::<RootId>().map_err(error)?;
         let _edit = self.profile_edits.lock().await;
         let paused = self
             .state
@@ -1247,15 +1269,17 @@ impl Bridge {
         self.persist_profile(&profile).await?;
         {
             let mut state = self.state.lock().await;
-            state.profiles.insert(root.to_owned(), profile);
+            self.remove_connection(&mut state, &root);
+            state.profiles.insert(root.to_string(), profile);
             match credential {
                 Some(credential) => {
-                    state.credentials.insert(root.to_owned(), credential);
+                    state.credentials.insert(root.to_string(), credential);
                 }
                 None => {
-                    state.credentials.remove(&root);
+                    state.credentials.remove(root.as_str());
                 }
             }
+            self.emit("ios.hostState", self.snapshot(&state));
         }
         Ok(())
     }
@@ -1481,12 +1505,18 @@ impl Bridge {
             let directory = Arc::new(directory);
             let mut retired = Vec::new();
             for host in &directory.hosts {
-                let previous = state.peer(host.root_id.as_str());
-                if previous != Some(host.peer_id.as_str()) {
+                let root = host.root_id.as_str();
+                let previous = state.directory_host(root);
+                let peer = previous
+                    .map(|entry| entry.peer_id.as_str())
+                    .or_else(|| state.profiles.get(root).map(HostProfile::host_peer_id));
+                if peer != Some(host.peer_id.as_str()) {
                     // A connection to a different peer must never back the new directory entry.
                     state.clear_admission(host.root_id.as_str());
                     self.remove_connection(&mut state, &host.root_id.clone().into());
-                } else if !host.online {
+                } else if !host.online
+                    || previous.is_some_and(|old| old.authorization_id != host.authorization_id)
+                {
                     retired.push(host.root_id.clone().into());
                 }
             }
@@ -1541,7 +1571,7 @@ impl Bridge {
                 let mut server_failure = ServerConnectFailure::Unknown;
                 let result = async {
                     let connection = cancel
-                        .run_until_cancelled(directory.connect(&bridge.identity, &host))
+                        .run_until_cancelled(Box::pin(directory.connect(&bridge.identity, &host)))
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
@@ -1639,10 +1669,10 @@ impl Bridge {
         let mut can_retry = true;
         let result = async {
             let connection = cancel
-                .run_until_cancelled(profile.reconnect(
+                .run_until_cancelled(Box::pin(profile.reconnect(
                     &self.identity,
                     credential.as_deref().map(RelayCredential::authorization),
-                ))
+                )))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(|cause| {
@@ -1668,7 +1698,7 @@ impl Bridge {
         };
         let result = async {
             let connection = cancel
-                .run_until_cancelled(RemoteHostConnection::connect_websocket(
+                .run_until_cancelled(Box::pin(RemoteHostConnection::connect_websocket(
                     direct.endpoint.trim(),
                     TlsTrust::System,
                     direct.bearer.into(),
@@ -1676,7 +1706,7 @@ impl Bridge {
                     direct
                         .client_instance
                         .map_or_else(|| self.peer_id.clone(), Into::into),
-                ))
+                )))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(error)?;
@@ -1832,9 +1862,16 @@ impl Bridge {
                 "session": connection.session(), "generation": id, "endpoints": endpoints,
                 "pathSummary": path_summary(connection.path_summary()), "transport": transport,
             });
+            let dictation_scope = if transport == "quic" {
+                state.dictation_scope(root, authority)
+            } else {
+                None
+            };
             state.connections.insert(
                 root.into(),
                 ActiveHost {
+                    dictation_scope,
+                    dictation: retired.child_token(),
                     authority,
                     image_slots: Arc::new(Semaphore::new(4)),
                     receipt_scope,
