@@ -248,6 +248,7 @@ fn inventory(apps: bool) -> Result<Value> {
     }
     let windows = os::windows(None)?
         .into_iter()
+        .filter(|w| w.visible || !w.title.is_empty())
         .map(|w| {
             json!({
                 "app":w.owner.app, "title":w.title, "windowId":w.owner.id,

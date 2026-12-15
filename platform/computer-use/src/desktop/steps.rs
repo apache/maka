@@ -105,25 +105,43 @@ impl Identity {
             }
             Some(DesktopTarget::Window { app, window_id }) => (app, window_id),
         };
+        let resolved_app = name.as_deref().and_then(|a| {
+            let info = platform_macos::apps::resolve_app_info(a).ok()?;
+            let pids: Vec<i32> = info
+                .bundle_id
+                .as_deref()
+                .map(|bundle| {
+                    platform_macos::apps::list_running_apps()
+                        .into_iter()
+                        .filter(|r| r.bundle_id.as_deref() == Some(bundle))
+                        .map(|r| r.pid)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((info.name, pids))
+        });
+        let matches_app = |app_name: &str, pid: i32| -> bool {
+            let Some(query) = name.as_deref() else {
+                return true;
+            };
+            if app_name.eq_ignore_ascii_case(query) {
+                return true;
+            }
+            resolved_app.as_ref().is_some_and(|(resolved_name, pids)| {
+                app_name.eq_ignore_ascii_case(resolved_name) || pids.contains(&pid)
+            })
+        };
         let id = if let Some(id) = window {
             id
         } else {
             windows::visible_windows()
                 .into_iter()
-                .find(|w| {
-                    w.layer == 0
-                        && name
-                            .as_ref()
-                            .is_none_or(|a| w.app_name.eq_ignore_ascii_case(a))
-                })
+                .find(|w| w.layer == 0 && matches_app(&w.app_name, w.pid))
                 .context("No matching window")?
                 .window_id
         };
         let result = Self::window(id)?;
-        ensure!(
-            name.is_none_or(|a| result.app.eq_ignore_ascii_case(&a)),
-            "Window owner changed"
-        );
+        ensure!(matches_app(&result.app, result.pid), "Window owner changed");
         Ok(result)
     }
 }
@@ -219,7 +237,7 @@ fn inventory(apps: bool) -> Value {
     Value::Array(
         windows
             .into_iter()
-            .filter(|w| w.layer == 0)
+            .filter(|w| w.layer == 0 && (w.is_on_screen || !w.title.is_empty()))
             .map(|w| {
                 json!({
                     "windowId":w.window_id,"app":w.app_name,"title":w.title,
@@ -509,21 +527,50 @@ impl Desktop {
                         .context("Application bundle is missing")
                         .map_err(failed)?;
                     let pid = platform_macos::apps::launch_app(&bundle).map_err(failed)?;
-                    results.push(json!({"pid":pid,"app":info.name}));
-                    let window_id = match windows::resolve_main_window_id(pid) {
-                        Ok(w) => Some(w),
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    let window_id = loop {
+                        match windows::resolve_main_window_id(pid) {
+                            Ok(w) => break Ok(Some(w)),
+                            Err(e) => {
+                                if cancel.is_cancelled() {
+                                    return Err(failed("App launch cancelled"));
+                                }
+                                if tokio::time::Instant::now() >= deadline {
+                                    break Err(e);
+                                }
+                                rt.block_on(async {
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => {}
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    }
+                                });
+                            }
+                        }
+                    };
+                    let window_id = match window_id {
+                        Ok(w) => w,
                         Err(e) => {
+                            results.push(json!({"pid":pid,"app":info.name}));
                             return Ok(
                                 json!({"executed":results.len(),"stop":{"reason":"window_unavailable","nextStep":results.len()},"results":results,"elements":[],"error":e.to_string()}),
                             );
                         }
                     };
+                    let target_key = window_id.map(|w| format!("w{w}"));
+                    results.push(json!({"pid":pid,"app":info.name,"target":target_key}));
                     request.target = Some(DesktopTarget::Window {
                         app: Some(info.name),
                         window_id,
                     });
                     request.steps.pop_front();
-                    stop = Some("window_changed");
+                    if let Some(Step::Observe { include: i }) = request.steps.front() {
+                        include = *i;
+                        results.push(Value::Null);
+                        request.steps.pop_front();
+                    }
+                    if !request.steps.is_empty() {
+                        stop = Some("window_changed");
+                    }
                     break;
                 }
                 _ => break,
@@ -586,6 +633,7 @@ impl Desktop {
             preview.mode(StageMode::Drive)
         }
         let mut confirmed = None;
+        let mut acted = false;
         while stop.is_none() && !request.steps.is_empty() {
             if cancel.is_cancelled() {
                 stop = Some("cancelled");
@@ -763,6 +811,9 @@ impl Desktop {
                             sent = true;
                             dispatch(batch, step, first.as_ref(), second.as_ref(), center)?;
                             sent = false;
+                            if !matches!(step, Step::Wait { .. }) {
+                                acted = true;
+                            }
                             match step {
                                 Step::Hold { target } => held.push(target.clone()),
                                 Step::Release { target } => held.retain(|h| h != target),
@@ -887,6 +938,14 @@ impl Desktop {
         let mut elements = vec![];
         let mut frame = Value::Null;
         let mut observation = None;
+        if acted && stop.is_none() && include != Include::None && !cancel.is_cancelled() {
+            rt.block_on(async {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                }
+            });
+        }
         if !cancel.is_cancelled()
             && !matches!(
                 stop,

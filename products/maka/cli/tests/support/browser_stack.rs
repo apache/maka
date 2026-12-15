@@ -752,7 +752,7 @@ async fn scenario(
             );
         } else {
             assert_eq!(request["toolName"], "Browser");
-            assert_eq!(request["method"], "click Send");
+            assert_eq!(request["method"], "Click “send”");
             assert_eq!(request["service"], origin);
             assert!(
                 request["binding"]
