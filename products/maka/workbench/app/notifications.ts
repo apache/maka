@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, Notifications, untracked } from 'nsh';
-import { Window } from 'nsh/desktop';
+import { encodeNotificationTarget, parseNotificationTarget } from './notificationActivation';
 import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
@@ -165,12 +165,24 @@ function formatNotice(
   };
 }
 
-/** Mount once in the desktop's main window. Other surfaces contribute to viewing(). */
+export function watchNotificationPress(open: (rootId: string, sessionId: string) => void) {
+  cleanup(
+    Notifications.on('press', ({ id }) => {
+      const target = parseNotificationTarget(id);
+      if (!target) {
+        console.warn('Invalid notification target');
+        return;
+      }
+      open(target.rootId, target.sessionId);
+    }),
+  );
+}
+
 export function watchNotifications(props: {
   sessions(): readonly BrowserSession[] | null;
   bot(): BotHead | null;
   viewing(sessionId: string): boolean;
-  open(sessionId: string): void;
+  rootId: string;
   readSession(sessionId: string): Promise<SessionDetail | null>;
 }) {
   if (!ownTitleBar) return;
@@ -190,14 +202,9 @@ export function watchNotifications(props: {
     pending.clear();
     cancelInFlight();
   });
-  cleanup(
-    Notifications.on('press', ({ id }) => {
-      Window.get('main')?.focus();
-      props.open(id);
-    }),
-  );
 
-  function show(id: string, title: string, body: string) {
+  function show(sessionId: string, title: string, body: string) {
+    const id = encodeNotificationTarget(props.rootId, sessionId);
     void Notifications.show({ id, title, body, silent: false }).catch((reason) =>
       console.warn('Could not show notification:', reason),
     );
