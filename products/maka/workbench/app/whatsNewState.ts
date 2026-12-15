@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { openUrl, platform, signal } from 'nsh';
+import { openUrl, platform, signal, untracked } from 'nsh';
 import { appUpdater, type WhatsNewSnapshot } from './appUpdater';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
@@ -42,6 +42,7 @@ export function createWhatsNewController(options?: {
   const loadingNotes = signal(false);
   const dismissedLocally = signal(false);
   const settled = signal(settleMs <= 0);
+  const docks = signal<readonly { id: symbol; eligible: () => boolean }[]>([]);
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
   let activeConsumers = 0;
 
@@ -101,12 +102,27 @@ export function createWhatsNewController(options?: {
     }
   };
 
+  const activeDockId = () => docks().find((entry) => entry.eligible())?.id ?? null;
+
+  const registerDock = (eligible: () => boolean) => {
+    const id = Symbol('whatsNewDock');
+    docks.set([...untracked(docks), { id, eligible }]);
+    return {
+      claimed: () => activeDockId() === id,
+      dispose: () => {
+        docks.set(untracked(docks).filter((entry) => entry.id !== id));
+      },
+    };
+  };
+
   return {
     init,
     snapshot,
     bannerVisible,
     panelOpen,
     loadingNotes,
+    hasDockedSlot: () => activeDockId() !== null,
+    registerDock,
     openManual: openPanel,
     openFromBanner: openPanel,
     dismiss,

@@ -20,6 +20,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  canDockWhatsNewInSidebar,
+  computeWhatsNewTopRightLayout,
   extractPreUpdateHighlights,
   extractPreUpdateReleaseUrl,
   openSafeWhatsNewUrl,
@@ -281,4 +283,47 @@ test('extractPreUpdateReleaseUrl pins to offered version, hides rolling tags, an
   );
   assert.equal(extractPreUpdateReleaseUrl({ version: '0.4.0', releaseUrl: null }), null);
   assert.equal(extractPreUpdateReleaseUrl(undefined), null);
+});
+
+test('canDockWhatsNewInSidebar docks only when measured list+dock room preserves minimum list height', () => {
+  assert.equal(canDockWhatsNewInSidebar(null), false);
+  assert.equal(canDockWhatsNewInSidebar(0), false);
+  assert.equal(canDockWhatsNewInSidebar(Number.NaN), false);
+  assert.equal(canDockWhatsNewInSidebar(180), false);
+  assert.equal(canDockWhatsNewInSidebar(212), true);
+  // Taller measured cards require proportionally more container height before docking.
+  assert.equal(canDockWhatsNewInSidebar(220, 130), false);
+  assert.equal(canDockWhatsNewInSidebar(234, 130), true);
+});
+
+test('computeWhatsNewTopRightLayout keeps floating card clear of title bar and inside viewport edges', () => {
+  assert.deepEqual(computeWhatsNewTopRightLayout({ windowWidth: 1280, windowHeight: 800 }), {
+    top: 64,
+    right: 24,
+    width: 356,
+  });
+  assert.deepEqual(
+    computeWhatsNewTopRightLayout({
+      windowWidth: 1024,
+      windowHeight: 768,
+      topOffset: 82,
+      rightInset: 24,
+      safeTop: 10,
+      safeRight: 6,
+    }),
+    { top: 92, right: 30, width: 356 },
+  );
+  // Compact narrow windows tighten right margin and never overflow the left edge.
+  const compact = computeWhatsNewTopRightLayout({ windowWidth: 320, windowHeight: 600 });
+  assert.deepEqual(compact, { top: 64, right: 12, width: 296 });
+  assert.ok(compact.width + compact.right * 2 <= 320);
+  // Short viewports clamp top offset so the card remains on screen.
+  assert.equal(
+    computeWhatsNewTopRightLayout({ windowWidth: 640, windowHeight: 200, topOffset: 82 }).top,
+    40,
+  );
+  assert.equal(
+    computeWhatsNewTopRightLayout({ windowWidth: 640, windowHeight: 120, topOffset: 82 }).top,
+    8,
+  );
 });

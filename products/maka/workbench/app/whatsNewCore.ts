@@ -161,3 +161,111 @@ export async function openSafeWhatsNewUrl(
     return false;
   }
 }
+
+export type WhatsNewBannerPlacement = 'sidebar' | 'top-right';
+
+/** Minimum scrollable list height preserved above the docked sidebar card (~3 rows). */
+export const WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT = 96;
+/** Initial vertical footprint (card + 8pt flex gap) before the card's first onLayout. */
+export const WHATS_NEW_SIDEBAR_CARD_ESTIMATE = 116;
+export const WHATS_NEW_SIDEBAR_DOCK_GAP = 8;
+
+export const WHATS_NEW_FLOATING_MAX_WIDTH = 356;
+export const WHATS_NEW_FLOATING_FALLBACK_WIDTH = 260;
+/** Matches macOS TOASTER_TOP (PANEL_INSET 8 + TITLE_BAR_HEIGHT 48 + 8). */
+export const WHATS_NEW_FLOATING_DEFAULT_TOP = 64;
+export const WHATS_NEW_FLOATING_DEFAULT_RIGHT = 24;
+export const WHATS_NEW_FLOATING_COMPACT_RIGHT = 12;
+export const WHATS_NEW_FLOATING_COMPACT_BREAKPOINT = 360;
+export const WHATS_NEW_FLOATING_MIN_TOP = 8;
+export const WHATS_NEW_FLOATING_HEIGHT_RESERVE = 160;
+
+/**
+ * Decides from the measured flexible list+dock container height whether docking leaves enough
+ * room for the scrollable list without overflowing the fixed sidebar footer.
+ */
+export function canDockWhatsNewInSidebar(
+  availableHeight: number | null | undefined,
+  measuredCardHeight = 0,
+): boolean {
+  if (
+    typeof availableHeight !== 'number' ||
+    !Number.isFinite(availableHeight) ||
+    availableHeight <= 0
+  ) {
+    return false;
+  }
+  const cardFootprint =
+    Number.isFinite(measuredCardHeight) && measuredCardHeight > 0
+      ? Math.ceil(measuredCardHeight) + WHATS_NEW_SIDEBAR_DOCK_GAP
+      : WHATS_NEW_SIDEBAR_CARD_ESTIMATE;
+  return (
+    availableHeight >=
+    WHATS_NEW_SIDEBAR_MIN_LIST_HEIGHT + Math.max(WHATS_NEW_SIDEBAR_CARD_ESTIMATE, cardFootprint)
+  );
+}
+
+export type WhatsNewTopRightLayoutInput = {
+  windowWidth: number;
+  windowHeight: number;
+  topOffset?: number;
+  rightInset?: number;
+  safeTop?: number;
+  safeRight?: number;
+};
+
+export type WhatsNewTopRightLayout = {
+  top: number;
+  right: number;
+  width: number;
+};
+
+export function computeWhatsNewTopRightLayout(
+  input: WhatsNewTopRightLayoutInput,
+): WhatsNewTopRightLayout {
+  const safeTop = Math.max(0, Number.isFinite(input.safeTop) ? Math.round(input.safeTop!) : 0);
+  const safeRight = Math.max(
+    0,
+    Number.isFinite(input.safeRight) ? Math.round(input.safeRight!) : 0,
+  );
+  const baseTop = Math.max(
+    0,
+    Number.isFinite(input.topOffset)
+      ? Math.round(input.topOffset!)
+      : WHATS_NEW_FLOATING_DEFAULT_TOP,
+  );
+  const baseRight = Math.max(
+    0,
+    Number.isFinite(input.rightInset)
+      ? Math.round(input.rightInset!)
+      : WHATS_NEW_FLOATING_DEFAULT_RIGHT,
+  );
+
+  const windowWidth = Number.isFinite(input.windowWidth) ? input.windowWidth : 0;
+  const windowHeight = Number.isFinite(input.windowHeight) ? input.windowHeight : 0;
+
+  const desiredTop = baseTop + safeTop;
+  const top =
+    windowHeight > 0
+      ? Math.min(
+          desiredTop,
+          Math.max(
+            WHATS_NEW_FLOATING_MIN_TOP,
+            Math.floor(windowHeight - WHATS_NEW_FLOATING_HEIGHT_RESERVE),
+          ),
+        )
+      : desiredTop;
+
+  const desiredRight = baseRight + safeRight;
+  const right =
+    windowWidth > 0 && windowWidth < WHATS_NEW_FLOATING_COMPACT_BREAKPOINT
+      ? Math.min(desiredRight, WHATS_NEW_FLOATING_COMPACT_RIGHT + safeRight)
+      : desiredRight;
+
+  const width =
+    windowWidth > 0
+      ? Math.min(WHATS_NEW_FLOATING_MAX_WIDTH, Math.max(0, Math.floor(windowWidth - right * 2)))
+      : WHATS_NEW_FLOATING_FALLBACK_WIDTH;
+
+  return { top, right, width };
+}

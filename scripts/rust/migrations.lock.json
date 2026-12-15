@@ -393,6 +393,10 @@
       "plugins/agent/state/migrations/0098_retire_pending_memories.sql": {
         "version": 98,
         "sha384": "14b1b3332ad28dc3b0815293f742e88fdd20d110061511c741714a1970079f18c57adbfcabfc5343fa0d9a8baac16529"
+      },
+      "plugins/agent/state/migrations/0100_catalog_sort_projection.sql": {
+        "version": 100,
+        "sha384": "e1b08289a62ba38c7a8bec4cef7c31d66209b121842a4fb885f46515086e04b805d0113e8c565c873d7a278922883b93"
       }
     },
     "checkpoint-repository": {
