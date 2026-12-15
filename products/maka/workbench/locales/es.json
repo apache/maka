@@ -4683,5 +4683,10 @@
   "That option is no longer valid.": "Esa opción ya no es válida.",
   "Your note is too long. Shorten it and try again.": "Tu nota es demasiado larga. Acórtala e inténtalo de nuevo.",
   "Could not submit your decision. Try again.": "No se pudo enviar tu decisión. Inténtalo de nuevo.",
-  "Highlights in {version}": "Novedades de {version}"
+  "Highlights in {version}": "Novedades de {version}",
+  "Toggle window": "Alternar ventana",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "Muestra u oculta la ventana de Maka con clic principal. Haz clic derecho o Control+clic para abrir el menú de abajo.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "Abre o cierra el Lanzador rápido con clic principal. Haz clic derecho o Control+clic para abrir el menú de abajo.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "Abre o cierra el Lanzador rápido con clic principal y abre el menú con clic secundario.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "Las herramientas rápidas están desactivadas, así que al hacer clic se abrirá el menú de abajo hasta que vuelvas a activarlas."
 }

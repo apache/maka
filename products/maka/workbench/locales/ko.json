@@ -4683,5 +4683,10 @@
   "That option is no longer valid.": "해당 옵션은 더 이상 유효하지 않습니다.",
   "Your note is too long. Shorten it and try again.": "메모가 너무 깁니다. 줄인 후 다시 시도하세요.",
   "Could not submit your decision. Try again.": "결정을 제출하지 못했습니다. 다시 시도하세요.",
-  "Highlights in {version}": "{version} 주요 변경 사항"
+  "Highlights in {version}": "{version} 주요 변경 사항",
+  "Toggle window": "창 전환",
+  "Show or hide the Maka window on primary click. Right-click or Control-click to open the menu below.": "기본 클릭 시 Maka 창을 표시하거나 숨깁니다. 오른쪽 클릭 또는 Control-클릭으로 아래 메뉴를 엽니다.",
+  "Toggle Quick launcher on primary click. Right-click or Control-click to open the menu below.": "기본 클릭 시 빠른 실행기를 열거나 닫습니다. 오른쪽 클릭 또는 Control-클릭으로 아래 메뉴를 엽니다.",
+  "Toggle Quick launcher on primary click and open the menu on secondary click.": "기본 클릭 시 빠른 실행기를 열거나 닫고 보조 클릭 시 메뉴를 엽니다.",
+  "Quick tools are turned off, so clicking opens the menu below until you turn them back on.": "빠른 도구가 꺼져 있어 다시 켤 때까지 클릭하면 아래 메뉴가 열립니다."
 }
