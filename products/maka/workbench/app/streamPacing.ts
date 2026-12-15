@@ -17,9 +17,6 @@
  * under the License.
  */
 
-export type StreamEffectKind = 'softEdge' | 'decode' | 'blurIn' | 'rise';
-export type StreamUnitKind = 'letter' | 'word' | 'phrase';
-
 export const STREAM_TOKENS = {
   speedCharsPerSec: 110,
   minSpeedRatio: 0.4,
@@ -27,30 +24,10 @@ export const STREAM_TOKENS = {
   rateSmoothing: 5,
   drainDurationSec: 0.3,
   reducedFadeMs: 150,
-  softEdge: {
-    edgeLetters: 18,
-    tint: 0,
-    hueSpanDeg: 140,
-    lightL: 0.62,
-    lightC: 0.21,
-    darkL: 0.8,
-    darkC: 0.15,
-  },
-  decode: {
-    tailLetters: 7,
-    flickerMs: 55,
-    strength: 0.48,
-  },
-  blurIn: {
-    durationMs: 400,
-    blurClearFraction: 0.6,
-    blurEm: 0.09,
-  },
-  rise: {
-    durationMs: 500,
-    distanceEm: 0.13,
-    blurEm: 0.06,
-  },
+  softEdge: { edgeLetters: 18 },
+  decode: { tailLetters: 7, flickerMs: 55, strength: 0.48 },
+  blurIn: { durationMs: 400 },
+  rise: { durationMs: 500, distanceEm: 0.13 },
   wait: {
     skipThresholdMs: 300,
     enterMs: 280,
@@ -72,8 +49,6 @@ export const THINKING_STREAM_PRESET = {
   unit: 'letter' as const,
   speed: STREAM_TOKENS.speedCharsPerSec,
   edge: STREAM_TOKENS.softEdge.edgeLetters,
-  tint: STREAM_TOKENS.softEdge.tint,
-  hueSpan: STREAM_TOKENS.softEdge.hueSpanDeg,
 };
 
 type FrameCallback = (nowMs: number) => boolean;
@@ -83,8 +58,7 @@ let frameHandle: number | null = null;
 
 function runSharedFrame(nowMs: number) {
   frameHandle = null;
-  const snapshot = [...frameSubscribers];
-  for (const cb of snapshot) {
+  for (const cb of [...frameSubscribers]) {
     if (!frameSubscribers.has(cb)) continue;
     let keep = false;
     try {
@@ -99,7 +73,6 @@ function runSharedFrame(nowMs: number) {
   }
 }
 
-/** Subscribes to the single page-wide animation-frame loop; stops when idle. */
 export function subscribeStreamFrame(cb: FrameCallback): () => void {
   frameSubscribers.add(cb);
   if (frameHandle === null) {
@@ -114,7 +87,6 @@ export function subscribeStreamFrame(cb: FrameCallback): () => void {
   };
 }
 
-/** Exact CSS cubic-bezier(0, 0, 0.2, 1) ease-out curve. */
 export function easeOutCubicBezier(x: number): number {
   const clamped = Math.max(0, Math.min(1, x));
   let t = clamped;
@@ -127,104 +99,44 @@ export function easeOutCubicBezier(x: number): number {
   return Math.max(0, Math.min(1, 3 * t * t - 2 * t * t * t));
 }
 
-const CJK_RE =
-  /[\u2e80-\u2fff\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]/;
-const CLOSING_PUNCT = new Set(Array.from(',.;:!?)]}\'"’”、。，；：！？》）】」』…'));
-const PHRASE_END = new Set(Array.from(',.;:!?，。；：！？'));
-
 export function isCjkChar(ch: string): boolean {
-  return CJK_RE.test(ch);
+  const cp = ch.codePointAt(0) ?? 0;
+  return (
+    (cp >= 0x2e80 && cp <= 0x2fff) ||
+    (cp >= 0x3040 && cp <= 0x30ff) ||
+    (cp >= 0x31f0 && cp <= 0x31ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xff66 && cp <= 0xff9f)
+  );
 }
 
-/** Next whole unit end index (UTF-16 index) in `text` starting at `start`. */
-export function nextStreamUnitEnd(
+function isCombiningMark(cp: number): boolean {
+  return (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  );
+}
+
+export function nextStreamLetterEnd(
   text: string,
   start: number,
-  unit: StreamUnitKind,
-  active: boolean,
 ): { end: number; chars: number } | null {
   if (start >= text.length) return null;
-  const cp = text.codePointAt(start)!;
-  const first = String.fromCodePoint(cp);
-  const firstLen = first.length;
-
-  if (unit === 'letter') {
-    let end = start + firstLen;
-    let chars = 1;
-    while (end < text.length) {
-      const ncp = text.codePointAt(end)!;
-      if ((ncp >= 0x0300 && ncp <= 0x036f) || (ncp >= 0xfe20 && ncp <= 0xfe2f)) {
-        end += String.fromCodePoint(ncp).length;
-        chars += 1;
-      } else break;
-    }
-    return { end, chars };
-  }
-
-  if (unit === 'word') {
-    if (/\s/.test(first)) {
-      let end = start;
-      let chars = 0;
-      while (end < text.length && /\s/.test(text[end]!)) {
-        end += 1;
-        chars += 1;
-      }
-      return { end, chars };
-    }
-    if (isCjkChar(first)) {
-      let end = start + firstLen;
-      let chars = 1;
-      while (end < text.length && CLOSING_PUNCT.has(text[end]!)) {
-        end += 1;
-        chars += 1;
-      }
-      return { end, chars };
-    }
-    let end = start;
-    let chars = 0;
-    while (end < text.length) {
-      const ch = String.fromCodePoint(text.codePointAt(end)!);
-      if (/\s/.test(ch) || isCjkChar(ch)) break;
-      end += ch.length;
-      chars += 1;
-    }
-    while (end < text.length && (text[end] === ' ' || text[end] === '\t')) {
-      end += 1;
-      chars += 1;
-    }
-    return { end, chars };
-  }
-
-  // Phrase: hold until punctuation or newline arrives while active.
-  let end = start;
-  let chars = 0;
-  let found = false;
+  const first = String.fromCodePoint(text.codePointAt(start)!);
+  let end = start + first.length;
+  let chars = 1;
   while (end < text.length) {
-    const chPos = end;
-    const ch = String.fromCodePoint(text.codePointAt(end)!);
-    end += ch.length;
+    const cp = text.codePointAt(end)!;
+    if (!isCombiningMark(cp)) break;
+    end += String.fromCodePoint(cp).length;
     chars += 1;
-    const numericSep =
-      (ch === '.' || ch === ',') &&
-      chPos > 0 &&
-      end < text.length &&
-      text[chPos - 1]! >= '0' &&
-      text[chPos - 1]! <= '9' &&
-      text[end]! >= '0' &&
-      text[end]! <= '9';
-    if ((!numericSep && PHRASE_END.has(ch)) || ch === '\n') {
-      while (
-        end < text.length &&
-        (CLOSING_PUNCT.has(text[end]!) || text[end] === ' ' || text[end] === '\t')
-      ) {
-        end += 1;
-        chars += 1;
-      }
-      found = true;
-      break;
-    }
   }
-  return found || !active ? { end, chars } : null;
+  return { end, chars };
 }
 
 const DECODE_WIDE = 'acenorsuvxz0235689=+*';
@@ -240,15 +152,6 @@ export function pickDecodeStandin(real: string, pos: number, tick: number): stri
   if (isCjkChar(real)) return DECODE_CJK[h % DECODE_CJK.length]!;
   if (DECODE_NARROW_SET.has(real)) return DECODE_NARROW[h % DECODE_NARROW.length]!;
   return DECODE_WIDE[h % DECODE_WIDE.length]!;
-}
-
-function srgbToLinear(v: number): number {
-  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-}
-
-function linearToSrgb(v: number): number {
-  const c = Math.max(0, Math.min(1, v));
-  return c <= 0.0031308 ? c * 12.92 : 1.055 * c ** (1 / 2.4) - 0.055;
 }
 
 export function parseHexRgb(color: string): [number, number, number] {
@@ -268,52 +171,9 @@ export function hexWithAlpha(color: string, alpha: number): string {
   return `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${aa.toFixed(3)})`;
 }
 
-function rgbToOklab(r: number, g: number, b: number): [number, number, number] {
-  const lr = srgbToLinear(r);
-  const lg = srgbToLinear(g);
-  const lb = srgbToLinear(b);
-  const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
-  const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
-  const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
-  return [
-    0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
-    1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
-    0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
-  ];
-}
-
-function oklabToRgbaCss(L: number, a: number, b: number, alpha: number): string {
-  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
-  const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
-  const s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3;
-  const r = Math.round(linearToSrgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s) * 255);
-  const g = Math.round(linearToSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s) * 255);
-  const bl = Math.round(linearToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s) * 255);
-  const aa = Math.max(0, Math.min(1, alpha));
-  return `rgba(${r}, ${g}, ${bl}, ${aa.toFixed(3)})`;
-}
-
-export function mixHexWithOklch(
-  baseHex: string,
-  L: number,
-  C: number,
-  hDeg: number,
-  mixWeight: number,
-  alpha: number,
-): string {
-  const [r, g, b] = parseHexRgb(baseHex);
-  const [bL, bA, bB] = rgbToOklab(r, g, b);
-  const rad = (hDeg * Math.PI) / 180;
-  const aA = C * Math.cos(rad);
-  const aB = C * Math.sin(rad);
-  const w = Math.max(0, Math.min(1, mixWeight));
-  return oklabToRgbaCss(bL + (L - bL) * w, bA + (aA - bA) * w, bB + (aB - bB) * w, alpha);
-}
-
 export interface PacerStepInput {
   raw: string;
   active: boolean;
-  unit: StreamUnitKind;
   speed: number;
   dtSec: number;
   nowMs: number;
@@ -333,9 +193,8 @@ export interface PacerStepResult {
 export function stepStreamPacer(input: PacerStepInput): PacerStepResult {
   let { shown, rate, carry, endedAtMs } = input;
   const backlog = input.raw.length - shown;
-  if (backlog <= 0) {
-    return { shown, rate, carry: 0, endedAtMs };
-  }
+  if (backlog <= 0) return { shown, rate, carry: 0, endedAtMs };
+
   const dt = Math.max(0.001, Math.min(0.05, input.dtSec));
   const speed = Math.max(20, Math.min(600, input.speed));
   if (input.active) {
@@ -352,9 +211,10 @@ export function stepStreamPacer(input: PacerStepInput): PacerStepResult {
     const target = Math.max(rate, backlog / budget);
     rate += (target - rate) * Math.min(1, dt * 12);
   }
+
   carry += rate * dt;
   while (shown < input.raw.length) {
-    const next = nextStreamUnitEnd(input.raw, shown, input.unit, input.active);
+    const next = nextStreamLetterEnd(input.raw, shown);
     if (!next) break;
     if (carry >= next.chars || (!input.active && carry >= 1)) {
       carry = Math.max(0, carry - next.chars);

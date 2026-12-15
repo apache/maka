@@ -19,17 +19,6 @@
 
 import type { CanvasRenderingContext2D } from 'nsh';
 
-function parseHexRgb(color: string): [number, number, number] {
-  const m = /^#([0-9a-f]{6})/i.exec(color.trim());
-  if (!m) return [0.08, 0.08, 0.08];
-  const hex = m[1]!;
-  return [
-    parseInt(hex.slice(0, 2), 16) / 255,
-    parseInt(hex.slice(2, 4), 16) / 255,
-    parseInt(hex.slice(4, 6), 16) / 255,
-  ];
-}
-
 export type AgentLoaderState = 'thinking' | 'working' | 'waiting' | 'done' | 'error';
 export type ActiveLoaderState = 'thinking' | 'working' | 'waiting';
 
@@ -53,7 +42,6 @@ export const LOADER_TOKENS = {
   shakeSettleSec: 0.75,
   leaveMarkMs: 160,
   returnLoaderMs: 240,
-  shimmerCycleMs: 2200,
   sizeRatio: 1.5,
   states: {
     thinking: { speed: 60, spin: 0, trail: 0.28, guide: 1.0 },
@@ -64,140 +52,100 @@ export const LOADER_TOKENS = {
 
 type Point = readonly [number, number];
 
-function easeOutCubic(t: number): number {
-  const c = Math.max(0, Math.min(1, t));
-  return 1 - (1 - c) ** 3;
+const TERMINAL_SETTLED_MS =
+  LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs + LOADER_TOKENS.shakeSettleSec * 1000;
+
+function parseHexRgb(color: string): [number, number, number] {
+  const m = /^#([0-9a-f]{6})/i.exec(color.trim());
+  if (!m) return [0.08, 0.08, 0.08];
+  const hex = m[1]!;
+  return [
+    parseInt(hex.slice(0, 2), 16) / 255,
+    parseInt(hex.slice(2, 4), 16) / 255,
+    parseInt(hex.slice(4, 6), 16) / 255,
+  ];
 }
 
-function resampleClosedCurve(raw: readonly Point[], count: number): Float32Array {
-  const n = raw.length;
+export function mixHexOpaque(surfaceHex: string, inkHex: string, weight: number): string {
+  const [sr, sg, sb] = parseHexRgb(surfaceHex);
+  const [ir, ig, ib] = parseHexRgb(inkHex);
+  const w = Math.max(0, Math.min(1, weight));
+  return `rgb(${Math.round((sr + (ir - sr) * w) * 255)}, ${Math.round((sg + (ig - sg) * w) * 255)}, ${Math.round((sb + (ib - sb) * w) * 255)})`;
+}
+
+const easeOutCubic = (t: number) => 1 - (1 - Math.max(0, Math.min(1, t))) ** 3;
+
+function buildNormalizedCurve(raw: readonly Point[], maxRadius: number): Float32Array {
+  let peakR = 0;
+  for (const [x, y] of raw) peakR = Math.max(peakR, Math.hypot(x, y));
+  const scale = peakR > 1e-6 ? maxRadius / peakR : 1;
+  const scaled: Point[] = raw.map(([x, y]) => [x * scale, y * scale]);
+
+  let topIdx = 0;
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < scaled.length; i++) {
+    const score = scaled[i]![1] + Math.abs(scaled[i]![0]) * 0.15;
+    if (score < best) {
+      best = score;
+      topIdx = i;
+    }
+  }
+  const n = scaled.length;
   const cum = new Float64Array(n + 1);
   let total = 0;
   for (let i = 0; i < n; i++) {
-    const a = raw[i]!;
-    const b = raw[(i + 1) % n]!;
+    const a = scaled[(topIdx + i) % n]!;
+    const b = scaled[(topIdx + i + 1) % n]!;
     total += Math.hypot(b[0] - a[0], b[1] - a[1]);
     cum[i + 1] = total;
   }
+  const count = LOADER_TOKENS.samples;
   const out = new Float32Array(count * 2);
   if (total <= 1e-6) return out;
   let seg = 0;
   for (let i = 0; i < count; i++) {
     const target = (i / count) * total;
     while (seg + 1 < n && cum[seg + 1]! < target) seg += 1;
-    const startDist = cum[seg]!;
-    const segLen = Math.max(1e-6, cum[seg + 1]! - startDist);
-    const u = (target - startDist) / segLen;
-    const a = raw[seg]!;
-    const b = raw[(seg + 1) % n]!;
+    const u = (target - cum[seg]!) / Math.max(1e-6, cum[seg + 1]! - cum[seg]!);
+    const a = scaled[(topIdx + seg) % n]!;
+    const b = scaled[(topIdx + seg + 1) % n]!;
     out[i * 2] = a[0] + (b[0] - a[0]) * u;
     out[i * 2 + 1] = a[1] + (b[1] - a[1]) * u;
   }
   return out;
 }
 
-function measureClosedLength(pts: Float32Array): number {
-  const count = pts.length / 2;
-  let total = 0;
-  for (let i = 0; i < count; i++) {
-    const j = (i + 1) % count;
-    total += Math.hypot(pts[j * 2]! - pts[i * 2]!, pts[j * 2 + 1]! - pts[i * 2 + 1]!);
-  }
-  return total;
-}
-
-function normalizeAndRotateTop(raw: Point[], maxRadius: number): Float32Array {
-  let peakR = 0;
-  for (const [x, y] of raw) {
-    const r = Math.hypot(x, y);
-    if (r > peakR) peakR = r;
-  }
-  const scale = peakR > 1e-6 ? maxRadius / peakR : 1;
-  const scaled: Point[] = raw.map(([x, y]) => [x * scale, y * scale]);
-
-  // Align index 0 to the top-most apex so every curve morphs clockwise without twist.
-  let topIdx = 0;
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < scaled.length; i++) {
-    const [x, y] = scaled[i]!;
-    const score = y + Math.abs(x) * 0.15;
-    if (score < bestScore) {
-      bestScore = score;
-      topIdx = i;
-    }
-  }
-  const rotated: Point[] = [];
-  for (let i = 0; i < scaled.length; i++) {
-    rotated.push(scaled[(topIdx + i) % scaled.length]!);
-  }
-  return resampleClosedCurve(rotated, LOADER_TOKENS.samples);
-}
-
-// Maka Origami family:
-// - thinking: 4-lobe rounded Maka origami star echoing peak & valley geometry
-// - working: lively 5-petal hypotrochoid ribbon knot (spins briskly while working)
-// - waiting: calm superellipse rounded diamond ring
-function buildThinkingCurve(): Float32Array {
-  const steps = 480;
-  const pts: Point[] = [];
-  for (let i = 0; i < steps; i++) {
-    const theta = -Math.PI / 2 + (i / steps) * Math.PI * 2;
-    const r =
-      20.6 + 4.8 * Math.cos(4 * (theta + Math.PI / 2)) - 0.9 * Math.cos(8 * (theta + Math.PI / 2));
-    pts.push([r * Math.cos(theta), r * Math.sin(theta)]);
-  }
-  return normalizeAndRotateTop(pts, 25.6);
-}
-
-function buildWorkingCurve(): Float32Array {
-  const steps = 720;
-  const pts: Point[] = [];
-  // 5-lobe hypotrochoid (R=5, r=3, d=4.2) with playful star-knot loops within radius 25.8.
-  const R = 5;
-  const r = 3;
-  const d = 4.2;
-  const period = Math.PI * 6;
-  for (let i = 0; i < steps; i++) {
-    const t = (i / steps) * period;
-    const x = (R - r) * Math.cos(t) + d * Math.cos(((R - r) / r) * t);
-    const y = (R - r) * Math.sin(t) - d * Math.sin(((R - r) / r) * t);
-    // Orient clockwise in y-down space with a petal apex at 12 o'clock.
-    pts.push([-y, -x]);
-  }
-  return normalizeAndRotateTop(pts, 25.8);
-}
-
-function buildWaitingCurve(): Float32Array {
-  const steps = 480;
-  const pts: Point[] = [];
-  const n = 2.6;
-  const inv = 2 / n;
-  for (let i = 0; i < steps; i++) {
-    const theta = -Math.PI / 2 + (i / steps) * Math.PI * 2;
-    const c = Math.cos(theta);
-    const s = Math.sin(theta);
-    const x = Math.sign(c) * Math.abs(c) ** inv;
-    const y = Math.sign(s) * Math.abs(s) ** inv;
-    pts.push([x, y]);
-  }
-  return normalizeAndRotateTop(pts, 22.8);
-}
-
 const CURVES: Record<ActiveLoaderState, Float32Array> = {
-  thinking: buildThinkingCurve(),
-  working: buildWorkingCurve(),
-  waiting: buildWaitingCurve(),
+  thinking: buildNormalizedCurve(
+    Array.from({ length: 480 }, (_, i): Point => {
+      const a = -Math.PI / 2 + (i / 480) * Math.PI * 2;
+      const r =
+        20.6 + 4.8 * Math.cos(4 * (a + Math.PI / 2)) - 0.9 * Math.cos(8 * (a + Math.PI / 2));
+      return [r * Math.cos(a), r * Math.sin(a)];
+    }),
+    25.6,
+  ),
+  working: buildNormalizedCurve(
+    Array.from({ length: 720 }, (_, i): Point => {
+      const t = (i / 720) * Math.PI * 6;
+      const x = 2 * Math.cos(t) + 4.2 * Math.cos((2 / 3) * t);
+      const y = 2 * Math.sin(t) - 4.2 * Math.sin((2 / 3) * t);
+      // Orient clockwise in y-down space with a petal apex at 12 o'clock.
+      return [-y, -x];
+    }),
+    25.8,
+  ),
+  waiting: buildNormalizedCurve(
+    Array.from({ length: 480 }, (_, i): Point => {
+      const a = -Math.PI / 2 + (i / 480) * Math.PI * 2;
+      const inv = 2 / 2.6;
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return [Math.sign(c) * Math.abs(c) ** inv, Math.sign(s) * Math.abs(s) ** inv];
+    }),
+    22.8,
+  ),
 };
-
-export function mixHexOpaque(surfaceHex: string, inkHex: string, weight: number): string {
-  const [sr, sg, sb] = parseHexRgb(surfaceHex);
-  const [ir, ig, ib] = parseHexRgb(inkHex);
-  const w = Math.max(0, Math.min(1, weight));
-  const r = Math.round((sr + (ir - sr) * w) * 255);
-  const g = Math.round((sg + (ig - sg) * w) * 255);
-  const b = Math.round((sb + (ib - sb) * w) * 255);
-  return `rgb(${r}, ${g}, ${b})`;
-}
 
 export interface AgentLoaderEngine {
   state: AgentLoaderState;
@@ -212,9 +160,7 @@ export interface AgentLoaderEngine {
   spin: number;
   trail: number;
   guide: number;
-  /** Progress since entering done/error, or null when active. */
   terminalElapsedMs: number | null;
-  /** Mark fade-out timer when leaving done/error back into an active state. */
   leavingMark: { kind: 'done' | 'error'; elapsedMs: number } | null;
   loaderAlpha: number;
   lastNowMs: number | null;
@@ -239,9 +185,7 @@ export function createAgentLoaderEngine(initial: AgentLoaderState): AgentLoaderE
     spin: terminal ? 0 : cfg.spin,
     trail: cfg.trail,
     guide: terminal ? 0 : cfg.guide,
-    terminalElapsedMs: terminal
-      ? LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs + LOADER_TOKENS.shakeSettleSec * 1000
-      : null,
+    terminalElapsedMs: terminal ? TERMINAL_SETTLED_MS : null,
     leavingMark: null,
     loaderAlpha: terminal ? 0 : 1,
     lastNowMs: null,
@@ -259,8 +203,7 @@ export function setAgentLoaderState(
 
   if (reducedMotion) {
     if (next === 'done' || next === 'error') {
-      engine.terminalElapsedMs =
-        LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs + LOADER_TOKENS.shakeSettleSec * 1000;
+      engine.terminalElapsedMs = TERMINAL_SETTLED_MS;
       engine.leavingMark = null;
       engine.loaderAlpha = 0;
       engine.speed = 0;
@@ -292,11 +235,10 @@ export function setAgentLoaderState(
     return;
   }
 
-  // Transitioning to an active state (thinking / working / waiting).
+  engine.activeShape = next;
   if (prev === 'done' || prev === 'error') {
     engine.leavingMark = { kind: prev, elapsedMs: 0 };
     engine.terminalElapsedMs = null;
-    engine.activeShape = next;
     const curve = CURVES[next];
     engine.fromCurve.set(curve);
     engine.toCurve.set(curve);
@@ -308,17 +250,11 @@ export function setAgentLoaderState(
     return;
   }
 
-  // Morph smoothly from current interpolated curve to target active shape.
-  engine.activeShape = next;
   engine.fromCurve.set(engine.currentCurve);
   engine.toCurve.set(CURVES[next]);
   engine.morphMs = 0;
 }
 
-/**
- * Advances the loader state by one animation frame. Returns false once a
- * terminal Done/Error mark has completely settled so the shared rAF can stop.
- */
 export function stepAgentLoader(
   engine: AgentLoaderEngine,
   nowMs: number,
@@ -335,8 +271,10 @@ export function stepAgentLoader(
   engine.lastNowMs = nowMs;
 
   const isTerminal = engine.state === 'done' || engine.state === 'error';
-  const rateFactor = engine.state === 'error' ? 16 : engine.state === 'done' ? 4 : 7;
-  const follow = Math.min(1, dt * rateFactor);
+  const follow = Math.min(
+    1,
+    dt * (engine.state === 'error' ? 16 : engine.state === 'done' ? 4 : 7),
+  );
 
   if (isTerminal) {
     engine.speed += (0 - engine.speed) * follow;
@@ -350,7 +288,6 @@ export function stepAgentLoader(
     engine.spin += (cfg.spin - engine.spin) * follow;
     engine.trail += (cfg.trail - engine.trail) * follow;
     engine.guide += (cfg.guide - engine.guide) * follow;
-
     if (engine.loaderAlpha < 1) {
       engine.loaderAlpha = Math.min(
         1,
@@ -359,32 +296,29 @@ export function stepAgentLoader(
     }
     if (engine.leavingMark) {
       engine.leavingMark.elapsedMs += dt * 1000;
-      if (engine.leavingMark.elapsedMs >= LOADER_TOKENS.leaveMarkMs) {
-        engine.leavingMark = null;
-      }
+      if (engine.leavingMark.elapsedMs >= LOADER_TOKENS.leaveMarkMs) engine.leavingMark = null;
     }
   }
 
-  // Blend curve points over morphMs.
   if (engine.morphMs < LOADER_TOKENS.morphMs) {
     engine.morphMs = Math.min(LOADER_TOKENS.morphMs, engine.morphMs + dt * 1000);
     const e = easeOutCubic(engine.morphMs / LOADER_TOKENS.morphMs);
-    const from = engine.fromCurve;
-    const to = engine.toCurve;
-    const cur = engine.currentCurve;
-    for (let i = 0; i < cur.length; i++) {
-      cur[i] = from[i]! + (to[i]! - from[i]!) * e;
-    }
+    const { fromCurve: from, toCurve: to, currentCurve: cur } = engine;
+    for (let i = 0; i < cur.length; i++) cur[i] = from[i]! + (to[i]! - from[i]!) * e;
   }
 
-  // Advance head by arc length and rotate smoothly.
   if (engine.loaderAlpha > 0.001) {
-    const curveLen = Math.max(1, measureClosedLength(engine.currentCurve));
-    engine.headU = (engine.headU + (engine.speed * dt) / curveLen) % 1;
+    const pts = engine.currentCurve;
+    const count = LOADER_TOKENS.samples;
+    let curveLen = 0;
+    for (let i = 0; i < count; i++) {
+      const j = (i + 1) % count;
+      curveLen += Math.hypot(pts[j * 2]! - pts[i * 2]!, pts[j * 2 + 1]! - pts[i * 2 + 1]!);
+    }
+    engine.headU = (engine.headU + (engine.speed * dt) / Math.max(1, curveLen)) % 1;
     if (Math.abs(engine.spin) > 1e-4) {
       engine.angle = (engine.angle + engine.spin * dt) % (Math.PI * 2);
     } else if (Math.abs(engine.angle) > 1e-4) {
-      // Ease angle smoothly back to upright 0 when leaving spinning Working state.
       let diff = -engine.angle;
       if (diff > Math.PI) diff -= Math.PI * 2;
       if (diff < -Math.PI) diff += Math.PI * 2;
@@ -394,12 +328,11 @@ export function stepAgentLoader(
   }
 
   if (isTerminal) {
-    const elapsed = engine.terminalElapsedMs ?? 0;
     const totalMs =
       engine.state === 'error'
-        ? LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs + LOADER_TOKENS.shakeSettleSec * 1000
+        ? TERMINAL_SETTLED_MS
         : LOADER_TOKENS.writeDelayMs + LOADER_TOKENS.writeMs;
-    if (elapsed >= totalMs && engine.loaderAlpha <= 0.001) {
+    if ((engine.terminalElapsedMs ?? 0) >= totalMs && engine.loaderAlpha <= 0.001) {
       engine.lastNowMs = null;
       return false;
     }
@@ -407,38 +340,9 @@ export function stepAgentLoader(
   return true;
 }
 
-function drawTick(ctx: CanvasRenderingContext2D, progress: number, color: string): void {
-  const p = Math.max(0, Math.min(1, progress));
-  if (p <= 0) return;
-  const x0 = 17;
-  const y0 = 33;
-  const x1 = 27;
-  const y1 = 43;
-  const x2 = 47;
-  const y2 = 22;
-  const len1 = Math.hypot(x1 - x0, y1 - y0);
-  const len2 = Math.hypot(x2 - x1, y2 - y1);
-  const drawn = p * (len1 + len2);
-
-  ctx.strokeStyle = color;
-  ctx.lineWidth = LOADER_TOKENS.markWidth;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.beginPath();
-  ctx.moveTo(x0, y0);
-  if (drawn <= len1) {
-    const u = drawn / len1;
-    ctx.lineTo(x0 + (x1 - x0) * u, y0 + (y1 - y0) * u);
-  } else {
-    ctx.lineTo(x1, y1);
-    const u = Math.min(1, (drawn - len1) / len2);
-    ctx.lineTo(x1 + (x2 - x1) * u, y1 + (y2 - y1) * u);
-  }
-  ctx.stroke();
-}
-
-function drawCross(
+function drawMark(
   ctx: CanvasRenderingContext2D,
+  kind: 'done' | 'error',
   progress: number,
   shakeDx: number,
   color: string,
@@ -449,18 +353,33 @@ function drawCross(
   ctx.lineWidth = LOADER_TOKENS.markWidth;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-
+  if (kind === 'done') {
+    const len1 = Math.hypot(10, 10);
+    const len2 = Math.hypot(20, -21);
+    const drawn = p * (len1 + len2);
+    ctx.beginPath();
+    ctx.moveTo(17, 33);
+    if (drawn <= len1) {
+      const u = drawn / len1;
+      ctx.lineTo(17 + 10 * u, 33 + 10 * u);
+    } else {
+      ctx.lineTo(27, 43);
+      const u = Math.min(1, (drawn - len1) / len2);
+      ctx.lineTo(27 + 20 * u, 43 - 21 * u);
+    }
+    ctx.stroke();
+    return;
+  }
   const p1 = Math.min(1, p * 2);
   ctx.beginPath();
   ctx.moveTo(21 + shakeDx, 21);
-  ctx.lineTo(21 + (43 - 21) * p1 + shakeDx, 21 + (43 - 21) * p1);
+  ctx.lineTo(21 + 22 * p1 + shakeDx, 21 + 22 * p1);
   ctx.stroke();
-
   if (p > 0.5) {
     const p2 = Math.min(1, (p - 0.5) * 2);
     ctx.beginPath();
     ctx.moveTo(43 + shakeDx, 21);
-    ctx.lineTo(43 + (21 - 43) * p2 + shakeDx, 21 + (43 - 21) * p2);
+    ctx.lineTo(43 - 22 * p2 + shakeDx, 21 + 22 * p2);
     ctx.stroke();
   }
 }
@@ -482,7 +401,6 @@ export function drawAgentLoader(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // 1. Active / fading closed curve with opaque surface-to-ink mixed trail.
   if (engine.loaderAlpha > 0.005) {
     const pts = engine.currentCurve;
     const count = LOADER_TOKENS.samples;
@@ -490,15 +408,11 @@ export function drawAgentLoader(
     const sinA = Math.sin(engine.angle);
     const px = (i: number) => {
       const idx = ((i % count) + count) % count;
-      const x = pts[idx * 2]!;
-      const y = pts[idx * 2 + 1]!;
-      return cx + x * cosA - y * sinA;
+      return cx + pts[idx * 2]! * cosA - pts[idx * 2 + 1]! * sinA;
     };
     const py = (i: number) => {
       const idx = ((i % count) + count) % count;
-      const x = pts[idx * 2]!;
-      const y = pts[idx * 2 + 1]!;
-      return cy + x * sinA + y * cosA;
+      return cy + pts[idx * 2]! * sinA + pts[idx * 2 + 1]! * cosA;
     };
 
     const guideTone = LOADER_TOKENS.guideTone * engine.guide * engine.loaderAlpha;
@@ -506,14 +420,11 @@ export function drawAgentLoader(
     ctx.lineWidth = LOADER_TOKENS.guideWidth;
     ctx.beginPath();
     ctx.moveTo(px(0), py(0));
-    for (let i = 1; i < count; i++) {
-      ctx.lineTo(px(i), py(i));
-    }
+    for (let i = 1; i < count; i++) ctx.lineTo(px(i), py(i));
     ctx.closePath();
     ctx.stroke();
 
     if (reducedMotion) {
-      // Static resting head at the top apex.
       ctx.strokeStyle = mixHexOpaque(surfaceHex, inkHex, engine.loaderAlpha);
       ctx.lineWidth = LOADER_TOKENS.headWidth;
       ctx.beginPath();
@@ -522,61 +433,51 @@ export function drawAgentLoader(
       ctx.stroke();
     } else {
       const trailSamples = Math.max(8, Math.round(count * engine.trail));
-      const headFloat = engine.headU * count;
-      const tailStart = headFloat - trailSamples;
+      const tailStart = engine.headU * count - trailSamples;
       for (let step = 0; step < trailSamples; step++) {
         const s = (step + 1) / trailSamples;
         const i0 = Math.floor(tailStart + step);
-        const i1 = i0 + 1;
         const rawTone =
           (LOADER_TOKENS.guideTone + (1 - LOADER_TOKENS.guideTone) * s ** LOADER_TOKENS.fadeCurve) *
           (0.6 + 0.4 * engine.guide);
-        const tone = Math.max(guideTone, Math.min(1, rawTone * engine.loaderAlpha));
-        ctx.strokeStyle = mixHexOpaque(surfaceHex, inkHex, tone);
+        ctx.strokeStyle = mixHexOpaque(
+          surfaceHex,
+          inkHex,
+          Math.max(guideTone, Math.min(1, rawTone * engine.loaderAlpha)),
+        );
         ctx.lineWidth =
           LOADER_TOKENS.guideWidth +
           (LOADER_TOKENS.headWidth - LOADER_TOKENS.guideWidth) * s ** LOADER_TOKENS.widthCurve;
         ctx.beginPath();
         ctx.moveTo(px(i0), py(i0));
-        ctx.lineTo(px(i1), py(i1));
+        ctx.lineTo(px(i0 + 1), py(i0 + 1));
         ctx.stroke();
       }
     }
   }
 
-  // 2. Terminal Done / Error mark (stroke-by-stroke write + cross shake).
   if (engine.state === 'done' || engine.state === 'error') {
     const elapsed = engine.terminalElapsedMs ?? 0;
     const writeProgress = reducedMotion
       ? 1
       : easeOutCubic((elapsed - LOADER_TOKENS.writeDelayMs) / LOADER_TOKENS.writeMs);
     if (writeProgress > 0) {
-      const color = mixHexOpaque(surfaceHex, inkHex, 1);
-      if (engine.state === 'done') {
-        drawTick(ctx, writeProgress, color);
-      } else {
-        const shakeElapsedSec = Math.max(
-          0,
-          (elapsed - LOADER_TOKENS.writeDelayMs - LOADER_TOKENS.writeMs) / 1000,
-        );
-        const shakeDx =
-          reducedMotion || shakeElapsedSec <= 0
-            ? 0
-            : LOADER_TOKENS.shakeAmp *
-              Math.sin(2 * Math.PI * LOADER_TOKENS.shakeFreqHz * shakeElapsedSec) *
-              Math.exp(-LOADER_TOKENS.shakeDecay * shakeElapsedSec);
-        drawCross(ctx, writeProgress, shakeDx, color);
-      }
+      const shakeSec = Math.max(
+        0,
+        (elapsed - LOADER_TOKENS.writeDelayMs - LOADER_TOKENS.writeMs) / 1000,
+      );
+      const shakeDx =
+        engine.state === 'error' && !reducedMotion && shakeSec > 0
+          ? LOADER_TOKENS.shakeAmp *
+            Math.sin(2 * Math.PI * LOADER_TOKENS.shakeFreqHz * shakeSec) *
+            Math.exp(-LOADER_TOKENS.shakeDecay * shakeSec)
+          : 0;
+      drawMark(ctx, engine.state, writeProgress, shakeDx, mixHexOpaque(surfaceHex, inkHex, 1));
     }
   } else if (engine.leavingMark) {
     const fade = Math.max(0, 1 - engine.leavingMark.elapsedMs / LOADER_TOKENS.leaveMarkMs);
     if (fade > 0.01) {
-      const color = mixHexOpaque(surfaceHex, inkHex, fade);
-      if (engine.leavingMark.kind === 'done') {
-        drawTick(ctx, 1, color);
-      } else {
-        drawCross(ctx, 1, 0, color);
-      }
+      drawMark(ctx, engine.leavingMark.kind, 1, 0, mixHexOpaque(surfaceHex, inkHex, fade));
     }
   }
 

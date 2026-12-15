@@ -1572,7 +1572,6 @@ struct Cx {
     stream_block_start: Option<Memo<usize>>,
     stream_frame: Option<super::stream::RevealFrame>,
     stream_offset: std::cell::Cell<usize>,
-    stream_font_size: std::cell::Cell<f32>,
 }
 
 impl Cx {
@@ -1619,7 +1618,6 @@ impl Cx {
             stream_block_start: None,
             stream_frame: None,
             stream_offset: std::cell::Cell::new(0),
-            stream_font_size: std::cell::Cell::new(BODY_SIZE),
         }
     }
 
@@ -1638,7 +1636,6 @@ impl Cx {
         next.stream_block_start = self.stream_block_start;
         next.stream_frame = self.stream_frame;
         next.stream_offset = std::cell::Cell::new(self.stream_offset.get());
-        next.stream_font_size = std::cell::Cell::new(self.stream_font_size.get());
         next
     }
 
@@ -3058,11 +3055,9 @@ impl Cx {
                         .into_element();
                 }
                 let h = Heading::of(*level);
-                let prev_size = self.stream_font_size.replace(h.size);
                 let el = self.with_line(h.size * h.line, || {
                     aligned(self.paragraph(content, key, tail), *align)
                 });
-                self.stream_font_size.set(prev_size);
                 let el = el
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(h.size))
@@ -4040,13 +4035,7 @@ impl Cx {
                 if let Some(frame) = self.stream_frame {
                     let offset = self.stream_offset.get();
                     self.stream_offset.set(offset + t.chars().count());
-                    super::stream::render_stream_text(
-                        &self.stream,
-                        frame,
-                        offset,
-                        t,
-                        self.stream_font_size.get(),
-                    )
+                    super::stream::render_stream_text(&self.stream, frame, offset, t)
                 } else {
                     text(t.clone()).into_element()
                 }
@@ -4138,7 +4127,6 @@ impl Cx {
                         frame,
                         offset,
                         code,
-                        CODE_SIZE,
                     ))
                 } else {
                     text(code.clone())

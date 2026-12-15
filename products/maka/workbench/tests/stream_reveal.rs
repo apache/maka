@@ -79,7 +79,9 @@ fn start_demo(reduce_motion: bool) -> nsh_testing::Headless {
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     };
     config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
-    nsh_testing::Headless::start(config).unwrap()
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.pause_clock().unwrap();
+    app
 }
 
 #[test]
@@ -115,9 +117,7 @@ fn wait_skips_fast_first_chunk_and_stream_surfaces_settle_cleanly() {
     app.wait_for("text:/steady pace/").unwrap();
     app.wait_for("text:/const target/").unwrap();
     app.wait_for("text:/Blur in/").unwrap();
-    app.wait_for("text:/Smooth Paced AI Streaming/").unwrap();
     app.wait_for("text:/settled=true/").unwrap();
-    app.wait_for("text:/reduced motion/").unwrap();
 
     // Once settled, no inline animation attachment placeholders (U+FFFC) remain.
     let settled_texts = app.screen().texts();

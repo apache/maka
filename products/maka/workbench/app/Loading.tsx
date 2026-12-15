@@ -881,7 +881,6 @@ export function ThinkingPeek(props: { text(): string; inset?: number; active?: (
           text={tailText}
           active={() => props.active?.() ?? true}
           effect="softEdge"
-          unit="letter"
           color={() => C.muted}
           style={{ ...captionTextStyle, lineHeight: PEEK_LINE, userSelect: 'none' }}
         />

@@ -35,78 +35,47 @@ use nsh_core::{
 use super::document::{Block, Inline};
 use crate::theme::theme;
 
-/// Visual transition applied to newly revealed units while streaming.
+/// Visual transition applied to newly revealed streamed text units.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
 pub enum StreamEffect {
-    /// Leading letters mix toward an OKLCH coral-violet-blue edge in OKLab.
+    /// Leading letters fade smoothly in pure ink across the active edge.
     SoftEdge,
-    /// Trailing letters briefly cycle through width-matched stand-in glyphs.
-    Decode,
     /// Units fade smoothly in place on native text runs without reflow.
     #[default]
     BlurIn,
-    /// Phrases rise into place while opacity and a gentle blur clear.
-    Rise,
 }
 
-/// Granularity at which buffered text is released to the screen.
+/// Granularity at which buffered streamed text is released onto the screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
 pub enum StreamUnit {
-    /// One character (keeping combining marks with their base character).
+    /// Reveal one grapheme-safe character at a time.
     #[default]
     Letter,
-    /// Up to the next space; CJK releases one character with closing punctuation.
+    /// Reveal one space-delimited word (or single CJK character with closing punctuation).
     Word,
-    /// Grouped up to and including the next sentence/clause punctuation.
-    Phrase,
 }
 
-/// Streaming pace and transition settings for [`super::TextView`].
+/// Configuration for paced streaming text reveal in [`super::TextView`].
 #[derive(Debug, Clone, Copy, PartialEq, JsObject)]
 pub struct StreamReveal {
-    /// True while the upstream stream is still delivering chunks. When this
-    /// turns false, buffered text finishes within ~0.3s and effects clear.
+    /// Whether new chunks are still arriving; when false, buffered text drains within ~0.3s.
     #[prop(default)]
     pub active: bool,
-    /// Visual effect for newly revealed units.
+    /// Visual reveal transition for active trailing units.
     #[prop(default)]
     pub effect: StreamEffect,
-    /// Unit granularity released from the pacing buffer.
+    /// Unit granularity released per animation step.
     #[prop(default)]
     pub unit: StreamUnit,
-    /// Baseline reveal speed in characters per second (default 110).
+    /// Baseline pacing speed in characters per second.
     #[prop(default = 110.0)]
     pub speed: f32,
-    /// Soft edge length in letters (default 18).
+    /// Soft-edge trailing fade width in characters.
     #[prop(default = 18.0)]
     pub edge: f32,
-    /// Soft edge OKLab tint strength 0..1 (default 0.0 for pure ink).
-    #[prop(default = 0.0)]
-    pub tint: f32,
-    /// Soft edge hue sweep in degrees (default 140).
-    #[prop(default = 140.0)]
-    pub hue_span: f32,
-    /// Decode stand-in tail length in letters (default 7).
-    #[prop(default = 7.0)]
-    pub tail: f32,
-    /// Decode glyph flicker interval in milliseconds (default 55).
-    #[prop(default = 55.0)]
-    pub flicker_ms: f32,
-    /// Decode stand-in opacity strength 0..1 (default 0.55).
-    #[prop(default = 0.55)]
-    pub strength: f32,
-    /// Blur-in duration in milliseconds (default 400).
+    /// Fade-in duration in milliseconds for `StreamEffect::BlurIn`.
     #[prop(default = 400.0)]
     pub blur_duration_ms: f32,
-    /// Rise duration in milliseconds (default 500).
-    #[prop(default = 500.0)]
-    pub rise_duration_ms: f32,
-    /// Rise initial vertical offset in em (default 0.13, ~2px at 16px).
-    #[prop(default = 0.13)]
-    pub rise_em: f32,
-    /// Rise initial blur radius in em (default 0.06, ~1px at 16px).
-    #[prop(default = 0.06)]
-    pub rise_blur_em: f32,
 }
 
 impl Default for StreamReveal {
@@ -117,21 +86,11 @@ impl Default for StreamReveal {
             unit: StreamUnit::Letter,
             speed: 110.0,
             edge: 18.0,
-            tint: 0.0,
-            hue_span: 140.0,
-            tail: 7.0,
-            flicker_ms: 55.0,
-            strength: 0.55,
             blur_duration_ms: 400.0,
-            rise_duration_ms: 500.0,
-            rise_em: 0.13,
-            rise_blur_em: 0.06,
         }
     }
 }
 
-/// Shared single animation-frame clock for all active streaming TextViews.
-/// Stops scheduling frames automatically once every subscriber settles.
 struct StreamClock {
     next_id: u64,
     subscribers: Vec<(u64, Owner, Rc<dyn Fn(f64) -> bool>)>,
@@ -256,7 +215,6 @@ thread_local! {
     static STREAM_CLOCK: RefCell<StreamClock> = RefCell::new(StreamClock::new());
 }
 
-/// Frame snapshot consumed only by active trailing blocks of a TextView.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct RevealFrame {
     pub now_ms: f64,
@@ -309,31 +267,28 @@ impl StreamInner {
 
     fn max_effect_duration_ms(cfg: StreamReveal, reduced: bool) -> f64 {
         if reduced {
-            return 150.0;
-        }
-        match cfg.effect {
-            StreamEffect::BlurIn => cfg.blur_duration_ms.max(1.0) as f64,
-            StreamEffect::Rise => cfg.rise_duration_ms.max(1.0) as f64,
-            StreamEffect::SoftEdge | StreamEffect::Decode => 0.0,
+            150.0
+        } else {
+            match cfg.effect {
+                StreamEffect::BlurIn => cfg.blur_duration_ms.max(1.0) as f64,
+                StreamEffect::SoftEdge => 0.0,
+            }
         }
     }
 
     fn front_clear_distance(cfg: StreamReveal, reduced: bool) -> f64 {
         if reduced {
-            return 0.0;
-        }
-        match cfg.effect {
-            StreamEffect::SoftEdge => {
-                let edge = cfg.edge.max(1.0) as f64;
-                if cfg.tint <= 0.001 { edge } else { 2.4 * edge }
+            0.0
+        } else {
+            match cfg.effect {
+                StreamEffect::SoftEdge => cfg.edge.max(1.0) as f64,
+                StreamEffect::BlurIn => 0.0,
             }
-            StreamEffect::Decode => cfg.tail.max(1.0) as f64,
-            StreamEffect::BlurIn | StreamEffect::Rise => 0.0,
         }
     }
 
     fn is_front_driven(effect: StreamEffect, reduced: bool) -> bool {
-        !reduced && matches!(effect, StreamEffect::SoftEdge | StreamEffect::Decode)
+        !reduced && matches!(effect, StreamEffect::SoftEdge)
     }
 
     fn birth_time(&mut self, key: usize, end_offset: usize, now_ms: f64) -> f64 {
@@ -386,18 +341,13 @@ impl StreamInner {
     }
 }
 
-/// Controller owned by a single [`super::TextView`] instance.
 #[derive(Clone)]
 pub(super) struct StreamController {
     inner: Rc<RefCell<StreamInner>>,
     wake: Rc<dyn Fn()>,
-    /// Paced Markdown slice fed to the incremental parser.
     pub markdown: Signal<Option<SharedString>>,
-    /// Active animation frame snapshot; `None` when fully settled or disabled.
     pub frame: Signal<Option<RevealFrame>>,
-    /// Screen-reader busy flag while streaming or draining.
     pub busy: Signal<bool>,
-    /// Flips to true once when a streaming reply finishes and its final document is live.
     pub announced: Signal<bool>,
 }
 
@@ -448,7 +398,6 @@ impl StreamController {
 
             let speed = cfg.speed.clamp(20.0, 600.0) as f64;
             let mut advanced_markdown: Option<SharedString> = None;
-            let mut blocked_on_phrase = false;
 
             if backlog_chars > 0.0 {
                 if cfg.active {
@@ -467,9 +416,8 @@ impl StreamController {
 
                 while released_bytes < raw_len {
                     let Some((unit_end, unit_chars)) =
-                        next_unit_end(&st.raw, released_bytes, cfg.unit, cfg.active)
+                        next_unit_end(&st.raw, released_bytes, cfg.unit)
                     else {
-                        blocked_on_phrase = true;
                         break;
                     };
                     if st.carry >= unit_chars as f64 || (!cfg.active && st.carry >= 1.0) {
@@ -493,10 +441,10 @@ impl StreamController {
             let is_front = StreamInner::is_front_driven(cfg.effect, reduced);
             let clear_dist = StreamInner::front_clear_distance(cfg, reduced);
             let target_front = st.doc_visible_chars as f64 + clear_dist;
-            let releasable_backlog = st.shown_bytes < raw_len && !blocked_on_phrase;
+            let has_backlog = st.shown_bytes < raw_len;
 
             if is_front
-                && !releasable_backlog
+                && !has_backlog
                 && !st.parse_pending
                 && st.awaiting_render_frames == 0
                 && st.front_chars < target_front
@@ -508,7 +456,7 @@ impl StreamController {
             st.prune_settled(cfg, now_ms, reduced);
 
             let awaiting_render = st.awaiting_render_frames > 0;
-            let effects_active = releasable_backlog
+            let effects_active = has_backlog
                 || st.parse_pending
                 || awaiting_render
                 || if is_front {
@@ -748,7 +696,7 @@ impl StreamController {
                 }
             } else if st.config.is_some() {
                 // Worker publishes parsed document before clearing pending; advance
-                // front_chars immediately so front-driven effects stay visible mid-stream.
+                // front_chars immediately so SoftEdge stays visible mid-stream.
                 if total_visible_chars > prev_chars {
                     if st.settled_before >= prev_chars
                         || st.front_chars < total_visible_chars as f64
@@ -781,7 +729,6 @@ impl StreamController {
     }
 }
 
-/// Counts visible characters inside a block so each block has a stable offset.
 pub(super) fn block_char_count(block: &Block) -> usize {
     match block {
         Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
@@ -832,20 +779,17 @@ pub(super) fn inline_char_count(inline: &Inline) -> usize {
         | Inline::Link { content, .. }
         | Inline::Source { content, .. }
         | Inline::Mark { content, .. } => inlines_char_count(content),
-        Inline::Break { .. } => 1,
-        Inline::Image(_) | Inline::FootnoteReference { .. } | Inline::Custom(_) => 1,
+        Inline::Break | Inline::Image(_) | Inline::FootnoteReference { .. } | Inline::Custom(_) => {
+            1
+        }
     }
 }
 
-/// Renders an inline text string at global character offset `base_offset`,
-/// returning plain text for settled regions and styled elements only for
-/// active trailing units.
 pub(super) fn render_stream_text(
     ctrl: &StreamController,
     frame: RevealFrame,
     base_offset: usize,
     s: &str,
-    font_size: f32,
 ) -> AnyElement {
     let total_chars = s.chars().count();
     if total_chars == 0 {
@@ -857,24 +801,31 @@ pub(super) fn render_stream_text(
     }
 
     let fg = theme().foreground;
-
     if frame.reduced {
-        return render_reduced_fade(ctrl, frame, base_offset, s, fg);
+        return render_timed_fade(ctrl, frame, base_offset, s, 150.0, fg);
     }
-
     match frame.config.effect {
         StreamEffect::SoftEdge => render_soft_edge(frame, base_offset, settled_before, s, fg),
-        StreamEffect::Decode => render_decode(frame, base_offset, settled_before, s, fg),
-        StreamEffect::BlurIn => render_blur_in(ctrl, frame, base_offset, s, fg),
-        StreamEffect::Rise => render_rise(ctrl, frame, base_offset, s, font_size, fg),
+        StreamEffect::BlurIn => render_timed_fade(
+            ctrl,
+            frame,
+            base_offset,
+            s,
+            frame.config.blur_duration_ms.max(1.0) as f64,
+            fg,
+        ),
     }
 }
 
-fn render_reduced_fade(
+// Inline <View> attachments with CoreImage blur break CoreText CJK punctuation
+// kerning and subpixel font smoothing on macOS, causing visible jumps when the
+// attachment unmounts; draw via native text_color runs so layout stays fixed.
+fn render_timed_fade(
     ctrl: &StreamController,
     frame: RevealFrame,
     base_offset: usize,
     s: &str,
+    dur: f64,
     fg: AdaptiveColor,
 ) -> AnyElement {
     let mut children: Vec<AnyElement> = Vec::new();
@@ -883,24 +834,31 @@ fn render_reduced_fade(
     for (byte_start, byte_end, unit_chars, key_offset) in
         visual_units(s, base_offset, frame.config.unit)
     {
+        let piece = &s[byte_start..byte_end];
+        if piece.chars().all(char::is_whitespace) {
+            if plain_start.is_none() {
+                plain_start = Some(byte_start);
+            }
+            continue;
+        }
         let born = ctrl.birth_time(key_offset, key_offset + unit_chars, frame.now_ms);
-        let p = ((frame.now_ms - born) / 150.0).clamp(0.0, 1.0);
+        let p = ((frame.now_ms - born) / dur).clamp(0.0, 1.0);
         if p >= 1.0 {
             if plain_start.is_none() {
                 plain_start = Some(byte_start);
             }
-        } else {
-            if let Some(ps) = plain_start.take() {
-                children.push(text(s[ps..byte_start].to_owned()).into_element());
-            }
-            let alpha = ease_out(p) as f32;
-            children.push(
-                text(s[byte_start..byte_end].to_owned())
-                    .text_color(fg.opacity(alpha))
-                    .into_element(),
-            );
+            continue;
         }
+        if let Some(ps) = plain_start.take() {
+            children.push(text(s[ps..byte_start].to_owned()).into_element());
+        }
+        children.push(
+            text(piece.to_owned())
+                .text_color(fg.opacity(ease_out(p) as f32))
+                .into_element(),
+        );
     }
+
     if let Some(ps) = plain_start {
         if children.is_empty() {
             return text(s.to_owned()).into_element();
@@ -918,10 +876,6 @@ fn render_soft_edge(
     fg: AdaptiveColor,
 ) -> AnyElement {
     let edge = frame.config.edge.max(1.0) as f64;
-    let tint = frame.config.tint.clamp(0.0, 1.0) as f64;
-    let clear = if tint <= 0.001 { edge } else { 2.4 * edge };
-    let hue_span = frame.config.hue_span as f64;
-
     let mut children: Vec<AnyElement> = Vec::new();
     let mut settled_end_byte = 0usize;
     let mut in_settled = true;
@@ -929,7 +883,7 @@ fn render_soft_edge(
     for (i, (byte_idx, ch)) in s.char_indices().enumerate() {
         let pos = base_offset + i;
         let dist = (frame.front_chars - pos as f64).max(0.0);
-        if pos < settled_before || dist >= clear {
+        if pos < settled_before || dist >= edge {
             if in_settled {
                 settled_end_byte = byte_idx + ch.len_utf8();
             } else {
@@ -944,257 +898,20 @@ fn render_soft_edge(
 
         if ch.is_whitespace() {
             children.push(text(ch.to_string()).into_element());
-            continue;
-        }
-
-        let opacity = (dist / edge).clamp(0.0, 1.0) as f32;
-        let u = (dist / clear).clamp(0.0, 1.0);
-        let mix_w = (tint * (1.0 - u * u)) as f32;
-
-        let color = if mix_w <= 0.001 {
-            fg.opacity(opacity)
         } else {
-            let h = 300.0 + hue_span * (0.5 - u);
-            let light_accent = oklch_to_rgba(0.62, 0.21, h as f32);
-            let dark_accent = oklch_to_rgba(0.80, 0.15, h as f32);
-            let light_col =
-                mix_oklab_rgba(Rgba::from(fg.light), light_accent, mix_w).alpha_mul(opacity);
-            let dark_col =
-                mix_oklab_rgba(Rgba::from(fg.dark), dark_accent, mix_w).alpha_mul(opacity);
-            AdaptiveColor::new(light_col, dark_col)
-        };
-
-        children.push(text(ch.to_string()).text_color(color).into_element());
-    }
-
-    if in_settled {
-        return text(s.to_owned()).into_element();
-    }
-    text("").children(children).into_element()
-}
-
-fn render_decode(
-    frame: RevealFrame,
-    base_offset: usize,
-    settled_before: usize,
-    s: &str,
-    fg: AdaptiveColor,
-) -> AnyElement {
-    let tail = frame.config.tail.max(1.0) as f64;
-    let flicker_ms = frame.config.flicker_ms.max(16.0) as f64;
-    let strength = frame.config.strength.clamp(0.0, 1.0) as f64;
-    let tick = (frame.now_ms / flicker_ms).floor() as u64;
-
-    let mut children: Vec<AnyElement> = Vec::new();
-    let mut settled_end_byte = 0usize;
-    let mut in_settled = true;
-
-    for (i, (byte_idx, ch)) in s.char_indices().enumerate() {
-        let pos = base_offset + i;
-        let dist = (frame.front_chars - pos as f64).max(0.0);
-        if pos < settled_before || dist >= tail || ch.is_whitespace() {
-            if in_settled {
-                settled_end_byte = byte_idx + ch.len_utf8();
-            } else {
-                children.push(text(ch.to_string()).into_element());
-            }
-            continue;
-        }
-        if in_settled && settled_end_byte > 0 {
-            children.push(text(s[..settled_end_byte].to_owned()).into_element());
-        }
-        in_settled = false;
-
-        let t = (dist / tail).clamp(0.0, 1.0);
-        let alpha = (strength * (0.45 + 0.55 * t)) as f32;
-        let glyph = pick_decode_standin(ch, pos as u64, tick);
-
-        let cell = view()
-            .relative()
-            .items_center()
-            .justify_center()
-            .copy_text(ch.to_string())
-            .child(text(ch.to_string()).text_color(AdaptiveColor::TRANSPARENT))
-            .child(
-                text(glyph.to_string())
-                    .absolute()
-                    .text_color(fg.opacity(alpha))
-                    .accessibility_elements_hidden(true),
-            );
-        children.push(cell.into_element());
-    }
-
-    if in_settled {
-        return text(s.to_owned()).into_element();
-    }
-    text("").children(children).into_element()
-}
-
-// Inline <View> attachments with CoreImage blur break CoreText CJK punctuation
-// kerning and subpixel font smoothing on macOS, causing visible jumps when the
-// attachment unmounts; draw via native text_color runs so layout stays fixed.
-fn render_blur_in(
-    ctrl: &StreamController,
-    frame: RevealFrame,
-    base_offset: usize,
-    s: &str,
-    fg: AdaptiveColor,
-) -> AnyElement {
-    let dur = frame.config.blur_duration_ms.max(1.0) as f64;
-    let mut children: Vec<AnyElement> = Vec::new();
-    let mut plain_start: Option<usize> = None;
-
-    for (byte_start, byte_end, unit_chars, key_offset) in
-        visual_units(s, base_offset, frame.config.unit)
-    {
-        let piece = &s[byte_start..byte_end];
-        if piece.chars().all(char::is_whitespace) {
-            if plain_start.is_none() {
-                plain_start = Some(byte_start);
-            }
-            continue;
-        }
-        let born = ctrl.birth_time(key_offset, key_offset + unit_chars, frame.now_ms);
-        let p = ((frame.now_ms - born) / dur).clamp(0.0, 1.0);
-        if p >= 1.0 {
-            if plain_start.is_none() {
-                plain_start = Some(byte_start);
-            }
-            continue;
-        }
-        if let Some(ps) = plain_start.take() {
-            children.push(text(s[ps..byte_start].to_owned()).into_element());
-        }
-        let opacity = ease_out(p) as f32;
-        children.push(
-            text(piece.to_owned())
-                .text_color(fg.opacity(opacity))
-                .into_element(),
-        );
-    }
-
-    if let Some(ps) = plain_start {
-        if children.is_empty() {
-            return text(s.to_owned()).into_element();
-        }
-        children.push(text(s[ps..].to_owned()).into_element());
-    }
-    text("").children(children).into_element()
-}
-
-fn render_rise(
-    ctrl: &StreamController,
-    frame: RevealFrame,
-    base_offset: usize,
-    s: &str,
-    font_size: f32,
-    fg: AdaptiveColor,
-) -> AnyElement {
-    let dur = frame.config.rise_duration_ms.max(1.0) as f64;
-    let max_dy = font_size * frame.config.rise_em.max(0.0);
-    let max_blur = font_size * frame.config.rise_blur_em.max(0.0);
-
-    let mut children: Vec<AnyElement> = Vec::new();
-    let mut plain_start: Option<usize> = None;
-
-    for (byte_start, byte_end, unit_chars, key_offset) in
-        visual_units(s, base_offset, frame.config.unit)
-    {
-        let piece = &s[byte_start..byte_end];
-        if piece.chars().all(char::is_whitespace) {
-            if plain_start.is_none() {
-                plain_start = Some(byte_start);
-            }
-            continue;
-        }
-        let born = ctrl.birth_time(key_offset, key_offset + unit_chars, frame.now_ms);
-        let p = ((frame.now_ms - born) / dur).clamp(0.0, 1.0);
-        if p >= 1.0 {
-            if plain_start.is_none() {
-                plain_start = Some(byte_start);
-            }
-            continue;
-        }
-        if let Some(ps) = plain_start.take() {
-            children.push(text(s[ps..byte_start].to_owned()).into_element());
-        }
-
-        let e = ease_out(p) as f32;
-        let dy = max_dy * (1.0 - e);
-        let blur_px = max_blur * (1.0 - e);
-
-        if dy > 0.05 || blur_px > 0.05 {
-            push_word_attachments(&mut children, piece, |word| {
-                let mut v = view()
-                    .opacity(e)
-                    .translate_y(px(dy))
-                    .copy_text(word.to_owned());
-                if blur_px > 0.05 {
-                    v = v.blur(px(blur_px));
-                }
-                v.child(text(word.to_owned())).into_element()
-            });
-        } else {
+            let opacity = (dist / edge).clamp(0.0, 1.0) as f32;
             children.push(
-                text(piece.to_owned())
-                    .text_color(fg.opacity(e))
+                text(ch.to_string())
+                    .text_color(fg.opacity(opacity))
                     .into_element(),
             );
         }
     }
 
-    if let Some(ps) = plain_start {
-        if children.is_empty() {
-            return text(s.to_owned()).into_element();
-        }
-        children.push(text(s[ps..].to_owned()).into_element());
+    if in_settled {
+        return text(s.to_owned()).into_element();
     }
     text("").children(children).into_element()
-}
-
-fn push_word_attachments(
-    out: &mut Vec<AnyElement>,
-    piece: &str,
-    mut wrap: impl FnMut(&str) -> AnyElement,
-) {
-    let mut idx = 0;
-    let bytes = piece.as_bytes();
-    while idx < bytes.len() {
-        let rest = &piece[idx..];
-        let Some(first) = rest.chars().next() else {
-            break;
-        };
-        if first.is_whitespace() {
-            let ws_len: usize = rest
-                .chars()
-                .take_while(|c| c.is_whitespace())
-                .map(char::len_utf8)
-                .sum();
-            out.push(text(piece[idx..idx + ws_len].to_owned()).into_element());
-            idx += ws_len;
-        } else if is_cjk(first) {
-            let mut end = idx + first.len_utf8();
-            while let Some(next) = piece[end..].chars().next() {
-                if is_closing_punct(next) {
-                    end += next.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            out.push(wrap(&piece[idx..end]));
-            idx = end;
-        } else {
-            let mut end = idx;
-            for ch in rest.chars() {
-                if ch.is_whitespace() || is_cjk(ch) {
-                    break;
-                }
-                end += ch.len_utf8();
-            }
-            out.push(wrap(&piece[idx..end]));
-            idx = end;
-        }
-    }
 }
 
 fn visual_units(
@@ -1206,7 +923,7 @@ fn visual_units(
     let mut idx = 0;
     let mut char_pos = base_offset;
     while idx < s.len() {
-        let Some((end, count)) = next_unit_end(s, idx, unit, false) else {
+        let Some((end, count)) = next_unit_end(s, idx, unit) else {
             break;
         };
         out.push((idx, end, count, char_pos));
@@ -1216,12 +933,7 @@ fn visual_units(
     out
 }
 
-pub(crate) fn next_unit_end(
-    s: &str,
-    start: usize,
-    unit: StreamUnit,
-    active: bool,
-) -> Option<(usize, usize)> {
+pub(crate) fn next_unit_end(s: &str, start: usize, unit: StreamUnit) -> Option<(usize, usize)> {
     let rest = &s[start..];
     let first = rest.chars().next()?;
     match unit {
@@ -1283,34 +995,6 @@ pub(crate) fn next_unit_end(
             }
             Some((end, chars))
         }
-        StreamUnit::Phrase => {
-            let mut end = start;
-            let mut chars = 0;
-            let mut found_boundary = false;
-            let mut iter = rest.char_indices().peekable();
-            while let Some((rel_idx, ch)) = iter.next() {
-                end += ch.len_utf8();
-                chars += 1;
-                if is_phrase_terminator_at(s, start + rel_idx, ch) || ch == '\n' {
-                    while let Some(&(_, next)) = iter.peek() {
-                        if is_closing_punct(next) || next == ' ' || next == '\t' {
-                            iter.next();
-                            end += next.len_utf8();
-                            chars += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    found_boundary = true;
-                    break;
-                }
-            }
-            if found_boundary || !active {
-                Some((end, chars))
-            } else {
-                None
-            }
-        }
     }
 }
 
@@ -1359,89 +1043,11 @@ fn is_closing_punct(c: char) -> bool {
     )
 }
 
-fn is_phrase_terminator(c: char) -> bool {
-    matches!(
-        c,
-        ',' | '.' | ';' | ':' | '!' | '?' | '，' | '。' | '；' | '：' | '！' | '？'
-    )
-}
-
-fn is_phrase_terminator_at(s: &str, byte_idx: usize, ch: char) -> bool {
-    if !is_phrase_terminator(ch) {
-        return false;
-    }
-    if ch == '.' || ch == ',' {
-        let prev_digit = s[..byte_idx]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_digit());
-        let next_digit = s[byte_idx + ch.len_utf8()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_digit());
-        if prev_digit && next_digit {
-            return false;
-        }
-    }
-    true
-}
-
 fn is_combining_mark(c: char) -> bool {
     matches!(
         c as u32,
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
     )
-}
-
-fn pick_decode_standin(real: char, pos: u64, tick: u64) -> char {
-    const WIDE: &[char] = &[
-        'a', 'c', 'e', 'n', 'o', 'r', 's', 'u', 'v', 'x', 'z', '0', '2', '3', '5', '6', '8', '9',
-        '=', '+', '*',
-    ];
-    const NARROW: &[char] = &['i', 'l', '1', '!', ':', ';', '|', '.'];
-    const CJK: &[char] = &[
-        '的', '一', '是', '在', '不', '了', '有', '和', '人', '这', '中', '大', '为', '上', '个',
-        '国', '我', '以', '要', '他', '时', '来', '用', '们', '生', '到', '作', '地', '于', '出',
-        '就', '分', '对', '成', '会', '可', '主', '发', '年', '动', '同', '工', '也', '能', '下',
-        '过', '子', '说', '产', '种', '面', '而', '方', '后', '多', '定', '行', '学', '法', '所',
-    ];
-    let h = mix_hash(pos, tick) as usize;
-    if is_cjk(real) {
-        CJK[h % CJK.len()]
-    } else if matches!(
-        real,
-        'i' | 'j'
-            | 'l'
-            | 'f'
-            | 't'
-            | 'r'
-            | 'I'
-            | '1'
-            | '!'
-            | '.'
-            | ','
-            | ';'
-            | ':'
-            | '\''
-            | '"'
-            | '|'
-            | '('
-            | ')'
-            | '['
-            | ']'
-            | '-'
-    ) {
-        NARROW[h % NARROW.len()]
-    } else {
-        WIDE[h % WIDE.len()]
-    }
-}
-
-fn mix_hash(pos: u64, tick: u64) -> u64 {
-    let mut x = pos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ tick.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
 }
 
 pub(crate) fn ease_out(x: f64) -> f64 {
@@ -1458,139 +1064,21 @@ pub(crate) fn ease_out(x: f64) -> f64 {
     (3.0 * t * t - 2.0 * t * t * t).clamp(0.0, 1.0)
 }
 
-#[derive(Clone, Copy)]
-struct Oklab {
-    l: f32,
-    a: f32,
-    b: f32,
-}
-
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_to_srgb(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn rgba_to_oklab(c: Rgba) -> Oklab {
-    let r = srgb_to_linear(c.r);
-    let g = srgb_to_linear(c.g);
-    let b = srgb_to_linear(c.b);
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
-    Oklab {
-        l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
-    }
-}
-
-fn oklab_to_rgba(lab: Oklab, alpha: f32) -> Rgba {
-    let l = (lab.l + 0.3963377774 * lab.a + 0.2158037573 * lab.b).powi(3);
-    let m = (lab.l - 0.1055613458 * lab.a - 0.0638541728 * lab.b).powi(3);
-    let s = (lab.l - 0.0894841775 * lab.a - 1.2914855480 * lab.b).powi(3);
-    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-    Rgba {
-        r: linear_to_srgb(r),
-        g: linear_to_srgb(g),
-        b: linear_to_srgb(b),
-        a: alpha.clamp(0.0, 1.0),
-    }
-}
-
-fn oklch_to_rgba(l: f32, c: f32, h_deg: f32) -> Rgba {
-    let rad = h_deg.to_radians();
-    oklab_to_rgba(
-        Oklab {
-            l,
-            a: c * rad.cos(),
-            b: c * rad.sin(),
-        },
-        1.0,
-    )
-}
-
-fn mix_oklab_rgba(base: Rgba, accent: Rgba, t: f32) -> Rgba {
-    let t = t.clamp(0.0, 1.0);
-    let a = rgba_to_oklab(base);
-    let b = rgba_to_oklab(accent);
-    oklab_to_rgba(
-        Oklab {
-            l: a.l + (b.l - a.l) * t,
-            a: a.a + (b.a - a.a) * t,
-            b: a.b + (b.b - a.b) * t,
-        },
-        base.a + (accent.a - base.a) * t,
-    )
-}
-
-trait AlphaMul {
-    fn alpha_mul(self, factor: f32) -> Self;
-}
-
-impl AlphaMul for Rgba {
-    fn alpha_mul(mut self, factor: f32) -> Self {
-        self.a = (self.a * factor).clamp(0.0, 1.0);
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn phrase_units_keep_decimals_and_thousands_intact() {
-        let s = "Value is 3.14 and 1,000 today. Next.";
-        let (end, _) = next_unit_end(s, 0, StreamUnit::Phrase, true).unwrap();
-        assert_eq!(&s[..end], "Value is 3.14 and 1,000 today. ");
-    }
-
-    #[test]
     fn word_units_treat_cjk_as_single_char_with_closing_punctuation() {
         let s = "你好，世界！hello world";
-        let (e1, _) = next_unit_end(s, 0, StreamUnit::Word, true).unwrap();
-        assert_eq!(&s[0..e1], "你");
-        let (e2, _) = next_unit_end(s, e1, StreamUnit::Word, true).unwrap();
-        assert_eq!(&s[e1..e2], "好，");
-        let (e3, _) = next_unit_end(s, e2, StreamUnit::Word, true).unwrap();
-        assert_eq!(&s[e2..e3], "世");
-        let (e4, _) = next_unit_end(s, e3, StreamUnit::Word, true).unwrap();
-        assert_eq!(&s[e3..e4], "界！");
-        let (e5, _) = next_unit_end(s, e4, StreamUnit::Word, true).unwrap();
-        assert_eq!(&s[e4..e5], "hello ");
-    }
-
-    #[test]
-    fn phrase_units_hold_until_terminator_while_active() {
-        let s = "Hello world";
-        assert_eq!(next_unit_end(s, 0, StreamUnit::Phrase, true), None);
-        assert_eq!(
-            next_unit_end(s, 0, StreamUnit::Phrase, false),
-            Some((s.len(), s.chars().count()))
-        );
-        let full = "Hello, world! 你好，世界。";
-        let (e1, _) = next_unit_end(full, 0, StreamUnit::Phrase, true).unwrap();
-        assert_eq!(&full[0..e1], "Hello, ");
-        let (e2, _) = next_unit_end(full, e1, StreamUnit::Phrase, true).unwrap();
-        assert_eq!(&full[e1..e2], "world! ");
-        let (e3, _) = next_unit_end(full, e2, StreamUnit::Phrase, true).unwrap();
-        assert_eq!(&full[e2..e3], "你好，");
-        let (e4, _) = next_unit_end(full, e3, StreamUnit::Phrase, true).unwrap();
-        assert_eq!(&full[e3..e4], "世界。");
+        let mut idx = 0;
+        let mut pieces = Vec::new();
+        while idx < s.len() {
+            let (end, _) = next_unit_end(s, idx, StreamUnit::Word).unwrap();
+            pieces.push(&s[idx..end]);
+            idx = end;
+        }
+        assert_eq!(pieces, vec!["你", "好，", "世", "界！", "hello ", "world"]);
     }
 
     #[test]
@@ -1598,13 +1086,6 @@ mod tests {
         assert!((ease_out(0.0) - 0.0).abs() < 1e-6);
         assert!((ease_out(1.0) - 1.0).abs() < 1e-6);
         assert!(ease_out(0.5) > 0.7);
-        assert!(ease_out(0.6) > ease_out(0.3));
-    }
-
-    #[test]
-    fn decode_standin_matches_width_class() {
-        assert!("il1!:;|.".contains(pick_decode_standin('i', 3, 1)));
-        assert!("acenorsuvxz0235689=+*".contains(pick_decode_standin('a', 3, 1)));
-        assert!(is_cjk(pick_decode_standin('中', 3, 1)));
+        assert!(ease_out(0.25) < ease_out(0.75));
     }
 }
