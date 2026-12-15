@@ -3,7 +3,10 @@
 //! UIViews cannot: `pointerEvents`, `hitSlop` and accessibility computed
 //! from the app's properties.
 
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak as SyncWeak},
+};
 
 use block2::RcBlock;
 use nsh_core::{
@@ -43,6 +46,8 @@ pub(crate) struct NshViewIvars {
     /// The events the app listens to, which key handling reads without the
     /// mounter (`key_capture` and `on_key_down` / `on_key_up`).
     events: std::cell::Cell<EventMask>,
+    drop_contents: RefCell<Option<Box<crate::file_drop::Destination>>>,
+    url_drop: RefCell<Option<Arc<()>>>,
     /// A tap that focuses this view when it is `focusable` without taking
     /// presses (it neither claims nor cancels touches).
     focus_tap: RefCell<Option<Retained<FocusTap>>>,
@@ -601,6 +606,9 @@ impl NshView {
 
     /// Sets the touch, accessibility and test properties.
     pub(crate) fn set_props(&self, props: ViewProps, control: &EngineControl) {
+        if self.ivars().props.borrow().native_id != props.native_id {
+            self.cancel_url_drop();
+        }
         let late = self.late_step_value(&props);
         *self.ivars().props.borrow_mut() = props;
         *self.ivars().control.borrow_mut() = Some(control.clone());
@@ -619,6 +627,84 @@ impl NshView {
     /// The events the app listens to (`MountItem::Events`).
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);
+        if !events.contains(EventKind::FileDrop) {
+            self.cancel_url_drop();
+        }
+        if !events.contains(EventKind::FileDrop)
+            && let Some(drop) = self.ivars().drop_contents.borrow_mut().as_mut()
+        {
+            drop.pending = None;
+        }
+    }
+
+    pub(crate) fn set_drop_request(&self, request: Option<Arc<nsh_core::picker::FilePickRequest>>) {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        if matches!((&*current, &request), (Some(d), Some(r)) if Arc::ptr_eq(&d.request, r)) {
+            return;
+        }
+        if current.is_some() || request.is_some() {
+            self.cancel_url_drop();
+        }
+        *current = request.map(|request| {
+            Box::new(crate::file_drop::Destination {
+                request,
+                pending: None,
+            })
+        });
+    }
+
+    pub(crate) fn drop_offer(
+        &self,
+        session: &objc2::runtime::AnyObject,
+    ) -> Option<crate::file_drop::Offer> {
+        let limit = self
+            .ivars()
+            .drop_contents
+            .borrow()
+            .as_ref()
+            .map(|drop| drop.request.limit as usize);
+        crate::file_drop::offer(session, self.events(), limit)
+    }
+
+    pub(crate) fn cancel_url_drop(&self) {
+        self.ivars().url_drop.borrow_mut().take();
+    }
+
+    pub(crate) fn begin_url_drop(&self) -> SyncWeak<()> {
+        let mut current = self.ivars().url_drop.borrow_mut();
+        Arc::downgrade(current.get_or_insert_with(|| Arc::new(())))
+    }
+
+    pub(crate) fn valid_url_drop(&self, token: &SyncWeak<()>) -> bool {
+        self.ivars()
+            .url_drop
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| token.ptr_eq(&Arc::downgrade(current)))
+    }
+
+    pub(crate) fn begin_drop(
+        &self,
+        count: usize,
+    ) -> (
+        Arc<nsh_core::picker::FilePickRequest>,
+        SyncWeak<crate::file_drop::Pending>,
+    ) {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        let drop = current.as_mut().expect("registered contents destination");
+        let batch = std::sync::Mutex::new(crate::file_drop::Reading::new(count));
+        let token = Arc::downgrade(drop.pending.insert(Arc::new(batch)));
+        (drop.request.clone(), token)
+    }
+
+    pub(crate) fn finish_drop(&self, token: &SyncWeak<crate::file_drop::Pending>) -> bool {
+        let mut current = self.ivars().drop_contents.borrow_mut();
+        let Some(drop) = current.as_mut() else {
+            return false;
+        };
+        drop.pending
+            .take_if(|t| token.ptr_eq(&Arc::downgrade(t)))
+            .is_some()
     }
 
     /// A `focusable` view that takes no presses (one that takes keys) gets
@@ -1037,6 +1123,24 @@ mod tests {
     use nsh_core::AccessibilityActionDef;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn committed_url_drops_survive_each_other_but_not_rebinding() {
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let view = NshView::new(mtm);
+        let first = view.begin_url_drop();
+        let second = view.begin_url_drop();
+        assert!(view.valid_url_drop(&second));
+        assert!(view.valid_url_drop(&first));
+        let before_rebind = view.begin_url_drop();
+        view.set_drop_request(Some(Arc::new(nsh_core::picker::FilePickRequest::default())));
+        view.set_drop_request(None);
+        assert!(!view.valid_url_drop(&before_rebind));
+        let before_listener_removed = view.begin_url_drop();
+        view.set_events(EventMask::default());
+        assert!(!view.valid_url_drop(&before_listener_removed));
+    }
 
     fn props(role: AccessibilityRole, actions: &[&str]) -> ViewProps {
         let mut props = ViewProps::default();

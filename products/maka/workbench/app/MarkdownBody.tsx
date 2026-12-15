@@ -34,6 +34,7 @@ import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
 import { splitSpecMarkdown } from './spec/session.ts';
+import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
 import {
   C,
@@ -203,6 +204,7 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
+              let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
               });
@@ -277,6 +279,19 @@ export function MarkdownBody(props: {
                         streaming: props.interactiveBlocks !== false,
                         preserveLineBreaks: true,
                       }}
+                      streamReveal={(() => {
+                        if (props.text !== undefined || props.interactiveBlocks === false)
+                          return undefined;
+                        const active = isStreaming();
+                        if (active) sawStreaming = true;
+                        if (!sawStreaming) return undefined;
+                        const r = props.row();
+                        const thinking = r.field === 'thinking' || r.role === 'thinking';
+                        return {
+                          ...(thinking ? THINKING_STREAM_PRESET : CHAT_STREAM_PRESET),
+                          active,
+                        };
+                      })()}
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}
                       onScrollIntent={props.userScroll}
                       onParseError={({ reason }) => failure.set(reason)}

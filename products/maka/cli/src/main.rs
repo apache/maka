@@ -248,6 +248,14 @@ fn main() -> std::process::ExitCode {
         }
     }
     let cli = args::Cli::parse();
+    #[cfg(unix)]
+    if cli.is_host_service()
+        && let Some(path) = maka_process::login_path::resolve()
+    {
+        // Services inherit the manager's PATH, not the launcher's.
+        // SAFETY: Host argument parsing starts no threads; logging and Tokio start below.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     #[cfg(target_os = "linux")]
     if cli.is_terminal_shell()
         && std::path::Path::new("/dev/dxg").exists()

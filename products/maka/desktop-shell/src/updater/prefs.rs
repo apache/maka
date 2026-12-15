@@ -21,6 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -106,7 +107,10 @@ pub(crate) struct VersionDateRecord {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CachedReleaseNotes {
     pub version: String,
+    #[serde(default)]
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -150,7 +154,14 @@ fn sanitize_cached_entry(entry: Option<CachedReleaseNotes>) -> Option<CachedRele
     if version.is_empty() {
         return None;
     }
-    let notes = maka_updater::truncate_release_notes(&entry.notes)?;
+    let notes = maka_updater::truncate_release_notes(&entry.notes);
+    let highlights_localized = entry
+        .highlights_localized
+        .as_ref()
+        .and_then(maka_updater::sanitize_highlights_localized);
+    if notes.is_none() && highlights_localized.is_none() {
+        return None;
+    }
     let url = entry
         .url
         .as_deref()
@@ -158,7 +169,8 @@ fn sanitize_cached_entry(entry: Option<CachedReleaseNotes>) -> Option<CachedRele
         .map(str::to_owned);
     Some(CachedReleaseNotes {
         version: version.to_owned(),
-        notes,
+        notes: notes.unwrap_or_default(),
+        highlights_localized,
         url,
     })
 }
@@ -264,19 +276,26 @@ impl PreferencesStore {
         &self,
         version: &str,
         notes: &str,
+        highlights_localized: Option<&BTreeMap<String, String>>,
         url: Option<&str>,
     ) -> Option<PersistedUpdaterState> {
         let trimmed_version = version.trim();
         if trimmed_version.is_empty() {
             return None;
         }
-        let cleaned_notes = maka_updater::truncate_release_notes(notes)?;
+        let cleaned_notes = maka_updater::truncate_release_notes(notes);
+        let cleaned_localized =
+            highlights_localized.and_then(maka_updater::sanitize_highlights_localized);
+        if cleaned_notes.is_none() && cleaned_localized.is_none() {
+            return None;
+        }
         let safe_url = url
             .filter(|candidate| maka_updater::is_safe_https_url(candidate))
             .map(str::to_owned);
         let entry = CachedReleaseNotes {
             version: trimmed_version.to_owned(),
-            notes: cleaned_notes,
+            notes: cleaned_notes.unwrap_or_default(),
+            highlights_localized: cleaned_localized,
             url: safe_url,
         };
         if self.state.cached_release_notes.as_ref() == Some(&entry) {

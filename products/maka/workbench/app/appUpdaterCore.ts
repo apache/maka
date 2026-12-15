@@ -32,6 +32,9 @@ export type UpdateStatus =
 export type AvailableUpdate = {
   version: string;
   notes?: string | null;
+  highlights?: string | null;
+  highlightsLocalized?: Record<string, string> | null;
+  releaseUrl?: string | null;
   url: string;
   sha256?: string | null;
   size?: number | null;
@@ -60,6 +63,7 @@ export type WhatsNewSnapshot = {
   previousVersion?: string | null;
   shouldPresent: boolean;
   notes?: string | null;
+  highlightsLocalized?: Record<string, string> | null;
   releaseUrl: string;
 };
 
@@ -168,12 +172,47 @@ export function isUpdaterSnapshot(value: unknown): value is UpdaterSnapshot {
   );
 }
 
+const FORBIDDEN_LOCALE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function normalizeHighlightsLocalized(value: unknown): Record<string, string> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || FORBIDDEN_LOCALE_KEYS.has(trimmedKey)) continue;
+    if (typeof entry !== 'string') continue;
+    const trimmedValue = entry.trim();
+    if (!trimmedValue) continue;
+    out[trimmedKey] = trimmedValue;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function normalizeAvailableUpdate(
+  value: AvailableUpdate | null | undefined,
+): AvailableUpdate | null | undefined {
+  if (!value || typeof value !== 'object') return value;
+  const highlightsLocalized = normalizeHighlightsLocalized(value.highlightsLocalized);
+  if (highlightsLocalized) {
+    return {
+      ...value,
+      highlightsLocalized,
+    };
+  }
+  if (!Object.hasOwn(value, 'highlightsLocalized')) {
+    return value;
+  }
+  const { highlightsLocalized: _omitted, ...rest } = value;
+  return rest;
+}
+
 export function normalizeWhatsNew(value: unknown, currentVersion: string): WhatsNewSnapshot | null {
   if (!value || typeof value !== 'object') return null;
   const raw = value as Record<string, unknown>;
   if (typeof raw.shouldPresent !== 'boolean' || typeof raw.releaseUrl !== 'string') {
     return null;
   }
+  const highlightsLocalized = normalizeHighlightsLocalized(raw.highlightsLocalized);
   return {
     currentVersion:
       typeof raw.currentVersion === 'string' && raw.currentVersion.trim()
@@ -185,6 +224,7 @@ export function normalizeWhatsNew(value: unknown, currentVersion: string): Whats
         : null,
     shouldPresent: raw.shouldPresent,
     notes: typeof raw.notes === 'string' && raw.notes.trim() ? raw.notes : null,
+    ...(highlightsLocalized ? { highlightsLocalized } : {}),
     releaseUrl: raw.releaseUrl,
   };
 }
@@ -192,10 +232,28 @@ export function normalizeWhatsNew(value: unknown, currentVersion: string): Whats
 export function normalizeSnapshot(value: UpdaterSnapshot): UpdaterSnapshot {
   return {
     ...value,
+    available: normalizeAvailableUpdate(value.available),
     preferences: normalizePreferences(value.preferences),
     countdown: isScheduledCountdown(value.countdown) ? value.countdown : null,
     whatsNew: normalizeWhatsNew(value.whatsNew, value.currentVersion),
   };
+}
+
+function sameLocalizedMap(
+  a: Readonly<Record<string, string>> | null | undefined,
+  b: Readonly<Record<string, string>> | null | undefined,
+): boolean {
+  const na = normalizeHighlightsLocalized(a);
+  const nb = normalizeHighlightsLocalized(b);
+  if (na === null && nb === null) return true;
+  if (na === null || nb === null) return false;
+  const keysA = Object.keys(na);
+  const keysB = Object.keys(nb);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(nb, key) || na[key] !== nb[key]) return false;
+  }
+  return true;
 }
 
 export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boolean {
@@ -212,6 +270,9 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
     (a.error ?? null) === (b.error ?? null) &&
     (a.available?.version ?? null) === (b.available?.version ?? null) &&
     (a.available?.notes ?? null) === (b.available?.notes ?? null) &&
+    (a.available?.highlights ?? null) === (b.available?.highlights ?? null) &&
+    sameLocalizedMap(a.available?.highlightsLocalized, b.available?.highlightsLocalized) &&
+    (a.available?.releaseUrl ?? null) === (b.available?.releaseUrl ?? null) &&
     (a.available?.url ?? null) === (b.available?.url ?? null) &&
     (a.available?.size ?? null) === (b.available?.size ?? null) &&
     (a.progress?.received ?? null) === (b.progress?.received ?? null) &&
@@ -225,6 +286,7 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
     (aw?.previousVersion ?? null) === (bw?.previousVersion ?? null) &&
     (aw?.shouldPresent ?? null) === (bw?.shouldPresent ?? null) &&
     (aw?.notes ?? null) === (bw?.notes ?? null) &&
+    sameLocalizedMap(aw?.highlightsLocalized, bw?.highlightsLocalized) &&
     (aw?.releaseUrl ?? null) === (bw?.releaseUrl ?? null)
   );
 }

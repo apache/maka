@@ -392,8 +392,12 @@ function SessionRow(props: {
           <If when={s().kind === 'room'}>
             <Icon name="users" color={token('muted-foreground')} size={14} />
           </If>
-          <If when={s().activity === 'working' || workerRunning()}>
-            <ThinkingMark size={14} />
+          <If when={s().activity === 'working' || s().activity === 'waiting' || workerRunning()}>
+            <ThinkingMark
+              size={14}
+              surface="surface"
+              state={() => (s().activity === 'waiting' ? 'waiting' : 'working')}
+            />
           </If>
           <If when={!s().archived && s().pinned && s().activity === 'idle'}>
             <Icon name="pin" color={token('primary')} size={13} />
@@ -584,6 +588,7 @@ function SessionSection(props: {
 }
 
 export function ChatListScreen(props: {
+  bottomPadding: number;
   onOpenMirror(rootId?: string): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
@@ -634,7 +639,7 @@ export function ChatListScreen(props: {
   // native shrink clamp and scrollTo can both subtract the old offset.
   const restorePosition = () => {
     const top = -insets().top;
-    const end = catalogEnd() + bottomPadding() - viewportHeight();
+    const end = catalogEnd() + props.bottomPadding - viewportHeight();
     const y = Math.max(top, Math.min(positions.get(category()) ?? top, end));
     positions.set(category(), y);
     catalog?.scrollTo({ y, animated: false });
@@ -651,7 +656,6 @@ export function ChatListScreen(props: {
   let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
-  const bottomPadding = () => insets().bottom + spacing.tabBarClearance;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -929,7 +933,7 @@ export function ChatListScreen(props: {
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
-            paddingBottom: bottomPadding(),
+            paddingBottom: props.bottomPadding,
           }}
         >
           <SearchField
@@ -985,8 +989,17 @@ export function ChatListScreen(props: {
                         subtitle={bot().outbox?.preview || undefined}
                         chevron
                         leading={
-                          bot().session?.session.activity === 'working' ? (
-                            <ThinkingMark />
+                          bot().session?.session.activity === 'working' ||
+                          bot().session?.session.activity === 'waiting' ? (
+                            <ThinkingMark
+                              size={18}
+                              surface="surface"
+                              state={() =>
+                                bot().session?.session.activity === 'waiting'
+                                  ? 'waiting'
+                                  : 'working'
+                              }
+                            />
                           ) : (
                             <Icon name="sparkles" color={token('primary')} size={16} />
                           )
@@ -1037,7 +1050,10 @@ export function ChatListScreen(props: {
                         }}
                       >
                         <If
-                          when={bot().session?.session.activity === 'working'}
+                          when={
+                            bot().session?.session.activity === 'working' ||
+                            bot().session?.session.activity === 'waiting'
+                          }
                           else={
                             (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                             bot().session?.session.hasUnread ? (
@@ -1047,7 +1063,13 @@ export function ChatListScreen(props: {
                             )
                           }
                         >
-                          <ThinkingMark size={14} />
+                          <ThinkingMark
+                            size={14}
+                            surface="surface"
+                            state={() =>
+                              bot().session?.session.activity === 'waiting' ? 'waiting' : 'working'
+                            }
+                          />
                         </If>
                         <Text
                           style={{
@@ -1309,7 +1331,8 @@ export function ChatListScreen(props: {
               canLoadMoreSessions() &&
               (projects.selectionKey() !== undefined ||
                 !hasAnySessions() ||
-                (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
+                (viewportHeight() > 0 &&
+                  catalogEnd() + props.bottomPadding <= viewportHeight() + 1))
             }
           >
             <View style={{ alignItems: 'center', paddingHorizontal: spacing.pageX }}>

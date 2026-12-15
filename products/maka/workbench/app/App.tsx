@@ -71,7 +71,6 @@ import { QuickLauncher } from './QuickLauncher';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
-import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createHostQuickToolsDeployment,
@@ -81,8 +80,8 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { registerTrayActions } from './trayMenuPreferences';
-import logo from './assets/maka.png';
+import { registerTrayActions, type TrayLauncherToggleOptions } from './trayMenuPreferences';
+import brandMark from './assets/tray-bold.svg';
 import {
   controlsLeft,
   controlsRight,
@@ -149,7 +148,7 @@ import { SettingsComputerSwitcher, type WorkspaceBrowserFleet } from './Computer
 import { WorkspaceBrowser } from './WorkspaceBrowser';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { resolveMultiComputerTargetRoot } from './sidebarMultiComputer';
+import { resolveMultiComputerTargetRoot, type FleetMarkReadTarget } from './sidebarMultiComputer';
 import {
   activateWsl,
   connectRoot,
@@ -177,7 +176,9 @@ import {
   type WslEnvironmentInfo,
 } from './scopedRoots';
 import { ensurePredictionPreferences } from './messagePrediction';
+import { watchNotificationPress } from './notifications';
 import { errorText, renderText, UiError } from './text';
+import { collectUnread, runWithConcurrency } from './unread';
 
 type Configuration = {
   navigation: UiTarget;
@@ -1608,6 +1609,23 @@ function App(
     }
   };
   const openSession = (id: string | null): Promise<boolean> => openSessionOn(rootId(), id);
+  if (ownTitleBar) {
+    const pressed = signal<{ rootId: string; sessionId: string } | null>(null);
+    watchNotificationPress((rootId, sessionId) => {
+      mainWindow?.focus();
+      pressed.set({ rootId, sessionId });
+    });
+    effect(() => {
+      const target = pressed();
+      if (!target || !runtime.ready() || blocked()) return;
+      pressed.set(null);
+      untracked(() => {
+        void openSessionOn(target.rootId, target.sessionId).then((opened) => {
+          if (opened) session()?.revealConversation?.();
+        });
+      });
+    });
+  }
   const openScoped = async (ref: ScopedSessionRef) => {
     const generation = ++navigationGeneration;
     const current = () => alive && !blocked() && navigationGeneration === generation;
@@ -2319,7 +2337,10 @@ function App(
       shell.openSettings(undefined, 'system-permissions');
     }),
   );
-  let trayLauncherControls: { toggle(): void; launch(key: string): void } | null = null;
+  let trayLauncherControls: {
+    toggle(options?: TrayLauncherToggleOptions): void;
+    launch(key: string): void;
+  } | null = null;
   const runTrayActionLeavingSettings = (action: () => void) => {
     if (!alive || blocked()) return;
     if (!settingsOpened()) {
@@ -2344,8 +2365,8 @@ function App(
       newConversation: () => {
         runTrayActionLeavingSettings(() => newConversationOn(localRootId));
       },
-      toggleLauncher: () => {
-        trayLauncherControls?.toggle();
+      toggleLauncher: (options) => {
+        trayLauncherControls?.toggle(options);
       },
       openMakaBot: () => {
         runTrayActionLeavingSettings(() => openBotOn(localRootId));
@@ -2618,6 +2639,7 @@ function App(
       />,
       (target() ?? currentRoot())?.name,
     );
+  const fleetMarkingRead = signal(false);
   const fleet: WorkspaceBrowserFleet = {
     localRootId: platform.os === 'web' ? null : localRootId,
     activeRootId: rootId,
@@ -2686,6 +2708,139 @@ function App(
           { rootId: ref.rootId, sessionId: null, kind: 'agent' },
           () => alive && !blocked() && navigationGeneration === generation,
         );
+      }
+    },
+    markingRead: () => fleetMarkingRead(),
+    markReadTargets: async (targets, options) => {
+      if (!alive || fleetMarkingRead()) return;
+      const expandRoots = options?.expandUnreadRoots ?? [];
+      if (targets.length === 0 && expandRoots.length === 0) return;
+      fleetMarkingRead.set(true);
+      const expandSet = new Set(expandRoots);
+      const merged: FleetMarkReadTarget[] = targets.filter((t) => !expandSet.has(t.rootId));
+      let expandError: unknown = null;
+      for (const targetRootId of expandRoots) {
+        if (!alive) break;
+        const cachedBot = rootCatalog.botStates().get(targetRootId);
+        let botId = cachedBot?.sessionId ?? null;
+        let botUnread = Boolean(cachedBot?.unread);
+        let botThrough = cachedBot?.unreadThrough ?? null;
+        if (!cachedBot?.ready) {
+          try {
+            const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+            if (!alive) break;
+            botId = head.isBot ? (head.sessionId ?? null) : null;
+            botUnread = Boolean(head.isBot && botId && head.through > head.readThrough);
+            botThrough = botUnread ? head.through : null;
+          } catch (reason) {
+            if (expandError === null) expandError = reason;
+            continue;
+          }
+        }
+        try {
+          let after: string | null = null;
+          let revision: string | undefined;
+          const seenCursors = new Set<string>();
+          const seenSessionIds = new Set<string>();
+          const rootTargets: FleetMarkReadTarget[] = [];
+          let botRowUnread = false;
+          for (;;) {
+            const page: import('./host').Output<'agent', 'list'> = await rootClient(
+              targetRootId,
+            ).query('agent', 'list', {
+              kind: 'agent' as const,
+              filter: 'active_or_unread' as const,
+              rootsOnly: false,
+              includeArchived: false,
+              scope: { kind: 'all' as const },
+              position: after
+                ? { kind: 'after' as const, cursor: after, revision }
+                : { kind: 'start' as const },
+            });
+            if (!alive) break;
+            if (revision === undefined) revision = page.revision;
+            const eligible = collectUnread(page.sessions, {
+              isBot: false,
+              sessionId: botId,
+              through: 0,
+              readThrough: 0,
+            }).sessions;
+            for (const session of eligible) {
+              if (!session.tailMessageId || seenSessionIds.has(session.id)) continue;
+              seenSessionIds.add(session.id);
+              rootTargets.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
+            }
+            if (
+              botId &&
+              botUnread &&
+              !botRowUnread &&
+              page.sessions.some(
+                (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
+              )
+            ) {
+              botRowUnread = true;
+            }
+            if (!page.after || seenCursors.has(page.after)) break;
+            seenCursors.add(page.after);
+            after = page.after;
+          }
+          if (botId && botUnread && botThrough != null) {
+            rootTargets.push({
+              kind: 'bot',
+              rootId: targetRootId,
+              sessionId: botId,
+              through: botThrough,
+              markSessionRead: botRowUnread,
+            });
+          }
+          merged.push(...rootTargets);
+        } catch (reason) {
+          const text = reason instanceof Error ? reason.message : String(reason);
+          if (text.includes('active_or_unread')) {
+            merged.push(...targets.filter((t) => t.rootId === targetRootId));
+          } else if (expandError === null) {
+            expandError = reason;
+          }
+        }
+      }
+      const markSession = async (targetRootId: string, sessionId: string) => {
+        const reply = await mutateRoot(rootWrite(targetRootId, 'markRead', { sessionId }));
+        if (reply.kind === 'rejected') throw new Error(reply.error);
+        if (reply.value.kind === 'rejected') {
+          throw new UiError('Read confirmation rejected: {reason}', {
+            reason: reply.value.reason,
+          });
+        }
+      };
+      const tasks: Array<() => Promise<void>> = [];
+      for (const target of merged) {
+        if (target.kind === 'session') {
+          tasks.push(() => markSession(target.rootId, target.sessionId));
+        } else {
+          tasks.push(async () => {
+            const reply = await mutateRoot(
+              rootWrite(target.rootId, 'markBotRead', {
+                sessionId: target.sessionId,
+                through: target.through,
+              }),
+            );
+            if (reply.kind === 'rejected') throw new Error(reply.error);
+          });
+          if (target.markSessionRead) {
+            tasks.push(() => markSession(target.rootId, target.sessionId));
+          }
+        }
+      }
+      const runError = await runWithConcurrency(tasks, 4, () => alive);
+      const firstError = expandError ?? runError;
+      if (!alive) return;
+      fleetMarkingRead.set(false);
+      if (firstError !== null) {
+        toast.show({
+          id: 'workbench.mark-read-error',
+          tone: 'danger',
+          message: renderText(errorText(firstError, 'Could not mark conversations as read.')),
+        });
       }
     },
   };
@@ -2793,27 +2948,25 @@ function App(
             flexShrink: 0,
             flexDirection: 'row',
             alignItems: 'center',
-            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
+            // Align the 18 px brand mark center (19 + 9) with sidebar row icon centers (12 + 8 + 8).
+            paddingLeft: topChromeEdgePadding(controlsLeft(true), 19),
             paddingRight: topChromeEdgePadding(controlsRight(true)),
             gap: 8,
             backgroundColor: C.chrome,
           }}
         >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <Image
-              src={appIcons.preview() ?? logo}
-              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
-            />
-            <Text
-              style={{
-                fontSize: fontSizes.caption,
-                fontWeight: fontWeights.semibold,
-                color: C.text,
-              }}
-            >
-              Maka
-            </Text>
-          </View>
+          <Image
+            accessibilityElementsHidden
+            src={brandMark}
+            style={{
+              width: 18,
+              height: 18,
+              objectFit: 'contain',
+              flexShrink: 0,
+              pointerEvents: 'none',
+              tintColor: C.text,
+            }}
+          />
           <If when={!settingsOpened()}>
             <SidebarToggle
               expanded={topChromeSidebar.shown()}
