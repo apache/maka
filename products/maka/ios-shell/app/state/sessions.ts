@@ -62,6 +62,7 @@ export interface ScopedSession {
 }
 
 interface SessionSnapshot {
+  generation: number;
   catalog: CatalogWindow;
   items: ScopedSession[];
 }
@@ -132,28 +133,44 @@ interface SessionSubscription {
   headRequest?: { watchRevision?: string };
   botRequest?: object;
 }
+
+interface CatalogHead {
+  generation: number;
+  page: AgentSessionPage;
+}
+
 const activeSubscriptions = new Map<string, SessionSubscription>();
-const pendingHeads = new Map<string, AgentSessionPage>();
+const pendingHeads = signal<Partial<Record<string, CatalogHead>>>({});
+
+function dropPendingHead(rootId: string) {
+  pendingHeads.update((previous) => {
+    if (!Object.hasOwn(previous, rootId)) return previous;
+    const next = { ...previous };
+    delete next[rootId];
+    return next;
+  });
+}
+
 let browsingScope: string | undefined;
 
 function publishPendingHead(rootId: string) {
-  const page = pendingHeads.get(rootId);
-  if (!page) return;
-  pendingHeads.delete(rootId);
+  const head = pendingHeads()[rootId];
+  if (!head) return;
+  dropPendingHead(rootId);
   const host = hostById(rootId);
-  if (host) applySessionPage(rootId, host.hostName, page);
+  if (host) applySessionPage(rootId, host.hostName, head);
 }
 
 export function setCatalogBrowsing(awayFromTop: boolean) {
   const scope = awayFromTop ? (selectedScopeRootId() ?? 'all') : undefined;
   if (scope === browsingScope) return;
   browsingScope = scope;
-  for (const rootId of pendingHeads.keys())
+  for (const rootId of Object.keys(pendingHeads()))
     if (scope !== 'all' && rootId !== scope) publishPendingHead(rootId);
 }
 
 export function catalogHeadDeferred(rootId: string) {
-  return pendingHeads.has(rootId);
+  return Object.hasOwn(pendingHeads(), rootId);
 }
 
 let subSeq = 0;
@@ -168,7 +185,7 @@ export function setSessionSearchQuery(q: string) {
 
 export function setShowingArchivedSessions(archived: boolean) {
   if (showArchived() === archived) return;
-  pendingHeads.clear();
+  pendingHeads.set({});
   for (const sub of activeSubscriptions.values()) sub.headRequest = undefined;
   sessionsByHost.set({});
   showArchived.set(archived);
@@ -231,6 +248,37 @@ export const catalogSessions = computed(() => {
   );
 });
 
+export const runningChats = computed(() => {
+  if (showArchived()) return [];
+  return connectedHosts()
+    .flatMap(({ host: { rootId, hostName }, connection }) => {
+      // The visible list can be frozen while reading. Never mix its suffix with a newer head.
+      const pending = pendingHeads()[rootId];
+      const snapshot = sessionsByHost()[rootId]?.snapshot;
+      const head = pending ?? snapshot;
+      if (
+        !hasAgentEndpoint(connection) ||
+        head?.generation !== connection.generation ||
+        hostSessionSync(rootId).kind === 'failed'
+      )
+        return [];
+      const { sessions } = 'page' in head ? head.page : head.catalog;
+      const botSessionId = botsByHost()[rootId]?.sessionId;
+      const rows: ScopedSession[] = [];
+      for (const session of sessions) {
+        if (
+          session.id === botSessionId ||
+          session.archived ||
+          chatSection({ session }) !== 'working'
+        )
+          continue;
+        rows.push({ key: rootId + '::' + session.id, rootId, hostName, session });
+      }
+      return rows;
+    })
+    .sort(compareSessionHeads);
+});
+
 export function filteredSessions(projectName: (item: ScopedSession) => string | undefined) {
   const q = searchQuery().trim().toLowerCase();
   if (!q) return catalogSessions();
@@ -247,7 +295,7 @@ export function filteredSessions(projectName: (item: ScopedSession) => string | 
   });
 }
 
-export function chatSection({ session }: ScopedSession) {
+export function chatSection({ session }: Pick<ScopedSession, 'session'>) {
   if (session.activity === 'waiting') return 'attention';
   if (session.activity === 'working' || session.hasActiveChildren) return 'working';
   return session.pinned && !session.archived ? 'pinned' : 'recent';
@@ -275,9 +323,11 @@ function pendingRetry(window?: SessionWindow) {
 function sessionSnapshot(
   rootId: string,
   hostName: string,
+  generation: number,
   catalog: CatalogWindow,
 ): SessionSnapshot {
   return {
+    generation,
     catalog,
     items: catalog.sessions.map((session) => ({
       key: rootId + '::' + session.id,
@@ -303,7 +353,10 @@ async function extendSessionWindow(rootId: string, hostName: string, snapshot: S
     });
     if (!catalog || !current()) return;
     if (catalog.revision !== snapshot.catalog.revision) sub.headRequest = undefined;
-    setWindow(rootId, { kind: 'ready', snapshot: sessionSnapshot(rootId, hostName, catalog) });
+    setWindow(rootId, {
+      kind: 'ready',
+      snapshot: sessionSnapshot(rootId, hostName, sub.connectionGeneration, catalog),
+    });
   } catch (cause) {
     if (current())
       setWindow(rootId, { kind: 'failed', snapshot, extension: true, error: errorMessage(cause) });
@@ -392,16 +445,23 @@ export function watchRelatedSessions(
 
 const errorMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
-function applySessionPage(rootId: string, hostName: string, page: AgentSessionPage) {
+function applySessionPage(rootId: string, hostName: string, { generation, page }: CatalogHead) {
   const previous = sessionsByHost()[rootId];
   const cached = previous?.snapshot;
   const sameRevision = cached && cached.catalog.revision === page.revision;
-  if (sameRevision && (previous?.kind === 'extending' || previous?.kind === 'ready')) return;
+  if (
+    sameRevision &&
+    cached.generation === generation &&
+    (previous?.kind === 'extending' || previous?.kind === 'ready')
+  )
+    return;
   // The push is a complete head, not a delta. No row or cursor in an older
   // suffix is guaranteed to survive a deletion, insertion or reorder.
   let snapshot: SessionSnapshot;
   try {
-    snapshot = sameRevision ? cached : sessionSnapshot(rootId, hostName, catalogHead(page));
+    snapshot = sameRevision
+      ? { ...cached, generation }
+      : sessionSnapshot(rootId, hostName, generation, catalogHead(page));
   } catch (cause) {
     setWindow(rootId, {
       kind: 'failed',
@@ -488,7 +548,7 @@ export async function loadMoreSessions() {
     scopedWindows().map(({ host: { rootId, hostName }, window }) => {
       const snapshot = extendableSnapshot(window);
       if (!snapshot) return;
-      if (pendingHeads.has(rootId)) return publishPendingHead(rootId);
+      if (Object.hasOwn(pendingHeads(), rootId)) return publishPendingHead(rootId);
       return extendSessionWindow(rootId, hostName, snapshot);
     }),
   );
@@ -508,17 +568,17 @@ function holdsCatalog(rootId: string) {
   return browsingScope === 'all' || browsingScope === rootId;
 }
 
-function receiveCatalogHead(rootId: string, hostName: string, page: AgentSessionPage) {
+function receiveCatalogHead(rootId: string, hostName: string, head: CatalogHead) {
   const window = sessionsByHost()[rootId];
   if (
     holdsCatalog(rootId) &&
     window?.snapshot &&
     !(window.kind === 'loadingHead' && window.explicit) &&
-    window.snapshot.catalog.revision !== page.revision
+    window.snapshot.catalog.revision !== head.page.revision
   ) {
     // A browse spans transport generations. Keep the last complete head apart
     // from its displayed predecessor until the reader leaves that window.
-    pendingHeads.set(rootId, page);
+    pendingHeads.update((previous) => ({ ...previous, [rootId]: head }));
     if (window.kind === 'extending' || window.kind === 'loadingHead') {
       const retry = window.kind === 'loadingHead' ? window.retry : undefined;
       setWindow(
@@ -530,8 +590,8 @@ function receiveCatalogHead(rootId: string, hostName: string, page: AgentSession
     }
     return;
   }
-  pendingHeads.delete(rootId);
-  return applySessionPage(rootId, hostName, page);
+  dropPendingHead(rootId);
+  return applySessionPage(rootId, hostName, head);
 }
 
 function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubscription) {
@@ -549,13 +609,13 @@ function watchSessionCatalog(rootId: string, hostName: string, sub: SessionSubsc
         // list dispatched after the edit can acknowledge the explicit read.
         if (
           page.revision !== window.snapshot?.catalog.revision &&
-          page.revision !== pendingHeads.get(rootId)?.revision
+          page.revision !== pendingHeads()[rootId]?.page.revision
         )
           sub.headRequest.watchRevision = page.revision;
         return;
       }
       sub.headRequest = undefined;
-      void receiveCatalogHead(rootId, hostName, page);
+      void receiveCatalogHead(rootId, hostName, { generation: sub.connectionGeneration, page });
     },
     (cause) => sub.catalogWatchError.set(errorMessage(cause)),
     () => sub.catalogWatchError.set(null),
@@ -597,7 +657,8 @@ export async function refreshHostSessions(
         if (!current() || sub.headRequest !== request) return;
         const watchRevision = request.watchRevision;
         sub.headRequest = undefined;
-        const applied = receiveCatalogHead(rootId, hostName, page);
+        const generation = sub.connectionGeneration;
+        const applied = receiveCatalogHead(rootId, hostName, { generation, page });
         // Neither digest orders the two replies. Sample once after both if
         // they disagree; a subsequent stream delivery supersedes this sample.
         if (watchRevision !== undefined && watchRevision !== page.revision && !applied) {
@@ -605,7 +666,7 @@ export async function refreshHostSessions(
           const latest = await listSessionPage(rootId, filter);
           if (current() && sub.headRequest === request) {
             sub.headRequest = undefined;
-            return receiveCatalogHead(rootId, hostName, latest);
+            return receiveCatalogHead(rootId, hostName, { generation, page: latest });
           }
         }
         return applied;
@@ -656,7 +717,7 @@ export async function changeSessionArchive(
     showToast(tr('Computer is offline'));
     return;
   }
-  const pending = pendingHeads.get(rootId)?.sessions.find((s) => s.id === session.id);
+  const pending = pendingHeads()[rootId]?.page.sessions.find((s) => s.id === session.id);
   if (pending && session.revision !== pending.revision) {
     showToast(tr('Refresh and try again.'));
     await refreshHostSessions(rootId, hostName, 'mutation');
@@ -781,7 +842,7 @@ export async function deleteSession(
     return;
   }
   const { id, title, revision } =
-    pendingHeads.get(rootId)?.sessions.find((s) => s.id === item.session.id) ?? item.session;
+    pendingHeads()[rootId]?.page.sessions.find((s) => s.id === item.session.id) ?? item.session;
   if (!(await confirm(title, hostName))) return;
 
   let res: SessionChange['output'] | undefined;
@@ -1021,7 +1082,7 @@ export function startSessionsStore() {
     }
     // Keep the last catalog visible across transport loss; only unpairing forgets it.
     const saved = new Set(savedHosts().map(({ rootId }) => rootId));
-    for (const id of pendingHeads.keys()) if (!saved.has(id)) pendingHeads.delete(id);
+    pruneForgottenHosts(pendingHeads, saved);
     pruneForgottenHosts(sessionsByHost, saved);
     pruneForgottenHosts(botsByHost, saved);
     for (const {

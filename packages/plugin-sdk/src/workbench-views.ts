@@ -112,6 +112,7 @@ export interface SidebarControl {
 export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
+  revealConversation?(): void;
   leave(): Promise<boolean>;
   /** Finds or creates the Maka Bot conversation and returns its id. */
   openBot(): Promise<string>;

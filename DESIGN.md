@@ -134,3 +134,7 @@ The iPhone app keeps the same hierarchy and restraint, translated to touch.
 ## Visual verification
 
 Inspect UI changes in the native desktop renderer across both light and dark themes at narrow and wide viewport widths. Shared-edge invariants belong in automated layout-bound assertions (such as `shell_shares_its_lines` in the desktop integration suite) rather than eyeball checks alone. On macOS, the offscreen test backend rasterizes Helvetica rather than SF Pro, so check optical text-to-icon centering in a real desktop window. Check iOS changes on a device or simulator with Reduce Motion both off and on.
+
+### iPhone message selection motion
+
+More and a held reply header open the same system menu, outside selectable Markdown. Entering selection dismisses the keyboard and swaps the measured bottom dock in place; the transcript stays mounted. The shared buttons use pressed fills, not hover. Checks, count, disabled actions and folded-reply loading update in place. Cancel stops pending quote reads and restores the draft without focusing it. Draft quotes page only on a horizontal swipe; the overview, share sheet and image preview use native presentation. Reduce Motion keeps the dock swap immediate and leaves system transitions to iOS.

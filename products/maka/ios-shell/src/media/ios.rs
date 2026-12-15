@@ -17,6 +17,8 @@
  * under the License.
  */
 
+pub(super) mod quick_look;
+
 use super::{Loaded, MediaBlob, Selection, Source, StagedFile, check_size, error, exported_video};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
