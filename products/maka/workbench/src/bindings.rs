@@ -909,6 +909,19 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn server_update(
+        this: Instance<Self>,
+        instance_id: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.fleet.server_update(&instance_id, request).await
+        })
+        .await
+    }
+
     pub async fn server_directory(
         this: Instance<Self>,
         scope: String,

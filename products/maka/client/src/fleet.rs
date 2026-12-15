@@ -1041,6 +1041,13 @@ impl FleetClient {
         })
     }
 
+    pub async fn server_update(&self, expected_instance_id: &str, request: Value) -> Result<Value> {
+        let (server, _, _) = self
+            .server_for_instance(ServerScope::External, expected_instance_id)
+            .await?;
+        server.server_update(request).await.map_err(error)
+    }
+
     pub async fn server_host_update(
         &self,
         scope: ServerScope,
