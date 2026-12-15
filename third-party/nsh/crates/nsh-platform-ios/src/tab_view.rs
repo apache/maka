@@ -1,0 +1,463 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! UIKit owns navigation, scroll minimization and the accessory's presentation.
+//! The layout wrappers stay in NSH's tree; only their content moves into UIKit.
+
+use std::{cell::Cell, rc::Rc};
+
+use nsh_core::{JsonValue, NodeId};
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::{Allocated, Retained},
+    runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
+    sel,
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_foundation::{NSArray, NSString};
+use objc2_ui_kit::{
+    UIColor, UINavigationController, UIResponder, UITabBarController, UITabBarControllerDelegate,
+    UITraitCollection, UITraitEnvironment, UIView, UIViewAutoresizing, UIViewController,
+};
+use serde_json::json;
+
+use crate::{
+    component::ComponentContext,
+    mount::SharedMounter,
+    navigation::controller_of,
+    system_tab_bar::{TabItems, set_tint},
+};
+
+struct TabIvars {
+    id: NodeId,
+    mounter: SharedMounter,
+    context: ComponentContext,
+    applying: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(UITabBarController, UIViewController, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TabIvars]
+    struct TabController;
+
+    unsafe impl NSObjectProtocol for TabController {}
+
+    unsafe impl UITabBarControllerDelegate for TabController {
+        #[unsafe(method(tabBarController:shouldSelectViewController:))]
+        fn should_select(&self, tabs: &UITabBarController, target: &UIViewController) -> bool {
+            if self.ivars().applying.get() {
+                return true;
+            }
+            // SAFETY: read the nullable selection on the main thread.
+            if unsafe { tabs.selectedViewController() }.is_some_and(|vc| std::ptr::eq(&*vc, target)) {
+                self.ivars().context.emit("reselect", json!(tabs.selectedIndex()));
+                // The controlled stack handles pop-to-root, not both it and UIKit.
+                return false;
+            }
+            true
+        }
+
+        #[unsafe(method(tabBarController:didSelectViewController:))]
+        fn did_select(&self, tabs: &UITabBarController, _target: &UIViewController) {
+            if !self.ivars().applying.get() {
+                self.ivars().context.emit("change", json!(tabs.selectedIndex()));
+            }
+        }
+    }
+
+    impl TabController {
+        #[unsafe(method(viewDidLayoutSubviews))]
+        fn did_layout(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), viewDidLayoutSubviews] };
+            let ivars = self.ivars();
+            // During a mount batch finish_navigation reports the final size.
+            if let Ok(mut m) = ivars.mounter.get(self.mtm()).try_borrow_mut()
+                && let Some(m) = m.as_mut()
+            {
+                m.report_tab_view_sizes(ivars.id);
+            }
+        }
+    }
+);
+
+struct AccessoryIvars {
+    context: ComponentContext,
+    size: Cell<CGSize>,
+    // UIKit may finish animating an old accessory after its replacement arrived.
+    placement: Cell<Option<&'static str>>,
+}
+
+define_class!(
+    #[unsafe(super(UIView, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AccessoryIvars]
+    struct NshTabAccessoryView;
+
+    impl NshTabAccessoryView {
+        #[unsafe(method(layoutSubviews))]
+        fn layout_subviews(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            if self.ivars().placement.get().is_none() { return; }
+            let bounds = self.bounds();
+            for view in self.subviews().iter() {
+                if view.frame() != bounds {
+                    view.setFrame(bounds);
+                }
+            }
+            let last = self.ivars().size.get();
+            let CGSize { width, height } = bounds.size;
+            if (width - last.width).abs() > 0.5 || (height - last.height).abs() > 0.5 {
+                self.ivars().size.set(bounds.size);
+                self.ivars().context.emit("accessoryLayout", json!({ "width": width, "height": height }));
+            }
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            self.read_placement();
+        }
+
+        #[unsafe(method(traitCollectionDidChange:))]
+        fn traits_changed(&self, previous: Option<&UITraitCollection>) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), traitCollectionDidChange: previous] };
+            self.read_placement();
+        }
+
+        #[unsafe(method(nshPlacementChanged))]
+        fn placement_changed(&self) {
+            self.read_placement();
+        }
+    }
+);
+
+impl NshTabAccessoryView {
+    fn new(mtm: MainThreadMarker, context: ComponentContext) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(AccessoryIvars {
+            context,
+            size: Cell::new(CGSize::new(0.0, 0.0)),
+            placement: Cell::new(Some("none")),
+        });
+        // SAFETY: UIView's designated initializer.
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: CGRect::ZERO] };
+        view.setBackgroundColor(Some(&UIColor::clearColor()));
+        if let Some(environment) = AnyClass::get(c"UITraitTabAccessoryEnvironment")
+            && view.respondsToSelector(sel!(registerForTraitChanges:withTarget:action:))
+        {
+            let traits = NSArray::from_slice(&[environment]);
+            // SAFETY: the iOS 26 class is a trait definition; the registered
+            // action takes zero arguments and lives on the observing view.
+            let _: *mut AnyObject = unsafe {
+                msg_send![&*view,
+                    registerForTraitChanges: &*traits, withTarget: &*view, action: sel!(nshPlacementChanged)
+                ]
+            };
+        }
+        view
+    }
+
+    fn read_placement(&self) {
+        let Some(environment) = AnyClass::get(c"UITraitTabAccessoryEnvironment") else {
+            return;
+        };
+        // SAFETY: this NSInteger trait and its reader are available together.
+        let value: isize =
+            unsafe { msg_send![&*self.traitCollection(), valueForNSIntegerTrait: environment] };
+        self.report_placement(match value {
+            2 => "regular",
+            3 => "inline",
+            _ => "none",
+        });
+    }
+
+    fn report_placement(&self, placement: &'static str) {
+        let state = &self.ivars().placement;
+        if state.get().is_some() && state.replace(Some(placement)) != Some(placement) {
+            self.ivars()
+                .context
+                .emit("accessoryPlacement", json!(placement));
+        }
+    }
+}
+
+pub(crate) struct TabHost {
+    pub(crate) holder: Retained<UIView>,
+    pub(crate) stacks: Vec<NodeId>,
+    controller: Retained<TabController>,
+    items: Rc<TabItems>,
+    items_changed: bool,
+    selection: Option<usize>,
+    wants_accessory: bool,
+    accessory: Option<Retained<NshTabAccessoryView>>,
+    size: CGSize,
+}
+
+impl TabHost {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        id: NodeId,
+        mounter: SharedMounter,
+        context: ComponentContext,
+    ) -> Self {
+        let this = TabController::alloc(mtm).set_ivars(TabIvars {
+            id,
+            mounter,
+            context,
+            applying: Cell::new(false),
+        });
+        // SAFETY: UIViewController's designated initializer, without a nib.
+        let controller: Retained<TabController> = unsafe {
+            msg_send![super(this), initWithNibName: Option::<&NSString>::None, bundle: Option::<&NSObject>::None]
+        };
+        controller.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+        let holder = UIView::new(mtm);
+        let flexible = UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight;
+        holder.setAutoresizingMask(flexible);
+        if let Some(view) = controller.view() {
+            view.setAutoresizingMask(flexible);
+            view.setFrame(holder.bounds());
+            holder.addSubview(&view);
+        }
+        Self {
+            holder,
+            controller,
+            stacks: Vec::new(),
+            items: Rc::default(),
+            items_changed: false,
+            selection: None,
+            wants_accessory: false,
+            accessory: None,
+            size: CGSize::new(0.0, 0.0),
+        }
+    }
+
+    pub(crate) fn contain(&self) {
+        if self.controller.parentViewController().is_some() || self.holder.window().is_none() {
+            return;
+        }
+        if let Some(parent) = controller_of(&self.holder) {
+            parent.addChildViewController(&self.controller);
+            self.controller.didMoveToParentViewController(Some(&parent));
+        }
+    }
+
+    pub(crate) fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
+        let tabs = &self.controller;
+        match name.strip_prefix('$').unwrap_or(name) {
+            "items" => {
+                self.items.rebuild(&tabs.tabBar(), value, false);
+                self.items_changed = true;
+            }
+            "tint" => set_tint(&tabs.tabBar(), value),
+            "selectedIndex" => {
+                self.selection = Some(value.and_then(JsonValue::as_u64).unwrap_or(0) as usize)
+            }
+            "accessory" => self.wants_accessory = value.and_then(JsonValue::as_bool) == Some(true),
+            "minimizeBehavior" if tabs.respondsToSelector(sel!(setTabBarMinimizeBehavior:)) => {
+                let behavior: isize = match value.and_then(JsonValue::as_str) {
+                    Some("never") => 1,
+                    Some("onScrollDown") => 2,
+                    Some("onScrollUp") => 3,
+                    _ => 0,
+                };
+                // SAFETY: checked the iOS 26 setter; UITabBarMinimizeBehavior is NSInteger.
+                let _: () = unsafe { msg_send![&**tabs, setTabBarMinimizeBehavior: behavior] };
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_stacks(&mut self, controllers: &[Retained<UIViewController>]) {
+        if self.accessory.is_some() && self.native_accessory().is_none() {
+            self.set_classic_inset(0.0);
+        }
+        let controllers = NSArray::from_retained_slice(controllers);
+        self.apply_items(&controllers);
+        let tabs = &self.controller;
+        tabs.ivars().applying.set(true);
+        tabs.setViewControllers(Some(&controllers));
+        tabs.ivars().applying.set(false);
+    }
+
+    fn apply_items(&mut self, controllers: &NSArray<UIViewController>) {
+        for (controller, item) in controllers.iter().zip(self.items.values.borrow().iter()) {
+            // SAFETY: an actual, non-null item on the main thread.
+            unsafe { controller.setTabBarItem(Some(item)) };
+        }
+        self.items_changed = false;
+    }
+
+    pub(crate) fn sync_props(&mut self) {
+        if !self.wants_accessory {
+            self.remove_accessory(true);
+        }
+        if self.items_changed
+            && let Some(controllers) = self.controller.viewControllers()
+        {
+            self.apply_items(&controllers);
+        }
+        if let Some(index) = self.selection.filter(|&index| index < self.stacks.len()) {
+            self.selection = None;
+            if self.controller.selectedIndex() != index {
+                self.controller.ivars().applying.set(true);
+                self.controller.setSelectedIndex(index);
+                self.controller.ivars().applying.set(false);
+            }
+        }
+    }
+
+    fn native_accessory(&self) -> Option<&'static AnyClass> {
+        AnyClass::get(c"UITabAccessory").filter(|_| {
+            self.controller
+                .respondsToSelector(sel!(setBottomAccessory:animated:))
+        })
+    }
+
+    fn set_bottom_accessory(&self, accessory: Option<&AnyObject>, animated: bool) {
+        // SAFETY: callers checked the setter and supply a UITabAccessory or nil.
+        let _: () = unsafe {
+            msg_send![&*self.controller, setBottomAccessory: accessory, animated: animated]
+        };
+    }
+
+    pub(crate) fn sync_accessory(&mut self, wrapper: &UIView) {
+        if !self.wants_accessory {
+            return;
+        }
+        let Some(content) = wrapper.subviews().firstObject() else {
+            return;
+        };
+        // The layout wrapper has alpha zero. Zoom resolves its source through
+        // the visible UIKit ancestry, so move only the slot's content.
+        let mount = |view: &NshTabAccessoryView| {
+            content.setAlpha(1.0);
+            content.setFrame(view.bounds());
+            view.addSubview(&content);
+            view.setNeedsLayout();
+        };
+        if let Some(view) = &self.accessory {
+            mount(view);
+            return;
+        }
+        let view = NshTabAccessoryView::new(
+            self.controller.mtm(),
+            self.controller.ivars().context.clone(),
+        );
+        mount(&view);
+        if let Some(class) = self.native_accessory() {
+            // SAFETY: dynamically found UITabAccessory, initialized with its content view.
+            let accessory: Retained<AnyObject> = unsafe {
+                let alloc: Allocated<AnyObject> = msg_send![class, alloc];
+                msg_send![alloc, initWithContentView: &*view]
+            };
+            self.set_bottom_accessory(Some(&accessory), true);
+        } else if let Some(root) = self.controller.view() {
+            root.addSubview(&view);
+            view.report_placement("regular");
+        }
+        self.accessory = Some(view);
+    }
+
+    fn remove_accessory(&mut self, animated: bool) {
+        let Some(view) = self.accessory.take() else {
+            return;
+        };
+        if self.native_accessory().is_some() {
+            self.set_bottom_accessory(None, animated);
+        } else {
+            view.removeFromSuperview();
+            self.set_classic_inset(0.0);
+        }
+        view.report_placement("none");
+        view.ivars().placement.set(None);
+    }
+
+    // Before iOS 26 UIKit only reserves space for the tab bar itself.
+    fn set_classic_inset(&self, bottom: f64) {
+        if let Some(controllers) = self.controller.viewControllers() {
+            for vc in controllers.iter() {
+                if let Some(nav) = vc.downcast_ref::<UINavigationController>()
+                    && let Some(root) = nav.viewControllers().firstObject()
+                {
+                    let mut inset = root.additionalSafeAreaInsets();
+                    if inset.bottom != bottom {
+                        inset.bottom = bottom;
+                        root.setAdditionalSafeAreaInsets(inset);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn report_sizes(&mut self) {
+        let Some(root) = self.controller.viewIfLoaded() else {
+            return;
+        };
+        let size = root.bounds().size;
+        if size != self.size && size.width > 0.0 && size.height > 0.0 {
+            self.size = size;
+            self.controller.ivars().context.emit(
+                "layout",
+                json!({ "width": size.width, "height": size.height }),
+            );
+        }
+        if let Some(view) = &self.accessory
+            && self.native_accessory().is_none()
+        {
+            let bar = self.controller.tabBar();
+            let top = bar.convertRect_toView(bar.bounds(), Some(&root)).origin.y;
+            view.setHidden(bar.isHidden() || top >= size.height);
+            let safe = root.safeAreaInsets();
+            let left = safe.left + 16.0;
+            const HEIGHT: f64 = 52.0;
+            const CLEARANCE: f64 = HEIGHT + 8.0;
+            let frame = CGRect::new(
+                CGPoint::new(left, top - CLEARANCE),
+                CGSize::new((size.width - left - safe.right - 16.0).max(0.0), HEIGHT),
+            );
+            if view.frame() != frame {
+                view.setFrame(frame);
+            }
+            let accessory: &UIView = view;
+            if root
+                .subviews()
+                .lastObject()
+                .is_some_and(|last| !std::ptr::eq(&*last, accessory))
+            {
+                root.bringSubviewToFront(view);
+            }
+            self.set_classic_inset(CLEARANCE);
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.remove_accessory(false);
+        let tabs = &self.controller;
+        tabs.setDelegate(None);
+        tabs.setViewControllers(None);
+        tabs.willMoveToParentViewController(None);
+        if let Some(view) = tabs.viewIfLoaded() {
+            view.removeFromSuperview();
+        }
+        tabs.removeFromParentViewController();
+    }
+}

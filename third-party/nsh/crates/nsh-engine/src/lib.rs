@@ -5606,6 +5606,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         notifications: env.notifications,
         audio: env.audio,
         tab_bar: env.tab_bar,
+        liquid_glass: env.liquid_glass,
         cell: env.cell,
         web_input: env.web_input,
         web_evaluate: env.web_evaluate,

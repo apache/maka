@@ -113,6 +113,7 @@ pub(crate) struct ScreenIvars {
     follow_scroll: Cell<bool>,
     /// The scroll view last given to UIKit as the content scroll view.
     followed: RefCell<Option<Weak<UIScrollView>>>,
+    follows_tab: Cell<bool>,
     /// `!headerVisible`: whether the bar is hidden while this screen is on
     /// top of its stack (`follow_header`).
     header_hidden: Cell<bool>,
@@ -190,6 +191,7 @@ impl ScreenController {
             insets: Cell::new(None),
             follow_scroll: Cell::new(false),
             followed: RefCell::new(None),
+            follows_tab: Cell::new(false),
             header_hidden: Cell::new(false),
             large_title: Cell::new(None),
             resize_large_title: Cell::new(false),
@@ -332,16 +334,25 @@ impl ScreenController {
     /// content: it is pointed at the scroll view that runs under the header.
     pub(crate) fn follow_content_scroll(&self) {
         let ivars = self.ivars();
-        let found = if ivars.follow_scroll.get() {
-            self.view().and_then(|view| scroll_under_header(&view))
+        let tab = self.tabBarController().is_some();
+        let found = if tab || ivars.follow_scroll.get() {
+            self.view().and_then(|view| content_scroll(&view, tab))
         } else {
             None
         };
         let followed = ivars.followed.borrow().as_ref().and_then(Weak::load);
-        if followed.as_deref().map(|v| v as *const UIScrollView)
-            != found.as_deref().map(|v| v as *const UIScrollView)
+        let was_tab = ivars.follows_tab.replace(tab);
+        if was_tab != tab
+            || followed.as_deref().map(|v| v as *const UIScrollView)
+                != found.as_deref().map(|v| v as *const UIScrollView)
         {
-            self.setContentScrollView_forEdge(found.as_deref(), NSDirectionalRectEdge::Top);
+            let mut edges = NSDirectionalRectEdge::Top;
+            if tab {
+                edges |= NSDirectionalRectEdge::Bottom;
+            } else if was_tab {
+                self.setContentScrollView_forEdge(None, NSDirectionalRectEdge::Bottom);
+            }
+            self.setContentScrollView_forEdge(found.as_deref(), edges);
             *ivars.followed.borrow_mut() = found.as_deref().map(Weak::new);
         }
     }
@@ -371,10 +382,9 @@ impl ScreenController {
     }
 }
 
-/// The scroll view a header follows: the visible one that starts at the top of
-/// `root` (under a transparent header) and shows the most of itself, outside
-/// other scroll views.
-fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
+/// The largest visible outer scroll. A tab can also follow content that
+/// starts below an opaque header.
+fn content_scroll(root: &UIView, tab: bool) -> Option<Retained<UIScrollView>> {
     let bounds = root.bounds();
     let mut best: Option<(CGFloat, Retained<UIScrollView>)> = None;
     let mut queue = vec![root.retain()];
@@ -390,8 +400,9 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
             let frame = parent.convertRect_toView(scroll.frame(), Some(root));
             let width = (frame.origin.x + frame.size.width).min(bounds.size.width)
                 - frame.origin.x.max(0.0);
-            let height = (frame.origin.y + frame.size.height).min(bounds.size.height);
-            if frame.origin.y > 0.5 || width <= 0.0 || height <= 0.0 {
+            let height = (frame.origin.y + frame.size.height).min(bounds.size.height)
+                - frame.origin.y.max(0.0);
+            if (!tab && frame.origin.y > 0.5) || width <= 0.0 || height <= 0.0 {
                 continue;
             }
             let area = width * height;
@@ -2570,6 +2581,14 @@ fn screen_transition_event(controller: &UIViewController, kind: EventKind, closi
 /// How long a `fade` or `shared` page cross-fades, in seconds.
 const FADE_SECONDS: f64 = 0.25;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackParent {
+    Detached,
+    Surface,
+    Split(NodeId),
+    Tab(NodeId),
+}
+
 /// A navigation stack.
 pub(crate) struct StackHost {
     /// Placed by the core; hosts the navigation controller's view.
@@ -2583,12 +2602,7 @@ pub(crate) struct StackHost {
     /// The screens last given to the navigation controller (changes wait
     /// while a transition runs).
     pub(crate) applied: std::cell::RefCell<Vec<NodeId>>,
-    /// The controller is a child of the surface's controller.
-    contained: bool,
-    /// The `SplitView` (its native component's node) whose column this
-    /// stack is: the split holds its navigation controller, and while it
-    /// is collapsed its pages are in the split's compact stack.
-    pub(crate) split: Option<NodeId>,
+    parent: StackParent,
 }
 
 impl StackHost {
@@ -2620,16 +2634,14 @@ impl StackHost {
             screens: Vec::new(),
             popped: Vec::new(),
             applied: Default::default(),
-            contained: false,
-            split: None,
+            parent: StackParent::Detached,
         }
     }
 
     /// Makes the navigation controller a child of the controller showing
     /// the stack (appearance callbacks, safe areas, rotation).
     pub(crate) fn contain(&mut self) {
-        // A split's column: the split is its parent.
-        if self.contained || self.split.is_some() {
+        if self.parent != StackParent::Detached {
             return;
         }
         let Some(parent) = controller_of(&self.container) else {
@@ -2646,29 +2658,54 @@ impl StackHost {
         }
         parent.addChildViewController(&self.nav);
         self.nav.didMoveToParentViewController(Some(&parent));
-        self.contained = true;
+        self.parent = StackParent::Surface;
     }
 
-    /// Gives the navigation controller to `split`, as its column.
-    pub(crate) fn join_split(&mut self, split: NodeId) {
-        self.split = Some(split);
-        // The split shows the navigation controller's view in its column: take
-        // the view out of the stack's container first (`leave_split` puts it
-        // back), or UIKit finds it in the root controller's hierarchy and
-        // refuses the split as its parent.
+    pub(crate) fn split(&self) -> Option<NodeId> {
+        match self.parent {
+            StackParent::Split(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn join_split(&mut self, id: NodeId) {
+        self.join(StackParent::Split(id));
+    }
+
+    pub(crate) fn leave_split(&mut self) {
+        if self.split().is_some() {
+            self.leave();
+        }
+    }
+
+    pub(crate) fn join_tab(&mut self, id: NodeId) {
+        self.join(StackParent::Tab(id));
+    }
+
+    pub(crate) fn leave_tab(&mut self, id: NodeId) {
+        if self.parent == StackParent::Tab(id) {
+            self.leave();
+        }
+    }
+
+    fn join(&mut self, parent: StackParent) {
+        if self.parent == parent {
+            return;
+        }
+        // UIKit rejects adoption while the view is still in the surface hierarchy.
+        if self.parent == StackParent::Surface {
+            self.nav.willMoveToParentViewController(None);
+        }
         if let Some(view) = self.nav.viewIfLoaded() {
             view.removeFromSuperview();
         }
-        self.contained = false;
+        if self.parent == StackParent::Surface {
+            self.nav.removeFromParentViewController();
+        }
+        self.parent = parent;
     }
 
-    /// Takes the navigation controller back from the split it was a
-    /// column of, into the stack's own container (its screens are given
-    /// back by the next reconcile, if the split had them).
-    pub(crate) fn leave_split(&mut self) {
-        if self.split.take().is_none() {
-            return;
-        }
+    fn leave(&mut self) {
         let nav = &self.nav;
         nav.willMoveToParentViewController(None);
         if let Some(view) = nav.view() {
@@ -2677,7 +2714,7 @@ impl StackHost {
             self.container.addSubview(&view);
         }
         nav.removeFromParentViewController();
-        self.contained = false;
+        self.parent = StackParent::Detached;
     }
 
     /// Empties the navigation controller without a transition (a collapsing
@@ -2858,6 +2895,9 @@ fn hides_bar(nav: &UINavigationController) -> bool {
 /// `sync_bottom_bar` for a stack that did not move. The app owns its
 /// independent `hidden` prop throughout both paths.
 fn update_bottom_bar(nav: &UINavigationController, update: BottomBarUpdate) {
+    if nav.tabBarController().is_some() {
+        return;
+    }
     let Some(view) = nav.view() else {
         return;
     };

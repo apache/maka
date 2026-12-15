@@ -2,7 +2,7 @@
 //! (`isAvailable`, `BackHandler.on("press" | "progress", …)` over the
 //! registry's module),
 //! `nsh/ios` (`isAvailable`, `InputAccessoryView`), `nsh/mobile`
-//! (`isAvailable`, with the registry's `TabBar`), `nsh`'s `WebView` and
+//! (`isAvailable`, `hasLiquidGlass`, `TabBar` and `TabView`), `nsh`'s `WebView` and
 //! `Video` (their host elements as components, which the compiler makes
 //! in place for their tags), `nsh/native` (`nativeComponent`: the
 //! JS face of components the embedding app registers natively;
@@ -566,8 +566,13 @@ pub(crate) const HOST_EXPORTS: &[Item] = &[(
 )];
 
 /// The hand-written exports of `nsh/mobile` (with the registry's
-/// `TabBar`).
+/// `TabBar` and `TabView`).
 pub(crate) const MOBILE_EXPORTS: &[Item] = &[
+    (
+        "hasLiquidGlass",
+        Export::Value(|cx| boolean(crate::env::current(cx).liquid_glass)),
+        Ts::value("Whether UIKit provides native Liquid Glass.", "boolean"),
+    ),
     (
         "isAvailable",
         Export::Value(|cx| {
