@@ -126,7 +126,7 @@ import {
   withinLimit,
   type ConversationGroup,
 } from './conversationGroups';
-import type { UnreadSummary } from './notifications';
+import { collectUnread, type UnreadSummary } from './notifications';
 import {
   sidebarPreferences,
   type SidebarFeature,
@@ -394,10 +394,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
     const bot = props.botSession?.() ?? null;
-    const sessions = browser
-      .sessions()
-      .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
-    return { sessions, bot: null, count: sessions.length };
+    return collectUnread(
+      browser.sessions(),
+      bot ? { isBot: false, sessionId: bot, through: 0, readThrough: 0 } : null,
+    );
   });
   const canMarkAllRead = () => {
     if (!props.markAllRead) return false;

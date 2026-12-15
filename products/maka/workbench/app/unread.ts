@@ -17,10 +17,14 @@
  * under the License.
  */
 
+import { descendsFrom } from './sessionNesting.ts';
+
 export type UnreadSessionLike = {
   id: string;
   archived: boolean;
   hasUnread: boolean;
+  parentSessionId?: string | null;
+  ancestorIds?: readonly string[];
 };
 
 export type UnreadBotLike = {
@@ -31,7 +35,7 @@ export type UnreadBotLike = {
 };
 
 export type UnreadSummary<T extends UnreadSessionLike = UnreadSessionLike> = {
-  /** Non-archived, non-Bot sessions with unread activity. */
+  /** Non-archived, non-Bot (and non-Bot-descendant) sessions with unread activity. */
   sessions: readonly T[];
   /** Bot outbox cursor when Bot has unread items. */
   bot: { sessionId: string; through: number } | null;
@@ -47,10 +51,27 @@ export function collectUnread<T extends UnreadSessionLike>(
   sessions: readonly T[] | null | undefined,
   bot: UnreadBotLike | null | undefined,
 ): UnreadSummary<T> {
-  const botSessionId = bot?.sessionId ?? null;
+  const list = sessions ?? [];
+  const botSessionId = bot?.sessionId || null;
+  // Index every provided row (including read/archived rows) before filtering so
+  // multi-hop Bot descendants still resolve when Bot itself is absent from sessions.
+  const parents =
+    botSessionId !== null
+      ? new Map<string, string | null>(
+          list.map((session) => [session.id, session.parentSessionId ?? null]),
+        )
+      : null;
   const unreadSessions: T[] = [];
-  for (const session of sessions ?? []) {
-    if (session.id === botSessionId || session.archived) continue;
+  for (const session of list) {
+    if (session.archived) continue;
+    if (
+      botSessionId !== null &&
+      parents !== null &&
+      (session.id === botSessionId ||
+        descendsFrom(session.id, botSessionId, parents, session.ancestorIds))
+    ) {
+      continue;
+    }
     if (session.hasUnread) unreadSessions.push(session);
   }
   const unreadBot =

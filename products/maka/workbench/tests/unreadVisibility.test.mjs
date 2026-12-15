@@ -270,3 +270,166 @@ test('collectUnread excludes Bot session using fallback identity while Bot outbo
   );
   assert.equal(summary.bot, null);
 });
+
+test('collectUnread excludes MakaBot child and grandchild workers while keeping regular nested children', () => {
+  const sessions = [
+    makeSession('s-bot', { hasUnread: true }),
+    makeSession('w-direct', {
+      parentSessionId: 's-bot',
+      ancestorIds: ['s-bot'],
+      hasUnread: true,
+    }),
+    makeSession('w-grandchild', {
+      parentSessionId: 'w-direct',
+      ancestorIds: ['w-direct', 's-bot'],
+      hasUnread: true,
+    }),
+    makeSession('u-root', { hasUnread: false }),
+    makeSession('u-child', {
+      parentSessionId: 'u-root',
+      ancestorIds: ['u-root'],
+      hasUnread: true,
+    }),
+    makeSession('u-grandchild', {
+      parentSessionId: 'u-child',
+      ancestorIds: ['u-child', 'u-root'],
+      hasUnread: true,
+    }),
+    makeSession('u-archived-child', {
+      parentSessionId: 'u-root',
+      ancestorIds: ['u-root'],
+      archived: true,
+      hasUnread: true,
+    }),
+  ];
+
+  const withBotUnread = collectUnread(sessions, {
+    isBot: true,
+    sessionId: 's-bot',
+    through: 4,
+    readThrough: 2,
+  });
+  assert.equal(withBotUnread.count, 3);
+  assert.deepEqual(
+    withBotUnread.sessions.map((s) => s.id),
+    ['u-child', 'u-grandchild'],
+  );
+  assert.deepEqual(withBotUnread.bot, { sessionId: 's-bot', through: 4 });
+
+  const withBotRead = collectUnread(sessions, {
+    isBot: true,
+    sessionId: 's-bot',
+    through: 4,
+    readThrough: 4,
+  });
+  assert.equal(withBotRead.count, 2);
+  assert.deepEqual(
+    withBotRead.sessions.map((s) => s.id),
+    ['u-child', 'u-grandchild'],
+  );
+  assert.equal(withBotRead.bot, null);
+});
+
+test('collectUnread excludes Bot direct and multi-hop workers even when Bot itself is absent from sessions', () => {
+  // Bot session 's-bot' is absent from the snapshot (e.g. active_or_unread only
+  // returns active/unread workers while Bot itself is idle).
+  const sessions = [
+    makeSession('w-direct-no-ancestors', {
+      parentSessionId: 's-bot',
+      hasUnread: true,
+    }),
+    makeSession('w-mid-read', {
+      parentSessionId: 's-bot',
+      hasUnread: false,
+    }),
+    makeSession('w-grandchild-via-parents', {
+      parentSessionId: 'w-mid-read',
+      hasUnread: true,
+    }),
+    makeSession('w-mid-archived', {
+      parentSessionId: 's-bot',
+      archived: true,
+      hasUnread: false,
+    }),
+    makeSession('w-grandchild-via-archived-parent', {
+      parentSessionId: 'w-mid-archived',
+      hasUnread: true,
+    }),
+    makeSession('w-orphan-grandchild-via-ancestors', {
+      parentSessionId: 'w-evicted-parent',
+      ancestorIds: ['w-evicted-parent', 's-bot'],
+      hasUnread: true,
+    }),
+    makeSession('u-orphan-child', {
+      parentSessionId: 'u-evicted-root',
+      hasUnread: true,
+    }),
+  ];
+
+  const summary = collectUnread(sessions, {
+    isBot: false,
+    sessionId: 's-bot',
+    through: 0,
+    readThrough: 0,
+  });
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['u-orphan-child'],
+  );
+  assert.equal(summary.bot, null);
+});
+
+test('collectUnread guards against cyclic parentSessionId references without infinite loops', () => {
+  const sessions = [
+    makeSession('cycle-self', {
+      parentSessionId: 'cycle-self',
+      hasUnread: true,
+    }),
+    makeSession('cycle-a', {
+      parentSessionId: 'cycle-b',
+      hasUnread: true,
+    }),
+    makeSession('cycle-b', {
+      parentSessionId: 'cycle-a',
+      hasUnread: true,
+    }),
+    makeSession('w-bot-child', {
+      parentSessionId: 's-bot',
+      hasUnread: true,
+    }),
+  ];
+
+  const summary = collectUnread(sessions, {
+    isBot: true,
+    sessionId: 's-bot',
+    through: 1,
+    readThrough: 1,
+  });
+  assert.equal(summary.count, 3);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['cycle-self', 'cycle-a', 'cycle-b'],
+  );
+});
+
+test('collectUnread keeps all non-archived unread sessions when bot identity is unavailable', () => {
+  const sessions = [
+    makeSession('s-1', { parentSessionId: 'parent-1', hasUnread: true }),
+    makeSession('s-archived', { archived: true, hasUnread: true }),
+  ];
+
+  assert.deepEqual(
+    collectUnread(sessions, null).sessions.map((s) => s.id),
+    ['s-1'],
+  );
+  assert.deepEqual(
+    collectUnread(sessions, {
+      isBot: false,
+      sessionId: '',
+      through: 0,
+      readThrough: 0,
+    }).sessions.map((s) => s.id),
+    ['s-1'],
+  );
+});
