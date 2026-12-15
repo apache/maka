@@ -18,7 +18,45 @@
  */
 
 import { trimHostWhitespace } from '../../hostText.ts';
-import type { HistoryRow } from '../../state/chat';
+import type { HistoryRow, SideAnchor } from '../../state/chat';
+
+export const replySource = (row: HistoryRow) =>
+  row.first.role === 'assistant' &&
+  row.first.field === 'body' &&
+  !row.first.sourceCitation &&
+  !!trimHostWhitespace(row.text);
+
+export function replyQuoteRows(
+  bodies: readonly HistoryRow[],
+  selected: readonly HistoryRow[] | undefined,
+  field: (row: HistoryRow) => string,
+) {
+  const rows = bodies.filter(replySource);
+  if (selected) {
+    const fields = new Set(rows.map(field));
+    if (selected.some((row) => replySource(row) && !fields.has(field(row)))) return;
+  }
+  return rows;
+}
+
+export const rowAnchor = (row: HistoryRow): SideAnchor | undefined => {
+  const body = row.first;
+  if (
+    body.position &&
+    body.role === 'assistant' &&
+    body.field === 'body' &&
+    !body.sourceCitation &&
+    (body.finalOutput || body.position.kind !== 'live')
+  )
+    return { position: body.position, order: body.order };
+};
+
+export const lastAnchoredRow = (rows: readonly HistoryRow[]) => rows.findLast(rowAnchor);
+
+export const replyAnchor = (rows: readonly HistoryRow[]) => {
+  const row = lastAnchoredRow(rows);
+  return row && rowAnchor(row);
+};
 
 export function foldedReplySegment(
   rows: readonly HistoryRow[],

@@ -2228,12 +2228,26 @@ impl Mounter {
             }
             MountItem::NativeProps { id, props } => self.set_native_props(id, props),
             MountItem::ModalConfig { id, config } => {
+                let source = config.zoom_source.and_then(|s| self.ui_view(s));
+                let content = |id| {
+                    let slot = self.slot(id)?;
+                    Some(
+                        slot.decor
+                            .picture()
+                            .map(Message::retain)
+                            .unwrap_or_else(|| slot.native.view().layer()),
+                    )
+                };
+                let alignment = config
+                    .zoom_source
+                    .and_then(content)
+                    .zip(config.zoom_target.and_then(content));
                 if let Some(Slot {
                     native: Native::Modal(modal),
                     ..
                 }) = self.slot_mut(id)
                 {
-                    modal.configure(config);
+                    modal.configure(config, source.as_deref(), alignment);
                 }
             }
             MountItem::Animation(op) => {
@@ -4661,6 +4675,9 @@ impl Mounter {
             }
             Some(Native::Modal(modal)) => {
                 let closes = modal.changes(false);
+                if closes {
+                    modal.freeze_zoom_alignment();
+                }
                 self.dirty_modals.push(id);
                 // Pictured with its content, which the app may release
                 // before it closes.

@@ -112,7 +112,7 @@ pub(super) struct SharedElements {
     /// The moves running, by the moving view: the views each lifts, and
     /// the timer that sets them back when it settles.
     moving: FxHashMap<NodeId, Move>,
-    /// The pages with an `ios={{ zoomTransition }}` key.
+    /// The pages and dialogs with an `ios={{ zoomTransition }}` key.
     pub(super) zooming: Vec<Key>,
     /// Of those, the ones whose source may have changed in this commit.
     pub(super) zoom_changed: Vec<Key>,
@@ -696,7 +696,7 @@ impl<M: TextEngine> Core<M> {
             .unwrap_or_default()
     }
 
-    /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):
+    /// The view a page or dialog zooms from (`ios={{ zoomTransition }}`):
     /// the shared element `name` laid out outside `screen`, on the page
     /// nearest below it when several carry the key, or none.
     pub(super) fn shared_source(&self, name: &str, screen: Key) -> Option<NodeId> {
@@ -738,7 +738,16 @@ impl<M: TextEngine> Core<M> {
             .map(|(_, _, k)| self.nodes[k as usize].id)
     }
 
-    /// Shared element `name` was keyed, re-keyed or let go: the pages
+    pub(super) fn dialog_zoom_target(&self, name: &str, dialog: NodeId) -> Option<NodeId> {
+        self.shared.views.iter().find_map(|(&k, shared)| {
+            (shared.key.as_deref() == Some(name)
+                && self.shared_root(k) == dialog
+                && self.window_frame_unclipped(k).is_some())
+            .then(|| self.nodes[k as usize].id)
+        })
+    }
+
+    /// Shared element `name` was keyed, re-keyed or let go: the pages and dialogs
     /// zooming from that key send their options again.
     pub(super) fn zoom_sources_changed(&mut self, name: &str) {
         let pages: Vec<Key> = self
@@ -760,12 +769,12 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pages whose zoom source may have changed in this commit send
+    /// Pages and dialogs whose zoom source may have changed in this commit send
     /// their options again: after layout, so a view keyed in this commit
     /// is placed (and mounted earlier in the batch).
     pub(super) fn send_zoom_sources(&mut self) {
         for k in std::mem::take(&mut self.shared.zoom_changed) {
-            // Only live pages are zooming: a key of a released one may be
+            // Only live roots are zooming: a key of a released one may be
             // free.
             if !self.shared.zooming.contains(&k) {
                 continue;
@@ -775,7 +784,12 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let id = node.id;
-            if let Some(config) = self.screen_config(k) {
+            if node.kind == super::Kind::Modal {
+                let config = self.modal_config(k, node.root.as_ref().unwrap());
+                // Keep the initial config before insertion, then resolve views
+                // again after every Create in this batch.
+                self.mount.push(MountItem::ModalConfig { id, config });
+            } else if let Some(config) = self.screen_config(k) {
                 self.mount
                     .retain(|m| !matches!(m, MountItem::ScreenConfig { id: s, .. } if *s == id));
                 self.mount.push(MountItem::ScreenConfig {

@@ -77393,6 +77393,64 @@ fn a_shared_element_pairs_inside_a_dialog() {
     );
 }
 
+#[test]
+fn a_dialog_returns_to_the_current_item_and_not_a_recycled_cell() {
+    let mut c = core();
+    let frame = at(0.0, 0.0, 44.0, 44.0);
+    apply_parts(
+        &mut c,
+        [
+            shared_view(2, 1, &frame, "one", false),
+            shared_view(3, 1, &frame, "two", false),
+        ],
+    );
+    c.commit().unwrap();
+    let show = |name: &str| {
+        prop_op(
+            4,
+            Prop::Screen(ScreenProp::ZoomTransition(Some(name.into()))),
+        )
+    };
+    let pair = |items: &[MountItem]| {
+        items.iter().rev().find_map(|m| match m {
+            MountItem::ModalConfig { id: 4, config } => {
+                Some((config.zoom_source, config.zoom_target))
+            }
+            _ => None,
+        })
+    };
+    apply_parts(
+        &mut c,
+        [
+            tagged(4, 1, Tag::Modal, &[]),
+            vec![show("one")],
+            shared_view(6, 4, &frame, "one", false),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let created = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::Create { id: 6, .. }))
+        .unwrap();
+    assert_eq!(pair(&batch.items[created + 1..]), Some((Some(2), Some(6))));
+    apply(
+        &mut c,
+        vec![
+            show("two"),
+            prop_op(6, Prop::SharedElement(Some("two".into()))),
+        ],
+    );
+    assert_eq!(pair(&c.commit().unwrap().items), Some((Some(3), Some(6))));
+    apply(
+        &mut c,
+        vec![prop_op(3, Prop::SharedElement(Some("three".into())))],
+    );
+    assert_eq!(pair(&c.commit().unwrap().items), Some((None, Some(6))));
+    apply(&mut c, shared_view(5, 1, &frame, "two", false));
+    assert_eq!(pair(&c.commit().unwrap().items), Some((Some(5), Some(6))));
+}
+
 /// `ios={{ zoomTransition }}`: a pushed page zooms from the view with that
 /// key on the page below, never from its own, and from none when nothing
 /// with the key shows.
