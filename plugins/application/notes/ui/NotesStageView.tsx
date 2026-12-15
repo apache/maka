@@ -1925,13 +1925,6 @@ export function NotesStageView(props: {
 
   effect(() => {
     if (!stageProps.active()) return;
-    const dockedToolbarVisible = !(stageProps.fullscreen() && sidebarOpen());
-    const needsTasks =
-      stageMode() === 'tasks' ||
-      switcherOpen() ||
-      dockedToolbarVisible ||
-      (stageProps.fullscreen() && sidebarOpen());
-    if (!needsTasks) return;
     // Track notes revisions reactively so edits & watch updates re-sync only changed notes.
     void store.notes();
     void store.syncTasks();

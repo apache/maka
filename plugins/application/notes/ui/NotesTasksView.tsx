@@ -56,43 +56,51 @@ export interface NotesTasksViewProps {
   onSendTaskNoteToSession: (note: AggregatedNoteTask) => void;
 }
 
-const ICON_BTN_STYLE = {
-  width: 24,
-  height: 24,
-  borderRadius: radius(6),
-  alignItems: 'center' as const,
-  justifyContent: 'center' as const,
-};
+function iconBtnStyle() {
+  return {
+    width: 24,
+    height: 24,
+    borderRadius: radius(6),
+    alignItems: 'center' as const,
+    justifyContent: 'center' as const,
+  };
+}
 
-const CHECK_BTN_STYLE = {
-  width: 22,
-  height: 22,
-  borderRadius: radius(6),
-  alignItems: 'center' as const,
-  justifyContent: 'center' as const,
-  flexShrink: 0,
-};
+function checkBtnStyle() {
+  return {
+    width: 22,
+    height: 22,
+    borderRadius: radius(6),
+    alignItems: 'center' as const,
+    justifyContent: 'center' as const,
+    flexShrink: 0,
+  };
+}
 
-const INPUT_BOX_STYLE = {
-  flexDirection: 'row' as const,
-  alignItems: 'center' as const,
-  gap: 6,
-  borderRadius: radius(8),
-  borderWidth: lineWidth(),
-  borderColor: C.lineSoft,
-  backgroundColor: C.card,
-};
+function inputBoxStyle() {
+  return {
+    flexDirection: 'row' as const,
+    alignItems: 'center' as const,
+    gap: 6,
+    borderRadius: radius(8),
+    borderWidth: lineWidth(),
+    borderColor: C.lineSoft,
+    backgroundColor: C.card,
+  };
+}
 
-const CARD_ROW_BASE = {
-  flexDirection: 'row' as const,
-  gap: 8,
-  paddingVertical: 7,
-  paddingHorizontal: 10,
-  borderRadius: radius(8),
-  backgroundColor: C.card,
-  borderWidth: lineWidth(),
-  borderColor: C.lineSoft,
-};
+function cardRowBase() {
+  return {
+    flexDirection: 'row' as const,
+    gap: 8,
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    borderRadius: radius(8),
+    backgroundColor: C.card,
+    borderWidth: lineWidth(),
+    borderColor: C.lineSoft,
+  };
+}
 
 function chipStyle(active: boolean) {
   return {
@@ -259,7 +267,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             : tr('Open a conversation to send this note'),
         )}
         onPress={onSend}
-        style={ICON_BTN_STYLE}
+        style={iconBtnStyle()}
       >
         <Icon name="send" size={12} color={C.muted} />
       </Button>
@@ -267,7 +275,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
         accessibilityLabel={tr('Open note')}
         tooltip={textTooltip(() => tr('Open note'))}
         onPress={onOpen}
-        style={ICON_BTN_STYLE}
+        style={iconBtnStyle()}
       >
         <Icon name="right" size={12} color={C.muted} />
       </Button>
@@ -303,7 +311,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     return (
       <View
         style={{
-          ...CARD_ROW_BASE,
+          ...cardRowBase(),
           alignItems: 'flex-start',
           paddingLeft: 10 + Math.min(task().depth, 3) * 14,
           opacity: busy() ? 0.6 : 1,
@@ -315,7 +323,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
           }
           disabled={busy()}
           onPress={() => void handleToggleCheckbox(task())}
-          style={{ ...CHECK_BTN_STYLE, marginTop: 1 }}
+          style={{ ...checkBtnStyle(), marginTop: 1 }}
         >
           <Icon
             name={task().checked ? 'statusSuccess' : 'statusPending'}
@@ -387,13 +395,13 @@ export function NotesTasksView(props: NotesTasksViewProps) {
     const busy = () => busyKeys().has(note().key);
     const priBadge = () => formatPriorityBadge(note().priority);
     return (
-      <View style={{ ...CARD_ROW_BASE, alignItems: 'center', opacity: busy() ? 0.6 : 1 }}>
+      <View style={{ ...cardRowBase(), alignItems: 'center', opacity: busy() ? 0.6 : 1 }}>
         <Button
           accessibilityLabel={tr('Mark as done')}
           tooltip={textTooltip(() => tr('Mark as done'))}
           disabled={busy()}
           onPress={() => void handleCompleteTaskNote(note())}
-          style={CHECK_BTN_STYLE}
+          style={checkBtnStyle()}
         >
           <Icon name="statusPending" size={15} color={C.muted} />
         </Button>
@@ -541,7 +549,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
             </View>
           </View>
 
-          <View style={{ ...INPUT_BOX_STYLE, paddingHorizontal: 10, height: 34 }}>
+          <View style={{ ...inputBoxStyle(), paddingHorizontal: 10, height: 34 }}>
             <Icon name="plus" size={13} color={C.muted} />
             <Input
               value={quickDraft()}
@@ -630,7 +638,7 @@ export function NotesTasksView(props: NotesTasksViewProps) {
 
             <View
               style={{
-                ...INPUT_BOX_STYLE,
+                ...inputBoxStyle(),
                 flex: 1,
                 minWidth: 160,
                 paddingHorizontal: 8,

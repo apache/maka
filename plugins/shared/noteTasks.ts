@@ -730,6 +730,7 @@ export function createNoteTaskIndex(): NoteTaskIndex {
 
       const inMemory = options.knownContent?.(note.id, note.revision);
       if (inMemory !== undefined) {
+        bumpEpoch(note.id);
         cache.set(note.id, { revision: note.revision, tasks: parseMarkdownTasks(inMemory) });
         changed = true;
         continue;
@@ -762,11 +763,13 @@ export function createNoteTaskIndex(): NoteTaskIndex {
           if (epochOf(target.id) !== startNoteEpoch) continue;
           fetchedCount += 1;
           if (!doc) {
+            bumpEpoch(target.id);
             if (cache.delete(target.id)) changed = true;
             continue;
           }
           const current = cache.get(target.id);
           if (!current || current.revision !== doc.revision) {
+            bumpEpoch(target.id);
             cache.set(target.id, {
               revision: doc.revision,
               tasks: parseMarkdownTasks(doc.content),
