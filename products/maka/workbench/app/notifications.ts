@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, Notifications, untracked } from 'nsh';
-import { sessionKey } from './scopedRoots';
+import { encodeNotificationTarget, parseNotificationTarget } from './notificationActivation';
 import type { Output } from './host';
 import type { BrowserSession } from './browsing';
 import { ownTitleBar } from './chrome';
@@ -168,22 +168,12 @@ function formatNotice(
 export function watchNotificationPress(open: (rootId: string, sessionId: string) => void) {
   cleanup(
     Notifications.on('press', ({ id }) => {
-      let target: unknown;
-      try {
-        target = JSON.parse(id);
-      } catch (reason) {
-        console.warn('Invalid notification target:', reason);
-        return;
-      }
-      if (
-        !Array.isArray(target) ||
-        target.length !== 2 ||
-        !target.every((part) => typeof part === 'string' && part.length > 0)
-      ) {
+      const target = parseNotificationTarget(id);
+      if (!target) {
         console.warn('Invalid notification target');
         return;
       }
-      open(target[0], target[1]);
+      open(target.rootId, target.sessionId);
     }),
   );
 }
@@ -214,7 +204,7 @@ export function watchNotifications(props: {
   });
 
   function show(sessionId: string, title: string, body: string) {
-    const id = sessionKey({ rootId: props.rootId, sessionId, kind: 'agent' });
+    const id = encodeNotificationTarget(props.rootId, sessionId);
     void Notifications.show({ id, title, body, silent: false }).catch((reason) =>
       console.warn('Could not show notification:', reason),
     );
