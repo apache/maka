@@ -17,11 +17,12 @@
  * under the License.
  */
 
-import { Storage } from 'nsh';
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods';
 import { hostQuery } from '../bridge';
 import { tr } from '../locale';
+import { dictationStorageKey } from './dictationPreferences';
 import { activeHostInfo, hostById } from './hostPool';
+import { dictationPreferences } from './preferences';
 
 type Connections = ServiceMethods['settings']['dictationConnections']['output'];
 export function choiceId({ basis }: Connections[number]) {
@@ -31,7 +32,7 @@ export function choiceId({ basis }: Connections[number]) {
 export function preferenceKey(rootId: string) {
   const peer = hostById(rootId)?.peerId;
   return peer && activeHostInfo(rootId)?.transport === 'quic'
-    ? 'maka.ios.dictation.' + rootId + '.' + peer
+    ? dictationStorageKey(rootId, peer)
     : null;
 }
 
@@ -41,10 +42,11 @@ export function connections(rootId: string, generation: number) {
 
 export async function dictationSource(rootId: string, generation: number) {
   const key = preferenceKey(rootId);
-  const saved = key && (await Storage.getItem(key));
+  const saved = key && (await dictationPreferences.read(key));
   if (saved == null) return null;
   const options = await connections(rootId, generation);
   const match = options.find((option) => choiceId(option) === saved);
-  if (!match || key !== preferenceKey(rootId)) throw new Error(tr('Connection is unavailable'));
+  if (!match || key !== preferenceKey(rootId) || activeHostInfo(rootId)?.generation !== generation)
+    throw new Error(tr('Connection is unavailable'));
   return match.basis;
 }

@@ -17,11 +17,12 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, signal, Storage } from 'nsh';
+import { cleanup, computed, effect, signal } from 'nsh';
 import { AlertDialog, MenuButton } from 'nsh/base';
 import { tr } from '../../locale';
 import { choiceId, connections, preferenceKey } from '../../state/dictation';
 import { activeHostInfo, hostById } from '../../state/hostPool';
+import { dictationPreferences } from '../../state/preferences';
 import { GroupRow, InsetGroup } from '../../ui';
 
 export function DictationSetting(props: { rootId: string; active?: () => boolean }) {
@@ -37,6 +38,11 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
   cleanup(() => {
     alive = false;
   });
+  cleanup(
+    dictationPreferences.onClear((cleared) => {
+      if (cleared === key()) revision.update((value) => value + 1);
+    }),
+  );
   effect(() => {
     const storage = key();
     const id = generation();
@@ -47,7 +53,7 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
     loadError.set(null);
     saveError.set('');
     if (storage && id !== undefined) {
-      void Storage.getItem(storage).then(
+      void dictationPreferences.read(storage).then(
         (saved) => {
           if (!current) return;
           selected.set(saved ?? 'local');
@@ -96,6 +102,9 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
   async function choose(id: string) {
     const storage = key();
     const owner = generation();
+    const version = revision();
+    const current = () =>
+      alive && storage === key() && owner === generation() && version === revision();
     if (!storage || saving() || id === selected()) return;
     const option = items().find((item) => item.id === id);
     if (!option) return;
@@ -112,17 +121,15 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
         });
         if (action !== 'enable') return;
       }
-      if (!alive || props.active?.() === false || storage !== key() || owner !== generation())
-        return;
-      if (id === 'local') await Storage.removeItem(storage);
-      else await Storage.setItem(storage, id);
-      if (alive && storage === key()) {
+      if (!current() || props.active?.() === false) return;
+      await dictationPreferences.save(storage, id === 'local' ? null : id);
+      if (current()) {
         selected.set(id);
         if (id === 'local' && loadError() === 'missing') loadError.set(null);
         saveError.set('');
       }
     } catch {
-      if (alive && storage === key()) saveError.set(tr('Could not save dictation settings.'));
+      if (current()) saveError.set(tr('Could not save dictation settings.'));
     } finally {
       saving.set(false);
     }

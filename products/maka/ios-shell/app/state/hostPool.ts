@@ -58,7 +58,7 @@ import {
 import { tr } from '../locale';
 import { parseServerInviteLink, type ServerInvite } from '../../../../../plugins/shared/makaServer';
 import type { StatusKind } from '../ui/StatusDot';
-import { hapticNotification, hapticSelection } from './preferences';
+import { dictationPreferences, hapticNotification, hapticSelection } from './preferences';
 
 export const PAIR_URI_PREFIX = 'maka://pair/v1?payload=';
 
@@ -336,6 +336,7 @@ function applySnapshot(next: HostStateSnapshot) {
   const prev = snapshot();
   if (prev && next.revision <= prev.revision) return;
   batch(() => {
+    dictationPreferences.applySnapshot(prev, next);
     snapshot.set(next);
     paths.update((previous) =>
       Object.fromEntries(
@@ -765,9 +766,14 @@ export function disconnectSavedHost(rootId: string): Promise<boolean> {
 }
 
 export function removeSavedHost(rootId: string): Promise<boolean> {
+  const peerId = hostById(rootId)?.peerId;
   return manualHostAction(
     rootId,
-    () => removeHost(rootId),
+    async () => {
+      const next = await removeHost(rootId);
+      if (peerId) void dictationPreferences.clearDictationPreference(rootId, peerId);
+      return next;
+    },
     () => hapticNotification('warning'),
   );
 }
