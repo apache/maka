@@ -20,7 +20,6 @@
 import { cleanup, Clipboard, effect, signal } from 'nsh';
 import { userMessagePreview } from '../../../../../../plugins/shared/userMessagePreview';
 import { selectOrderedExportables } from '../../../../workbench/app/messageExportSelectionCore';
-import { trimHostWhitespace } from '../../hostText';
 import { tr } from '../../locale';
 import { historyAddressKey, isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
@@ -32,6 +31,7 @@ import {
   withinPreviewBudget,
   type ExportMessage as Message,
 } from './replyShare';
+import { replySource } from './quoteSelection';
 import { retainAvailable } from './selectionSnapshot';
 
 export interface SelectionTurn {
@@ -44,12 +44,6 @@ export interface SelectionTurn {
 function address(row: HistoryRow) {
   return historyAddressKey(row.first.position) + ':' + row.first.field;
 }
-
-export const replySource = (row: HistoryRow) =>
-  row.first.role === 'assistant' &&
-  row.first.field === 'body' &&
-  !row.first.sourceCitation &&
-  !!trimHostWhitespace(row.text);
 
 // A steer can split one Host turn across distinct transcript items.
 interface Pick extends Message {

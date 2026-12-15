@@ -181,7 +181,7 @@ export function MessageBody(props: {
   onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
-  onAskSide?: (row: HistoryRow, text?: string) => boolean;
+  onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
@@ -204,7 +204,8 @@ export function MessageBody(props: {
   };
 
   const askSide = () => {
-    if (props.onAskSide?.(props.row, trimHostWhitespace(selectedExcerpt()) || undefined)) {
+    const text = trimHostWhitespace(selectedExcerpt());
+    if (text && props.onAskSide?.(props.row, text)) {
       selection.set(null);
       area?.clearSelection();
     }
@@ -437,6 +438,15 @@ export function ReplyActions(props: {
           onSelect={select}
         />
       </View>
+      <If when={props.onAskSide}>
+        <Button
+          accessibilityLabel={tr('Ask Side Question')}
+          style={replyActionStyle}
+          onPress={() => props.onAskSide?.()}
+        >
+          <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
+        </Button>
+      </If>
       <If when={props.share}>
         {(share) => (
           <Button
@@ -552,6 +562,7 @@ export function DraftQuoteStrip(props: {
   onShowAll: () => void;
   onLocate?: (anchor: SideAnchor) => void;
   disabled?: boolean;
+  requireQuote?: boolean;
   onClearQuotes: () => void;
   onRemoveQuote: (id: number) => void;
   onRemoveLink: (id: string) => void;
@@ -648,7 +659,7 @@ export function DraftQuoteStrip(props: {
               ? tr('Remove quote: {text}', { text: text.slice(0, 80) })
               : tr('Remove conversation link: {title}', { title: text })
           }
-          disabled={props.disabled}
+          disabled={props.disabled || (props.requireQuote && !!quote && count() === 1)}
           onPress={() =>
             'reference' in item ? props.onRemoveQuote(item.id) : props.onRemoveLink(item.id)
           }
@@ -686,7 +697,7 @@ export function DraftQuoteStrip(props: {
               variant="glassQuiet"
               compact
               minHeight={44}
-              disabled={props.disabled}
+              disabled={props.disabled || props.requireQuote}
               onPress={props.onClearQuotes}
             />
           </View>
