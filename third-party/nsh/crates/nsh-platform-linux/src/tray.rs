@@ -244,9 +244,10 @@ fn begin_registration(binding: BindingId, watcher_owner: &str) -> Option<Attempt
                 },
             );
         };
+        let live_item_is_menu = shown.click == 0;
         shown
             .handoff
-            .watcher_appeared(binding, watcher_owner, attempt)
+            .watcher_appeared(binding, watcher_owner, attempt, live_item_is_menu)
     });
     apply_transition(transition);
     to_register

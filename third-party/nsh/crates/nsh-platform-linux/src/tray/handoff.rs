@@ -47,7 +47,6 @@ struct Pending<T> {
 struct InFlight {
     attempt: AttemptId,
     watcher_owner: String,
-    item_is_menu: bool,
 }
 
 /// Side effects for the D-Bus layer to carry out outside the `TRAY` borrow.
@@ -190,6 +189,7 @@ impl<T> Handoff<T> {
         binding_id: BindingId,
         watcher_owner: &str,
         attempt: AttemptId,
+        live_item_is_menu: bool,
     ) -> (Option<AttemptId>, Transition<T>) {
         if let Some(accepted) = &self.accepted
             && accepted.id == binding_id
@@ -207,15 +207,13 @@ impl<T> Handoff<T> {
                     },
                 );
             }
-            let item_is_menu = old.published_item_is_menu;
             self.pending = Some(Pending {
                 id: old.id,
                 binding: old.binding,
-                item_is_menu,
+                item_is_menu: live_item_is_menu,
                 in_flight: Some(InFlight {
                     attempt,
                     watcher_owner: watcher_owner.to_owned(),
-                    item_is_menu,
                 }),
             });
             return (
@@ -245,11 +243,10 @@ impl<T> Handoff<T> {
             lost = true;
         }
 
-        let item_is_menu = pending.item_is_menu;
+        pending.item_is_menu = live_item_is_menu;
         pending.in_flight = Some(InFlight {
             attempt,
             watcher_owner: watcher_owner.to_owned(),
-            item_is_menu,
         });
         (Some(attempt), Transition { retired, lost })
     }
@@ -321,7 +318,7 @@ impl<T> Handoff<T> {
                 id: pending.id,
                 binding: pending.binding,
                 watcher_owner: in_flight.watcher_owner,
-                published_item_is_menu: in_flight.item_is_menu,
+                published_item_is_menu: pending.item_is_menu,
             });
             return Transition {
                 retired: previous.into_iter().map(|a| a.binding).collect(),
@@ -422,7 +419,8 @@ mod tests {
             let attempt = self.next_attempt;
             self.next_attempt += 1;
             let (to_register, appeared_tx) =
-                self.handoff.watcher_appeared(pending_id, &owner, attempt);
+                self.handoff
+                    .watcher_appeared(pending_id, &owner, attempt, self.click == 0);
             self.apply_transition(appeared_tx);
             let sent = to_register.expect("attempt scheduled");
             if allow {
@@ -555,6 +553,37 @@ mod tests {
         assert!(h.set_tray(0, true));
         let (b4, a4) = h.register_current_pending(true);
         h.finish(b4, a4, true);
+        assert!(h.handoff.is_registered());
+        assert_eq!(h.primary_click_sole_proxy(), PrimaryClick::OpenMenu);
+
+        // Case 3: Refresh fails (Menu -> Quick Launcher), then the watcher restarts.
+        // The restarted watcher reads the live ItemIsMenu = false, so published_item_is_menu
+        // must commit false and switching back to Menu must rebind to a fresh name.
+        assert!(h.set_tray(55, true));
+        let (b5, a5) = h.register_current_pending(false);
+        h.finish(b5, a5, false);
+        assert!(h.handoff.is_registered());
+        assert!(h.handoff.accepted.as_ref().unwrap().published_item_is_menu);
+
+        // Watcher vanishes (clearing panel proxies) and restarts with a new owner.
+        h.proxies.clear();
+        let vanished = h.handoff.watcher_vanished(b4);
+        h.apply_transition(vanished);
+        assert!(!h.handoff.is_registered());
+
+        h.watcher_owner = Some(":1.20".to_owned());
+        let (re_id, re_attempt) = h.register_current_pending(true);
+        assert_eq!(re_id, b4);
+        h.finish(re_id, re_attempt, true);
+        assert!(h.handoff.is_registered());
+        assert!(!h.handoff.accepted.as_ref().unwrap().published_item_is_menu);
+        assert_eq!(h.primary_click_sole_proxy(), PrimaryClick::Activate(55));
+
+        // Switching back to Menu (click = 0) detects published (false) != desired (true) and rebinds.
+        assert!(h.set_tray(0, true));
+        let (b6, a6) = h.register_current_pending(true);
+        assert_ne!(b6, b4);
+        h.finish(b6, a6, true);
         assert!(h.handoff.is_registered());
         assert_eq!(h.primary_click_sole_proxy(), PrimaryClick::OpenMenu);
     }
