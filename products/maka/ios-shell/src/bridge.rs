@@ -773,7 +773,7 @@ impl Bridge {
                     _ = caller.closed() => return,
                     result = tokio::time::timeout(
                         Duration::from_secs(30),
-                        self.open_subscription(data, caller.clone()),
+                        Box::pin(self.open_subscription(data, caller.clone())),
                     ) => result.unwrap_or_else(|_| Ok(SubscriptionSetup::Interrupted(
                         "Host subscription setup timed out".into(),
                     ))),
@@ -1024,7 +1024,7 @@ impl Bridge {
                         image,
                     )
                 };
-                let query = calls.query(&rpc.endpoint, &rpc.method, rpc.input);
+                let query = Box::pin(calls.query(&rpc.endpoint, &rpc.method, rpc.input));
                 let value = if let Some((slots, retired)) = image {
                     // Bound actual remote streams across overlapping/replaced previews.
                     // A JS host.call timeout alone doesn't drop the native query.
@@ -1128,14 +1128,16 @@ impl Bridge {
             .as_millis()
             .try_into()
             .map_err(error)?;
+        // In debug builds, inline dial futures can overflow small iOS thread
+        // stacks through nested cancellation and dispatch frames.
         let pairing = cancel
-            .run_until_cancelled(PendingPairing::begin(
+            .run_until_cancelled(Box::pin(PendingPairing::begin(
                 &self.identity,
                 uri.trim(),
                 now,
                 credential.as_deref().map(RelayCredential::authorization),
                 &saved,
-            ))
+            )))
             .await
             .ok_or("connection cancelled")?
             .map_err(error)?;
@@ -1230,9 +1232,7 @@ impl Bridge {
         sas: &str,
         label: &str,
     ) -> Result<Value, String> {
-        let redeemed = pending
-            .pairing
-            .redeem(sas, Some(label.to_owned()))
+        let redeemed = Box::pin(pending.pairing.redeem(sas, Some(label.to_owned())))
             .await
             .map_err(error)?;
         self.save_redeemed(id, redeemed.profile().clone(), pending.credential)
@@ -1241,7 +1241,7 @@ impl Bridge {
             return Err("pairing saved; connection cancelled".into());
         }
         let (_, connection) = cancel
-            .run_until_cancelled(redeemed.admit())
+            .run_until_cancelled(Box::pin(redeemed.admit()))
             .await
             .ok_or("pairing saved; connection cancelled")?
             .map_err(error)?;
@@ -1571,7 +1571,7 @@ impl Bridge {
                 let mut server_failure = ServerConnectFailure::Unknown;
                 let result = async {
                     let connection = cancel
-                        .run_until_cancelled(directory.connect(&bridge.identity, &host))
+                        .run_until_cancelled(Box::pin(directory.connect(&bridge.identity, &host)))
                         .await
                         .ok_or("connection cancelled")?
                         .map_err(|cause| {
@@ -1669,10 +1669,10 @@ impl Bridge {
         let mut can_retry = true;
         let result = async {
             let connection = cancel
-                .run_until_cancelled(profile.reconnect(
+                .run_until_cancelled(Box::pin(profile.reconnect(
                     &self.identity,
                     credential.as_deref().map(RelayCredential::authorization),
-                ))
+                )))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(|cause| {
@@ -1698,7 +1698,7 @@ impl Bridge {
         };
         let result = async {
             let connection = cancel
-                .run_until_cancelled(RemoteHostConnection::connect_websocket(
+                .run_until_cancelled(Box::pin(RemoteHostConnection::connect_websocket(
                     direct.endpoint.trim(),
                     TlsTrust::System,
                     direct.bearer.into(),
@@ -1706,7 +1706,7 @@ impl Bridge {
                     direct
                         .client_instance
                         .map_or_else(|| self.peer_id.clone(), Into::into),
-                ))
+                )))
                 .await
                 .ok_or("connection cancelled")?
                 .map_err(error)?;
