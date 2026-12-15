@@ -35,88 +35,75 @@ export interface SearchHit {
   total: number;
 }
 
-interface Matches {
-  key: string;
-  rowKey: string;
-  index: number;
-  start: number;
-  count: number;
+export function transcriptInsets(options: {
+  safeTop: number;
+  contextHeight: number;
+  searchHeight?: number;
+  roomHeader: boolean;
+}) {
+  const gap = 6;
+  const overlayTop = options.safeTop + gap;
+  const belowOverlay = overlayTop + (options.searchHeight ?? options.contextHeight) + gap;
+  const headerTop = options.roomHeader && options.searchHeight === undefined ? belowOverlay : null;
+  return { overlayTop, headerTop, listTop: headerTop === null ? belowOverlay : 8 };
 }
 
 export function createChatSearch(query: string) {
   const needle = query.trim().toLowerCase();
-  let cache = new Map<string, { text: string; count: number }>();
-  let groups: Matches[] = [];
-  let selected = 0;
-  let occurrence = 0;
-  let total = 0;
+  let cache = new Map<string, { text: string; matches: boolean }>();
+  let hits: Pick<SearchHit, 'key' | 'rowKey' | 'index'>[] = [];
+  let selected = -1;
 
   const current = (): SearchHit | null => {
-    const group = groups[selected];
-    if (!group) return null;
-    return {
-      key: group.key,
-      rowKey: group.rowKey,
-      index: group.index,
-      position: group.start + occurrence + 1,
-      total,
-    };
+    const hit = hits[selected];
+    return hit ? { ...hit, position: selected + 1, total: hits.length } : null;
   };
 
   const update = (rows: readonly SearchRow[]) => {
     if (!needle) return null;
-    const active = groups[selected];
-    const next = new Map<string, { text: string; count: number }>();
-    groups = [];
-    total = 0;
+    const active = hits[selected];
+    const next: typeof cache = new Map();
+    hits = [];
     selected = -1;
 
-    const add = (index: number, key: string, text: string) => {
-      const row = rows[index];
+    const matches = (key: string, text: string, room: boolean) => {
       let entry = cache.get(key);
       if (!entry || entry.text !== text) {
-        const body = (row.kind === 'room' ? roomText(text) : text).toLowerCase();
-        let count = 0;
-        for (
-          let at = body.indexOf(needle);
-          at !== -1;
-          at = body.indexOf(needle, at + needle.length)
-        )
-          count++;
-        entry = { text, count };
+        const body = room ? roomText(text) : text;
+        entry = { text, matches: body.toLowerCase().includes(needle) };
       }
       next.set(key, entry);
-      if (!entry.count) return;
-      if (key === active?.key) {
-        selected = groups.length;
-        occurrence = Math.min(occurrence, entry.count - 1);
-      }
-      groups.push({ key, rowKey: row.key, index, start: total, count: entry.count });
-      total += entry.count;
+      return entry.matches;
     };
 
     rows.forEach((row, index) => {
+      let key: string | undefined;
       if (row.kind === 'agent') {
-        for (const body of row.bodies) add(index, body.key, body.text);
-      } else if (row.message.deletedAt == null) {
-        add(index, row.key, row.message.content.text);
+        for (const body of row.bodies) {
+          if (key !== undefined && body.key !== active?.key) continue;
+          if (!matches(body.key, body.text, false)) continue;
+          key = body.key;
+          if (!active || key === active.key) break;
+        }
+      } else if (
+        row.message.deletedAt == null &&
+        matches(row.key, row.message.content.text, true)
+      ) {
+        key = row.key;
       }
+      if (key === undefined) return;
+      if (key === active?.key || (selected === -1 && row.key === active?.rowKey))
+        selected = hits.length;
+      hits.push({ key, rowKey: row.key, index });
     });
     cache = next;
-    if (selected === -1 && groups.length) {
-      selected = groups.length - 1;
-      occurrence = groups[selected].count - 1;
-    }
+    if (selected === -1) selected = hits.length - 1;
     return current();
   };
 
   const move = (step: -1 | 1) => {
-    if (!groups.length) return null;
-    occurrence += step;
-    if (occurrence < 0 || occurrence >= groups[selected].count) {
-      selected = (selected + step + groups.length) % groups.length;
-      occurrence = step === 1 ? 0 : groups[selected].count - 1;
-    }
+    if (!hits.length) return null;
+    selected = (selected + step + hits.length) % hits.length;
     return current();
   };
 

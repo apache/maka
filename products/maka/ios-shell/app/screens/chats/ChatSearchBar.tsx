@@ -59,14 +59,15 @@ export function ChatSearchBar(props: {
     const index = search();
     const next = index.update(props.rows);
     untracked(() => {
-      const jump =
-        index !== previous || next?.key !== props.hit?.key || next?.rowKey !== props.hit?.rowKey;
+      const jump = index !== previous || next?.rowKey !== props.hit?.rowKey;
       props.onMatch(next);
       if (next && jump) props.onJump(next.index);
     });
     previous = index;
   });
+  const canMove = () => (props.hit?.total ?? 0) > 1;
   const move = (step: -1 | 1) => {
+    if (!canMove()) return;
     const next = search().move(step);
     if (!next) return;
     hapticSelection();
@@ -153,7 +154,7 @@ export function ChatSearchBar(props: {
           </Text>
           <Button
             accessibilityLabel={tr('Previous match')}
-            disabled={!props.hit}
+            disabled={!canMove()}
             onPress={() => move(-1)}
             style={button}
           >
@@ -163,7 +164,7 @@ export function ChatSearchBar(props: {
           </Button>
           <Button
             accessibilityLabel={tr('Next match')}
-            disabled={!props.hit}
+            disabled={!canMove()}
             onPress={() => move(1)}
             style={button}
           >

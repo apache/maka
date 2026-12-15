@@ -179,7 +179,7 @@ import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
-import type { SearchHit } from '../../state/chatSearch';
+import { transcriptInsets, type SearchHit } from '../../state/chatSearch';
 import { createReadingDrag } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
@@ -2200,7 +2200,6 @@ export function ChatScreen(
     const searchHeight = signal(0);
     const contextHeight = () =>
       contextPins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
-    const contextGap = 6;
     const transcriptGap = 16;
     const keyboardHeight = () => keyboardFrame().height;
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
@@ -2246,12 +2245,17 @@ export function ChatScreen(
         : tr('Scroll to latest');
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
 
-    const contextBottom = () =>
-      insets().top + (searching() ? searchHeight() : contextHeight()) + contextGap * 2;
     const showRoomPins = () =>
       !searching() && !compact() && !ctrl.roomWindow() && roomPins().length > 0;
-    const roomHeader = () => ctrl.jumping() || ctrl.roomWindow() || showRoomPins();
-    const transcriptTop = () => (roomHeader() ? 8 : contextBottom());
+    const transcriptLayout = computed(() =>
+      transcriptInsets({
+        safeTop: insets().top,
+        contextHeight: contextHeight(),
+        searchHeight: searching() ? searchHeight() : undefined,
+        roomHeader: ctrl.jumping() || !!ctrl.roomWindow() || showRoomPins(),
+      }),
+    );
+    const transcriptTop = () => transcriptLayout().listTop;
     const jumpToIndex = (index: number, animated = !reduceMotion()) => {
       followLatest.set(false);
       transcriptRef()?.scrollToIndex({ index, viewOffset: transcriptTop(), animated });
@@ -2809,31 +2813,37 @@ export function ChatScreen(
         onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
-        <View
-          style={{
-            paddingTop: roomHeader() ? contextBottom() : 0,
-            paddingLeft: left(),
-            paddingRight: right(),
-          }}
-        >
-          <If when={ctrl.jumping()}>
-            <Text style={{ ...type.footnote, textAlign: 'center', color: token('glass-muted') }}>
-              {tr('Loading…')}
-            </Text>
-          </If>
-          <If when={ctrl.roomWindow()}>
-            <ActionButton
-              title={tr('Scroll to latest')}
-              variant="glassQuiet"
-              compact
-              minHeight={44}
-              onPress={() => scrollToBottom(false)}
-            />
-          </If>
-          <If when={showRoomPins()}>
-            <PinnedBanner pins={roomPins()} onJump={(id) => void jumpTo(id)} />
-          </If>
-        </View>
+        <If when={transcriptLayout().headerTop}>
+          {(top) => (
+            <View
+              style={{
+                paddingTop: top(),
+                paddingLeft: left(),
+                paddingRight: right(),
+              }}
+            >
+              <If when={ctrl.jumping()}>
+                <Text
+                  style={{ ...type.footnote, textAlign: 'center', color: token('glass-muted') }}
+                >
+                  {tr('Loading…')}
+                </Text>
+              </If>
+              <If when={ctrl.roomWindow()}>
+                <ActionButton
+                  title={tr('Scroll to latest')}
+                  variant="glassQuiet"
+                  compact
+                  minHeight={44}
+                  onPress={() => scrollToBottom(false)}
+                />
+              </If>
+              <If when={showRoomPins()}>
+                <PinnedBanner pins={roomPins()} onJump={(id) => void jumpTo(id)} />
+              </If>
+            </View>
+          )}
+        </If>
         <List
           ref={(ref) => transcriptRef.set(ref)}
           testID="chat-transcript"
@@ -3140,7 +3150,7 @@ export function ChatScreen(
             }}
             style={{
               position: 'absolute',
-              top: insets().top + contextGap,
+              top: transcriptLayout().overlayTop,
               left: left(),
               right: right(),
             }}
@@ -3166,7 +3176,7 @@ export function ChatScreen(
           <View
             style={{
               position: 'absolute',
-              top: insets().top + contextGap,
+              top: transcriptLayout().overlayTop,
               left: left(),
               right: right(),
               alignItems: 'center',

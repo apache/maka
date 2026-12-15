@@ -19,7 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createChatSearch, type SearchRow } from '../app/state/chatSearch.ts';
+import { createChatSearch, transcriptInsets, type SearchRow } from '../app/state/chatSearch.ts';
 
 const turn = (key: string, text: string): SearchRow => ({
   kind: 'agent',
@@ -32,21 +32,52 @@ const room = (key: string, text: string, deletedAt?: number): SearchRow => ({
   message: { content: { text }, deletedAt },
 });
 
-test('start at the newest hit and wrap in both directions, including within a body', () => {
-  const search = createChatSearch('MaKa');
-  const latest = search.update([turn('user', 'MAKA'), turn('reply', 'maka and Maka')]);
-  assert.deepEqual(latest, { key: 'reply', rowKey: 'reply', index: 1, position: 3, total: 3 });
-  const first = search.move(1);
-  assert.deepEqual(first, { key: 'user', rowKey: 'user', index: 0, position: 1, total: 3 });
-  assert.deepEqual(search.move(-1), latest);
-  assert.deepEqual(search.move(-1), { ...latest, position: 2 });
-  assert.deepEqual(search.move(-1), first);
+test('search reserves the safe area and measured bar once, even in a Room history window', () => {
+  const room = { safeTop: 59, contextHeight: 26, roomHeader: true };
+  assert.deepEqual(transcriptInsets(room), { overlayTop: 65, headerTop: 97, listTop: 8 });
+  for (const roomHeader of [false, true]) {
+    const options = { ...room, roomHeader };
+    assert.deepEqual(transcriptInsets({ ...options, searchHeight: 48 }), {
+      overlayTop: 65,
+      headerTop: null,
+      listTop: 119,
+    });
+    assert.equal(transcriptInsets({ ...options, searchHeight: 92 }).listTop, 163);
+    assert.equal(transcriptInsets({ ...options, searchHeight: 0 }).listTop, 71);
+  }
 });
 
-test('a prepend and live append keep the selected occurrence even as assistant turns regroup', () => {
+test('a long message with five occurrences is one stop, including in Room', () => {
+  const text = ('Maka' + ' '.repeat(1000)).repeat(5);
+  for (const row of [turn('long', text), room('long', text)]) {
+    const search = createChatSearch('MaKa');
+    const only = search.update([row]);
+    assert.deepEqual(only, { key: 'long', rowKey: 'long', index: 0, position: 1, total: 1 });
+    assert.deepEqual(search.move(1), only);
+    assert.deepEqual(search.move(-1), only);
+  }
+});
+
+test('start at the newest matching message and wrap to a different row in either direction', () => {
+  const search = createChatSearch('MaKa');
+  const latest = search.update([
+    turn('user', 'MAKA'),
+    turn('gap', 'none'),
+    turn('reply', 'maka and Maka'),
+  ]);
+  assert.deepEqual(latest, { key: 'reply', rowKey: 'reply', index: 2, position: 2, total: 2 });
+  const first = search.move(1);
+  assert.deepEqual(first, { key: 'user', rowKey: 'user', index: 0, position: 1, total: 2 });
+  assert.deepEqual(search.move(-1), latest);
+  assert.deepEqual(search.move(-1), first);
+  assert.deepEqual(search.move(1), latest);
+});
+
+test('prepend and live append preserve a selected message even as assistant bodies regroup', () => {
   const search = createChatSearch('yes');
   const body = { key: 'answer', text: 'yes yes yes' };
-  search.update([turn(body.key, body.text)]);
+  const last = turn('last', 'yes');
+  search.update([turn(body.key, body.text), last]);
   search.move(-1);
   const hit = search.update([
     turn('prompt', 'yes'),
@@ -55,11 +86,13 @@ test('a prepend and live append keep the selected occurrence even as assistant t
       key: 'tail',
       bodies: [{ key: 'early', text: 'yes' }, body, { key: 'tail', text: 'yes' }],
     },
+    last,
     turn('live', 'yes'),
   ]);
-  assert.deepEqual(hit, { key: 'answer', rowKey: 'tail', index: 1, position: 4, total: 7 });
-  assert.equal(search.move(1)?.position, 5);
-  assert.equal(search.move(1)?.key, 'tail');
+  assert.deepEqual(hit, { key: 'answer', rowKey: 'tail', index: 1, position: 2, total: 4 });
+  assert.equal(search.move(1)?.key, 'last');
+  assert.equal(search.move(-1)?.key, 'answer');
+  assert.equal(search.move(-1)?.key, 'prompt');
 });
 
 test('Room searches visible mention text, ignores deleted messages and tracks edits', () => {
