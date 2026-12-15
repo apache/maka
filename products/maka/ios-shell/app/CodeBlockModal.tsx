@@ -130,7 +130,7 @@ function ReaderBody(props: { block: Reader }) {
     feedback.set(result);
     announce(tr(result));
     clearTimeout(timer);
-    timer = setTimeout(() => feedback.set(null), 1500);
+    timer = setTimeout(() => feedback.set(null), 2000);
   };
 
   const language = () => props.block.language ?? tr('Plain text');
@@ -249,7 +249,7 @@ function ReaderBody(props: { block: Reader }) {
         </View>
         <View style={{ flex: 1 }} />
         <Button
-          accessibilityLabel={tr('Copy code block')}
+          accessibilityLabel={feedback() ? tr(feedback()!) : tr('Copy code block')}
           disabled={!props.block.code || copying()}
           activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
           onPress={copy}
