@@ -35,7 +35,7 @@ import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
-import { isFinalBody, type ReplyShare } from './replyShare';
+import { isFinalBody, shareSelection, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
@@ -164,16 +164,20 @@ export function MessageBody(props: {
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
-  const selection = signal<{ body: string; text: string } | null>(null);
+  const selection = signal<{ key: string; body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
     const selected = selection();
-    return selected?.body === props.row.text && isQuotable(props.row) ? selected.text : '';
+    return selected?.key === props.row.key &&
+      selected.body === props.row.text &&
+      isQuotable(props.row)
+      ? selected.text
+      : '';
   };
   let area: ViewRef | undefined;
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const quoteSelection = () => {
-    const text = selectedExcerpt();
+    const text = trimHostWhitespace(selectedExcerpt());
     if (text && !props.limitReached && props.onQuote(props.row, text)) {
       selection.set(null);
       area?.clearSelection();
@@ -181,7 +185,7 @@ export function MessageBody(props: {
   };
 
   const askSide = () => {
-    const text = selectedExcerpt();
+    const text = trimHostWhitespace(selectedExcerpt());
     if (text && props.onAskSide?.(props.row, text)) {
       selection.set(null);
       area?.clearSelection();
@@ -195,7 +199,7 @@ export function MessageBody(props: {
         selectable
         onSelectionChange={({ text }) => {
           const excerpt = trimHostWhitespace(text);
-          selection.set(excerpt ? { body: props.row.text, text: excerpt } : null);
+          selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
         selectionMenu={
           isQuotable(props.row)
@@ -209,12 +213,13 @@ export function MessageBody(props: {
                 ...(props.share && isFinalBody(props.row)
                   ? [
                       {
-                        label: tr('Share full reply…'),
+                        label: tr('Share or export selection…'),
                         symbol: 'square.and.arrow.up',
                         onSelect: () => {
+                          const text = selectedExcerpt();
                           selection.set(null);
                           area?.clearSelection();
-                          void props.share?.onSelect();
+                          void shareSelection(text);
                         },
                       },
                     ]
@@ -383,7 +388,7 @@ export function ReplyActions(props: {
       <If when={props.share}>
         {(share) => (
           <Button
-            accessibilityLabel={tr('Share full reply…')}
+            accessibilityLabel={tr('Share or export full reply…')}
             class="active:opacity-60"
             style={replyActionStyle}
             onPress={() => void share().onSelect()}
@@ -412,7 +417,13 @@ export function ReplyActions(props: {
               ]
             : []),
           ...(props.share
-            ? [{ id: props.share.id, label: tr('Share full reply…'), icon: 'square.and.arrow.up' }]
+            ? [
+                {
+                  id: props.share.id,
+                  label: tr('Share or export full reply…'),
+                  icon: 'square.and.arrow.up',
+                },
+              ]
             : []),
           ...(props.onAskSide
             ? [{ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' }]

@@ -27,8 +27,11 @@ use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
-    element::{Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes},
+    element::{
+        Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes, blocking,
+    },
 };
+use nsh_extra::share::{self, ShareRequest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -263,6 +266,51 @@ impl IosAttachments {
             state.cancel.cancel();
         }
     }
+
+    pub fn export_text(
+        &self,
+        sys: System,
+        format: String,
+        text: String,
+    ) -> Result<Later<()>, JsError> {
+        if !sys.access.allows_share() {
+            return Err(JsError::access_denied(
+                "Sharing is not granted",
+                "share",
+                "",
+            ));
+        }
+        let name = match format.as_str() {
+            "md" => "message.md",
+            "txt" => "message.txt",
+            _ => return Err(JsError::Type("Expected md or txt".into())),
+        };
+        if text.len() > share::MAX_TEXT_BYTES || text.trim().is_empty() {
+            return Err(JsError::Range("Invalid export length".into()));
+        }
+        Ok(Later::new(share_document(name, text)))
+    }
+}
+
+async fn share_document(name: &'static str, text: String) -> std::io::Result<()> {
+    // Only this newly written file can reach the sheet. JS never supplies or receives a path.
+    let (dir, path) = blocking(move || {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("maka-export-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        let path = dir.path().join(name);
+        std::fs::write(&path, text)?;
+        Ok::<_, std::io::Error>((dir, path))
+    })
+    .await??;
+    let result = share::show(ShareRequest::new().file(path)).await;
+    blocking(move || dir.close()).await??;
+    result.map(|_| ()).map_err(std::io::Error::other)
 }
 
 fn status(kind: &str) -> Value {
