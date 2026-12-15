@@ -3681,7 +3681,7 @@ export function ChatScreen(
             <View
               style={{
                 position: 'absolute',
-                top: insets().top + contextGap * 2 + (showContext() ? contextHeight() : 0),
+                top: transcriptTop(),
                 bottom: composerHeight() + 8,
                 marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
                 left: left(),
