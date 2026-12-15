@@ -174,7 +174,14 @@ import { matchComposerCommand } from '../../../../workbench/app/composerCommands
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
-import { exceedsQuoteLimit, foldedReplySegment } from './quoteSelection';
+import {
+  exceedsQuoteLimit,
+  foldedReplySegment,
+  lastAnchoredRow,
+  replyAnchor,
+  replyQuoteRows,
+  rowAnchor,
+} from './quoteSelection';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
@@ -194,12 +201,7 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
-import {
-  createMessageSelection,
-  unchanged,
-  replySource,
-  type SelectionTurn,
-} from './messageSelection';
+import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -1151,22 +1153,6 @@ export function ChatScreen(
       (session) => props.onFamily?.({ kind: 'session', session }),
     );
   };
-  const rowAnchor = (row: HistoryRow): SideAnchor | undefined => {
-    const body = row.first;
-    if (
-      body.position &&
-      body.role === 'assistant' &&
-      body.field === 'body' &&
-      !body.sourceCitation &&
-      (body.finalOutput || body.position.kind !== 'live')
-    )
-      return { position: body.position, order: body.order };
-  };
-  const replySource = (rows: readonly HistoryRow[]) => rows.findLast((row) => rowAnchor(row));
-  const replyAnchor = (rows: readonly HistoryRow[]) => {
-    const row = replySource(rows);
-    return row && rowAnchor(row);
-  };
   const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
     const reference = historyQuote(row, text);
     const anchor = combined
@@ -1236,7 +1222,7 @@ export function ChatScreen(
     return anchor ? { disabled: forkDisabled(), onPress: () => fork(anchor) } : undefined;
   };
   const askAboutReply = (rows: readonly HistoryRow[]) => {
-    const row = canBranch() && replySource(rows);
+    const row = canBranch() && lastAnchoredRow(rows);
     return row ? () => askAboutRow(row) : undefined;
   };
 
@@ -1698,14 +1684,9 @@ export function ChatScreen(
           ? await fullReply(turn.folded, turn.bodies, wanted, fence)
           : turn.bodies;
         if (!current()) return false;
-        const rows = bodies?.filter(replySource);
-        const fields = turn.folded && rows && new Set(rows.map(historyField));
-        if (
-          !wanted() ||
-          !rows?.length ||
-          !bodies?.every(isCompleteHistoryRow) ||
-          (fields && turn.bodies.some((row) => replySource(row) && !fields.has(historyField(row))))
-        ) {
+        const rows =
+          bodies && replyQuoteRows(bodies, turn.folded ? turn.bodies : undefined, historyField);
+        if (!wanted() || !rows?.length || !bodies?.every(isCompleteHistoryRow)) {
           showToast(tr('Refresh and try again.'));
           return false;
         }
