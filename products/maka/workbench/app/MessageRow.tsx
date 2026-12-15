@@ -631,7 +631,9 @@ export function MessageRow({
         }
         const revealed =
           menu && !isTouchIdiom()
-            ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+            ? reduceMotion()
+              ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+              : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-200 ease-[cubic-bezier(0,0,0.2,1)]'
             : undefined;
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });

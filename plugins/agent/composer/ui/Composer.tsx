@@ -44,7 +44,18 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  Image,
+  inputAction,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
 import { platform, windowSize } from 'nsh';
@@ -71,6 +82,7 @@ import type {
 import {
   C,
   bodyTextStyle,
+  easeOut,
   inputTextStyle,
   isTouchIdiom,
   captionTextStyle,
@@ -92,6 +104,7 @@ import {
   LoadingIndicator,
 } from '../../../../products/maka/workbench/app/Loading';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
+import { STREAM_TOKENS } from '../../../../products/maka/workbench/app/streamPacing';
 import { ContextGauge } from '../../../../products/maka/workbench/app/ContextGauge';
 import {
   composerToolbar,
@@ -1261,30 +1274,15 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         ]}
                       />
                       <If when={(owner !== null || local !== null) && suggestedMessage() !== null}>
-                        <Text
-                          accessibilityLabel={tr('Suggested message: {message}', {
-                            message: suggestedMessage()!.text,
+                        <SuggestedMessageRise
+                          text={() => suggestedMessage()?.text ?? ''}
+                          onFocus={inputAction(focusEditor, null)}
+                          onAccept={inputAction(acceptSuggestedMessage, {
+                            targetId: owner?.sessionId ?? local!.id,
+                            sourceTurnId: suggestedMessage()!.sourceTurnId,
+                            text: suggestedMessage()!.text,
                           })}
-                          onPress={inputAction(focusEditor, null)}
-                          style={{ ...bodyTextStyle, color: `${C.muted}80`, minHeight: 24 }}
-                        >
-                          {suggestedMessage()!.text}{' '}
-                          <Text
-                            accessibilityLabel={tr('Use suggested message')}
-                            onPress={inputAction(acceptSuggestedMessage, {
-                              targetId: owner?.sessionId ?? local!.id,
-                              sourceTurnId: suggestedMessage()!.sourceTurnId,
-                              text: suggestedMessage()!.text,
-                            })}
-                            style={{
-                              fontSize: captionTextStyle.fontSize,
-                              borderRadius: radius(4),
-                              backgroundColor: `${C.text}0f`,
-                            }}
-                          >
-                            {`\u00a0\u00a0${tr('Press Tab to accept')}\u00a0\u00a0`}
-                          </Text>
-                        </Text>
+                        />
                       </If>
                     </View>
                   </View>
@@ -1648,6 +1646,67 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
           </If>
         </View>
       </If>
+    </View>
+  );
+}
+
+/** Native 500ms Rise transition for Composer suggested prompts (no inline-attachment reflow). */
+function SuggestedMessageRise(props: {
+  text: () => string;
+  onFocus: () => void;
+  onAccept: () => void;
+}) {
+  const still = () => platform.idiom === 'terminal' || reduceMotion();
+  const opacity = createAnimatedValue(still() ? 1 : 0);
+  const dy = createAnimatedValue(still() ? 0 : 2);
+  let lastText = '';
+
+  effect(() => {
+    const next = props.text();
+    if (!next || next === lastText) return;
+    lastText = next;
+    if (still()) {
+      opacity.set(1);
+      dy.set(0);
+      return;
+    }
+    opacity.set(0);
+    dy.set(2);
+    const timing = {
+      duration: STREAM_TOKENS.rise.durationMs,
+      easing: Easing.bezier(...easeOut),
+    };
+    void opacity.timing(1, timing);
+    void dy.timing(0, timing);
+  });
+
+  cleanup(() => {
+    opacity.stop();
+    dy.stop();
+  });
+
+  return (
+    <View style={{ opacity, transform: [{ translateY: dy }] }}>
+      <Text
+        accessibilityLabel={tr('Suggested message: {message}', {
+          message: props.text(),
+        })}
+        onPress={props.onFocus}
+        style={{ ...bodyTextStyle, color: `${C.muted}80`, minHeight: 24 }}
+      >
+        {props.text()}{' '}
+        <Text
+          accessibilityLabel={tr('Use suggested message')}
+          onPress={props.onAccept}
+          style={{
+            fontSize: captionTextStyle.fontSize,
+            borderRadius: radius(4),
+            backgroundColor: `${C.text}0f`,
+          }}
+        >
+          {`\u00a0\u00a0${tr('Press Tab to accept')}\u00a0\u00a0`}
+        </Text>
+      </Text>
     </View>
   );
 }

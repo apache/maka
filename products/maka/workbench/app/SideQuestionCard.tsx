@@ -37,6 +37,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
+import { StreamText } from './StreamText';
 import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
@@ -254,20 +255,18 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
       }}
     >
       <Icon name="ask" color={C.secondary} size={14} />
-      <Text
-        style={[
-          {
-            ...captionTextStyle,
-            flex: 1,
-            minWidth: 0,
-            color: C.secondary,
-            fontWeight: fontWeights.medium,
-          },
-          { numberOfLines: 1, textOverflow: 'ellipsis' },
-        ]}
-      >
-        {props.title() || tr('Side question')}
-      </Text>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <StreamText
+          text={() => props.title() || tr('Side question')}
+          effect="rise"
+          unit="phrase"
+          animateOnAppear
+          fontSize={captionTextStyle.fontSize}
+          color={() => C.secondary}
+          style={{ ...captionTextStyle, fontWeight: fontWeights.medium }}
+          textProps={{ numberOfLines: 1, textOverflow: 'ellipsis' }}
+        />
+      </View>
       <If when={props.expand !== undefined}>
         <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
       </If>

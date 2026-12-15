@@ -135,6 +135,9 @@ pub struct TextViewProps {
     /// Shown inline at the end of the last block (a streaming reply's
     /// caret).
     pub streaming_caret: Prop<Option<Slot>>,
+    /// Paced streaming reveal settings (buffer cadence + visual transition).
+    #[prop(default)]
+    pub stream_reveal: Prop<Option<super::stream::StreamReveal>>,
     /// Shows a custom node (an extension's or the document's): `node.name`
     /// tells which. Without it, a custom node shows its content.
     pub render_custom: Prop<Option<Renderer<CustomNode>>>,
@@ -762,7 +765,8 @@ pub struct TextViewCodeActionEvent {
 #[component(methods = TextViewApi)]
 pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElement {
     let plugins = use_context::<MarkdownPlugins>().unwrap_or_default();
-    let parsed = super::parse::document(props, plugins.clone(), cx);
+    let stream = super::stream::StreamController::new(props.markdown, props.stream_reveal);
+    let parsed = super::parse::document(props, stream.markdown, plugins.clone(), cx);
     let source_document = parsed.document;
     #[derive(Clone, Copy)]
     struct DisplayDocument {
@@ -895,12 +899,53 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .collect::<Vec<_>>()
             })
         });
+        let block_offsets = computed(move || {
+            document.with(|d| {
+                let mut out = Vec::with_capacity(d.blocks.len() + 1);
+                let mut acc = 0usize;
+                out.push(0);
+                for b in &d.blocks {
+                    acc += super::stream::block_char_count(b);
+                    out.push(acc);
+                }
+                out
+            })
+        });
+        let first_active_block = computed({
+            let stream = stream.clone();
+            move || {
+                stream.frame.get()?;
+                let settled = stream.settled_before();
+                block_offsets.with(|offsets| {
+                    let count = offsets.len().saturating_sub(1);
+                    if count == 0 {
+                        return None;
+                    }
+                    for i in 0..count {
+                        if offsets[i + 1] > settled {
+                            return Some(i);
+                        }
+                    }
+                    Some(count - 1)
+                })
+            }
+        });
+        let row_stream = stream.clone();
         let render_row = move |item: ReadSignal<DocumentRow>,
                                plugins: Rc<MarkdownPlugins>,
                                choices: BlockChoices,
                                found: Found,
                                blocks: Rows| {
-            let cx = Cx::read(&props, cx, plugins, parsed, choices, math_loaded, found);
+            let mut cx = Cx::read(
+                &props,
+                cx,
+                plugins,
+                parsed,
+                choices,
+                math_loaded,
+                found,
+                row_stream.clone(),
+            );
             match item.get_untracked() {
                 DocumentRow::Block(_, index, _) => {
                     let root = element_ref();
@@ -911,6 +956,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             blocks.remove(&index);
                         }
                     });
+                    cx.stream_active = Some(computed(move || {
+                        first_active_block.get().is_some_and(|first| index >= first)
+                    }));
+                    cx.stream_block_start = Some(computed(move || {
+                        block_offsets.with(|offsets| offsets.get(index).copied().unwrap_or(0))
+                    }));
                     let last = computed(move || visible.with(|v| v.last() == Some(&index)));
                     let before = computed(move || {
                         let prev = visible.with(|v| {
@@ -983,6 +1034,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let choices = choices.clone();
                 let found = row_found.clone();
                 let blocks = row_blocks.clone();
+                let render_row = render_row.clone();
                 each(rows, DocumentRow::key, move |item, _| {
                     // A cell follows Position. This owner instead follows the
                     // logical block, so its old callbacks cannot address a row
@@ -1090,6 +1142,23 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             .text_color(move || theme().foreground)
             // Parent mode contributes these mounted texts to the surrounding
             // reader and selection area; it owns no independent scroll offset.
+            .accessibility_state({
+                let busy = stream.busy;
+                move || AccessibilityState {
+                    busy: busy.get(),
+                    ..AccessibilityState::default()
+                }
+            })
+            .accessibility_live_region({
+                let announced = stream.announced;
+                move || {
+                    if announced.get() {
+                        nsh_core::LiveRegion::Polite
+                    } else {
+                        nsh_core::LiveRegion::None
+                    }
+                }
+            })
             .selectable(props.selectable)
             .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
                 *reported.borrow_mut() = Reported {
@@ -1141,6 +1210,23 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .text_size(px(BODY_SIZE))
                 .line_height(px(BODY_SIZE * BODY_LINE))
                 .text_color(move || theme().foreground)
+                .accessibility_state({
+                    let busy = stream.busy;
+                    move || AccessibilityState {
+                        busy: busy.get(),
+                        ..AccessibilityState::default()
+                    }
+                })
+                .accessibility_live_region({
+                    let announced = stream.announced;
+                    move || {
+                        if announced.get() {
+                            nsh_core::LiveRegion::Polite
+                        } else {
+                            nsh_core::LiveRegion::None
+                        }
+                    }
+                })
                 .selectable(props.selectable)
                 .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
                     *reported.borrow_mut() = Reported {
@@ -1470,9 +1556,16 @@ struct Cx {
     scope: Scope<TextViewEvent>,
     /// The texts holding search matches (`revealRange`).
     found: Found,
+    stream: super::stream::StreamController,
+    stream_active: Option<Memo<bool>>,
+    stream_block_start: Option<Memo<usize>>,
+    stream_frame: Option<super::stream::RevealFrame>,
+    stream_offset: std::cell::Cell<usize>,
+    stream_font_size: std::cell::Cell<f32>,
 }
 
 impl Cx {
+    #[allow(clippy::too_many_arguments)]
     fn read(
         props: &TextViewProps,
         scope: Scope<TextViewEvent>,
@@ -1481,6 +1574,7 @@ impl Cx {
         choices: BlockChoices,
         math_loaded: Signal<bool>,
         found: Found,
+        stream: super::stream::StreamController,
     ) -> Self {
         Self {
             selectable: props.selectable.get(),
@@ -1509,7 +1603,38 @@ impl Cx {
             has_context_menu: !props.context_menu.get_untracked().is_empty(),
             scope,
             found,
+            stream,
+            stream_active: None,
+            stream_block_start: None,
+            stream_frame: None,
+            stream_offset: std::cell::Cell::new(0),
+            stream_font_size: std::cell::Cell::new(BODY_SIZE),
         }
+    }
+
+    fn refresh(&self) -> Self {
+        let mut next = Self::read(
+            &self.props,
+            self.scope,
+            self.plugins.clone(),
+            self.source,
+            self.choices.clone(),
+            self.math_loaded,
+            self.found.clone(),
+            self.stream.clone(),
+        );
+        next.stream_active = self.stream_active;
+        next.stream_block_start = self.stream_block_start;
+        next.stream_frame = self.stream_frame;
+        next.stream_offset = std::cell::Cell::new(self.stream_offset.get());
+        next.stream_font_size = std::cell::Cell::new(self.stream_font_size.get());
+        next
+    }
+
+    fn active_reveal_frame(&self) -> Option<super::stream::RevealFrame> {
+        self.stream_active
+            .and_then(|active| active.get().then(|| self.stream.frame.get()))
+            .flatten()
     }
 
     /// `tex` typeset, when it can be now.
@@ -1742,15 +1867,7 @@ impl Cx {
                 let cx = self.clone();
                 let key = key.clone();
                 return dynamic(move || {
-                    let current = Cx::read(
-                        &cx.props,
-                        cx.scope,
-                        cx.plugins.clone(),
-                        cx.source,
-                        cx.choices.clone(),
-                        cx.math_loaded,
-                        cx.found.clone(),
-                    );
+                    let mut current = cx.refresh();
                     if !is_terminal()
                         && cx.props.options.get().streaming
                         && current.render_table_actions.is_none()
@@ -1758,9 +1875,14 @@ impl Cx {
                     {
                         return current.streaming_grid(block, &key, tail, columns, align);
                     }
-                    let mut current = current;
                     current.list_depth = std::cell::Cell::new(cx.list_depth.get());
                     current.line = std::cell::Cell::new(cx.line.get());
+                    current.stream_frame = cx.active_reveal_frame();
+                    if current.stream_frame.is_some() {
+                        current
+                            .stream_offset
+                            .set(cx.stream_block_start.map_or(0, |s| s.get()));
+                    }
                     let el = current.leaf(&block.get(), &key, tail.get(), before.get());
                     if tail.get() && current.caret.is_some() && !current.caret_placed.get() {
                         view()
@@ -1809,27 +1931,11 @@ impl Cx {
                 });
                 return dynamic(move || {
                     if let Some(shape) = list_shape.get() {
-                        let current = Cx::read(
-                            &cx.props,
-                            cx.scope,
-                            cx.plugins.clone(),
-                            cx.source,
-                            cx.choices.clone(),
-                            cx.math_loaded,
-                            cx.found.clone(),
-                        );
+                        let current = cx.refresh();
                         return current.streaming_list(block, &key, tail, shape);
                     }
                     if should_defer.get() {
-                        let current = Cx::read(
-                            &cx.props,
-                            cx.scope,
-                            cx.plugins.clone(),
-                            cx.source,
-                            cx.choices.clone(),
-                            cx.math_loaded,
-                            cx.found.clone(),
-                        );
+                        let current = cx.refresh();
                         if let Some(list) = current.deferred_list(block, &key, tail.get(), &shown) {
                             return list;
                         }
@@ -1907,17 +2013,15 @@ impl Cx {
         }
         let cx = self.clone();
         dynamic(move || {
-            let mut current = Cx::read(
-                &cx.props,
-                cx.scope,
-                cx.plugins.clone(),
-                cx.source,
-                cx.choices.clone(),
-                cx.math_loaded,
-                cx.found.clone(),
-            );
+            let mut current = cx.refresh();
             current.list_depth = std::cell::Cell::new(cx.list_depth.get());
             current.line = std::cell::Cell::new(cx.line.get());
+            current.stream_frame = cx.active_reveal_frame();
+            if current.stream_frame.is_some() {
+                current
+                    .stream_offset
+                    .set(cx.stream_block_start.map_or(0, |s| s.get()));
+            }
             let el = current.leaf(&block.get(), &key, tail.get(), before.get());
             if tail.get() && current.caret.is_some() && !current.caret_placed.get() {
                 view()
@@ -2152,15 +2256,7 @@ impl Cx {
             .child(dynamic(move || {
                 (tail.get() && rows.with(Vec::is_empty))
                     .then(|| {
-                        let current = Cx::read(
-                            &empty_caret_cx.props,
-                            empty_caret_cx.scope,
-                            empty_caret_cx.plugins.clone(),
-                            empty_caret_cx.source,
-                            empty_caret_cx.choices.clone(),
-                            empty_caret_cx.math_loaded,
-                            empty_caret_cx.found.clone(),
-                        );
+                        let current = empty_caret_cx.refresh();
                         current
                             .caret
                             .is_some()
@@ -2344,11 +2440,27 @@ impl Cx {
                 let cx = cx.clone();
                 let key = key.clone();
                 dynamic(move || {
+                    let mut item_cx = cx.clone();
+                    item_cx.stream_frame = cx.active_reveal_frame();
+                    if item_cx.stream_frame.is_some() {
+                        let base = cx.stream_block_start.map_or(0, |s| s.get());
+                        let r_index = item.with(|r| r.index);
+                        let before_chars = block.with(|b| match b {
+                            Block::List { items, .. } => items
+                                .iter()
+                                .take(r_index)
+                                .flat_map(|it| it.children.iter())
+                                .map(super::stream::block_char_count)
+                                .sum::<usize>(),
+                            _ => 0,
+                        });
+                        item_cx.stream_offset.set(base + before_chars);
+                    }
                     item.with(|r| {
                         if r.tail {
-                            cx.caret_placed.set(false);
+                            item_cx.caret_placed.set(false);
                         }
-                        let el = cx.list_static_item(
+                        let el = item_cx.list_static_item(
                             shape,
                             &r.item,
                             r.index,
@@ -2357,12 +2469,12 @@ impl Cx {
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
-                        if r.tail && cx.caret.is_some() && !cx.caret_placed.get() {
+                        if r.tail && item_cx.caret.is_some() && !item_cx.caret_placed.get() {
                             return view()
                                 .flex_col()
                                 .__pass_position(true)
                                 .child(el)
-                                .child(cx.caret_after(cx.chrome(text("")), true))
+                                .child(item_cx.caret_after(item_cx.chrome(text("")), true))
                                 .into_element();
                         }
                         el.into_element()
@@ -2608,15 +2720,7 @@ impl Cx {
             .child(dynamic(move || {
                 (tail.get() && items.with(Vec::is_empty))
                     .then(|| {
-                        let current = Cx::read(
-                            &empty_caret_cx.props,
-                            empty_caret_cx.scope,
-                            empty_caret_cx.plugins.clone(),
-                            empty_caret_cx.source,
-                            empty_caret_cx.choices.clone(),
-                            empty_caret_cx.math_loaded,
-                            empty_caret_cx.found.clone(),
-                        );
+                        let current = empty_caret_cx.refresh();
                         current
                             .caret
                             .is_some()
@@ -2872,10 +2976,12 @@ impl Cx {
                         .into_element();
                 }
                 let h = Heading::of(*level);
-                let el = self
-                    .with_line(h.size * h.line, || {
-                        aligned(self.paragraph(content, key, tail), *align)
-                    })
+                let prev_size = self.stream_font_size.replace(h.size);
+                let el = self.with_line(h.size * h.line, || {
+                    aligned(self.paragraph(content, key, tail), *align)
+                });
+                self.stream_font_size.set(prev_size);
+                let el = el
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(h.size))
                     .line_height(px(h.size * h.line))
@@ -3134,15 +3240,7 @@ impl Cx {
         )
         .child(header)
         .child(dynamic(move || {
-            let cx = Cx::read(
-                &cx.props,
-                cx.scope,
-                cx.plugins.clone(),
-                cx.source,
-                cx.choices.clone(),
-                cx.math_loaded,
-                cx.found.clone(),
-            );
+            let cx = cx.refresh();
             let (body, wrap, is_tail) = if let Some(shape) = code_shape.get() {
                 let body = Self::streaming_code_body(code, streamed_code);
                 (cx.source_live(body, code), shape.wrap, shape.last)
@@ -3221,15 +3319,7 @@ impl Cx {
     ) -> AnyElement {
         let cx = self.clone();
         dynamic(move || {
-            let cx = Cx::read(
-                &cx.props,
-                cx.scope,
-                cx.plugins.clone(),
-                cx.source,
-                cx.choices.clone(),
-                cx.math_loaded,
-                cx.found.clone(),
-            );
+            let cx = cx.refresh();
             let code = code.get();
             let body = cx.code_body(&code, &key);
             let body = cx.caret_after(
@@ -3864,7 +3954,21 @@ impl Cx {
                         .into_element()
                 }
             }
-            Inline::Text { text: t } => text(t.clone()).into_element(),
+            Inline::Text { text: t } => {
+                if let Some(frame) = self.stream_frame {
+                    let offset = self.stream_offset.get();
+                    self.stream_offset.set(offset + t.chars().count());
+                    super::stream::render_stream_text(
+                        &self.stream,
+                        frame,
+                        offset,
+                        t,
+                        self.stream_font_size.get(),
+                    )
+                } else {
+                    text(t.clone()).into_element()
+                }
+            }
             Inline::Strong { content } => self
                 .part(
                     self.span(content, key).font_weight(FontWeight::SEMIBOLD),
@@ -3943,12 +4047,30 @@ impl Cx {
             Inline::Small { content } => self
                 .part(self.span(content, key).text_size(px(13.0)), Part::Small)
                 .into_element(),
-            Inline::Code { code } => self
-                .part(code_span(text(code.clone())), Part::Code)
-                .into_element(),
-            Inline::Keyboard { text: keys } => self
-                .part(code_span(text(keys.clone())), Part::Keyboard)
-                .into_element(),
+            Inline::Code { code } => {
+                let inner = if let Some(frame) = self.stream_frame {
+                    let offset = self.stream_offset.get();
+                    self.stream_offset.set(offset + code.chars().count());
+                    text("").child(super::stream::render_stream_text(
+                        &self.stream,
+                        frame,
+                        offset,
+                        code,
+                        CODE_SIZE,
+                    ))
+                } else {
+                    text(code.clone())
+                };
+                self.part(code_span(inner), Part::Code).into_element()
+            }
+            Inline::Keyboard { text: keys } => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset
+                        .set(self.stream_offset.get() + keys.chars().count());
+                }
+                self.part(code_span(text(keys.clone())), Part::Keyboard)
+                    .into_element()
+            }
             Inline::Link {
                 url,
                 title,

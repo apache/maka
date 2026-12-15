@@ -17,37 +17,10 @@
  * under the License.
  */
 
-import { platform, Text, View } from 'nsh';
-import { Icon } from './Icon';
-import { ShimmerText, ThinkingMark } from './Loading';
+import { WaitIndicator } from './Loading';
 import { tr } from './locale';
-import { C, captionTextStyle } from './ui';
 
-export function BotWorking(props: { detail: () => string }) {
-  const text = () => (props.detail() ? `${tr('Working…')} · ${props.detail()}` : tr('Working…'));
-  return (
-    <View
-      style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 8,
-        paddingVertical: 8,
-      }}
-    >
-      <If
-        when={platform.idiom === 'terminal'}
-        else={
-          <>
-            <ThinkingMark />
-            <ShimmerText text={text()} style={captionTextStyle} />
-          </>
-        }
-      >
-        <Icon name="activity" color={C.accentText} />
-        <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-          {text()}
-        </Text>
-      </If>
-    </View>
-  );
+export function BotWorking(props: { detail: () => string; active?: () => boolean }) {
+  const text = () => (props.detail() ? `${tr('Thinking')} · ${props.detail()}` : tr('Thinking'));
+  return <WaitIndicator active={props.active} label={text} style={{ paddingVertical: 8 }} />;
 }
