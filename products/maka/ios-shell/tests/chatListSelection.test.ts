@@ -1,0 +1,183 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  planBatch,
+  reconcile,
+  selectableChats,
+  summarizeBatch,
+  toggleAll,
+  toggleChat,
+  type Target,
+} from '../app/screens/chats/chatListSelection.ts';
+
+function row(rootId: string, id: string, fields: Partial<Target['session']> = {}) {
+  return {
+    key: rootId + '::' + id,
+    rootId,
+    hostName: rootId,
+    session: {
+      id,
+      kind: 'agent',
+      archived: false,
+      revision: 1,
+      branch: null,
+      parentSessionId: null,
+      activity: 'idle',
+      workspace: { path: 'project' },
+      ...fields,
+    },
+  } as const;
+}
+
+const hosts = new Map([
+  ['a', 1],
+  ['b', 2],
+]);
+const chat = row('a', 'shared');
+const other = row('b', 'shared');
+const room = row('a', 'room', { kind: 'room' });
+const side = row('a', 'side', { branch: { side: true } });
+const child = row('a', 'child', { parentSessionId: 'shared' });
+const archived = row('b', 'archived', { archived: true });
+
+test('Select All includes only online idle rows in the current view; toggling preserves host identity', () => {
+  const choices = selectableChats(
+    [
+      chat,
+      other,
+      room,
+      archived,
+      row('offline', 'copy'),
+      row('b', 'running', { activity: 'working' }),
+      row('a', 'pending', { activity: 'waiting' }),
+    ],
+    hosts,
+    false,
+  );
+  const one = toggleChat(new Map(), choices, chat.key);
+  const all = toggleAll(one, choices);
+  assert.deepEqual([...all.keys()], [chat.key, other.key, room.key]);
+  assert.deepEqual([...toggleChat(all, choices, other.key).keys()], [chat.key, room.key]);
+  assert.deepEqual([...toggleChat(one, choices, 'offline::copy').keys()], [chat.key]);
+  assert.equal(toggleAll(all, choices).size, 0);
+  const replacement = selectableChats([other], hosts, false);
+  assert.deepEqual([...toggleAll(one, replacement).keys()], [other.key]);
+  assert.equal(one.size, 1);
+});
+
+test('reconciliation preserves reorder but never resurrects a lost, changed or reconnected selection', () => {
+  const initial = selectableChats([chat, room, other, side], hosts, false);
+  const changed = row('a', 'side', { revision: 2 });
+  const refreshed = selectableChats([other, changed, chat], hosts, false);
+  const kept = reconcile(initial, refreshed);
+  assert.deepEqual([...kept.keys()], [chat.key, other.key]);
+  for (const generations of [
+    new Map([['a', 1]]),
+    new Map([
+      ['a', 1],
+      ['b', 3],
+    ]),
+  ]) {
+    const next = reconcile(kept, selectableChats([chat, other], generations, false));
+    assert.deepEqual([...reconcile(next, initial).keys()], [chat.key]);
+  }
+  const deletion = planBatch(initial, refreshed, 'delete');
+  assert.deepEqual(
+    deletion.unavailable.map((t) => t.key),
+    [room.key, side.key],
+  );
+});
+
+test('Rooms support lifecycle edits; workspace moves reject mixed hosts, Rooms, side branches and children', () => {
+  const choices = selectableChats([chat, room, other, side, child], hosts, false);
+  for (const action of ['archive', 'delete'] as const) {
+    const plan = planBatch(choices, choices, action);
+    assert.deepEqual(plan.unavailable, []);
+    assert.deepEqual(
+      plan.byHost.get('a')?.map((t) => t.key),
+      [chat.key, room.key, side.key, child.key],
+    );
+    assert.deepEqual(
+      plan.byHost.get('b')?.map((t) => t.key),
+      [other.key],
+    );
+  }
+  const move = planBatch(choices, choices, 'move');
+  assert.equal(move.mixedMove, true);
+  assert.deepEqual(
+    move.unavailable.map((t) => t.key),
+    [room.key, side.key, child.key],
+  );
+  assert.equal(planBatch(choices, choices, 'restore').unavailable.length, choices.size);
+  const compatible = selectableChats([chat, row('a', 'second')], hosts, false);
+  const same = planBatch(compatible, compatible, 'move');
+  assert.equal(same.mixedMove, false);
+  assert.equal(same.byHost.get('a')?.length, 2);
+  assert.equal(same.unavailable.length, 0);
+});
+
+test('archived chats and Rooms can only be restored or deleted', () => {
+  const choices = selectableChats(
+    [chat, archived, row('a', 'room', { kind: 'room', archived: true })],
+    hosts,
+    true,
+  );
+  assert.equal(choices.size, 2);
+  for (const action of ['restore', 'delete'] as const)
+    assert.equal(planBatch(choices, choices, action).unavailable.length, 0);
+  for (const action of ['archive', 'move'] as const)
+    assert.equal(planBatch(choices, choices, action).unavailable.length, 2);
+});
+
+test('partial success retains only failed identities and aggregates repeated errors per host', () => {
+  const [first, second, third, fourth] = selectableChats(
+    [chat, room, other, child],
+    hosts,
+    false,
+  ).values();
+  const result = summarizeBatch([
+    { target: first, kind: 'failed', error: 'offline' },
+    { target: second, kind: 'failed', error: 'offline' },
+    { target: third, kind: 'failed', error: 'offline' },
+    { target: fourth, kind: 'changed' },
+  ]);
+  assert.equal(result.succeeded, 1);
+  assert.deepEqual([...result.failed.keys()], [chat.key, room.key, other.key]);
+  assert.deepEqual(
+    [...result.errors],
+    [
+      ['a: offline', 2],
+      ['b: offline', 1],
+    ],
+  );
+});
+
+test('a chat already in the destination is not reported as a successful write', () => {
+  const [first, second] = selectableChats([chat, row('a', 'second')], hosts, false).values();
+  const result = summarizeBatch([
+    { target: first, kind: 'unchanged' },
+    { target: second, kind: 'changed' },
+  ]);
+  assert.equal(result.succeeded, 1);
+  assert.equal(result.unchanged, 1);
+  assert.equal(result.failed.size, 0);
+});

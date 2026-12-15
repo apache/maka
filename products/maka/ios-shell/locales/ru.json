@@ -366,7 +366,6 @@
   "Could not update the conversation group.": "Не удалось обновить группу диалога.",
   "Saving…": "Сохранение…",
   "Could not confirm the result of “{action}”.": "Не удалось подтвердить результат «{action}».",
-  "Only the group changes. Moving chats to another project or computer isn’t supported.": "Меняется только группа. Перенос чатов в другой проект или на другой компьютер не поддерживается.",
   "The group changed. Choose again.": "Группа изменилась. Выберите ещё раз.",
   "Could not load groups.": "Не удалось загрузить группы.",
   "Moved to {group}": "Перемещено в «{group}»",
@@ -889,5 +888,18 @@
   "Reason reply tool unavailable": "Целевая сессия не может отвечать в комнату (SessionSend отключён)",
   "Reason room has no backend": "Нельзя упомянуть другую комнату",
   "Reason session unavailable": "Целевая сессия была архивирована или удалена",
-  "Reason turn stopped": "Целевой запуск был остановлен"
+  "Reason turn stopped": "Целевой запуск был остановлен",
+  "Select Chats": "Выбрать чаты",
+  "Select All": "Выбрать все",
+  "Deselect All": "Снять выделение",
+  "Move to Project": "Переместить в проект",
+  "Permanently delete the selected chats ({count})?": "Удалить выбранные чаты ({count}) навсегда?",
+  "Some chats changed or are unavailable. Review your selection.": "Некоторые чаты изменились или недоступны. Проверьте выбор.",
+  "Select only top-level chats on one computer. Rooms can’t be moved.": "Выберите только основные чаты на одном компьютере. Комнаты перемещать нельзя.",
+  "Completed: {done} of {total}": "Выполнено: {done} из {total}",
+  "This changes the workspace for the selected chats ({count}).": "Рабочая область выбранных чатов ({count}) изменится.",
+  "No available projects": "Нет доступных проектов",
+  "Maka Bot can’t be edited in bulk.": "Массовое редактирование недоступно для Maka Bot.",
+  "Only the group changes. The workspace stays the same.": "Изменится только группа. Рабочая область останется прежней.",
+  "Already in this project: {count}": "Уже в этом проекте: {count}"
 }

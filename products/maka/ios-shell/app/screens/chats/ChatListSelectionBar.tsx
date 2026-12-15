@@ -1,0 +1,421 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  cleanup,
+  computed,
+  effect,
+  fontScale,
+  LayoutAnimation,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
+import { AlertDialog, Sheet } from 'nsh/base';
+import { formatCount, tr } from '../../locale';
+import { showToast } from '../../state/hostPool';
+import { hapticImpact, hapticSelection } from '../../state/preferences';
+import { editCatalogSession, listHostProjects, refreshHostSessions } from '../../state/sessions';
+import { spacing, type } from '../../theme/tokens';
+import {
+  BannerNotice,
+  Button,
+  glassSurfaceStyle,
+  GroupFooter,
+  GroupRow,
+  Icon,
+  type IconName,
+  InsetGroup,
+} from '../../ui';
+import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import {
+  type ChatAction,
+  type Outcome,
+  planBatch,
+  reconcile,
+  type Selection,
+  summarizeBatch,
+  type Target,
+  toggleAll,
+  toggleChat,
+} from './chatListSelection';
+
+const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+function animateEditing() {
+  if (!reduceMotion())
+    LayoutAnimation.configureNext(LayoutAnimation.create(150, 'easeInEaseOut', 'opacity'));
+}
+
+type Picker = Pick<Target, 'rootId' | 'hostName'>;
+
+export function createChatSelection(
+  readChoices: (limit?: number) => Selection,
+  active: () => boolean,
+  scope: () => string,
+) {
+  const selected = signal<Selection | null>(null);
+  const editing = computed(() => selected() !== null);
+  const choices = computed(() => (editing() ? readChoices() : new Map<string, Target>()));
+  const count = computed(() => selected()?.size ?? 0);
+  const phase = signal<'idle' | 'confirming' | 'saving' | Picker>('idle');
+  const busy = () => phase() !== 'idle';
+  const canBegin = computed(() => !editing() && !busy() && readChoices(1).size > 0);
+  const moving = () => {
+    const value = phase();
+    return typeof value === 'object' ? value : null;
+  };
+  const reset = () => {
+    selected.set(null);
+    if (moving()) phase.set('idle');
+  };
+  effect(() => {
+    scope();
+    active();
+    untracked(reset);
+  });
+  cleanup(reset);
+  effect(() => {
+    const available = choices();
+    untracked(() => {
+      const before = selected();
+      if (!before) return;
+      const kept = reconcile(before, available);
+      if (kept.size === before.size) return;
+      if (phase() !== 'saving') {
+        if (moving()) phase.set('idle');
+        showToast(tr('Some chats changed or are unavailable. Review your selection.'));
+      }
+      selected.set(available.size ? kept : null);
+    });
+  });
+
+  const begin = () => {
+    if (!active() || !canBegin()) return;
+    animateEditing();
+    selected.set(new Map());
+  };
+  const done = () => {
+    if (busy()) return;
+    animateEditing();
+    reset();
+  };
+  const toggle = (key?: string) => {
+    const before = selected();
+    if (!before || busy() || (key !== undefined && !choices().has(key))) return;
+    selected.set(
+      key === undefined ? toggleAll(before, choices()) : toggleChat(before, choices(), key),
+    );
+    hapticSelection();
+  };
+  const run = async (request: ChatAction | { host: Picker; path: string }) => {
+    const snapshot = selected();
+    if (!snapshot?.size || !active()) return;
+    if (typeof request === 'string' ? busy() : request.host !== moving()) return;
+    const action = typeof request === 'string' ? request : 'move';
+    const plan = planBatch(snapshot, choices(), action);
+    if (plan.unavailable.length || plan.mixedMove) {
+      phase.set('idle');
+      showToast(
+        action === 'move'
+          ? tr('Select only top-level chats on one computer. Rooms can’t be moved.')
+          : tr('Refresh and try again.'),
+      );
+      return;
+    }
+    if (request === 'move') {
+      const [host] = plan.byHost.values();
+      const { rootId, hostName } = host[0];
+      phase.set({ rootId, hostName });
+      return;
+    }
+    try {
+      if (action === 'delete') {
+        phase.set('confirming');
+        const response = await AlertDialog.show({
+          title: tr('Permanently delete the selected chats ({count})?', {
+            count: formatCount(snapshot.size),
+          }),
+          description: [...plan.byHost.values()]
+            .map((items) => {
+              const rooms = items.filter(({ session }) => session.kind === 'room').length;
+              const total = items[0].hostName + ': ' + formatCount(items.length);
+              return rooms ? total + ' (' + tr('Rooms') + ': ' + formatCount(rooms) + ')' : total;
+            })
+            .join('\n'),
+          actions: [
+            { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
+            { id: 'delete', label: tr('Delete'), role: 'destructive' },
+          ],
+        });
+        if (response.action !== 'delete' || selected() !== snapshot || !active()) return;
+        if (reconcile(snapshot, choices()).size !== snapshot.size) {
+          showToast(tr('Some chats changed or are unavailable. Review your selection.'));
+          return;
+        }
+      }
+      phase.set('saving');
+      hapticImpact();
+      const change = request === 'delete' ? 'remove' : request;
+      const results = await Promise.all(
+        [...plan.byHost.values()].map(async (items) => {
+          const outcomes: Outcome[] = [];
+          for (const target of items) {
+            if (typeof change !== 'string' && target.session.workspace.path === change.path) {
+              outcomes.push({ target, kind: 'unchanged' });
+              continue;
+            }
+            try {
+              await editCatalogSession(target, change);
+              outcomes.push({ target, kind: 'changed' });
+            } catch (cause) {
+              outcomes.push({ target, kind: 'failed', error: message(cause) });
+            }
+          }
+          const { rootId, hostName } = items[0];
+          await refreshHostSessions(rootId, hostName, 'mutation');
+          return outcomes;
+        }),
+      );
+      const { succeeded, unchanged, failed, errors } = summarizeBatch(results.flat());
+      const current = selected();
+      if (current) {
+        const remaining = reconcile(failed, current);
+        selected.set(remaining.size ? remaining : null);
+      }
+      const title = tr('Completed: {done} of {total}', {
+        done: formatCount(succeeded),
+        total: formatCount(snapshot.size),
+      });
+      const details = [...errors].map(([detail, n]) => detail + ' × ' + formatCount(n));
+      if (unchanged)
+        details.unshift(tr('Already in this project: {count}', { count: formatCount(unchanged) }));
+      if (!failed.size) showToast([title, ...details].join('\n'));
+      else
+        await AlertDialog.show({
+          title,
+          description: details.join('\n'),
+          actions: [{ id: 'done', label: tr('Done') }],
+        });
+    } catch (cause) {
+      showToast(message(cause));
+    } finally {
+      phase.set('idle');
+    }
+  };
+  return {
+    editing,
+    busy,
+    count,
+    begin,
+    done,
+    toggle,
+    run,
+    moving,
+    saving: () => phase() === 'saving',
+    cancelMove: (host: Picker) => {
+      if (moving() === host) phase.set('idle');
+    },
+    selectable: (key: string) => choices().has(key),
+    checked: (key: string) => selected()?.has(key) ?? false,
+    canBegin,
+    allLabel: computed(() =>
+      count() && count() === choices().size ? tr('Deselect All') : tr('Select All'),
+    ),
+  };
+}
+
+export type ChatSelection = ReturnType<typeof createChatSelection>;
+
+function ProjectPicker(props: { host: Picker; selection: ChatSelection }) {
+  const layout = sheetInsets();
+  const host = props.host;
+  const projects = signal<Awaited<ReturnType<typeof listHostProjects>>>();
+  const error = signal('');
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const close = () => props.selection.cancelMove(host);
+  effect(() => {
+    const current = () => alive && props.selection.moving() === host;
+    void untracked(() => listHostProjects(host.rootId, current)).then(
+      (items) => {
+        if (current()) projects.set(items);
+      },
+      (cause) => {
+        if (current()) error.set(message(cause));
+      },
+    );
+  });
+  return (
+    <Sheet
+      open
+      accessibilityLabel={tr('Move to Project')}
+      detents={windowSize().height <= 430 ? ['large'] : ['medium', 'large']}
+      onOpenChange={({ open }) => {
+        if (!open) close();
+      }}
+      backdropStyle={{ backgroundColor: token('scrim') }}
+      popupStyle={{ backgroundColor: token('grouped-bg'), ...layout.extraGutters() }}
+    >
+      <SheetHeader title={tr('Move to Project')} action={tr('Cancel')} onPress={close} />
+      <Scroll
+        style={{ flex: 1, minHeight: 0 }}
+        contentStyle={{ paddingBottom: layout.bottomPadding() }}
+      >
+        <GroupFooter
+          text={tr('This changes the workspace for the selected chats ({count}).', {
+            count: formatCount(props.selection.count()),
+          })}
+        />
+        <If when={error()}>
+          <BannerNotice tone="warning" title={error()} />
+        </If>
+        <If when={!error() && !projects()?.length}>
+          <GroupFooter text={projects() ? tr('No available projects') : tr('Loading…')} />
+        </If>
+        <InsetGroup elevated header={tr('Computer: {name}', { name: host.hostName })}>
+          <Each of={projects() ?? []} key={(item) => item.reference.id}>
+            {(item, index) => (
+              <GroupRow
+                title={item().name}
+                subtitle={item().path}
+                divider={index() < projects()!.length - 1}
+                onPress={() => void props.selection.run({ host, path: item().path })}
+              />
+            )}
+          </Each>
+        </InsetGroup>
+      </Scroll>
+    </Sheet>
+  );
+}
+
+function Tool(props: {
+  title: string;
+  icon: IconName;
+  danger?: boolean;
+  disabled: boolean;
+  onPress: () => void;
+}) {
+  const color = () => token(props.danger ? 'glass-destructive' : 'glass-foreground');
+  return (
+    <Button
+      accessibilityLabel={props.title}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      activeStyle={{
+        backgroundColor: token(
+          props.danger ? 'glass-destructive-pressed-bg' : 'glass-action-pressed-bg',
+        ),
+      }}
+      style={{
+        flex: 1,
+        minWidth: 44,
+        minHeight: 44,
+        alignItems: 'center',
+        justifyContent: 'center',
+        borderRadius: spacing.panelRadius - 4,
+        backgroundColor: props.danger ? token('surface-elevated') : 'transparent',
+        padding: 4,
+      }}
+    >
+      <If
+        when={windowSize().width >= 300 * fontScale()}
+        else={<Icon name={props.icon} color={color()} size={20} />}
+      >
+        <Text style={{ ...type.subheadlineMedium, color: color(), textAlign: 'center' }}>
+          {props.title}
+        </Text>
+      </If>
+    </Button>
+  );
+}
+
+export function ChatListSelectionBar(props: {
+  selection: ChatSelection;
+  archived: boolean;
+  bottom: number;
+  onHeight: (height: number) => void;
+}) {
+  const selection = props.selection;
+  const disabled = () => !selection.count() || selection.busy();
+  return (
+    <View
+      role="toolbar"
+      accessibilityLabel={tr('{count} selected', { count: formatCount(selection.count()) })}
+      onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
+      style={{
+        ...glassSurfaceStyle(spacing.panelRadius),
+        position: 'absolute',
+        left: spacing.pageX,
+        right: spacing.pageX,
+        bottom: props.bottom,
+        padding: 4,
+      }}
+    >
+      <If when={selection.saving()}>
+        <Text
+          role="status"
+          style={{ ...type.footnote, color: token('glass-foreground'), textAlign: 'center' }}
+        >
+          {tr('Saving…')}
+        </Text>
+      </If>
+      <View
+        style={{
+          flexDirection: 'row',
+          borderRadius: spacing.panelRadius - 4,
+          overflow: 'hidden',
+        }}
+      >
+        <Tool
+          title={props.archived ? tr('Restore') : tr('Archive')}
+          icon={props.archived ? 'restore' : 'archive'}
+          disabled={disabled()}
+          onPress={() => void selection.run(props.archived ? 'restore' : 'archive')}
+        />
+        <If when={!props.archived}>
+          <Tool
+            title={tr('Move to Project')}
+            icon="folder"
+            disabled={disabled()}
+            onPress={() => void selection.run('move')}
+          />
+        </If>
+        <Tool
+          title={tr('Delete')}
+          icon="trash"
+          danger
+          disabled={disabled()}
+          onPress={() => void selection.run('delete')}
+        />
+      </View>
+      <If when={selection.moving()}>
+        {(host) => <ProjectPicker host={host()} selection={selection} />}
+      </If>
+    </View>
+  );
+}

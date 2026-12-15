@@ -663,18 +663,12 @@ export async function changeSessionArchive(
     return;
   }
 
-  type Change = ServiceMethods['agent']['changeSession'];
   try {
-    const result = await hostMutate<Change['output']>(
-      'agent',
-      'changeSession',
-      {
-        sessionId: session.id,
-        expectedRevision: session.revision,
-        action: session.archived ? 'restore' : 'archive',
-      } satisfies Change['input'],
-      { rootId, generation },
-    );
+    const result = await submitSessionChange(rootId, generation, {
+      sessionId: session.id,
+      expectedRevision: session.revision,
+      action: session.archived ? 'restore' : 'archive',
+    });
     if (result.kind === 'changed') hapticNotification('success');
     else {
       hapticNotification('error');
@@ -757,7 +751,19 @@ export async function renameSession(item: ScopedSession, nextTitle: string): Pro
 
 type SessionChange = ServiceMethods['agent']['changeSession'];
 
-function deleteRejection(reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason']) {
+function submitSessionChange(rootId: string, generation: number, input: SessionChange['input']) {
+  return hostMutate<SessionChange['output']>(
+    'agent',
+    'changeSession',
+    { ...input },
+    { rootId, generation },
+  );
+}
+
+function changeRejection(
+  reason: Extract<SessionChange['output'], { kind: 'rejected' }>['reason'],
+  deleting: boolean,
+) {
   switch (reason) {
     case 'busy':
       return tr('This conversation is busy. Check pending requests and queued messages.');
@@ -766,7 +772,9 @@ function deleteRejection(reason: Extract<SessionChange['output'], { kind: 'rejec
     case 'session_unavailable':
       return tr('This conversation is no longer available.');
     default:
-      return tr('The computer rejected deletion: {reason}', { reason });
+      return deleting
+        ? tr('The computer rejected deletion: {reason}', { reason })
+        : tr('Could not update the conversation.') + ' (' + reason + ')';
   }
 }
 
@@ -786,16 +794,11 @@ export async function deleteSession(
 
   let res: SessionChange['output'] | undefined;
   try {
-    res = await hostMutate<SessionChange['output']>(
-      'agent',
-      'changeSession',
-      {
-        sessionId: id,
-        expectedRevision: revision,
-        action: 'remove',
-      } satisfies SessionChange['input'],
-      { rootId, generation },
-    );
+    res = await submitSessionChange(rootId, generation, {
+      sessionId: id,
+      expectedRevision: revision,
+      action: 'remove',
+    });
   } catch (cause) {
     if (cause instanceof MutationNotSubmitted) {
       hapticNotification('error');
@@ -806,7 +809,7 @@ export async function deleteSession(
   }
   hapticNotification(res?.kind === 'removed' ? 'warning' : 'error');
   if (res?.kind === 'rejected') {
-    showToast(deleteRejection(res.reason));
+    showToast(changeRejection(res.reason, true));
     if (res.reason !== 'session_unavailable') return;
   } else if (res?.kind === 'revision_conflict') {
     showToast(tr('The conversation changed. Review it before deleting.'));
@@ -814,6 +817,84 @@ export async function deleteSession(
     showToast(tr('Deletion not confirmed. Refresh the conversation list to check.'));
   }
   await refreshHostSessions(rootId, hostName, 'mutation');
+}
+
+type WorkspaceChange = ServiceMethods['agent']['changeSessionWorkspace'];
+
+export async function editCatalogSession(
+  {
+    rootId,
+    generation,
+    session,
+  }: {
+    rootId: string;
+    generation: number;
+    session: Pick<AgentSession, 'id' | 'revision' | 'kind'>;
+  },
+  action: SessionChange['input']['action'] | { path: string },
+) {
+  const sessionId = session.id;
+  const expectedRevision = session.revision;
+  // The catalog can arrive before the Bot outbox. Archiving a Bot also archives its descendants.
+  if (session.kind === 'agent') {
+    const head = await hostQuery<BotOutbox>(
+      'agent',
+      'botOutbox',
+      { sessionId, limit: 0 },
+      rootId,
+      generation,
+    );
+    if (head.isBot !== false) throw new Error(tr('Maka Bot can’t be edited in bulk.'));
+  }
+  const deleting = action === 'remove';
+  let result: SessionChange['output'] | WorkspaceChange['output'];
+  try {
+    if (typeof action === 'string') {
+      const lifecycle = await submitSessionChange(rootId, generation, {
+        sessionId,
+        expectedRevision,
+        action,
+      });
+      if (lifecycle.kind === 'removed' && deleting && lifecycle.sessionId === sessionId) return;
+      if (
+        lifecycle.kind === 'changed' &&
+        !deleting &&
+        lifecycle.session.id === sessionId &&
+        lifecycle.session.archived === (action === 'archive')
+      )
+        return;
+      result = lifecycle;
+    } else {
+      result = await hostMutate<WorkspaceChange['output']>(
+        'agent',
+        'changeSessionWorkspace',
+        { sessionId, expectedRevision, path: action.path } satisfies WorkspaceChange['input'],
+        { rootId, generation },
+      );
+      if (result.kind === 'changed') return;
+    }
+  } catch (cause) {
+    if (cause instanceof MutationNotSubmitted) throw cause;
+    throw new Error(
+      tr('Could not confirm the result of “{action}”.', {
+        action: deleting
+          ? tr('Delete')
+          : action === 'archive'
+            ? tr('Archive')
+            : action === 'restore'
+              ? tr('Restore')
+              : tr('Move to Project'),
+      }) +
+        ' ' +
+        errorMessage(cause),
+      { cause },
+    );
+  }
+  if (result.kind === 'rejected')
+    throw new Error(changeRejection(result.reason, deleting), { cause: result });
+  if (result.kind === 'revision_conflict')
+    throw new Error(tr('Refresh and try again.'), { cause: result });
+  throw new Error(tr('Could not update the conversation.'), { cause: result });
 }
 
 export async function listHostProjects(rootId: string, current: () => boolean) {

@@ -366,7 +366,6 @@
   "Could not update the conversation group.": "Unterhaltungsgruppe konnte nicht aktualisiert werden.",
   "Saving…": "Wird gespeichert…",
   "Could not confirm the result of “{action}”.": "Ergebnis von „{action}“ konnte nicht bestätigt werden.",
-  "Only the group changes. Moving chats to another project or computer isn’t supported.": "Nur die Gruppe ändert sich. Chats lassen sich nicht in ein anderes Projekt oder auf einen anderen Computer verschieben.",
   "The group changed. Choose again.": "Die Gruppe hat sich geändert. Bitte erneut auswählen.",
   "Could not load groups.": "Gruppen konnten nicht geladen werden.",
   "Moved to {group}": "Nach „{group}“ verschoben",
@@ -889,5 +888,18 @@
   "Reason reply tool unavailable": "Zielsitzung kann nicht antworten (SessionSend deaktiviert)",
   "Reason room has no backend": "Ein anderer Raum kann nicht erwähnt werden",
   "Reason session unavailable": "Zielsitzung wurde archiviert oder entfernt",
-  "Reason turn stopped": "Ziellauf wurde gestoppt"
+  "Reason turn stopped": "Ziellauf wurde gestoppt",
+  "Select Chats": "Chats auswählen",
+  "Select All": "Alle auswählen",
+  "Deselect All": "Auswahl aufheben",
+  "Move to Project": "In Projekt verschieben",
+  "Permanently delete the selected chats ({count})?": "Ausgewählte Chats ({count}) endgültig löschen?",
+  "Some chats changed or are unavailable. Review your selection.": "Einige Chats wurden geändert oder sind nicht verfügbar. Prüfe die Auswahl.",
+  "Select only top-level chats on one computer. Rooms can’t be moved.": "Wähle nur Hauptchats auf einem einzigen Computer aus. Räume lassen sich nicht verschieben.",
+  "Completed: {done} of {total}": "Abgeschlossen: {done} von {total}",
+  "This changes the workspace for the selected chats ({count}).": "Der Arbeitsbereich der ausgewählten Chats ({count}) wird geändert.",
+  "No available projects": "Keine Projekte verfügbar",
+  "Maka Bot can’t be edited in bulk.": "Maka Bot kann nicht zusammen mit anderen Chats bearbeitet werden.",
+  "Only the group changes. The workspace stays the same.": "Nur die Gruppe ändert sich. Der Arbeitsbereich bleibt gleich.",
+  "Already in this project: {count}": "Bereits in diesem Projekt: {count}"
 }

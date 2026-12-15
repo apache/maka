@@ -705,6 +705,7 @@ function MainTabShell() {
             }
             return (
               <ChatListScreen
+                active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
                 onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
                 onOpenSession={(item, stillSelected) =>
                   openConversation(item.rootId, item.session.id, item.hostName, item, {
