@@ -17,13 +17,15 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, host, platform } from 'nsh';
+import { cleanup, computed, effect, host, platform, untracked } from 'nsh';
 import { Application, currentWindow, isAvailable, Tray, type MenuItem } from 'nsh/desktop';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
 import { currentLocale, tr } from './locale';
 import {
+  activateTrayMainWindow,
   buildNativeTrayMenu,
+  resolveTrayOnClick,
   type TraySystemActionId,
   type TrayUpdateMenuState,
 } from './trayMenuCore';
@@ -123,9 +125,12 @@ export function nativeDesktop() {
           main.focus();
           actions?.newConversation();
           return;
-        case 'quick-launcher':
-          actions?.toggleLauncher();
+        case 'quick-launcher': {
+          const current = untracked(trayActions);
+          if (!current || !untracked(() => current.quickToolsEnabled())) return;
+          current.toggleLauncher();
           return;
+        }
         case 'maka-bot':
           main.focus();
           actions?.openMakaBot();
@@ -165,14 +170,38 @@ export function nativeDesktop() {
       systemLabel: traySystemLabel,
       updateLabel: trayUpdateLabel,
       runSystem,
-      runTool: (key) => actions?.launchQuickTool(key),
+      runTool: (key) => {
+        const current = untracked(trayActions);
+        if (!current || !untracked(() => current.quickToolsEnabled())) return;
+        current.launchQuickTool(key);
+      },
+    });
+
+    const onClick = resolveTrayOnClick(config.clickMode, {
+      appReady: actions !== null,
+      quickToolsEnabled,
+      toggleWindow: () => {
+        activateTrayMainWindow(
+          {
+            state: () => untracked(() => main.state()),
+            focus: () => main.focus(),
+            hide: () => main.hide(),
+          },
+          platform.os,
+        );
+      },
+      toggleLauncher: () => {
+        const current = untracked(trayActions);
+        if (!current || !untracked(() => current.quickToolsEnabled())) return;
+        current.toggleLauncher({ fromTrayClick: true });
+      },
     });
 
     // Omitting onClick binds NSMenu directly to NSStatusItem on macOS, enabling native press-drag-release.
     Tray.set({
       icon: `asset:/maka/tray-${icon}.svg`,
       tooltip: 'Maka',
-      ...(config.clickMode === 'focus' ? { onClick: () => main.focus() } : {}),
+      ...(onClick ? { onClick } : {}),
       menu,
     });
   });

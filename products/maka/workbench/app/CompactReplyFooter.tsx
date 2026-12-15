@@ -21,6 +21,7 @@ import { cleanup, signal, computed, Text, View, type JSX } from 'nsh';
 import { formatDuration } from './duration';
 import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
+import { isValidMessageTimestamp } from './messageTimeCore';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import type { replyMetrics } from './replyDetails';
 import { C, IconButton, captionTextStyle, textTooltip } from './ui';
@@ -36,8 +37,9 @@ export function CompactReplyFooter(props: {
 }) {
   const details = computed(() => {
     const { elapsed, name } = props.metrics();
+    const at = props.at;
     return [
-      props.at != null && Number.isFinite(props.at) ? messageTime(props.at) : '',
+      isValidMessageTimestamp(at) ? messageTime(at) : '',
       elapsed == null ? '' : formatDuration(elapsed, 'tenths'),
       name,
     ]
@@ -59,9 +61,10 @@ export function CompactReplyFooter(props: {
       {props.extra}
       <If when={details()}>
         <Text
-          tooltip={textTooltip(() =>
-            props.at != null && Number.isFinite(props.at) ? messageDateTime(props.at) : undefined,
-          )}
+          tooltip={textTooltip(() => {
+            const at = props.at;
+            return isValidMessageTimestamp(at) ? messageDateTime(at) : undefined;
+          })}
           style={{ ...captionTextStyle, color: C.muted, flexShrink: 1 }}
         >
           {details()}

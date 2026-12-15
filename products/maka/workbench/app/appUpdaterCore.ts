@@ -32,6 +32,8 @@ export type UpdateStatus =
 export type AvailableUpdate = {
   version: string;
   notes?: string | null;
+  highlights?: string | null;
+  releaseUrl?: string | null;
   url: string;
   sha256?: string | null;
   size?: number | null;
@@ -212,6 +214,8 @@ export function sameSnapshot(a: UpdaterSnapshot | null, b: UpdaterSnapshot): boo
     (a.error ?? null) === (b.error ?? null) &&
     (a.available?.version ?? null) === (b.available?.version ?? null) &&
     (a.available?.notes ?? null) === (b.available?.notes ?? null) &&
+    (a.available?.highlights ?? null) === (b.available?.highlights ?? null) &&
+    (a.available?.releaseUrl ?? null) === (b.available?.releaseUrl ?? null) &&
     (a.available?.url ?? null) === (b.available?.url ?? null) &&
     (a.available?.size ?? null) === (b.available?.size ?? null) &&
     (a.progress?.received ?? null) === (b.progress?.received ?? null) &&
