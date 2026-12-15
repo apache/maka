@@ -219,6 +219,118 @@ pub(super) fn catch_up_scope(c: &Connection, scope: &Scope) -> Result<bool, Stor
     Ok(true)
 }
 
+pub(super) fn catch_up_run(
+    c: &Connection,
+    owner: &RunOwner,
+    session: &str,
+    run_str: &str,
+    after_rev: i64,
+    prev_seq: Option<i64>,
+    tail_rev: i64,
+    tail_seq: i64,
+) -> Result<(), StoreError> {
+    let run: RunId = identity(run_str.to_owned())?;
+    if after_rev == 0 {
+        c.prepare_cached("DELETE FROM agent_diagnostics WHERE run=?")?
+            .execute([run_str])?;
+    }
+    let (schema_version, bytes, digest, logical_bytes): (u32, Vec<u8>, String, i64) = c
+        .prepare_cached(
+            "SELECT s.schema_version,
+                    maka_content_bytes(b.payload, b.encoding),
+                    b.content_sha256,
+                    COALESCE(b.logical_bytes, length(b.payload))
+             FROM agent_run_specs s
+             LEFT JOIN contents b ON b.id=s.spec_content_id
+             WHERE s.run=?",
+        )?
+        .query_row([run_str], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+    if content_digest(&bytes) != digest {
+        return Err(invalid("diagnostic catch-up RunSpec content hash differs"));
+    }
+    let spec: RunSpec = serde_json::from_slice(&bytes)?;
+    if schema_version != SCHEMA_VERSION
+        || spec.schema_version != SCHEMA_VERSION
+        || &spec.owner != owner
+        || spec.session_id != session
+    {
+        return Err(invalid(
+            "diagnostic catch-up RunSpec differs from its canonical scope/schema",
+        ));
+    }
+    let spec_ref = ContentRef {
+        digest,
+        bytes: unsigned(logical_bytes)?,
+    };
+    spec_ref.validate().map_err(invalid)?;
+    if u64::try_from(bytes.len()).ok() != Some(spec_ref.bytes) {
+        return Err(invalid("diagnostic catch-up RunSpec byte length differs"));
+    }
+
+    let mut after = unsigned(after_rev)?;
+    let mut last_seq = prev_seq.map(unsigned).transpose()?.unwrap_or(0);
+    loop {
+        let mut page = c.prepare_cached(
+            "SELECT f.sequence, f.id, f.revision, f.schema_version, f.at,
+                    b.content_sha256, maka_content_bytes(b.payload, b.encoding)
+             FROM agent_facts f
+             LEFT JOIN contents b ON b.id=f.body_content_id
+             WHERE f.run=? AND f.revision>?
+             ORDER BY f.revision
+             LIMIT 128",
+        )?;
+        let mut rows = page.query(params![run_str, signed(after)?])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let sequence = unsigned(row.get(0)?)?;
+            let id: FactId = identity(row.get(1)?)?;
+            let revision = unsigned(row.get(2)?)?;
+            let bytes: Vec<u8> = row.get(6)?;
+            if content_digest(&bytes) != row.get::<_, String>(5)? {
+                return Err(invalid(
+                    "diagnostic catch-up canonical fact content hash differs",
+                ));
+            }
+            let fact: RecordedFact = serde_json::from_slice(&bytes)?;
+            if fact.id != id
+                || fact.run != run
+                || after.checked_add(1) != Some(revision)
+                || fact.revision != revision
+                || sequence <= last_seq
+                || row.get::<_, u32>(3)? != SCHEMA_VERSION
+                || fact.schema_version != SCHEMA_VERSION
+                || row.get::<_, i64>(4)? != fact.at.0
+            {
+                return Err(invalid(
+                    "diagnostic catch-up canonical prefix is inconsistent",
+                ));
+            }
+            if revision == 1
+                && !matches!(&fact.fact, Fact::RunAdmitted { spec } if spec == &spec_ref)
+            {
+                return Err(invalid("diagnostic catch-up Run has no original admission"));
+            }
+            index_fact(c, &spec, &fact, sequence)?;
+            after = revision;
+            last_seq = sequence;
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    let expected_rev = unsigned(tail_rev)?;
+    let expected_seq = unsigned(tail_seq)?;
+    if after != expected_rev || last_seq != expected_seq {
+        return Err(invalid(
+            "diagnostic catch-up did not reach canonical source head",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn rebuild(c: &Connection, scope: &Scope) -> Result<(), StoreError> {
     let owner = serde_json::to_string(&scope.owner)?;
     c.execute(
