@@ -1341,6 +1341,7 @@ impl Fixture {
         admitted: bool,
         terminal: Terminal,
         with_unknown_blocker: bool,
+        close_task: bool,
         at_ms: u64,
     ) -> (RunId, ExternalEffectKey) {
         let (run, turn_id, head, claim) = self.admit_external_run(session, prompt, at_ms).await;
@@ -1459,15 +1460,15 @@ impl Fixture {
                 UnixMillis((at_ms + 40) as i64),
             ));
         }
-        changes.extend([
-            Change::new(
-                Fact::ExternalTaskCleanupObserved {
-                    task,
-                    cleanup: OperationCleanup::Confirmed,
-                },
-                UnixMillis((at_ms + 50) as i64),
-            ),
-            Change::new(
+        changes.push(Change::new(
+            Fact::ExternalTaskCleanupObserved {
+                task,
+                cleanup: OperationCleanup::Confirmed,
+            },
+            UnixMillis((at_ms + 50) as i64),
+        ));
+        if close_task {
+            changes.push(Change::new(
                 Fact::ExternalTaskClosed {
                     task,
                     outcome: terminal.clone(),
@@ -1475,15 +1476,15 @@ impl Fixture {
                     final_message: None,
                 },
                 UnixMillis((at_ms + 60) as i64),
-            ),
-            Change::new(
-                Fact::RunTerminated {
-                    terminal,
-                    diagnostic: Some("native_interrupted".into()),
-                },
-                UnixMillis((at_ms + 70) as i64),
-            ),
-        ]);
+            ));
+        }
+        changes.push(Change::new(
+            Fact::RunTerminated {
+                terminal,
+                diagnostic: Some("native_interrupted".into()),
+            },
+            UnixMillis((at_ms + 70) as i64),
+        ));
         self.store
             .append(&claim, head, changes, vec![def_blob, descriptor_blob])
             .await
@@ -1512,6 +1513,7 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
             false,
             Terminal::Cancelled,
             false,
+            true,
             t0 + 100,
         )
         .await;
@@ -1592,6 +1594,7 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
             true,
             Terminal::Cancelled,
             false,
+            true,
             t0 + 4_100,
         )
         .await;
@@ -1759,6 +1762,7 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
             false,
             Terminal::Failed,
             true,
+            true,
             t0 + 100,
         )
         .await;
@@ -1782,6 +1786,7 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
             "failed with blocker",
             true,
             Terminal::Failed,
+            true,
             true,
             t0 + 2_100,
         )
@@ -1848,4 +1853,119 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
             .unwrap(),
         "historical admitted ExternalEffectUnknown blocker must still block cold archiving"
     );
+}
+
+#[tokio::test]
+async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_and_forks() {
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+    let stop = CancellationToken::new();
+
+    let src = "s_hist_unclosed_unadmitted";
+    let dst = "s_hist_unclosed_forked";
+    let src_rev = fx
+        .create_session(src, "Historical Unclosed Failed Source", t0)
+        .await;
+    let _dst_rev = fx.create_session(dst, "Forked Target", t0 + 500).await;
+
+    let (failed_run, _) = fx
+        .append_external_effect_run(
+            src,
+            "legacy_unclosed_unadmitted_prompt",
+            false,
+            Terminal::Failed,
+            true,
+            false,
+            t0 + 100,
+        )
+        .await;
+
+    let frontier = fx.store.frontier(failed_run).await.unwrap();
+    assert_eq!(frontier.terminal, Some(Terminal::Failed));
+    assert!(frontier.external.as_ref().unwrap().closed.is_none());
+    assert!(!frontier.blocks_followup());
+    assert!(!frontier.blocks_continuation());
+
+    let facts = fx.store.history(failed_run, 0, 100).await.unwrap();
+    let mut replayed =
+        maka_agent_state::fold::RunView::admitted(failed_run, frontier.spec.clone()).unwrap();
+    for fact in &facts {
+        replayed.apply(fact).unwrap();
+    }
+    assert_eq!(replayed.terminal, Some(Terminal::Failed));
+
+    let completed_run = fx
+        .append_completed_turn(
+            src,
+            "Follow-up after unclosed legacy failed run",
+            "legacy_unclosed_followup_reply",
+            t0 + 1_000,
+        )
+        .await;
+
+    let history = fx.history(src);
+    let cut = history.capture().await.unwrap();
+    let live_tree = SourceTree::live(&history, &cut).await.unwrap();
+    let live_hits = live_tree
+        .find_page(find_request("legacy_unclosed_followup_reply"), stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(live_hits.matches.len(), 1);
+
+    let guard = fx.revision_guard(src, src_rev).await;
+    let captured = history
+        .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, guard, stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run: completed_run }
+    );
+    fx.adopt_fork(src, src_rev, dst, &captured, t0 + 2_000)
+        .await;
+
+    let snap_tree = SourceTree::snapshot(captured.snapshot()).await.unwrap();
+    let snap_hits = snap_tree
+        .find_page(find_request("legacy_unclosed_followup_reply"), stop.clone())
+        .await
+        .unwrap();
+    assert_eq!(snap_hits.matches.len(), 1);
+
+    let blocked = "s_hist_unclosed_admitted";
+    let blocked_rev = fx
+        .create_session(blocked, "Historical Unclosed Admitted Source", t0 + 3_000)
+        .await;
+    let (blocked_run, _) = fx
+        .append_external_effect_run(
+            blocked,
+            "legacy_unclosed_admitted_prompt",
+            true,
+            Terminal::Failed,
+            true,
+            false,
+            t0 + 3_100,
+        )
+        .await;
+    let blocked_frontier = fx.store.frontier(blocked_run).await.unwrap();
+    assert_eq!(blocked_frontier.terminal, Some(Terminal::Failed));
+    assert!(blocked_frontier.blocks_followup());
+    assert!(blocked_frontier.blocks_continuation());
+
+    let blocked_facts = fx.store.history(blocked_run, 0, 100).await.unwrap();
+    let mut blocked_replayed =
+        maka_agent_state::fold::RunView::admitted(blocked_run, blocked_frontier.spec.clone())
+            .unwrap();
+    for fact in &blocked_facts {
+        blocked_replayed.apply(fact).unwrap();
+    }
+    assert_eq!(blocked_replayed.terminal, Some(Terminal::Failed));
+
+    let blocked_history = fx.history(blocked);
+    let blocked_guard = fx.revision_guard(blocked, blocked_rev).await;
+    assert!(matches!(
+        blocked_history
+            .capture_fork_snapshot(SnapshotId::new(), ForkPosition::End, blocked_guard, stop,)
+            .await,
+        Err(StoreError::InvalidTransition(_))
+    ));
 }

@@ -487,18 +487,22 @@ impl RunView {
         )
     }
 
-    pub fn recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
+    fn recorded_recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
         self.blockers.iter().filter_map(|(id, blocker)| {
-            ((self.replans.contains_key(id)
+            (self.replans.contains_key(id)
                 || (blocker.decision.is_none()
                     && blocker.resolved_by.is_none()
                     && !matches!(
                         blocker.reason,
                         BlockerKind::CurrentAuthorityUnavailable { .. }
                     )))
-                && !self.is_unadmitted_external_effect_blocker(&blocker.reason))
             .then_some(&blocker.reason)
         })
+    }
+
+    pub fn recovery_failures(&self) -> impl Iterator<Item = &BlockerKind> {
+        self.recorded_recovery_failures()
+            .filter(|reason| !self.is_unadmitted_external_effect_blocker(reason))
     }
 
     pub fn recovery_failure(&self) -> Option<&BlockerKind> {
@@ -2441,8 +2445,8 @@ impl RunView {
                 )?;
                 // An unsuccessful Run may close logically while original receipts
                 // and cleanup remain outstanding and observable in its history.
-                let recovery_failed =
-                    *terminal == Terminal::Failed && self.recovery_failure().is_some();
+                let recovery_failed = *terminal == Terminal::Failed
+                    && self.recorded_recovery_failures().next().is_some();
                 let legacy_cancelled = *terminal == Terminal::Cancelled && self.cancelled_by_risk;
                 require(
                     recovery_failed || self.external_terminal_allowed(terminal),
