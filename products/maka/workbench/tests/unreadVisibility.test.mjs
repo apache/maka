@@ -27,7 +27,7 @@ import {
   projectUnreadSessions,
   withinLimit,
 } from '../app/conversationGroups.ts';
-import { collectUnread } from '../app/unread.ts';
+import { collectUnread, filterNotificationSessions } from '../app/unread.ts';
 
 function makeProject(id, name = id) {
   return { reference: { id }, archived: false, name };
@@ -269,4 +269,52 @@ test('collectUnread excludes Bot session using fallback identity while Bot outbo
     ['s-user'],
   );
   assert.equal(summary.bot, null);
+});
+
+test('filterNotificationSessions and collectUnread silence Bot descendants and ordinary unpinned children', () => {
+  const sessions = [
+    makeSession('s-bot', { activity: 'idle', hasUnread: true }),
+    makeSession('bot-worker', { parentSessionId: 's-bot', activity: 'waiting', hasUnread: true }),
+    makeSession('bot-grandchild', {
+      parentSessionId: 'bot-worker',
+      ancestorIds: ['bot-worker', 's-bot'],
+      activity: 'idle',
+      hasUnread: true,
+    }),
+    makeSession('s-root', { activity: 'working', hasUnread: true }),
+    makeSession('child-done', { parentSessionId: 's-root', activity: 'idle', hasUnread: true }),
+    makeSession('child-waiting', {
+      parentSessionId: 's-root',
+      activity: 'waiting',
+      hasUnread: true,
+    }),
+    makeSession('child-grouped', {
+      parentSessionId: 's-root',
+      groupId: 'g-1',
+      activity: 'idle',
+      hasUnread: true,
+    }),
+    makeSession('child-pinned', {
+      parentSessionId: 's-root',
+      pinned: true,
+      activity: 'idle',
+      hasUnread: true,
+    }),
+  ];
+
+  assert.deepEqual(
+    filterNotificationSessions(sessions, 's-bot').map((s) => s.id),
+    ['s-root', 'child-waiting', 'child-pinned'],
+  );
+  const summary = collectUnread(sessions, {
+    isBot: true,
+    sessionId: 's-bot',
+    through: 4,
+    readThrough: 2,
+  });
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-root', 'child-waiting', 'child-grouped', 'child-pinned'],
+  );
+  assert.deepEqual(summary.bot, { sessionId: 's-bot', through: 4 });
 });

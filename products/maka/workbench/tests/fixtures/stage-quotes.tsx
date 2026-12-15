@@ -32,7 +32,6 @@ mount(() => {
   ]);
   const focusedQuote = signal<number | null>(null);
   const rejectNotes = signal(false);
-  const canAskSide = signal(false);
   const sent = signal('');
   const session = {
     draft: () => '',
@@ -43,8 +42,6 @@ mount(() => {
     quotes,
     focusedQuote,
     focusQuote: (index: number | null) => focusedQuote.set(index),
-    askSideWithQuotes: () => {},
-    canAskSideWithQuotes: () => canAskSide(),
     removeQuote: (index: number) => {
       quotes.set(quotes().filter((_, i) => i !== index));
       if (focusedQuote() === index) focusedQuote.set(null);
@@ -87,9 +84,6 @@ mount(() => {
         onPress={() => rejectNotes.set(!rejectNotes())}
       >
         <Text>Reject</Text>
-      </Button>
-      <Button accessibilityLabel="Toggle ask beside" onPress={() => canAskSide.set(!canAskSide())}>
-        <Text>Anchor</Text>
       </Button>
       <Text>Sent {sent()}</Text>
     </View>

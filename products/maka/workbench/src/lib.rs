@@ -1270,23 +1270,27 @@ mod tests {
             "SelectionToolbar must omit Ask beside during an active Bot turn"
         );
 
-        // Quoting from the active Bot turn puts the quote into DraftQuotes, whose Ask beside
-        // button must stay hidden rather than falling back to the earlier finished turn t0.
         app.press("role:button[Quote]").unwrap();
         app.wait_for("role:button[Remove quote]").unwrap();
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "DraftQuotes Ask beside must stay disabled while quoting from an active Bot turn"
+            "Ask beside must stay hidden while quoting from an active Bot turn"
         );
 
-        // Finishing the active turn restores Ask beside on both BotReply and DraftQuotes,
-        // and DraftQuotes Ask beside anchors to the newly finished turn t1 (fact bf2), not t0.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
-        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
-        app.press("role:button[Ask beside] >> nth=1").unwrap();
-        app.wait_for("text:bot-side:draft-ask:bf2|opened=side-unmatched|active=false")
-            .unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=0").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=1")
+                .unwrap(),
+            "DraftQuotes must not render an Ask beside button"
+        );
+        app.press("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "Remove quote in DraftQuotes must still clear the draft quote"
+        );
     }
 
     #[test]
@@ -1319,9 +1323,6 @@ mod tests {
             .unwrap();
         app.press_key("escape").unwrap();
 
-        // 2. When an active Bot turn is quoted into DraftQuotes, Ask beside must hide consistently
-        //    across assistantRow (FinalActions footer + context menu + SelectionToolbar), BotReply,
-        //    and DraftQuotes, then return once the active turn finishes.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=true/").unwrap();
         app.drag(
@@ -1336,7 +1337,7 @@ mod tests {
 
         assert!(
             !app.screen().matches("role:button[Ask beside]").unwrap(),
-            "running draft quote must hide Ask beside across FinalActions, BotReply, and DraftQuotes"
+            "running draft quote must hide Ask beside across FinalActions and BotReply"
         );
         app.right_click("text:/Alpha beta gamma/").unwrap();
         assert!(
@@ -1357,10 +1358,20 @@ mod tests {
             "running draft quote must hide Ask beside in MessageRow SelectionToolbar"
         );
 
-        // Finishing the active turn restores Ask beside across all three surfaces.
         app.press("role:button[Toggle bot active turn]").unwrap();
         app.wait_for("text:/active=false/").unwrap();
-        app.wait_for("role:button[Ask beside] >> nth=2").unwrap();
+        app.wait_for("role:button[Ask beside] >> nth=1").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Ask beside] >> nth=2")
+                .unwrap(),
+            "DraftQuotes must not render an Ask beside button"
+        );
+        app.press("role:button[Remove quote]").unwrap();
+        assert!(
+            !app.screen().matches("role:button[Remove quote]").unwrap(),
+            "Remove quote in DraftQuotes must remain functional"
+        );
     }
 
     #[test]
