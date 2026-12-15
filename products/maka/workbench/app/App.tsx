@@ -104,6 +104,7 @@ import {
   Workbench,
   canDockBrowser,
   canDockPreview,
+  isBrowserDocked,
   isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
@@ -2067,7 +2068,14 @@ function App(
   });
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () =>
-    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+    isBrowserDocked({
+      expanded: sidebarExpanded(),
+      previewShown: previewShown(),
+      previewFullscreen: previewFullscreen(),
+      cardWidth: sideCardBudget(),
+    });
+  const whatsNewMobileDrawerOpen = () =>
+    !settingsOpened() && isCompactViewport() && sidebarExpanded();
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
@@ -2263,7 +2271,11 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     ...(sidebarHover && { sidebarHover: sidebarHover.hover }),
-    sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
+    sidebarDocked: () =>
+      canDockBrowser(
+        previewShown() && !previewFullscreen(),
+        previewFullscreen() ? 0 : sideCardBudget(),
+      ),
     previewDocked: () =>
       sideCardBudget() > 0 ||
       (previewShown() && canDockPreview(sideCardBudget())) ||
@@ -2724,7 +2736,8 @@ function App(
   const renderWebFallbackSidebar = () => (
     <HostProvider value={appHost}>
       <WorkspaceBrowser
-        docked={shell.sidebarDocked}
+        docked={conversationSidebarDocked}
+        visible={shell.visible}
         connectionLost={() => false}
         browsing={webEmptyBrowsing}
         selected={() => null}
@@ -3506,7 +3519,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay />
+      <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>
   );
 }

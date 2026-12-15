@@ -17,13 +17,26 @@
  * under the License.
  */
 
-import { cleanup, effect, openUrl, Scroll, Text, untracked, View, windowSize } from 'nsh';
+import {
+  cleanup,
+  effect,
+  openUrl,
+  platform,
+  safeArea,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
 import { TextView } from 'nsh/base';
-import { PANEL_INSET } from './chrome';
+import { PANEL_INSET, TOASTER_TOP } from './chrome';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { currentLocale, tr } from './locale';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
+import { getToastStore, type ToastStore } from './toastStore';
 import {
   actionFocusStyle,
   Button,
@@ -40,22 +53,42 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
 } from './ui';
-import { sanitizeWhatsNewExternalUrl, summarizeReleaseNotes } from './whatsNewCore';
+import {
+  canDockWhatsNewInSidebar,
+  computeWhatsNewTopRightLayout,
+  sanitizeWhatsNewExternalUrl,
+  summarizeReleaseNotes,
+  type WhatsNewBannerPlacement,
+} from './whatsNewCore';
 import { type createWhatsNewController, whatsNew } from './whatsNewState';
+
+const WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT = 560;
+
+export type WhatsNewSidebarCardProps = {
+  controller?: ReturnType<typeof createWhatsNewController>;
+  eligible?: () => boolean;
+  availableHeight: () => number | null;
+  availableWidth?: () => number | null;
+};
 
 export type WhatsNewOverlayProps = {
   controller?: ReturnType<typeof createWhatsNewController>;
+  mobileDrawerOpen?: () => boolean;
+  toastStore?: ToastStore;
 };
 
-export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
-  const controller = props.controller ?? whatsNew;
-  const off = controller.init();
-  cleanup(off);
+function WhatsNewReminderCard(props: {
+  controller: ReturnType<typeof createWhatsNewController>;
+  variant: WhatsNewBannerPlacement;
+  onMeasureHeight?: (height: number) => void;
+}) {
+  const controller = props.controller;
+  const isSidebar = props.variant === 'sidebar';
 
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';
-  const previousVersion = () => snap()?.previousVersion ?? null;
   const notes = () => snap()?.notes?.trim() ?? '';
   const translation = () =>
     controller.translationView({
@@ -69,6 +102,272 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
       id: `${index}:${text}`,
       text,
     }));
+
+  const floatingCardStyle = () => {
+    const size = windowSize();
+    const insets = safeArea();
+    const layout = computeWhatsNewTopRightLayout({
+      windowWidth: size.width,
+      windowHeight: size.height,
+      topOffset: TOASTER_TOP,
+      rightInset: PANEL_INSET + 16,
+      safeTop: insets.top,
+      safeRight: insets.right,
+    });
+    return [
+      {
+        ...floatingStyle(),
+        position: 'absolute' as const,
+        top: layout.top,
+        right: layout.right,
+        zIndex: 78,
+        width: layout.width,
+        paddingHorizontal: 14,
+        paddingVertical: 12,
+        gap: 10,
+      },
+      { pointerEvents: 'auto' as const },
+    ];
+  };
+
+  return (
+    <View
+      role="status"
+      accessibilityLabel={tr('Updated to {version}', { version: version() })}
+      onLayout={
+        props.onMeasureHeight
+          ? ({ bounds }) => props.onMeasureHeight?.(bounds.size.height)
+          : undefined
+      }
+      style={
+        isSidebar
+          ? {
+              ...sheetStyle(12),
+              width: '100%',
+              minWidth: 0,
+              flexShrink: 0,
+              paddingHorizontal: 10,
+              paddingVertical: 10,
+              gap: 8,
+            }
+          : floatingCardStyle()
+      }
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: isSidebar ? 6 : 8 }}>
+        <View
+          style={{
+            width: isSidebar ? 20 : 24,
+            height: isSidebar ? 20 : 24,
+            borderRadius: radius(isSidebar ? 10 : 12),
+            flexShrink: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: C.cardRaised,
+          }}
+        >
+          <Icon name="download" size={isSidebar ? 11 : 13} color={C.accentText} />
+        </View>
+        <Text
+          style={[
+            {
+              ...(isSidebar ? { fontSize: fontSizes.secondary, lineHeight: 18 } : bodyTextStyle),
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+              flex: 1,
+              minWidth: 0,
+            },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
+          {tr('Updated to {version}', { version: version() })}
+        </Text>
+        <IconButton compact icon="close" label={tr('Dismiss')} onPress={controller.dismiss} />
+      </View>
+
+      <If
+        when={highlights().length > 0}
+        else={
+          <Text
+            style={[
+              { ...captionTextStyle, color: C.secondary },
+              { numberOfLines: 2, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {tr('See what changed in this release.')}
+          </Text>
+        }
+      >
+        <View style={{ gap: isSidebar ? 3 : 4 }}>
+          <Each of={highlights()} key={(item) => item.id}>
+            {(item) => (
+              <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 5 }}>
+                <Text style={{ ...captionTextStyle, color: C.muted, flexShrink: 0 }}>·</Text>
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {item().text}
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+
+      <View
+        style={{
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          gap: 6,
+        }}
+      >
+        <If when={translation().translating}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 5,
+              flexGrow: 1,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
+          >
+            <LoadingIndicator size={11} label={tr('Translating…')} />
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.muted, flexShrink: 1 },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {tr('Translating…')}
+            </Text>
+          </View>
+        </If>
+        <If when={!isSidebar}>
+          <Button
+            accessibilityLabel={tr('Got it')}
+            onPress={controller.dismiss}
+            style={{
+              ...interactiveTransition(),
+              height: 26,
+              paddingHorizontal: 10,
+              borderRadius: radius(PILL),
+              maxWidth: '100%',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+          >
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.secondary },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {tr('Got it')}
+            </Text>
+          </Button>
+        </If>
+        <Button
+          accessibilityLabel={tr("What's New")}
+          onPress={controller.openFromBanner}
+          style={{
+            ...interactiveTransition(),
+            height: 26,
+            paddingHorizontal: 10,
+            borderRadius: radius(PILL),
+            maxWidth: '100%',
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: C.action,
+          }}
+          hoverStyle={{ backgroundColor: C.actionHover }}
+          focusStyle={actionFocusStyle()}
+          activeStyle={{ opacity: 0.85 }}
+        >
+          <Text
+            style={[
+              { ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {tr("What's New")}
+          </Text>
+        </Button>
+      </View>
+    </View>
+  );
+}
+
+export function WhatsNewSidebarCard(props: WhatsNewSidebarCardProps) {
+  const controller = props.controller ?? whatsNew;
+  const measuredCardHeight = signal(0);
+  let lastMeasuredWidth = 0;
+
+  // Re-measure only when the sidebar widens so a previously wrapped card can reclaim
+  // height without oscillating at a fixed width.
+  effect(() => {
+    const width = props.availableWidth?.() ?? null;
+    if (width !== null && lastMeasuredWidth > 0 && width > lastMeasuredWidth) {
+      lastMeasuredWidth = width;
+      measuredCardHeight.set(0);
+    }
+  });
+
+  const dock = controller.registerDock(
+    () =>
+      platform.idiom !== 'terminal' &&
+      (props.eligible?.() ?? true) &&
+      canDockWhatsNewInSidebar(props.availableHeight(), measuredCardHeight()),
+  );
+  cleanup(dock.dispose);
+
+  return (
+    <If when={dock.claimed() && controller.bannerVisible()}>
+      <WhatsNewReminderCard
+        controller={controller}
+        variant="sidebar"
+        onMeasureHeight={(height) => {
+          if (height <= 0) return;
+          const rounded = Math.ceil(height);
+          const width = props.availableWidth?.() ?? null;
+          if (width !== null && width > 0) lastMeasuredWidth = width;
+          if (rounded !== measuredCardHeight()) measuredCardHeight.set(rounded);
+        }}
+      />
+    </If>
+  );
+}
+
+export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
+  const controller = props.controller ?? whatsNew;
+  const off = controller.init();
+  cleanup(off);
+
+  const toastStore = props.toastStore ?? getToastStore();
+  const hasActiveToasts = signal(toastStore.snapshot().length > 0);
+  const offToast = toastStore.subscribe(() => {
+    hasActiveToasts.set(toastStore.snapshot().length > 0);
+  });
+  cleanup(offToast);
+
+  const snap = () => controller.snapshot();
+  const version = () => snap()?.currentVersion ?? '';
+  const previousVersion = () => snap()?.previousVersion ?? null;
+  const notes = () => snap()?.notes?.trim() ?? '';
+  const translation = () =>
+    controller.translationView({
+      version: version(),
+      notes: notes(),
+      uiLocale: currentLocale(),
+    });
+  const displayNotes = () => translation().displayNotes;
   const safeReleaseUrl = () => sanitizeWhatsNewExternalUrl(snap()?.releaseUrl);
 
   const openExternal = (url: string) => {
@@ -77,11 +376,18 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
     void openUrl(safe).catch(() => undefined);
   };
 
-  const showCornerCard = () => controller.bannerVisible() && !hasOpenModalSurface();
+  const showFloatingCard = () =>
+    !controller.hasDockedSlot() &&
+    controller.bannerVisible() &&
+    !hasOpenModalSurface() &&
+    !hasActiveToasts() &&
+    !(props.mobileDrawerOpen?.() ?? false);
   const showPanel = () => controller.panelOpen() && snap() !== null;
 
+  // Bind to bannerVisible() || showPanel() so docked sidebar cards, top-right
+  // floating cards, and the detail modal all trigger on-demand Chinese translation.
   effect(() => {
-    const visible = showCornerCard() || showPanel();
+    const visible = controller.bannerVisible() || showPanel();
     const ver = version();
     const raw = notes();
     const locale = currentLocale();
@@ -97,154 +403,13 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
 
   return (
     <>
-      <If when={showCornerCard()}>
-        <View
-          role="status"
-          accessibilityLabel={tr('Updated to {version}', { version: version() })}
-          style={[
-            {
-              ...floatingStyle(),
-              position: 'absolute',
-              bottom: windowSize().height >= 540 ? PANEL_INSET + 88 : PANEL_INSET + 12,
-              right: PANEL_INSET + 16,
-              zIndex: 84,
-              width: Math.min(356, Math.max(260, windowSize().width - 32)),
-              paddingHorizontal: 14,
-              paddingVertical: 12,
-              gap: 10,
-            },
-            { pointerEvents: 'auto' },
-          ]}
-        >
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <View
-              style={{
-                width: 24,
-                height: 24,
-                borderRadius: radius(12),
-                flexShrink: 0,
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: C.cardRaised,
-              }}
-            >
-              <Icon name="download" size={13} color={C.accentText} />
-            </View>
-            <Text
-              style={[
-                {
-                  ...bodyTextStyle,
-                  fontWeight: fontWeights.semibold,
-                  color: C.text,
-                  flex: 1,
-                  minWidth: 0,
-                },
-                { numberOfLines: 1 },
-              ]}
-            >
-              {tr('Updated to {version}', { version: version() })}
-            </Text>
-            <IconButton compact icon="close" label={tr('Dismiss')} onPress={controller.dismiss} />
-          </View>
-
-          <If
-            when={highlights().length > 0}
-            else={
-              <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 2 }]}>
-                {tr('See what changed in this release.')}
-              </Text>
-            }
-          >
-            <View style={{ gap: 4 }}>
-              <Each of={highlights()} key={(item) => item.id}>
-                {(item) => (
-                  <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
-                    <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
-                    <Text
-                      style={[
-                        { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {item().text}
-                    </Text>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </If>
-
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 8,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <If when={translation().translating}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                  <LoadingIndicator size={11} label={tr('Translating…')} />
-                  <Text
-                    style={[
-                      { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                      { numberOfLines: 1 },
-                    ]}
-                  >
-                    {tr('Translating…')}
-                  </Text>
-                </View>
-              </If>
-            </View>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-              <Button
-                accessibilityLabel={tr('Got it')}
-                onPress={controller.dismiss}
-                style={{
-                  ...interactiveTransition(),
-                  height: 26,
-                  paddingHorizontal: 10,
-                  borderRadius: radius(PILL),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Got it')}</Text>
-              </Button>
-              <Button
-                accessibilityLabel={tr("What's New")}
-                onPress={controller.openFromBanner}
-                style={{
-                  ...interactiveTransition(),
-                  height: 26,
-                  paddingHorizontal: 10,
-                  borderRadius: radius(PILL),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  backgroundColor: C.action,
-                }}
-                hoverStyle={{ backgroundColor: C.actionHover }}
-                focusStyle={actionFocusStyle()}
-                activeStyle={{ opacity: 0.85 }}
-              >
-                <Text
-                  style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.onAction }}
-                >
-                  {tr("What's New")}
-                </Text>
-              </Button>
-            </View>
-          </View>
-        </View>
+      <If when={showFloatingCard()}>
+        <WhatsNewReminderCard controller={controller} variant="top-right" />
       </If>
 
       <If when={showPanel()}>
         <ModalDialog
-          size="form"
+          size="editor"
           dismissOnBackdrop
           accessibilityLabel={tr("What's New in {version}", { version: version() })}
           onCancel={controller.closePanel}
@@ -313,7 +478,13 @@ export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
             </If>
           </View>
 
-          <Scroll style={{ maxHeight: Math.min(360, Math.max(160, windowSize().height - 280)) }}>
+          <Scroll
+            style={{
+              maxHeight: WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT,
+              flexShrink: 1,
+              minHeight: 0,
+            }}
+          >
             <View style={{ gap: 12 }}>
               <If when={controller.loadingNotes() && !notes()}>
                 <View style={{ paddingVertical: 12 }}>
