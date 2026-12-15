@@ -231,7 +231,7 @@ impl Source {
                         .await?
                         .ok_or_else(|| "Invalid preview JPEG".into())
                 };
-                refresh(&grant, visible, read, async |update| {
+                refresh(&grant, visible, read, |update| {
                     show(
                         view.clone(),
                         update,
@@ -239,7 +239,6 @@ impl Source {
                         stop.clone(),
                         grant.clone(),
                     )
-                    .await
                 })
                 .await?;
             }

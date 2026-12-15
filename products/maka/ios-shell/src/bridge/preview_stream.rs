@@ -94,12 +94,15 @@ pub(super) mod frames {
         Frame { image: T, ready: bool },
     }
 
-    pub async fn refresh<T>(
+    pub async fn refresh<T, F>(
         grant: &CancellationToken,
         visible: bool,
         read: impl Future<Output = Result<T>>,
-        mut present: impl AsyncFnMut(Update<T>) -> Result<()>,
-    ) -> Result<()> {
+        mut present: impl FnMut(Update<T>) -> F,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
         // Dropping RemoteSubscription::next mid-pull closes the channel.
         tokio::pin!(read);
         let mut ready = !visible;
@@ -151,9 +154,9 @@ mod tests {
         let grant = stage.grant(&target).unwrap();
         let start = Instant::now();
         let mut updates = Vec::new();
-        let mut present = async |update| {
+        let mut present = |update| {
             updates.push((start.elapsed().as_secs(), update));
-            Ok(())
+            std::future::ready(Ok(()))
         };
         refresh(&grant, false, async { Ok(1) }, &mut present)
             .await
@@ -184,9 +187,9 @@ mod tests {
             tokio::task::yield_now().await;
             Ok(2)
         };
-        let result = refresh(&grant, true, read, async |update| {
+        let result = refresh(&grant, true, read, |update| {
             updates.push(update);
-            Ok(())
+            std::future::ready(Ok(()))
         })
         .await;
         assert!(result.is_err());

@@ -1468,6 +1468,7 @@ export function ChatScreen(
     network().online &&
     composerAvailable() &&
     !attachmentPreview.state() &&
+    !replyImage() &&
     !detailsOpen() &&
     !tocOpen() &&
     !goalOpen() &&
