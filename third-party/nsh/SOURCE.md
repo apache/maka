@@ -202,6 +202,14 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS dialog zoom:** Full-screen dialogs accept the page `ios.zoomTransition`
+  shared key. A matching dialog element aligns the fitted picture with the
+  source crop. UIKit resolves the current weak source for presentation and
+  return, and owns downward interactive dismissal at minimum magnification.
+  Escape freezes the return alignment and retains a resizable snapshot until
+  dismissal; modal zoom targets are resolved after the batch creates views.
+  Dialog `onOpen` reports whether UIKit installed zoom for this presentation,
+  so an app can leave the fallback pan to UIKit or its own gesture, not both.
 - **iOS header transitions:** Header items can opt into UIKit 26 transition matching with `transitionId`, independent of the page-local key, menu and handler.
 - **iOS header menus:** UIKit actions and queued selections keep their original
   JS menu binding alive across header updates and prop removal. The last native

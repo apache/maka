@@ -243,6 +243,10 @@ impl Decor {
         };
     }
 
+    pub(crate) fn picture(&self) -> Option<&CALayer> {
+        self.picture.as_deref()
+    }
+
     /// How the image fits the view.
     pub(crate) fn resize_mode(&self) -> ResizeMode {
         self.mode
