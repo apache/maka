@@ -22,7 +22,7 @@ use super::{
 };
 use maka_capabilities::call::Attachments;
 use maka_host_runtime::application::host::{
-    Client as HostClient, default_host_name, remote_access::CompanionDeviceJoin,
+    Client as HostClient, default_host_name, remote_access::CompanionDeviceJoin, update,
 };
 use maka_plugin_core::operation::{
     OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
@@ -500,6 +500,7 @@ impl RemoteMutations {
 }
 
 struct RemoteRoot {
+    server_scope: Option<ServerScope>,
     session: Uuid,
     calls: RemoteCallHandle,
     application: OnceCell<Client>,
@@ -1021,6 +1022,50 @@ impl FleetClient {
         })
     }
 
+    pub async fn server_host_update(
+        &self,
+        scope: ServerScope,
+        expected_instance_id: &str,
+        root_id: &str,
+        peer_id: &str,
+        request: update::Request,
+    ) -> Result<update::Status> {
+        let root_id = root_id.parse::<RootId>().map_err(error)?;
+        let epoch = self.server_epoch.load(Ordering::Acquire);
+        self.server_for_instance(scope, expected_instance_id)
+            .await?;
+        if scope == ServerScope::External
+            && !matches!(
+                *self.ephemeral_server.lock().unwrap(),
+                EphemeralState::Detached
+            )
+        {
+            return Err("External Maka Server is not active".into());
+        }
+        let root = {
+            let remotes = self.remotes.lock().unwrap();
+            remotes
+                .get(&root_id)
+                .filter(|entry| {
+                    entry.server_peer.as_ref().map(ServerPeerId::as_str) == Some(peer_id)
+                })
+                .and_then(|entry| entry.connection.as_ref())
+                .filter(|root| {
+                    root.server_scope == Some(scope)
+                        && self.server_epoch.load(Ordering::Acquire) == epoch
+                })
+                .cloned()
+                .ok_or("Selected Host is disconnected or changed")?
+        };
+        root.stop
+            .run_until_cancelled(async {
+                let channel = root.calls.open_channel().await.map_err(error)?;
+                HostClient::update_channel(channel, root.calls.epoch(), request).await
+            })
+            .await
+            .ok_or("Selected Host disconnected")?
+    }
+
     pub async fn revoke_server_host(
         &self,
         scope: ServerScope,
@@ -1145,6 +1190,11 @@ impl FleetClient {
             match result {
                 Ok(connection) => {
                     self.register_server_remote(
+                        if instance_id.is_some() {
+                            ServerScope::Builtin
+                        } else {
+                            ServerScope::External
+                        },
                         expected_epoch,
                         id,
                         &expected_peer,
@@ -1231,6 +1281,7 @@ impl FleetClient {
     /// resurrected as unmanaged manual entries.
     fn register_server_remote(
         &self,
+        scope: ServerScope,
         expected_epoch: u64,
         root_id: RootId,
         expected_peer: &ServerPeerId,
@@ -1241,7 +1292,7 @@ impl FleetClient {
             root_id,
             name,
             connection,
-            Some((expected_epoch, expected_peer)),
+            Some((expected_epoch, expected_peer, scope)),
         )
         .map(|_| ())
     }
@@ -1263,7 +1314,7 @@ impl FleetClient {
         root_id: RootId,
         name: Option<String>,
         mut connection: RemoteHostConnection,
-        server_fence: Option<(u64, &ServerPeerId)>,
+        server_fence: Option<(u64, &ServerPeerId, ServerScope)>,
     ) -> Result<Option<RootInfo>> {
         if connection.root_id() != root_id.as_str() {
             return Err(error(RemoteClientError::RootIdMismatch {
@@ -1274,13 +1325,14 @@ impl FleetClient {
         let session = connection.session();
         let stop = self.shutdown.child_token();
         let root = Arc::new(RemoteRoot {
+            server_scope: server_fence.map(|(_, _, scope)| scope),
             session,
             calls: connection.call_handle(),
             application: OnceCell::new(),
             stop: stop.clone(),
         });
         let mut remotes = self.remotes.lock().unwrap();
-        if let Some((expected_epoch, expected_peer)) = server_fence
+        if let Some((expected_epoch, expected_peer, _)) = server_fence
             && (self.server_epoch.load(Ordering::Acquire) != expected_epoch
                 || !remotes
                     .get(&root_id)

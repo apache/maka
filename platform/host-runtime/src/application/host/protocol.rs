@@ -198,6 +198,9 @@ pub enum Request {
     PreparePeerPairing(super::PeerPairingOptions),
     ListPeerPairings,
     ListPeerAccess,
+    HostUpdate {
+        request: super::update::Request,
+    },
     RevokePeerAccess {
         peer_id: String,
     },
@@ -249,6 +252,7 @@ pub enum Response {
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
     ServerDeviceAccessSet(Result<()>),
+    HostUpdate(Result<super::update::Status>),
     ComputerPermissionRequested(Result<()>),
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),

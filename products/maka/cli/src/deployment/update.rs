@@ -132,9 +132,13 @@ impl Expected {
             return Err("Host deployment is not installed".into());
         }
         let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
-        if let Some(revision) = self.expected_policy_revision {
-            super::policy::require_revision(&directory, revision).await?;
-        }
+        let request = match self.expected_policy_revision {
+            Some(revision) => {
+                let record = super::policy::require_revision(&directory, revision).await?;
+                record.intent.is_some().then_some(record)
+            }
+            None => None,
+        };
         // Do not create a deployment database through update/reconcile.
         let store::Installation::Installed(current) =
             store::read_for_update(&directory, &lease).await?
@@ -156,6 +160,9 @@ impl Expected {
             return Err("deployment revision changed".into());
         }
         let target = if let Some(settings) = settings {
+            if request.is_some() && pending.is_some() {
+                return Err("another update must be reconciled first".into());
+            }
             let mut target = current.clone();
             target.mode = settings.mode.unwrap_or(current.mode);
             target.websocket = settings.websocket.unwrap_or(current.websocket);
@@ -190,8 +197,16 @@ impl Expected {
                 target.config_revision += 1;
                 target.validate(&root, &directory)?;
                 let target = updates::Pending { deployment: target };
-                updates::prepare(&directory, lease.clone(), current.clone(), target.clone())
+                if request.is_none() {
+                    updates::prepare(
+                        &directory,
+                        lease.clone(),
+                        current.clone(),
+                        target.clone(),
+                        None,
+                    )
                     .await?;
+                }
                 Some(target)
             }
         } else {
@@ -203,12 +218,37 @@ impl Expected {
             let Some(owner) = retire(&current, self.expected_policy_revision.is_some()).await?
             else {
                 lease.validate()?;
+                if let Some(record) = &request
+                    && let Some(super::policy::Intent::Requested { update, when_idle }) =
+                        &record.intent
+                {
+                    if !when_idle {
+                        return Err("Host has active tasks; request an idle update instead".into());
+                    }
+                    let mut waiting = record.clone();
+                    waiting.intent = Some(super::policy::Intent::Waiting {
+                        version: update.version.clone(),
+                        sha256: target.sha256.clone(),
+                    });
+                    super::policy::write(&directory, lease.clone(), &current, record, &waiting)
+                        .await?;
+                }
                 return Ok(Outcome::ActiveTasks {
                     deployment: current,
                     target: target.clone(),
                 });
             };
             let owner = Arc::new(owner);
+            if let Some(record) = request {
+                updates::prepare(
+                    &directory,
+                    lease.clone(),
+                    current.clone(),
+                    pending.clone(),
+                    Some(record.revision),
+                )
+                .await?;
+            }
             if current.mode == Mode::Supervised && target.mode == Mode::OnDemand {
                 // Remove the old login/restart trigger while Root is held.
                 // If removal or COMMIT fails, pending remains and Active can

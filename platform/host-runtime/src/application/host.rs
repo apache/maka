@@ -25,6 +25,7 @@ mod execution;
 mod lifecycle;
 mod local_peers;
 pub mod startup;
+pub mod update;
 pub use local_peers::call_root_client;
 pub mod websocket;
 pub use access::{Pairing, PeerPairingInvite, PeerPairingOptions, PeerPairingReceipt};
@@ -86,6 +87,7 @@ pub type RequestPermission = fn(
 
 #[derive(Clone)]
 pub struct Options {
+    pub update: Option<update::Handler>,
     pub request_permission: Option<RequestPermission>,
     pub generation: Option<String>,
     pub lifecycle_mode: LifecycleMode,
@@ -95,6 +97,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            update: None,
             request_permission: None,
             generation: None,
             lifecycle_mode: LifecycleMode::Service,
@@ -1023,6 +1026,10 @@ impl Host {
                 authority.local()?;
                 let result = self.list_peer_access().await;
                 wire::write(&mut output, &Response::PeerAccess(result)).await
+            }
+            Request::HostUpdate { request } => {
+                let result = self.host_update(authority, request).await;
+                wire::write(&mut output, &Response::HostUpdate(result)).await
             }
             Request::RevokePeerAccess { peer_id } => {
                 authority.local()?;

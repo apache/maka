@@ -18,6 +18,7 @@
  */
 
 import { cleanup, signal, Text, View } from 'nsh';
+import { HostUpdates } from '../../../workbench/app/HostUpdates';
 import { tr } from '../../../workbench/app/locale';
 import {
   SettingsBody,
@@ -55,6 +56,12 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
   const isAdmin = () => whoami()?.role === 'admin';
   const busy = signal(false);
   const error = signal('');
+  const updateTarget = signal<{
+    authRevision: number;
+    rootId: string;
+    peerId: string;
+    name: string;
+  } | null>(null);
 
   // Invite creation state
   const inviteFormOpen = signal(false);
@@ -250,7 +257,15 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
             {(host) => {
               const name = () => host().displayName || host().rootId.slice(0, 12);
               const description = () => {
-                if (host().online) return tr('Online');
+                if (host().online) {
+                  const prefix = 'maka-version:';
+                  const version = host()
+                    .capabilities.find((cap) => cap.startsWith(prefix))
+                    ?.slice(prefix.length);
+                  return version
+                    ? `${tr('Online')} · ${tr('Version {version}', { version })}`
+                    : tr('Online');
+                }
                 if (host().lastHeartbeatAtMs !== null) {
                   return `${tr('Offline')} · ${tr('Last seen {time}', { time: formatRelativeAgo(host().lastHeartbeatAtMs!) })}`;
                 }
@@ -273,6 +288,20 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
                   }
                   trailing={
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <If when={host().online && host().capabilities.includes('host-update')}>
+                        <SettingsButton
+                          label={tr('Updates')}
+                          accessibilityLabel={tr('Update {name}', { name: name() })}
+                          onPress={() =>
+                            updateTarget.set({
+                              authRevision: webHostRuntime.authRevision(),
+                              rootId: host().rootId,
+                              peerId: host().peerId,
+                              name: name(),
+                            })
+                          }
+                        />
+                      </If>
                       <SettingsButton
                         label={tr('Open')}
                         onPress={() => props.onOpenComputer(host().rootId)}
@@ -337,6 +366,16 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
         </If>
       </SettingsSection>
 
+      <If when={updateTarget()}>
+        {(target) => (
+          <HostUpdates
+            name={target().name}
+            rootId={target().rootId}
+            send={(request) => webHostRuntime.hostUpdate(target(), request)}
+            close={() => updateTarget.set(null)}
+          />
+        )}
+      </If>
       <If when={pendingRevoke() !== null}>
         <SettingsConfirm
           title={tr('Revoke {name}?', { name: pendingRevoke()?.name ?? '' })}

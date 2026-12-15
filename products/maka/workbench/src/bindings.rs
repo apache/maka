@@ -934,12 +934,39 @@ impl ApplicationHost {
                         .iter()
                         .find_map(|cap| cap.strip_prefix(prefix))
                 };
+                entry["updateSupported"] = host
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "host-update")
+                    .into();
                 entry["version"] = serde_json::json!(fact("maka-version:"));
                 entry["contractMismatch"] = fact("agent-contract:")
                     .is_some_and(|digest| digest != maka_agent_api::CONTRACT_DIGEST.as_str())
                     .into();
             }
             Ok(directory)
+        })
+        .await
+    }
+
+    pub async fn host_update(
+        this: Instance<Self>,
+        scope: String,
+        instance_id: String,
+        root_id: String,
+        peer_id: String,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let scope = remote_access::parse_server_scope(&scope)?;
+        let request = serde_json::from_value(request).map_err(|error| error.to_string())?;
+        execute(owner.clone(), async move {
+            let status = owner
+                .fleet
+                .server_host_update(scope, &instance_id, &root_id, &peer_id, request)
+                .await?;
+            serde_json::to_value(status).map_err(|error| error.to_string())
         })
         .await
     }

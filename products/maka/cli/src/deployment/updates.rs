@@ -62,8 +62,17 @@ pub(super) async fn prepare(
     lease: Arc<FileLease>,
     expected: Deployment,
     target: Pending,
+    intent_revision: Option<u64>,
 ) -> Result<(), HostError> {
-    prepare_with(directory, lease, expected, target, store::MIGRATIONS).await
+    prepare_with(
+        directory,
+        lease,
+        expected,
+        target,
+        intent_revision,
+        store::MIGRATIONS,
+    )
+    .await
 }
 
 async fn prepare_with(
@@ -71,6 +80,7 @@ async fn prepare_with(
     lease: Arc<FileLease>,
     expected: Deployment,
     target: Pending,
+    intent_revision: Option<u64>,
     migrations: &'static [Migration],
 ) -> Result<(), HostError> {
     validate_target(&expected, &target)?;
@@ -84,6 +94,14 @@ async fn prepare_with(
         let (active, pending) = load(&transaction)?;
         if active != expected || pending.as_ref().is_some_and(|pending| pending != &target) {
             return Err(conflict());
+        }
+        let requested: Option<u64> = transaction.query_row(
+            "SELECT (SELECT json_extract(configuration, '$.revision') FROM deployment_update_policy
+                     WHERE singleton = 1 AND json_type(configuration, '$.intent') IS NOT NULL)",
+            [], |row| row.get(0),
+        )?;
+        if requested != intent_revision {
+            return Err(StoreError::InvalidTransition("another Host update is requested; cancel it first".into()));
         }
         transaction.execute("INSERT INTO deployment_update(singleton, target) VALUES (1, ?) ON CONFLICT(singleton) DO NOTHING", params![serde_json::to_string(&target)?])?;
         transaction.commit().map_err(StoreError::CommitUnknown)?;
@@ -125,6 +143,7 @@ pub(super) async fn commit(
                 params![serde_json::to_string(&target.deployment)?],
             )?;
             transaction.execute("DELETE FROM deployment_update WHERE singleton = 1", [])?;
+            transaction.execute("UPDATE deployment_update_policy SET configuration = json_remove(configuration, '$.intent') WHERE singleton = 1 AND json_type(configuration, '$.intent') IS NOT NULL", [])?;
             transaction.commit().map_err(StoreError::CommitUnknown)?;
             Ok(())
         })
@@ -221,9 +240,15 @@ mod tests {
         }).await.unwrap();
         writer.close().await.unwrap();
         assert!(
-            prepare(&directory, lease.clone(), current.clone(), target.clone())
-                .await
-                .is_err()
+            prepare(
+                &directory,
+                lease.clone(),
+                current.clone(),
+                target.clone(),
+                None
+            )
+            .await
+            .is_err()
         );
         let writer = store::open_update_writer(&directory, lease.clone(), store::MIGRATIONS)
             .await
@@ -240,9 +265,6 @@ mod tests {
             read(&directory, lease.clone()).await.unwrap(),
             (current.clone(), None)
         );
-        prepare(&directory, lease.clone(), current.clone(), target.clone())
-            .await
-            .unwrap();
         let manual = policy::read(&directory).await.unwrap();
         assert_eq!(manual.policy, policy::Policy::Manual);
         let automatic = policy::Record {
@@ -261,11 +283,33 @@ mod tests {
         );
         assert!(policy::require_revision(&directory, 0).await.is_err());
         policy::require_revision(&directory, 1).await.unwrap();
+        prepare(
+            &directory,
+            lease.clone(),
+            current.clone(),
+            target.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let disabled = automatic.change(policy::Policy::Manual, None).unwrap();
+        assert!(
+            policy::write(&directory, lease.clone(), &current, &automatic, &disabled)
+                .await
+                .is_err()
+        );
+        assert_eq!(policy::read(&directory).await.unwrap(), automatic);
         // A configuration-only target has the same executable, but still
         // requires the exact pending receipt and writer-held atomic cut.
-        prepare(&directory, lease.clone(), current.clone(), target.clone())
-            .await
-            .unwrap();
+        prepare(
+            &directory,
+            lease.clone(),
+            current.clone(),
+            target.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         // Startup readers still see the sole authorized version while an
         // updater is absent. A different target cannot overwrite its intent.
         let store::Installation::Installed(active) = store::read(&directory).await.unwrap() else {
@@ -276,7 +320,7 @@ mod tests {
         other.deployment.sha256 = "c".repeat(64);
         other.deployment.executable = package::path(&directory, &other.deployment.sha256);
         assert!(
-            prepare(&directory, lease.clone(), current.clone(), other)
+            prepare(&directory, lease.clone(), current.clone(), other, None)
                 .await
                 .is_err()
         );
@@ -340,9 +384,88 @@ mod tests {
         pending.deployment.config_revision += 1;
         pending.deployment.sha256 = "d".repeat(64);
         pending.deployment.executable = package::path(&directory, &pending.deployment.sha256);
-        prepare(&directory, lease.clone(), target.clone(), pending)
+        let requested = automatic
+            .change(
+                policy::Policy::Manual,
+                Some(policy::Intent::Requested {
+                    update: maka_updater::AvailableUpdate {
+                        version: "1.0.0-nightly.1".into(),
+                        url: "https://example.org/maka.zip".into(),
+                        sha256: Some("a".repeat(64)),
+                        size: None,
+                        notes: None,
+                        highlights: None,
+                        release_url: None,
+                    },
+                    when_idle: true,
+                }),
+            )
+            .unwrap();
+        policy::write(&directory, lease.clone(), &target, &automatic, &requested)
             .await
             .unwrap();
+        let mut waiting = requested.clone();
+        waiting.intent = Some(policy::Intent::Waiting {
+            version: "1.0.0-nightly.1".into(),
+            sha256: pending.deployment.sha256.clone(),
+        });
+        policy::write(&directory, lease.clone(), &target, &requested, &waiting)
+            .await
+            .unwrap();
+        let reopened = policy::require_revision(&directory, requested.revision)
+            .await
+            .unwrap();
+        assert_eq!(reopened, waiting);
+        assert!(
+            prepare(
+                &directory,
+                lease.clone(),
+                target.clone(),
+                pending.clone(),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let canceled = reopened.change(policy::Policy::Manual, None).unwrap();
+        policy::write(&directory, lease.clone(), &target, &reopened, &canceled)
+            .await
+            .unwrap();
+        assert!(
+            policy::require_revision(&directory, requested.revision)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            read(&directory, lease.clone()).await.unwrap(),
+            (target.clone(), None)
+        );
+        assert_eq!(policy::read(&directory).await.unwrap(), canceled);
+        let reissued = canceled
+            .change(policy::Policy::Nightly, requested.intent)
+            .unwrap();
+        policy::write(&directory, lease.clone(), &target, &canceled, &reissued)
+            .await
+            .unwrap();
+        prepare(
+            &directory,
+            lease.clone(),
+            target.clone(),
+            pending.clone(),
+            Some(reissued.revision),
+        )
+        .await
+        .unwrap();
+        let too_late = reissued.change(policy::Policy::Manual, None).unwrap();
+        assert!(
+            policy::write(&directory, lease.clone(), &target, &reissued, &too_late)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            read(&directory, lease.clone()).await.unwrap(),
+            (target.clone(), Some(pending))
+        );
         let owner = Arc::new(RootOwner::open(&root_path, &namespaces).unwrap());
         let revoked = store::change(
             &directory,
@@ -355,6 +478,7 @@ mod tests {
         .unwrap();
         assert_eq!(revoked.config_revision, 3);
         assert!(revoked.require_active().is_err());
+        assert!(policy::read(&directory).await.unwrap().intent.is_none());
         assert_eq!(
             policy::read(&directory).await.unwrap().policy,
             policy::Policy::Manual
@@ -514,6 +638,7 @@ mod tests {
                 lease.clone(),
                 current.clone(),
                 target.clone(),
+                None,
                 UPGRADED,
             )
             .await
@@ -544,6 +669,7 @@ mod tests {
             lease.clone(),
             current.clone(),
             target.clone(),
+            None,
             UPGRADED,
         )
         .await
@@ -727,6 +853,7 @@ mod tests {
             lease.clone(),
             current,
             Pending { deployment: next },
+            None,
         )
         .await
         .unwrap();
@@ -739,6 +866,7 @@ mod tests {
                 policy: policy::Policy::Manual,
                 next_check_ms: 0,
                 last_error: None,
+                intent: None,
             }
         );
     }
@@ -857,6 +985,7 @@ mod tests {
                 policy: policy::Policy::Manual,
                 next_check_ms: 0,
                 last_error: None,
+                intent: None,
             }
         );
     }

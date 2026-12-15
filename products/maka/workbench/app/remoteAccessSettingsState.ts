@@ -20,6 +20,7 @@
 import { Clipboard, openUrl, platform, signal } from 'nsh';
 import { host } from 'maka/host';
 import { parseServerInviteLink } from '../../../../plugins/shared/makaServer';
+import type { HostUpdateRequest, HostUpdateStatus } from './HostUpdates';
 import { tr } from './locale';
 import { pairingQr } from './pairingQr';
 import { createSettingsDiscard } from './settingsDiscard';
@@ -164,7 +165,9 @@ export type ServerHostEntry = {
   online: boolean;
   version: string | null;
   contractMismatch: boolean;
+  updateSupported: boolean;
 };
+export type UpdateSelection = { scope: ServerScope; instanceId: string; computer: ServerHostEntry };
 export type ServerDeviceEntry = {
   peerId: string;
   displayName: string;
@@ -243,6 +246,7 @@ export function createRemoteAccessSettings() {
   const externalDirectory = signal<ServerDirectorySnapshot | null>(null);
   const externalDirectoryError = signal('');
   const serverRevokeTarget = signal<ServerRevokeTarget | null>(null);
+  const updateSelection = signal<UpdateSelection | null>(null);
   const serverRevokeBusy = signal(false);
   const serverRevokeError = signal('');
 
@@ -669,6 +673,16 @@ export function createRemoteAccessSettings() {
   return {
     status,
     devices,
+    updateSelection,
+    async hostUpdate({ scope, instanceId, computer }: UpdateSelection, request: HostUpdateRequest) {
+      return (await host.hostUpdate(
+        scope,
+        instanceId,
+        computer.rootId,
+        computer.peerId,
+        request,
+      )) as HostUpdateStatus;
+    },
     setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean) {
       return perform(async (current) => {
         await host.setServerDeviceAccess(rosterId, peerId, allowed);
@@ -990,6 +1004,7 @@ export function createRemoteAccessSettings() {
       externalDirectory.set(null);
       externalDirectoryError.set('');
       serverRevokeTarget.set(null);
+      updateSelection.set(null);
       serverRevokeBusy.set(false);
       serverRevokeError.set('');
       confirmingLeave.set(false);

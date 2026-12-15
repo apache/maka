@@ -19,6 +19,7 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { Canvas, Text, View, platform, signal } from 'nsh';
+import { HostUpdates } from './HostUpdates';
 import { SettingsSkeleton } from './Loading';
 import { messageDateTime } from './localDayClock';
 import { tr } from './locale';
@@ -60,6 +61,16 @@ export function RemoteAccessSettings({ owner }: Props) {
       }
     >
       <RemoteAccessForm owner={owner} />
+      <If when={owner.updateSelection()}>
+        {(selection) => (
+          <HostUpdates
+            name={selection().computer.displayName}
+            rootId={selection().computer.rootId}
+            send={(request) => owner.hostUpdate(selection(), request)}
+            close={() => owner.updateSelection.set(null)}
+          />
+        )}
+      </If>
       <If when={owner.confirming() && !owner.discarding.asking()}>
         <SettingsConfirm
           title={tr('Revoke access for {device}?', {
@@ -1389,22 +1400,37 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
                     </If>
                   }
                   trailing={
-                    <If when={canRevoke()}>
-                      <SettingsButton
-                        label={tr('Revoke')}
-                        tone="danger"
-                        disabled={owner.serverRevokeBusy()}
-                        onPress={() =>
-                          owner.requestServerRevoke({
-                            kind: 'host',
-                            scope,
-                            instanceId: dir()!.instanceId,
-                            rootId: item().rootId,
-                            displayName: item().displayName,
-                          })
-                        }
-                      />
-                    </If>
+                    <>
+                      <If when={!isSelfHost() && item().online && item().updateSupported}>
+                        <SettingsButton
+                          label={tr('Updates')}
+                          accessibilityLabel={tr('Update {name}', { name: item().displayName })}
+                          onPress={() =>
+                            owner.updateSelection.set({
+                              scope,
+                              instanceId: dir()!.instanceId,
+                              computer: item(),
+                            })
+                          }
+                        />
+                      </If>
+                      <If when={canRevoke()}>
+                        <SettingsButton
+                          label={tr('Revoke')}
+                          tone="danger"
+                          disabled={owner.serverRevokeBusy()}
+                          onPress={() =>
+                            owner.requestServerRevoke({
+                              kind: 'host',
+                              scope,
+                              instanceId: dir()!.instanceId,
+                              rootId: item().rootId,
+                              displayName: item().displayName,
+                            })
+                          }
+                        />
+                      </If>
+                    </>
                   }
                 />
               );

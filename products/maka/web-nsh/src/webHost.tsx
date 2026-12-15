@@ -19,6 +19,7 @@
 
 import { batch, signal } from 'nsh';
 import type { MirrorReply, MirrorRequest } from '../../../../plugins/shared/makaServer.ts';
+import type { HostUpdateRequest } from '../../workbench/app/HostUpdates';
 import {
   MakaServerApi,
   type DirectorySnapshot,
@@ -584,6 +585,22 @@ class WebHostRuntime {
       this.activeRootId.set((online ?? dir.hosts[0])!.rootId);
     }
     return dir;
+  }
+
+  async hostUpdate(
+    target: { authRevision: number; rootId: string; peerId: string },
+    request: HostUpdateRequest,
+  ) {
+    if (
+      target.authRevision !== this.authRevision() ||
+      !this.directory()?.hosts.some(
+        (h) => h.rootId === target.rootId && h.peerId === target.peerId && h.revokedAtMs === null,
+      )
+    ) {
+      throw new HostOfflineError('disconnected', 'Selected Host changed or was revoked.');
+    }
+    const rpc = await this.getRpc(target.rootId);
+    return rpc.hostUpdate(request);
   }
 
   async getRpc(rootId: string): Promise<MakaWebRpcClient> {

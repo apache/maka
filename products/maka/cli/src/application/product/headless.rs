@@ -269,6 +269,13 @@ pub(crate) async fn open_host(
                 selection,
                 Options {
                     request_permission: Some(maka_computer_use::system_permission::request),
+                    update: Some(|root, request| {
+                        Box::pin(async move {
+                            crate::deployment::remote_update::handle(&root, request)
+                                .await
+                                .map_err(|error| error.to_string())
+                        })
+                    }),
                     ..options
                 },
             )

@@ -660,6 +660,10 @@ pub struct RemoteCallHandle {
 }
 
 impl RemoteCallHandle {
+    pub fn epoch(&self) -> Uuid {
+        self.epoch
+    }
+
     pub fn root_id(&self) -> &str {
         &self.source.state_domain
     }

@@ -1,0 +1,231 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { Scroll, Text, effect, signal } from 'nsh';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { tr } from './locale';
+import { SettingsButton, SettingsProblem, SettingsRow, SettingsSwitch } from './SettingsPage';
+import { C, captionTextStyle } from './ui';
+
+type UpdateTarget = { deploymentId: string; configRevision: number; policyRevision: number };
+type UpdatePolicy = 'manual' | 'nightly';
+export type HostUpdateStatus = {
+  target: UpdateTarget;
+  policy: UpdatePolicy;
+  currentVersion: string;
+  availableVersion: string | null;
+  phase: 'idle' | 'waiting' | 'updating' | 'failed';
+  lastError: string | null;
+  activeCalls: number;
+  nightlySupported: boolean;
+  canCancel: boolean;
+};
+export type HostUpdateRequest =
+  | { kind: 'status' | 'check' }
+  | { kind: 'apply'; target: UpdateTarget; version: string; whenIdle: boolean }
+  | { kind: 'cancel'; target: UpdateTarget }
+  | { kind: 'setPolicy'; target: UpdateTarget; policy: UpdatePolicy };
+
+export function HostUpdates({
+  name,
+  rootId,
+  send,
+  close,
+}: {
+  name: string;
+  rootId: string;
+  send(request: HostUpdateRequest): Promise<HostUpdateStatus>;
+  close(): void;
+}) {
+  const status = signal<HostUpdateStatus | null>(null);
+  const operation = signal<HostUpdateRequest['kind'] | null>(null);
+  const busy = () => operation() !== null;
+  const error = signal('');
+  const confirming = signal<Extract<HostUpdateRequest, { kind: 'apply' }> | null>(null);
+  const upToDate = signal(false);
+  const run = async (request: HostUpdateRequest) => {
+    if (busy()) return;
+    operation.set(request.kind);
+    error.set('');
+    upToDate.set(false);
+    confirming.set(null);
+    try {
+      const result = await send(request);
+      status.set(result);
+      upToDate.set(request.kind === 'check' && !result.availableVersion);
+    } catch (cause) {
+      status.set(null);
+      error.set(String(cause));
+    } finally {
+      operation.set(null);
+    }
+  };
+  const refresh = () => void run({ kind: 'status' });
+  const cancel = () => (confirming() ? confirming.set(null) : close());
+  const pending = () => status()?.phase === 'updating' || status()?.phase === 'waiting';
+  effect(() => {
+    if (busy() || !pending()) return;
+    const timer = setTimeout(refresh, 3000);
+    return () => clearTimeout(timer);
+  });
+  const phase = () => {
+    if (operation() === 'check') return tr('Checking for updates…');
+    if (operation() === 'apply') return tr('Updating…');
+    switch (status()?.phase) {
+      case 'waiting':
+        return tr('Waiting for this Host to become idle');
+      case 'updating':
+        return tr('Updating…');
+      case 'failed':
+        return tr('Failed');
+      case 'idle':
+        return upToDate() ? tr('Already up to date.') : undefined;
+    }
+  };
+  return (
+    <ModalDialog
+      size="form"
+      accessibilityLabel={tr('Update {name}', { name: name })}
+      onOpen={refresh}
+      onCancel={cancel}
+    >
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
+        <DialogHeader title={name} detail={rootId.slice(0, 8) + '…' + rootId.slice(-4)} />
+        <If when={error()}>
+          <SettingsProblem message={error()} />
+        </If>
+        <If when={busy() && !status()}>
+          <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Loading…')}</Text>
+        </If>
+        <If when={status()}>
+          {(current) => (
+            <>
+              <SettingsRow
+                line={false}
+                label={tr('Version {version}', { version: current().currentVersion })}
+                description={[
+                  tr('Active calls: {count}', { count: current().activeCalls }),
+                  phase(),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              />
+              <If when={current().lastError}>
+                {(message) => <SettingsProblem message={message()} />}
+              </If>
+              <If
+                when={
+                  !confirming() && (current().nightlySupported || current().policy === 'nightly')
+                }
+              >
+                <SettingsSwitch
+                  label={tr('Automatically install nightly updates')}
+                  checked={current().policy === 'nightly'}
+                  disabled={busy() || pending()}
+                  onPress={() =>
+                    void run({
+                      kind: 'setPolicy',
+                      target: current().target,
+                      policy: current().policy === 'manual' ? 'nightly' : 'manual',
+                    })
+                  }
+                />
+              </If>
+              <If when={current().availableVersion}>
+                {(version) => (
+                  <SettingsRow
+                    label={tr('Version {version}', { version: version() })}
+                    trailing={
+                      <If when={!confirming() && !current().canCancel && !pending()}>
+                        <SettingsButton
+                          label={tr('Update')}
+                          tone="primary"
+                          disabled={busy()}
+                          onPress={() =>
+                            confirming.set({
+                              kind: 'apply',
+                              target: current().target,
+                              version: version(),
+                              whenIdle: true,
+                            })
+                          }
+                        />
+                      </If>
+                    }
+                  />
+                )}
+              </If>
+              <If when={confirming()}>
+                {(request) => (
+                  <SettingsSwitch
+                    label={tr('Update when idle')}
+                    checked={request().whenIdle}
+                    onPress={() => confirming.set({ ...request(), whenIdle: !request().whenIdle })}
+                    description={tr(
+                      'The Host will restart. Immediate updates require an idle Host.',
+                    )}
+                  />
+                )}
+              </If>
+            </>
+          )}
+        </If>
+      </Scroll>
+      <DialogFooter>
+        <SettingsButton
+          label={confirming() ? tr('Cancel') : tr('Close')}
+          tone="quiet"
+          onPress={cancel}
+        />
+        <If when={!confirming()}>
+          <SettingsButton label={tr('Refresh')} disabled={busy()} onPress={refresh} />
+          <If when={status()}>
+            {(current) => (
+              <If
+                when={current().canCancel}
+                else={
+                  <SettingsButton
+                    label={tr('Check for updates')}
+                    disabled={busy() || pending()}
+                    onPress={() => void run({ kind: 'check' })}
+                  />
+                }
+              >
+                <SettingsButton
+                  label={tr('Cancel update')}
+                  disabled={busy()}
+                  onPress={() => void run({ kind: 'cancel', target: current().target })}
+                />
+              </If>
+            )}
+          </If>
+        </If>
+        <If when={confirming()}>
+          {(request) => (
+            <SettingsButton
+              label={request().whenIdle ? tr('Update when idle') : tr('Update now')}
+              tone={request().whenIdle ? 'primary' : 'danger'}
+              onPress={() => void run(request())}
+            />
+          )}
+        </If>
+      </DialogFooter>
+    </ModalDialog>
+  );
+}

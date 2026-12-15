@@ -1179,16 +1179,21 @@ async fn sync_directory(
     const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
 
     let roster_id = uuid::Uuid::new_v4();
+    let build = maka_updater::BuildInfo::current();
+    let mut capabilities = vec![
+        "native-peer".into(),
+        format!("maka-version:{}", build.version),
+        format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
+    ];
+    if build.public_key.is_some()
+        && build.channel != maka_updater::Channel::Dev
+        && host.status().generation.is_some()
+    {
+        capabilities.push("host-update".into());
+    }
     let mut request = HeartbeatRequest {
         relay_urls: membership.relay_urls.clone(),
-        capabilities: vec![
-            "native-peer".into(),
-            format!(
-                "maka-version:{}",
-                maka_updater::BuildInfo::current().version
-            ),
-            format!("agent-contract:{}", *maka_agent_api::CONTRACT_DIGEST),
-        ],
+        capabilities,
         since_revision: None,
     };
     let mut delay = HEARTBEAT;

@@ -1,0 +1,109 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub type Handler = fn(
+    std::path::PathBuf,
+    Request,
+) -> futures_util::future::BoxFuture<'static, super::Result<Status>>;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Request {
+    Status,
+    Check,
+    Apply {
+        target: Target,
+        version: String,
+        when_idle: bool,
+    },
+    Cancel {
+        target: Target,
+    },
+    SetPolicy {
+        target: Target,
+        policy: Policy,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Target {
+    pub deployment_id: Uuid,
+    pub config_revision: u64,
+    pub policy_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Policy {
+    Manual,
+    Nightly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    Idle,
+    Waiting,
+    Updating,
+    Failed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Status {
+    pub target: Target,
+    pub policy: Policy,
+    pub current_version: String,
+    pub available_version: Option<String>,
+    pub phase: Phase,
+    pub last_error: Option<String>,
+    pub active_calls: usize,
+    pub nightly_supported: bool,
+    pub can_cancel: bool,
+}
+
+impl super::Host {
+    pub(super) async fn host_update(
+        &self,
+        authority: super::Authority,
+        request: Request,
+    ) -> super::Result<Status> {
+        let super::Authority::AuthenticatedPeer { peer_id } = authority else {
+            return Err("Host updates require an authenticated device".into());
+        };
+        let gate = self.access_gate.lock().await;
+        if self.peer_grant(&peer_id).await? != Some(super::PeerGrant::Device) {
+            return Err("Host update access denied".into());
+        }
+        drop(gate);
+        let handle = self.options.update.ok_or("Host updates unavailable")?;
+        let mut status = handle(self.root.canonical_path().to_owned(), request).await?;
+        status.active_calls = self.status().active_calls;
+        Ok(status)
+    }
+}

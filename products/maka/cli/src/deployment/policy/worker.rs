@@ -17,10 +17,11 @@
  * under the License.
  */
 
-use super::{Policy, Record, now_ms, read, write};
+use super::{Intent, Policy, Record, now_ms, read, write};
 use crate::{
     deployment::{
-        self, Admission, Deployment, RootId, directory, query, store, update::Action, updates,
+        self, Admission, Deployment, RootId, directory, query, service, store, update::Action,
+        updates,
     },
     distribution,
 };
@@ -112,6 +113,33 @@ pub(in crate::deployment) async fn resolve_dispatch_with(
 pub(crate) struct Reconcile {
     #[arg(long)]
     root_id: RootId,
+    #[arg(long, hide = true)]
+    finish: bool,
+}
+
+async fn finish(executable: &Path, root_id: String) -> Result<(), HostError> {
+    let args = [
+        "host".into(),
+        "auto-update".into(),
+        "--root-id".into(),
+        root_id,
+        "--finish".into(),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    return execute(executable, &args).await;
+    #[cfg(target_os = "macos")]
+    {
+        // launchd bootout terminates the job's process group. Do not inherit
+        // the observer's pipes or its group when handing off removal.
+        tokio::process::Command::new(executable)
+            .args(args)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
 }
 
 impl Reconcile {
@@ -119,6 +147,24 @@ impl Reconcile {
         crate::operation::check()?;
         let directory = directory(&self.root_id.0)?;
         let current_exe = std::env::current_exe()?.canonicalize()?;
+        if self.finish {
+            let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
+            let store::Handoff::Current(store::Installation::Installed(active)) =
+                store::read_handoff(&directory).await?
+            else {
+                return Ok(());
+            };
+            active.validate_record(&directory)?;
+            if active.root_id != self.root_id.0
+                || active.admission != Admission::Active
+                || active.executable != current_exe
+                || read(&directory).await?.enabled()
+                || query::pending(&directory, &active).await?.is_some()
+            {
+                return Ok(());
+            }
+            return service::finish_update(active, lease).await;
+        }
         let (current, pending) = match resolve_dispatch_with(
             &directory,
             &self.root_id.0,
@@ -148,7 +194,14 @@ impl Reconcile {
         let executor = current_exe;
         let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
         let previous = read(&directory).await?;
-        if previous.policy == Policy::Manual || previous.next_check_ms > now_ms()? {
+        if !previous.enabled() {
+            if pending.is_some() {
+                return Ok(());
+            }
+            drop(lease);
+            return finish(&current.executable, current.root_id).await;
+        }
+        if previous.next_check_ms > now_ms()? {
             return Ok(());
         }
         let mut claim = previous.clone();
@@ -159,35 +212,53 @@ impl Reconcile {
         // Neither the executor nor Root is held across any network request.
         let result = perform(&current, pending, &claim).await;
         let lease = Arc::new(FileLease::acquire(&directory.join("executor.lock"))?);
-        let store::Handoff::Current(store::Installation::Installed(active)) =
-            store::read_handoff(&directory).await?
-        else {
-            return Ok(());
-        };
-        // The new executable may have migrated policy storage. Its next
-        // scheduled invocation owns completion bookkeeping; an old writer
-        // must not open the newer schema after successful handoff.
-        if active.executable != executor
-            || query::pending(&directory, &active)
+        let (active, pending) =
+            match resolve_dispatch_with(&directory, &self.root_id.0, &executor, store::MIGRATIONS)
                 .await?
-                .is_some_and(|pending| pending.deployment.executable != executor)
-        {
-            return Ok(());
-        }
+            {
+                Dispatch::Handoff {
+                    executable,
+                    root_id,
+                } if claim.policy == Policy::Manual => {
+                    drop(lease);
+                    return finish(&executable, root_id).await;
+                }
+                Dispatch::Local { current, pending } if current.executable == executor => {
+                    (current, pending)
+                }
+                _ => return Ok(()),
+            };
         let previous = read(&directory).await?;
+        if !previous.enabled() {
+            drop(lease);
+            return finish(&active.executable, active.root_id).await;
+        }
         if active.deployment_id != current.deployment_id || previous != claim {
             return Ok(());
         }
         let mut next = previous.clone();
         match result {
             Ok(()) => {
-                if query::pending(&directory, &active).await?.is_none() {
+                if previous.intent.is_none() && pending.is_none() {
                     next.next_check_ms = now_ms()? + 60 * 60 * 1000;
                 }
             }
-            Err(error) => next.last_error = Some(error.to_string().chars().take(2048).collect()),
+            Err(error) => {
+                next.last_error = Some(error.to_string().chars().take(2048).collect());
+                if next.intent.is_some() {
+                    next = Record {
+                        last_error: next.last_error,
+                        next_check_ms: next.next_check_ms,
+                        ..previous.change(previous.policy, None)?
+                    };
+                }
+            }
         }
-        write(&directory, lease, &active, &previous, &next).await
+        write(&directory, lease, &active, &previous, &next).await?;
+        if !next.enabled() {
+            finish(&active.executable, active.root_id).await?;
+        }
+        Ok(())
     }
 }
 
@@ -206,14 +277,34 @@ async fn perform(
         .await?;
         return Ok(());
     }
-    let version = distribution::nightly_version().await?;
-    let artifact = distribution::fetch(version).await?;
-    execute(
-        &artifact.executable,
-        &deployment::Expected::from_deployment(current, claim.revision).arguments(Action::Update),
-    )
-    .await?;
-    Ok(())
+    let args =
+        deployment::Expected::from_deployment(current, claim.revision).arguments(Action::Update);
+    match &claim.intent {
+        Some(Intent::Requested { update, .. }) => {
+            deployment::remote_update::execute(update, &args).await
+        }
+        Some(Intent::Waiting { sha256, .. }) => {
+            let directory = directory(&current.root_id)?;
+            let mut staged = current.clone();
+            staged.sha256 = sha256.clone();
+            staged.executable = deployment::package::path(&directory, sha256);
+            staged.validate_record(&directory)?;
+            execute(&staged.executable, &args).await
+        }
+        None if claim.policy == Policy::SignedNightly => {
+            let Some(update) =
+                deployment::remote_update::check(&maka_updater::BuildInfo::current()).await?
+            else {
+                return Ok(());
+            };
+            deployment::remote_update::execute(&update, &args).await
+        }
+        None => {
+            let version = distribution::nightly_version().await?;
+            let artifact = distribution::fetch(version).await?;
+            execute(&artifact.executable, &args).await
+        }
+    }
 }
 
 pub(in crate::deployment) async fn execute(
@@ -222,7 +313,7 @@ pub(in crate::deployment) async fn execute(
 ) -> Result<(), HostError> {
     let mut command = tokio::process::Command::new(executable);
     crate::operation::check()?;
-    let remaining = crate::operation::remaining(std::time::Duration::from_secs(180));
+    let remaining = crate::operation::remaining(std::time::Duration::from_secs(900));
     command
         .args(args)
         .args(["--timeout-ms", &remaining.as_millis().max(1).to_string()])

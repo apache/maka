@@ -56,9 +56,12 @@ pub(in crate::deployment) async fn write(
     let connection = store::open_writer(directory, lease, None).await?;
     let result = connection.run(move |connection| {
         let transaction = connection.transaction()?;
-        let (active, _) = updates::load(&transaction)?;
+        let (active, pending) = updates::load(&transaction)?;
         if active != deployment || load(&transaction)? != previous {
             return Err(StoreError::InvalidTransition("deployment or update policy changed".into()))
+        }
+        if pending.is_some() && (previous.intent != next.intent || previous.policy != next.policy) {
+            return Err(StoreError::InvalidTransition("another update is pending".into()));
         }
         transaction.execute("INSERT INTO deployment_update_policy(singleton, configuration) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET configuration = excluded.configuration", params![serde_json::to_string(&next)?])?;
         transaction.commit().map_err(StoreError::CommitUnknown)?;

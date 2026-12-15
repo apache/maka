@@ -176,6 +176,21 @@ impl Service {
         Ok(())
     }
 
+    pub fn finish_update(&self) -> Result<(), HostError> {
+        // bootout terminates the launchd job. Only the detached cleanup
+        // process can unload it after the job's observer exits.
+        if let Some(pid) = self.instance()?.and_then(|instance| instance.pid) {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while process_exists(pid) {
+                if Instant::now() >= deadline {
+                    return Err("launchd updater did not finish".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        self.remove()
+    }
+
     fn instance(&self) -> Result<Option<Instance>, HostError> {
         for line in self.in_user_domain(&["list"])?.lines() {
             let columns: Vec<_> = line.split_whitespace().collect();
