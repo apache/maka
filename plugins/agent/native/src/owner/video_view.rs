@@ -559,13 +559,13 @@ fn resolve_workspace_rel_path(raw: &str, workspace_root: &Path) -> Result<PathBu
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("path must not be empty".into());
     }
-    let candidate = Path::new(trimmed);
+    let candidate = maka_fs_tools::normalize_system_alias(PathBuf::from(trimmed));
     let rel_input = if candidate.is_absolute() {
         candidate
             .strip_prefix(workspace_root)
             .map_err(|_| "path must stay inside the selected workspace".to_owned())?
     } else {
-        candidate
+        candidate.as_path()
     };
     let mut normalized = PathBuf::new();
     for component in rel_input.components() {
@@ -1157,5 +1157,16 @@ mod tests {
             }
             other => panic!("expected Json projection for metadata-only result, got {other:?}"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_workspace_rel_path_accepts_macos_tmp_alias() {
+        let root = Path::new("/private/tmp/demo-ws");
+        assert_eq!(
+            resolve_workspace_rel_path("/tmp/demo-ws/media/clip.mp4", root).unwrap(),
+            PathBuf::from("media/clip.mp4")
+        );
+        assert!(resolve_workspace_rel_path("/tmp/other/clip.mp4", root).is_err());
     }
 }

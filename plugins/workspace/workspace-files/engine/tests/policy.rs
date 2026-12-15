@@ -320,5 +320,150 @@ async fn write_bytes_and_copy_binary_enforce_policy_and_refuse_symlinks() {
             "original hook"
         );
         assert!(!root.join(".agents/evil.png").exists());
+
+        let allowed_ext = tempfile::tempdir().unwrap();
+        let allowed_ext_real = allowed_ext.path().canonicalize().unwrap();
+        let ws_policy = Arc::new(
+            Policy {
+                default: Access::Read,
+                rules: vec![
+                    Rule::subtree(&root, Access::Write),
+                    Rule::subtree(&allowed_ext_real, Access::Write),
+                ],
+                deny_globs: vec![],
+            }
+            .compile()
+            .unwrap(),
+        );
+        symlink(&allowed_ext_real, root.join("escape-dir")).unwrap();
+        let ws_writer = MutationExecutor::from_directory(
+            root.clone(),
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+            Arc::new(WriteCoordinator::default()),
+            Some(ws_policy),
+        )
+        .unwrap();
+        assert!(
+            ws_writer
+                .invoke(
+                    "Write".into(),
+                    json!({"path":"escape-dir/pwn.txt","content":"no"}),
+                    Default::default(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(!allowed_ext_real.join("pwn.txt").exists());
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_system_aliases_work_across_policy_read_write_and_workspace_roots() {
+    use std::os::unix::fs::symlink;
+
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("maka-policy-tmp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let ws_alias = tmp_dir.path().join("ws");
+    let external_alias = tmp_dir.path().join("external.txt");
+    let var_temp = tempfile::tempdir().unwrap();
+    let var_file = var_temp.path().join("var-note.txt");
+    fs::create_dir(&ws_alias).unwrap();
+    let ws_canonical = ws_alias.canonicalize().unwrap();
+
+    let (sandbox, _) = maka_fs_tools::workspace::permissions::resolve(
+        maka_sandbox::Mode::WorkspaceWrite,
+        &ws_canonical,
+    )
+    .unwrap();
+    let maka_sandbox::Sandbox::Managed { filesystem, .. } = sandbox else {
+        panic!("expected managed sandbox");
+    };
+    let policy = Arc::new(filesystem.compile().unwrap());
+    let policy_writer = MutationExecutor::new(
+        &ws_canonical,
+        WriteScope::Policy(policy.clone()),
+        Arc::new(WriteCoordinator::default()),
+    )
+    .unwrap();
+
+    for target in [&external_alias, &var_file] {
+        policy_writer
+            .invoke(
+                "Write".into(),
+                json!({"path":target,"content":"one"}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        policy_writer
+            .invoke(
+                "Edit".into(),
+                json!({"path":target,"old_string":"one","new_string":"two"}),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "two");
+    }
+
+    let deny_default = Arc::new(
+        Policy {
+            default: Access::Deny,
+            rules: vec![Rule::subtree("/private/tmp", Access::Read)],
+            deny_globs: vec![],
+        }
+        .compile()
+        .unwrap(),
+    );
+    let policy_reader = ReadExecutor::new(&ws_canonical, ReadScope::Policy(deny_default)).unwrap();
+    let page = policy_reader
+        .invoke(
+            "Read".into(),
+            json!({"path":external_alias}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(page.to_string().contains("two"));
+
+    let outside_dir = tmp_dir.path().join("outside");
+    fs::create_dir(&outside_dir).unwrap();
+    symlink(
+        outside_dir.canonicalize().unwrap(),
+        ws_canonical.join("link-out"),
+    )
+    .unwrap();
+    let ws_writer = MutationExecutor::from_directory(
+        ws_canonical.clone(),
+        cap_std::fs::Dir::open_ambient_dir(&ws_canonical, cap_std::ambient_authority()).unwrap(),
+        Arc::new(WriteCoordinator::default()),
+        Some(policy),
+    )
+    .unwrap();
+    ws_writer
+        .invoke(
+            "Write".into(),
+            json!({"path":ws_alias.join("in-ws.txt"),"content":"ok"}),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_canonical.join("in-ws.txt")).unwrap(),
+        "ok"
+    );
+    assert!(
+        ws_writer
+            .invoke(
+                "Write".into(),
+                json!({"path":ws_alias.join("link-out/escaped.txt"),"content":"no"}),
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(!outside_dir.join("escaped.txt").exists());
 }
