@@ -758,6 +758,29 @@ impl Publisher<'_> {
         }
     }
 
+    async fn resolve_catalog_dirty(
+        &mut self,
+        source: &Source<'_>,
+        force: bool,
+        data_changed: bool,
+    ) -> Result<(), HostError> {
+        if force {
+            self.catalog_dirty = true;
+        } else if !self.catalog_dirty && data_changed {
+            let revision = match source.catalog_revision().await {
+                Ok(revision) => revision,
+                Err(error) => {
+                    self.catalog_dirty = true;
+                    return Err(error);
+                }
+            };
+            if self.synced_catalog_revision.as_deref() != Some(revision.as_str()) {
+                self.catalog_dirty = true;
+            }
+        }
+        Ok(())
+    }
+
     async fn retract_while_paused(
         &mut self,
         source: &mut Source<'_>,
@@ -768,14 +791,8 @@ impl Publisher<'_> {
         if data_changed {
             source.changes.borrow_and_update();
         }
-        if settings_changed {
-            self.catalog_dirty = true;
-        } else if !self.catalog_dirty && data_changed {
-            let revision = source.catalog_revision().await?;
-            if self.synced_catalog_revision.as_deref() != Some(revision.as_str()) {
-                self.catalog_dirty = true;
-            }
-        }
+        self.resolve_catalog_dirty(source, settings_changed, data_changed)
+            .await?;
         if self.catalog_dirty {
             let (local_permitted, catalog_rev) = source.catalog(&settings).await?;
             let removed: Vec<_> = self
@@ -811,14 +828,12 @@ impl Publisher<'_> {
             .failed_sessions
             .values()
             .any(|failed| failed.next_retry_at <= now);
-        if settings_changed || !enabled || retry_due {
-            self.catalog_dirty = true;
-        } else if !self.catalog_dirty && data_changed {
-            let revision = source.catalog_revision().await?;
-            if self.synced_catalog_revision.as_deref() != Some(revision.as_str()) {
-                self.catalog_dirty = true;
-            }
-        }
+        self.resolve_catalog_dirty(
+            source,
+            settings_changed || !enabled || retry_due,
+            data_changed,
+        )
+        .await?;
         let mut full_catalog_rev = None;
         let mut sessions = None;
         if self.catalog_dirty {
@@ -847,10 +862,13 @@ impl Publisher<'_> {
         } else if data_changed {
             // Non-catalog writes (tool calls, cells, usage, recall, plugin_data) do not bump
             // catalog revisions; only live Agent sessions can produce new mid-run history facts.
+            // Exclude backed-off failed_sessions so stale Working snapshots cannot overwrite
+            // pending newer states (e.g. Waiting + approvals) awaiting retry_due.
             let live_sessions: Vec<CatalogEntry> = self
                 .sessions
-                .values()
-                .filter_map(|known| known.as_deref())
+                .iter()
+                .filter(|(id, _)| !self.failed_sessions.contains_key(*id))
+                .filter_map(|(_, known)| known.as_deref())
                 .filter(|known| {
                     known.item.session.kind == MirrorSessionKind::Agent
                         && (known.item.session.activity == MirrorActivity::Working
@@ -867,15 +885,25 @@ impl Publisher<'_> {
         }
         let refresh_projects = self.project_refresh <= Instant::now() || settings_changed;
         if refresh_projects || self.catalog_dirty || data_changed {
-            let records = source
-                .root
-                .projects_with_identity_prefix(&format!("{}project:", source.prefix))
-                .await?;
-            if refresh_projects || self.project_records != records {
-                self.refresh_projects(&records, &source.prefix, &settings)
+            let project_result: Result<(), HostError> = async {
+                let records = source
+                    .root
+                    .projects_with_identity_prefix(&format!("{}project:", source.prefix))
                     .await?;
-                self.project_records = records;
-                self.project_refresh = Instant::now() + PROJECT_REFRESH;
+                if refresh_projects || self.project_records != records {
+                    self.refresh_projects(&records, &source.prefix, &settings)
+                        .await?;
+                    self.project_records = records;
+                    self.project_refresh = Instant::now() + PROJECT_REFRESH;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = project_result {
+                if data_changed {
+                    self.catalog_dirty = true;
+                }
+                return Err(error);
             }
         }
         if let Some(sessions) = sessions {
@@ -990,8 +1018,8 @@ impl Publisher<'_> {
                 let _ = client.close().await;
             }
             if let Err(error) = loop_result {
+                self.catalog_dirty = true;
                 if full_scan {
-                    self.catalog_dirty = true;
                     self.synced_catalog_revision = None;
                 }
                 return Err(error);
@@ -1912,6 +1940,479 @@ mod tests {
             panic!("missing s_room_a history");
         };
         assert_eq!(room_a_history.cut.revision, 3);
+
+        server_task.abort();
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_path_failures_preserve_dirty_state_and_backed_off_waiting_session() {
+        use maka_agent_facts::{
+            durable::{
+                BackendSpec, Budget, ExecutionIdentity, RunOrigin, RunSpec, SCHEMA_VERSION,
+                Trigger, UnixMillis,
+            },
+            execution::CollaborationMode,
+            input::RunInput,
+            interaction::{InteractionRecord, InteractionRequest},
+            language::Language,
+        };
+        use maka_agent_state::{Admission, ContentBlob, DriverDomain, Store};
+        use maka_event_log::{
+            RootStore,
+            projects::{ProjectMutation, ProjectRegistration},
+        };
+        use maka_remote_transport::{
+            TlsTrust,
+            maka_server::{MirrorPush, MirrorPushed},
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let recorded_deltas: Arc<Mutex<Vec<MirrorDelta>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_pushes = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deltas_for_server = recorded_deltas.clone();
+        let fail_for_server = fail_pushes.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let deltas = deltas_for_server.clone();
+                let fail = fail_for_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    if fail.load(Ordering::SeqCst) {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let push: MirrorPush =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                    let reply = match push {
+                        MirrorPush::Update { cursor, delta, .. } => {
+                            deltas.lock().unwrap().push(*delta);
+                            MirrorPushed::Applied { cursor }
+                        }
+                        MirrorPush::Disable { .. } => MirrorPushed::Disabled,
+                    };
+                    let body = serde_json::to_vec(&reply).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let root_owner = test_root(temp.path());
+        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(maka_agent_state::MIGRATIONS)
+            .copied()
+            .collect();
+        let store = RootStore::open(root_owner.clone(), &migrations)
+            .await
+            .unwrap();
+        let owner: RunOwner = serde_json::from_value(serde_json::json!({
+            "deployment": Uuid::new_v4(),
+            "namespace": [Uuid::new_v4()]
+        }))
+        .unwrap();
+        let prefix = "s_".to_owned();
+        let data = store.data_writer().unwrap();
+        let project = store
+            .register_project(
+                ProjectRegistration {
+                    identity: format!("{prefix}project:demo"),
+                    name: "Demo".into(),
+                    path: temp.path().to_string_lossy().into_owned(),
+                    is_worktree: false,
+                },
+                false,
+                1_000,
+            )
+            .await
+            .unwrap();
+        let ws_binding = store
+            .attach_workspace(
+                &prefix,
+                &maka_agent_api::contract::Workspace {
+                    worktree: None,
+                    project_id: Some(Uuid::parse_str(&project.id).unwrap()),
+                    path: temp.path().to_string_lossy().into_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let cfg = serde_json::json!({
+            "title": "Agent A",
+            "titleIsManual": false,
+            "pinned": false,
+            "labels": [],
+            "workspace": ws_binding,
+            "permissions": {
+                "access": "read_only",
+                "requestPermissions": false,
+            },
+            "boundary_revision": 0,
+        });
+        store
+            .create_session("s_agent_a", "fp-agent-a", &cfg, 1_000)
+            .await
+            .unwrap();
+
+        let settings_path = temp.path().join("mirror.json");
+        let membership = test_membership(&format!("http://{addr}"), None);
+        let client = MakaServerClient::new(&membership.server_url, TlsTrust::System).unwrap();
+        let stop = CancellationToken::new();
+        let catalog = SessionCatalog::new(data.clone(), owner.clone(), prefix.clone())
+            .unwrap()
+            .with_cancellation(stop.clone());
+        let changes = data.subscribe_changes().unwrap();
+        let mut source = Source {
+            root: &store,
+            socket: Path::new("/nonexistent"),
+            epoch: Uuid::new_v4(),
+            settings_path: &settings_path,
+            data: data.clone(),
+            owner: owner.clone(),
+            prefix: prefix.clone(),
+            catalog,
+            changes,
+        };
+        let mut publisher = Publisher {
+            client: &client,
+            token: &membership.host_token,
+            cursor: None,
+            projects: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            supports_history_digests: true,
+            reconciling: false,
+            remote_history_digests: BTreeMap::new(),
+            failed_sessions: BTreeMap::new(),
+            settings: None,
+            server_policy: MirrorSyncPolicy::default(),
+            project_refresh: Instant::now() + PROJECT_REFRESH,
+            catalog_dirty: true,
+            synced_catalog_revision: None,
+            project_records: Vec::new(),
+            checkpoint: None,
+        };
+
+        // Seed remote digest for the empty agent session so initial sync does not need an IPC socket.
+        let empty_cut = maka_agent_state::session_history::SessionHistory::new(
+            data.clone(),
+            owner.clone(),
+            "s_agent_a".into(),
+        )
+        .capture()
+        .await
+        .unwrap();
+        publisher.remote_history_digests.insert(
+            "s_agent_a".into(),
+            history::agent_source_digest("s_agent_a", &empty_cut).unwrap(),
+        );
+
+        // Initial sync establishes baseline state.
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        recorded_deltas.lock().unwrap().clear();
+
+        // 1) Transient failure during fast-path project push after borrow_and_update() must
+        // re-dirty catalog so the next tick retries with zero new DB writes.
+        store
+            .mutate_project(
+                &project.id,
+                ProjectMutation::Rename("Demo Renamed".into()),
+                1_500,
+            )
+            .await
+            .unwrap();
+        fail_pushes.store(true, Ordering::SeqCst);
+        assert!(
+            publisher
+                .refresh(&mut source, Settings::default(), true)
+                .await
+                .is_err()
+        );
+        assert!(!source.changes.has_changed().unwrap());
+        assert!(publisher.catalog_dirty);
+        fail_pushes.store(false, Ordering::SeqCst);
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        let project_deltas = std::mem::take(&mut *recorded_deltas.lock().unwrap());
+        assert!(
+            project_deltas
+                .iter()
+                .any(|d| d.projects.iter().any(|p| p.name == "Demo Renamed")),
+            "expected retried project rename delta without new DB writes, got {project_deltas:?}"
+        );
+
+        // 2) Simulated Working -> Waiting failure backed off in failed_sessions at current
+        // catalog revision: an unrelated plugin_data write must NOT wipe failed_sessions with
+        // the stale Working snapshot, and expiring backoff must sync Waiting + approval.
+        let agent_store =
+            Store::new(data.clone(), DriverDomain::new(data.clone()).unwrap()).unwrap();
+        let empty = ContentBlob::json(&serde_json::json!({})).unwrap();
+        let input = ContentBlob::json(&RunInput::Message {
+            content: serde_json::from_value(serde_json::json!({
+                "text": "approve me",
+                "displayText": null
+            }))
+            .unwrap(),
+            request_fingerprint: None,
+            source_messages: Vec::new(),
+        })
+        .unwrap();
+        let spec = RunSpec {
+            schema_version: SCHEMA_VERSION,
+            session_id: "s_agent_a".into(),
+            owner: owner.clone(),
+            turn_id: Uuid::new_v4().to_string(),
+            origin: RunOrigin::Local,
+            trigger: Trigger::Message {
+                message_id: "m-agent-a-1".into(),
+            },
+            workspace: temp.path().to_string_lossy().into_owned(),
+            permission_basis: maka_sandbox::workspace::PermissionBasis {
+                boundary_revision: 0,
+                binding: maka_sandbox::workspace::BindingStamp {
+                    id: ws_binding.id,
+                    permission_epoch: ws_binding.permission_epoch_at_attach,
+                },
+            },
+            permission_ceiling: maka_sandbox::Permissions {
+                sandbox: maka_sandbox::Sandbox::Disabled,
+                approval: maka_sandbox::Approval::Never,
+            },
+            network_approval_ceiling: None,
+            filesystem_approval_ceiling: None,
+            backend: BackendSpec::Model {
+                binding: maka_agent_facts::execution::ModelBinding {
+                    connection_id: "conn-1".into(),
+                    connection_slug: "fixture".into(),
+                    model: "fixture".into(),
+                },
+                descriptor: empty.reference().clone(),
+            },
+            collaboration: CollaborationMode::Agent,
+            language: Language::EN,
+            tool_discovery: false,
+            allowed_tools: None,
+            mcp_revision: None,
+            compaction_prompt: None,
+            memory_projection: None,
+            memory_admission: Default::default(),
+            automatic_memory_epoch: None,
+            system_prompt: empty.reference().clone(),
+            tool_selection: empty.reference().clone(),
+            input: input.reference().clone(),
+            budget: Budget {
+                tokens: None,
+                retries: 1,
+                deadline: None,
+            },
+            budget_basis: None,
+        };
+        let admitted = agent_store
+            .admit(Admission::new(spec, UnixMillis(2_000), vec![empty, input]))
+            .await
+            .unwrap();
+        let run_id = admitted.facts[0].run;
+        let claim = agent_store.claim(run_id).await.unwrap();
+        let interaction = InteractionRecord {
+            execution: ExecutionIdentity {
+                session_id: "s_agent_a".into(),
+                turn_id: Uuid::new_v4().to_string(),
+                run_id,
+            },
+            request_id: "req-1".into(),
+            created_at: 2_010,
+            request: InteractionRequest::SystemPermission {
+                tool_use_id: "tool-req-1".into(),
+                grants: vec![maka_agent_facts::interaction::SystemPermissionGrant::Accessibility],
+                application: "Maka".into(),
+                application_location: None,
+            },
+            outcome: None,
+        };
+        agent_store
+            .interactions()
+            .establish(&claim, admitted.head, interaction, None, vec![])
+            .await
+            .unwrap();
+        let waiting_rev = source.catalog_revision().await.unwrap();
+        source.changes.borrow_and_update();
+        let (entries, _) = source.catalog(&Settings::default()).await.unwrap();
+        let waiting_item = entries.get("s_agent_a").unwrap().item.clone();
+        assert_eq!(waiting_item.session.activity, MirrorActivity::Waiting);
+
+        // Put stale Working snapshot (with history already at current cut, so an unfiltered
+        // fast-path refresh would succeed without IPC and wipe failed_sessions) in
+        // publisher.sessions and the newer Waiting snapshot in failed_sessions.
+        let waiting_cut = maka_agent_state::session_history::SessionHistory::new(
+            data.clone(),
+            owner.clone(),
+            "s_agent_a".into(),
+        )
+        .capture()
+        .await
+        .unwrap();
+        if let Some(Some(known)) = publisher.sessions.get_mut("s_agent_a") {
+            let known = Arc::make_mut(known);
+            known.item.session.activity = MirrorActivity::Working;
+            known.history = Some(HistoryState::Agent(history::AgentHistory {
+                cut: waiting_cut,
+                checkpoints: BTreeMap::new(),
+            }));
+        }
+        publisher.synced_catalog_revision = Some(waiting_rev);
+        publisher.catalog_dirty = false;
+        publisher.failed_sessions.insert(
+            "s_agent_a".into(),
+            FailedSession {
+                item: waiting_item,
+                room_revision: None,
+                approvals_revision: None,
+                attempts: 1,
+                next_retry_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        let ns = maka_plugin_core::storage::Namespace::new(
+            "maka.test.mirror",
+            maka_plugin_core::scope::Scope::Profile,
+        )
+        .unwrap();
+        store
+            .plugin_data_batch(
+                &ns,
+                vec![maka_plugin_core::storage::Mutation {
+                    key: "watch/unrelated".into(),
+                    expected_revision: None,
+                    data: maka_plugin_core::storage::Data::Present(serde_json::json!({"ok": 1})),
+                }],
+            )
+            .await
+            .unwrap();
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        assert!(
+            publisher.failed_sessions.contains_key("s_agent_a"),
+            "unrelated write must not clear backed-off Waiting failure via stale Working snapshot"
+        );
+        assert!(recorded_deltas.lock().unwrap().is_empty());
+
+        // Once backoff expires (with zero new DB writes), retry_due scans catalog and pushes Waiting + approval.
+        publisher
+            .failed_sessions
+            .get_mut("s_agent_a")
+            .unwrap()
+            .next_retry_at = Instant::now() - Duration::from_secs(1);
+        publisher
+            .refresh(&mut source, Settings::default(), true)
+            .await
+            .unwrap();
+        assert!(!publisher.failed_sessions.contains_key("s_agent_a"));
+        let waiting_deltas = std::mem::take(&mut *recorded_deltas.lock().unwrap());
+        assert!(
+            waiting_deltas.iter().any(|d| {
+                d.sessions.iter().any(|s| {
+                    s.session_id == "s_agent_a"
+                        && s.activity == MirrorActivity::Waiting
+                        && s.pending_approvals_count == 1
+                }) && d
+                    .approvals
+                    .as_ref()
+                    .is_some_and(|a| a.session_id == "s_agent_a" && a.entries.len() == 1)
+            }),
+            "expected Waiting + approval delta after retry_due, got {waiting_deltas:?}"
+        );
+
+        // 3) Paused privacy retraction: deleting s_agent_a followed by a transient
+        // catalog_revision error after borrow_and_update() must re-dirty catalog so the
+        // next paused tick retracts s_agent_a under identical Settings and zero new DB writes.
+        let session_rev = store
+            .get_session::<serde_json::Value>("s_agent_a")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        store
+            .remove_session_family("s_agent_a", session_rev)
+            .await
+            .unwrap();
+        publisher.catalog_dirty = false;
+        let closed_temp = tempfile::tempdir().unwrap();
+        let closed_store = RootStore::open(test_root(closed_temp.path()), &migrations)
+            .await
+            .unwrap();
+        let closed_data = closed_store.data_writer().unwrap();
+        closed_store.shutdown().await.unwrap();
+        source.catalog = SessionCatalog::new(closed_data, owner.clone(), prefix.clone()).unwrap();
+        assert!(
+            publisher
+                .retract_while_paused(&mut source, Settings::default())
+                .await
+                .is_err()
+        );
+        assert!(!source.changes.has_changed().unwrap());
+        assert!(publisher.catalog_dirty);
+
+        source.catalog = SessionCatalog::new(data.clone(), owner.clone(), prefix)
+            .unwrap()
+            .with_cancellation(stop);
+        publisher
+            .retract_while_paused(&mut source, Settings::default())
+            .await
+            .unwrap();
+        let retract_deltas = std::mem::take(&mut *recorded_deltas.lock().unwrap());
+        assert!(
+            retract_deltas
+                .iter()
+                .any(|d| d.removed_session_ids.iter().any(|id| id == "s_agent_a")),
+            "expected paused retraction delta after catalog_revision failure, got {retract_deltas:?}"
+        );
 
         server_task.abort();
         store.shutdown().await.unwrap();

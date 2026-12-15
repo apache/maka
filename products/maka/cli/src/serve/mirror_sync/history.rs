@@ -770,7 +770,7 @@ fn hex_digest(bytes: [u8; 32]) -> String {
     out
 }
 
-fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, HostError> {
+pub(super) fn agent_source_digest(session_id: &str, cut: &HistoryCut) -> Result<String, HostError> {
     let owner = serde_json::to_string(&cut.owner)?;
     let mut hasher = Sha256::new();
     hasher.update(b"agent\0");
