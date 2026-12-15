@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::ownership::{Creator, Disposition, Lease, MarkFailure, Origin, Retention, TabMark};
+use super::ownership::{Creator, Disposition, Lease, Origin, Retention, TabMark};
 use super::*;
 use cua_driver_core::browser::{
     CleanupProof, ExtensionAdapterMode, ExtensionAttachmentPreparation, ExtensionBrowserProvider,
@@ -28,7 +28,7 @@ use cua_driver_core::browser::{
     ExtensionPopupRequest, ExtensionPreparationDocument, ExtensionPreparationPolicy,
     ExtensionProviderEvent, ExtensionRecoveredOperation, ExtensionSessionHeaderProof,
     ExtensionSessionPopupRequest, ExtensionSessionPreparation, ExtensionSessionRequestRegistration,
-    ExtensionUserTabsOrder, ExtensionWireContext,
+    ExtensionWireContext,
 };
 /// Original admitted routing metadata, not a lease or permission. Vendor wire
 /// observations intentionally retain their presentation turn, never an execution alias.
@@ -86,9 +86,7 @@ fn mark_from_core(mark: cua_driver_core::browser::ExtensionKeepStatus) -> TabMar
 
 mod fixed_session;
 mod upload;
-pub(super) use fixed_session::{
-    FixedCleanupPurpose, FixedPresentationScope, configure_fixed_session_ui,
-};
+pub(super) use fixed_session::{FixedCleanupPurpose, FixedPresentationScope};
 use fixed_session::{FixedPreparation, prepare_fixed_tab};
 use std::{
     collections::HashSet,
@@ -99,245 +97,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 pub(super) use upload::UploadControl;
-
-// Add beside the existing CallScope and Host implementations in extension.rs.
-struct UserContextReader<'call, 'invocation> {
-    scope: CallScope,
-    host: Arc<tokio::sync::Mutex<Host>>,
-    document: crate::BrowserDocument,
-    invocation: &'call crate::InvocationContext<'invocation>,
-    cancellation: &'call CancellationToken,
-}
-impl UserContextReader<'_, '_> {
-    async fn check(&self) -> Result<(), ToolError> {
-        check_input(self.cancellation)?;
-        self.host
-            .lock()
-            .await
-            .user_context_current(&self.scope, &self.document)?;
-        let authorization = self
-            .invocation
-            .browser_authorization()
-            .ok_or_else(|| failed("Browser site access requires Host authorization"))?;
-        for access in [
-            crate::BrowserAccess::Metadata {
-                document: self.document.clone(),
-            },
-            crate::BrowserAccess::Read {
-                document: self.document.clone(),
-            },
-        ] {
-            authorization
-                .check(access, self.cancellation.clone())
-                .await?;
-        }
-        self.host
-            .lock()
-            .await
-            .user_context_current(&self.scope, &self.document)?;
-        check_input(self.cancellation)
-    }
-}
-impl super::context::UserTabReader for UserContextReader<'_, '_> {
-    async fn read(
-        &self,
-        request: cua_driver_core::browser::BrowserUserTabRead,
-    ) -> Result<Value, ToolError> {
-        self.check().await?;
-        let tab_id = cua_driver_core::browser::parse_browser_tab_id(&self.document.tab_id)
-            .ok_or_else(|| failed("extension tab ID must convert to a positive safe integer"))?;
-        let value =
-            self.scope
-                .dispatch(
-                    self.scope
-                        .control
-                        .read_user_tab(tab_id, &self.document.url, request),
-                )
-                .await
-                .map_err(|error| match error.as_ref() {
-                    cua_driver_core::browser::ExtensionProviderError::ChromeRejected {
-                        message,
-                        ..
-                    }
-                    | cua_driver_core::browser::ExtensionProviderError::Refused {
-                        message, ..
-                    } if message == "The selected tab changed while being read" => failed(message),
-                    cua_driver_core::browser::ExtensionProviderError::OutcomeUnknown {
-                        details: Some(details),
-                        ..
-                    } if details.get("remoteMessage").and_then(Value::as_str)
-                        == Some("The selected tab changed while being read") =>
-                    {
-                        // Preserve the source error for export fallback decisions.
-                        // This does not erase the scope's logical Finish obligation.
-                        failed("The selected tab changed while being read")
-                    }
-                    error => provider::extension_error(error),
-                })?;
-        self.check().await?;
-        Ok(value)
-    }
-}
-impl Host {
-    fn user_context_current(
-        &self,
-        scope: &CallScope,
-        document: &crate::BrowserDocument,
-    ) -> Result<(), ToolError> {
-        let extension = scope
-            .provider
-            .extension()
-            .ok_or_else(|| failed("extension provider required"))?;
-        let browser = BrowserIdentity::of(&scope.provider, &extension.identity().generation)?;
-        self.known(&browser)?;
-        let tab = browser.tab(&document.tab_id);
-        if scope.purpose != CallPurpose::UserContext
-            || scope.target.as_deref() != Some(document.tab_id.as_str())
-            || extension.is_closed()
-            || document.browser_id != scope.provider.id()
-            || document.generation != extension.identity().generation
-            || !self.visible(&tab, scope.owner)
-        {
-            return Err(failed(
-                "user-tab context is outside its current visible provider scope",
-            ));
-        }
-        let state = self
-            .extension
-            .get(&(scope.owner, browser))
-            .ok_or_else(|| failed("user-tab context provider retired"))?;
-        let call = state
-            .calls
-            .get(&scope.context.operation_id)
-            .ok_or_else(|| failed("user-tab context lost its original Host operation"))?;
-        if state.current_scope.as_ref() != Some(&scope.context.scope())
-            || state.retiring_scope.is_some()
-            || state.headers_unknown
-            || call.epoch != scope.epoch
-            || call.turn != scope.context.turn_id
-            || !call.purposes.contains(&CallPurpose::UserContext)
-            || call.controls.is_sealed()
-            || !Arc::ptr_eq(&call.issuing, &scope.issuing)
-            || !Arc::ptr_eq(&call.activation, &scope.activation)
-            || !Arc::ptr_eq(&call.controls, &scope.controls)
-        {
-            return Err(ToolError::CleanupUnconfirmed(
-                "user-tab context call is no longer current".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-impl Browsers {
-    pub(super) async fn user_tab_context(
-        &self,
-        browser_id: &str,
-        raw_id: &str,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &CancellationToken,
-    ) -> Result<Value, ToolError> {
-        let provider = self
-            .providers(Some(browser_id))?
-            .pop()
-            .ok_or_else(|| failed("requested browser provider is unavailable"))?;
-        let extension = provider.extension().cloned().ok_or_else(|| {
-            failed("browser.user.getTabContext requires a connected extension adapter")
-        })?;
-        if !extension
-            .capabilities()
-            .map_err(provider::extension_error)?
-            .user_tab_context_read
-        {
-            return Err(failed(
-                "selected browser extension does not support browser.user.getTabContext",
-            ));
-        }
-        let id = cua_driver_core::browser::parse_browser_tab_id(raw_id)
-            .ok_or_else(|| failed("extension tab ID must convert to a positive safe integer"))?;
-        // Match the selected Original security path: the authorized URL comes
-        // from actual user inventory, never a model argument or a bound-tab URL.
-        let rows = extension
-            .list_user_tabs()
-            .await
-            .map_err(provider::extension_error)?;
-        let browser = BrowserIdentity::of(&provider, &extension.identity().generation)?;
-        let host = self.host().await;
-        let url = {
-            let ledger = host.lock().await;
-            ledger.known(&browser)?;
-            if !ledger.visible(&browser.tab(&id.to_string()), self.owner) {
-                return Err(failed("selected user tab is not visible to this session"));
-            }
-            rows.iter()
-                .find(|tab| tab.id == id)
-                .and_then(|tab| tab.url.as_deref())
-                .filter(|url| !url.trim().is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| failed("Missing authorized user tab URL"))?
-        };
-        let parsed = reqwest::Url::parse(&url)
-            .map_err(|_| failed("Tab reads require an HTTP or HTTPS URL"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(failed("Tab reads require an HTTP or HTTPS URL"));
-        }
-        let document = crate::BrowserDocument {
-            browser_id: provider.id().to_owned(),
-            generation: extension.identity().generation.clone(),
-            tab_id: id.to_string(),
-            url,
-        };
-        invocation
-            .authorize_browser(
-                crate::BrowserAccess::Metadata {
-                    document: document.clone(),
-                },
-                cancellation,
-            )
-            .await?;
-        invocation
-            .authorize_browser(
-                crate::BrowserAccess::Read {
-                    document: document.clone(),
-                },
-                cancellation,
-            )
-            .await?;
-        let scope = host.lock().await.extension_context(
-            self.owner,
-            &provider,
-            operation(invocation)?,
-            self.epoch,
-            CallTarget::UserContext {
-                tab: document.tab_id.clone(),
-            },
-            true,
-        )?;
-        let reader = UserContextReader {
-            scope,
-            host,
-            document,
-            invocation,
-            cancellation,
-        };
-        reader.check().await?;
-        let context = super::context::read_context(&reader, &reader.document.url).await?;
-        reader.check().await?;
-        let services = invocation
-            .prepare_browser_services(
-                crate::BrowserAccess::Read {
-                    document: reader.document.clone(),
-                },
-                cancellation,
-            )
-            .await?;
-        if let Some(files) = services.files {
-            reader.check().await?;
-            super::context::publish_document(context, files.as_ref(), cancellation).await
-        } else {
-            Ok(context)
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClaimIntent {
@@ -588,7 +347,6 @@ pub(super) struct ClaimState {
     control_cleanup: ControlCleanup,
     released: bool,
     closed: bool,
-    presentation_error: Option<String>,
     retained_presentation: RetainedPresentation,
 }
 impl ClaimState {
@@ -906,19 +664,11 @@ impl CallContext {
 enum CallPurpose {
     Tab(Origin),
     SessionInventory,
-    UserContext,
-    SessionPresentation,
-    SessionHistory,
-    FixedConfiguration,
     Retirement,
 }
 enum CallTarget {
     Tab { origin: Origin, tab: Option<String> },
     SessionInventory,
-    UserContext { tab: String },
-    SessionPresentation,
-    SessionHistory,
-    FixedConfiguration { tab: String },
     Retirement,
 }
 struct CallScope {
@@ -970,15 +720,6 @@ pub(super) struct TransportPreparation {
     binding: crate::BrowserPreparationBinding,
     authorization: TransportAuthorization,
     cancellation: CancellationToken,
-}
-
-/// One live-claim permission issued before the caller enters close custody.
-/// It is consumed once by that same operation's existing cleanup sequence.
-pub(super) struct ExtensionCloseAdmission {
-    scope: CallScope,
-    claim: ExtensionPhysicalClaim,
-    identity: TabIdentity,
-    request: crate::BrowserSessionPreparation,
 }
 
 /// Keeps the exact extension operation reservation live until the raw call ends.
@@ -1415,54 +1156,6 @@ pub(super) async fn session_metadata_call(
     })
 }
 
-async fn session_surface_call(
-    host: Arc<tokio::sync::Mutex<Host>>,
-    owner: uuid::Uuid,
-    provider: &Provider,
-    epoch: crate::desktop::NativeEpochId,
-    call: BrowserCall<'_>,
-    history: bool,
-) -> Result<SessionMetadataCall, ToolError> {
-    check_input(call.cancellation)?;
-    register(&host, owner, provider).await?;
-    let scope = host.lock().await.extension_context(
-        owner,
-        provider,
-        operation(call.invocation)?,
-        epoch,
-        if history {
-            CallTarget::SessionHistory
-        } else {
-            CallTarget::SessionPresentation
-        },
-        true,
-    )?;
-    let request = scope
-        .authorize_preparation(
-            &host,
-            call.invocation,
-            if history {
-                crate::BrowserPreparationTarget::SessionHistory
-            } else {
-                crate::BrowserPreparationTarget::SessionPresentation
-            },
-            call.cancellation,
-        )
-        .await?;
-    let authorization = call
-        .invocation
-        .browser_authorization()
-        .ok_or_else(|| failed("browser session surface requires current Host authorization"))?;
-    Ok(SessionMetadataCall {
-        host,
-        scope,
-        request,
-        authorization,
-        cancellation: call.cancellation.clone(),
-        history: Vec::new(),
-    })
-}
-
 enum FinishPhase {
     Required,
     Pending,
@@ -1473,7 +1166,6 @@ enum FinishPhase {
 pub(super) struct ProviderState {
     provider: Provider,
     pub(super) current_scope: Option<ExecutionScope>,
-    pub(super) pending_viewport: Option<capability::viewport::Pending>,
     retiring_scope: Option<ExecutionScope>,
     logical_active: Option<String>,
     session_group_title: Option<String>,
@@ -1584,15 +1276,9 @@ fn preparation_headers(invocation: &crate::InvocationContext<'_>) -> Vec<Extensi
 }
 
 fn fixed_cursor_spec(
-    spec: &Option<Arc<std::sync::Mutex<crate::cursor::Spec>>>,
-) -> Result<crate::cursor::Spec, ToolError> {
-    spec.as_ref()
-        .map(|spec| {
-            spec.lock()
-                .expect("browser cursor configuration lock poisoned")
-                .clone()
-        })
-        .ok_or_else(|| failed("fixed extension preparation requires the Host cursor configuration"))
+    spec: Option<&crate::cursor::Spec>,
+) -> Result<&crate::cursor::Spec, ToolError> {
+    spec.ok_or_else(|| failed("fixed extension preparation requires the Host cursor configuration"))
 }
 
 fn context_operation(turn: &str, execution: &crate::ExecutionCorrelation) -> BoundHostOperation {
@@ -1624,22 +1310,6 @@ pub(super) fn tab_info(tab: &cua_driver_core::browser::ExtensionTabInfo) -> Valu
     }
     result
 }
-fn managed_tab_info(tab: &cua_driver_core::browser::ExtensionTabInfo) -> Value {
-    let mut result = json!({"id":tab.id.to_string()});
-    if let Some(value) = &tab.title {
-        result["titleJson"] = json!(value);
-    }
-    for (key, value) in [
-        ("url", tab.url.as_ref()),
-        ("providerTabId", tab.provider_tab_id.as_ref()),
-    ] {
-        if let Some(value) = value {
-            result[key] = json!(value);
-        }
-    }
-    result
-}
-
 pub(super) fn is_internal_url(url: &str) -> bool {
     url.starts_with("chrome://")
 }
@@ -1649,43 +1319,12 @@ pub(super) fn is_new_tab(url: &str) -> bool {
         .iter()
         .any(|suffix| url == format!("chrome://{suffix}"))
 }
-fn source_time(tab: &cua_driver_core::browser::ExtensionTabInfo) -> f64 {
-    tab.last_accessed
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(0.0)
-}
-
-fn ordered_user_tabs(
-    mut tabs: Vec<cua_driver_core::browser::ExtensionTabInfo>,
-    order: ExtensionUserTabsOrder,
-) -> Vec<cua_driver_core::browser::ExtensionTabInfo> {
-    tabs.retain(|tab| tab.id <= 9_007_199_254_740_991);
-    if order == ExtensionUserTabsOrder::Host {
-        tabs.sort_by(|left, right| {
-            source_time(right)
-                .total_cmp(&source_time(left))
-                .then(
-                    left.window_id
-                        .unwrap_or(0)
-                        .cmp(&right.window_id.unwrap_or(0)),
-                )
-                .then(left.index.unwrap_or(0).cmp(&right.index.unwrap_or(0)))
-                .then(left.id.cmp(&right.id))
-        });
-    }
-    let mut ids = HashSet::new();
-    tabs.retain(|tab| ids.insert(tab.id));
-    tabs.truncate(1000);
-    tabs
-}
-
 impl Host {
     fn extension_transport_current(
         &self,
         preparation: &TransportPreparation,
     ) -> Result<Origin, ToolError> {
         let binding = &preparation.binding;
-        binding.check_scope(&binding.turn_id, &binding.execution)?;
         let extension = preparation
             .provider
             .extension()
@@ -1779,17 +1418,6 @@ impl Host {
         Ok(lease.origin)
     }
 
-    /// The logical session active tab; this never consults operating-system focus.
-    pub(super) fn logical_active(
-        &self,
-        owner: uuid::Uuid,
-        browser: &BrowserIdentity,
-    ) -> Option<String> {
-        self.extension
-            .get(&(owner, browser.clone()))
-            .and_then(|state| state.logical_active.clone())
-    }
-
     fn extension_preparation_current(
         &self,
         scope: &CallScope,
@@ -1824,9 +1452,7 @@ impl Host {
             .calls
             .get(&scope.context.operation_id)
             .ok_or_else(|| failed("extension session preparation lost its original Host call"))?;
-        let configuration = scope.purpose == CallPurpose::FixedConfiguration
-            && call.purposes.contains(&CallPurpose::FixedConfiguration);
-        if (!configuration && state.current_scope.as_ref() != Some(&scope.context.scope()))
+        if state.current_scope.as_ref() != Some(&scope.context.scope())
             || state.retiring_scope.is_some()
             || state.headers_unknown
             || call.turn != scope.context.turn_id
@@ -1854,19 +1480,11 @@ impl Host {
                 }
                 scope.target.as_ref()
             }
-            crate::BrowserPreparationTarget::SessionInventory
-            | crate::BrowserPreparationTarget::SessionPresentation
-            | crate::BrowserPreparationTarget::SessionHistory => {
-                let purpose = match &request.target {
-                    crate::BrowserPreparationTarget::SessionInventory => {
-                        CallPurpose::SessionInventory
-                    }
-                    crate::BrowserPreparationTarget::SessionPresentation => {
-                        CallPurpose::SessionPresentation
-                    }
-                    crate::BrowserPreparationTarget::SessionHistory => CallPurpose::SessionHistory,
-                    _ => unreachable!(),
-                };
+            crate::BrowserPreparationTarget::SessionHistory => {
+                return Err(failed("extension history has no admitted call"));
+            }
+            crate::BrowserPreparationTarget::SessionInventory => {
+                let purpose = CallPurpose::SessionInventory;
                 if scope.target.is_some()
                     || scope.purpose != purpose
                     || !call.purposes.contains(&purpose)
@@ -1919,8 +1537,7 @@ impl Host {
             if (!prospective_transfer
                 && (lease.creator.owner != scope.owner || lease.creator.provider != scope.provider))
                 || lease.creator.generation != request.generation
-                || (!configuration
-                    && !prospective_fixed
+                || (!prospective_fixed
                     && !prospective_handoff
                     && !prospective_transfer
                     && lease.creator.turn != scope.context.turn_id)
@@ -1953,16 +1570,6 @@ impl Host {
                     "extension session preparation changed its issued target",
                 ));
             }
-            if configuration
-                && !matches!(
-                    request.target,
-                    crate::BrowserPreparationTarget::FixedSessionTab { .. }
-                )
-            {
-                return Err(failed(
-                    "fixed configuration requires its exact logical receipt target",
-                ));
-            }
             if let crate::BrowserPreparationTarget::FixedSessionTab { scope_id, .. } =
                 &request.target
             {
@@ -1977,8 +1584,7 @@ impl Host {
                     || receipt.tab_id().to_string() != *tab_id
                     || receipt.generation() != request.generation
                     || receipt.wire_context().host_session_id() != scope.owner.to_string()
-                    || (!configuration
-                        && receipt.wire_context().host_turn_id() != scope.context.turn_id)
+                    || receipt.wire_context().host_turn_id() != scope.context.turn_id
                 {
                     return Err(failed(
                         "fixed session preparation changed its actual sealed receipt",
@@ -2525,10 +2131,6 @@ impl Host {
         let (purpose, target) = match target {
             CallTarget::Tab { origin, tab } => (CallPurpose::Tab(origin), tab),
             CallTarget::SessionInventory => (CallPurpose::SessionInventory, None),
-            CallTarget::UserContext { tab } => (CallPurpose::UserContext, Some(tab)),
-            CallTarget::SessionPresentation => (CallPurpose::SessionPresentation, None),
-            CallTarget::SessionHistory => (CallPurpose::SessionHistory, None),
-            CallTarget::FixedConfiguration { tab } => (CallPurpose::FixedConfiguration, Some(tab)),
             CallTarget::Retirement => (CallPurpose::Retirement, None),
         };
         let extension = provider
@@ -2605,11 +2207,9 @@ impl Host {
         }
         if activate {
             state.admit_scope(&context)?;
-        } else if !matches!(
-            purpose,
-            CallPurpose::Retirement | CallPurpose::FixedConfiguration
-        ) && (state.retiring_scope.is_some()
-            || state.current_scope.as_ref() != Some(&context.scope()))
+        } else if purpose != CallPurpose::Retirement
+            && (state.retiring_scope.is_some()
+                || state.current_scope.as_ref() != Some(&context.scope()))
         {
             return Err(ToolError::Failed(
                 "extension call no longer belongs to the current live turn".to_owned(),
@@ -2986,7 +2586,6 @@ impl Host {
         self.tabs.insert(
             identity,
             Lease {
-                viewport: None,
                 input: None,
                 extension_sequence: None,
                 creator: Creator {
@@ -3160,36 +2759,6 @@ impl Host {
         }
         Ok(unsettled)
     }
-    fn apply_mark_result(
-        &mut self,
-        identity: &TabIdentity,
-        owner: uuid::Uuid,
-        context: Option<&BoundHostOperation>,
-        epoch: crate::desktop::NativeEpochId,
-        expected_status: Option<TabMark>,
-        result: Result<(), MarkFailure>,
-    ) -> Result<(), ToolError> {
-        let operation =
-            context.ok_or_else(|| unknown("tab mark lost its issued Host operation"))?;
-        let attempt = match &self
-            .tabs
-            .get(identity)
-            .ok_or_else(|| unknown("tab mark lost its owned lease"))?
-            .retention
-        {
-            Retention::Pending(attempt) | Retention::Unknown { attempt, .. } => attempt.clone(),
-            _ => return Err(unknown("tab mark reply has no pending issued intent")),
-        };
-        if !attempt.matches(operation, epoch)
-            || expected_status.is_some_and(|status| status != attempt.status())
-        {
-            return Err(unknown(
-                "tab mark reply changed its issued turn, operation or epoch",
-            ));
-        }
-        self.mark_result(identity, owner, &attempt, result)
-    }
-
     fn resume_marked_handoffs(
         &mut self,
         owner: uuid::Uuid,
@@ -3664,7 +3233,6 @@ impl Host {
         browser: &BrowserIdentity,
         scope: &ExecutionScope,
     ) {
-        self.clear_pending_viewport(owner, browser, &scope.turn, &scope.execution);
         if let Some(state) = self.extension.get_mut(&(owner, browser.clone())) {
             for call in state
                 .calls
@@ -3741,8 +3309,10 @@ impl Host {
             | ExtensionOperation::AbandonUpload { stage } => {
                 self.upload_target(owner, &browser, stage)
             }
-            ExtensionOperation::MarkTab { tab_id, .. }
-            | ExtensionOperation::Attach { tab_id }
+            ExtensionOperation::MarkTab { .. } => {
+                return Err(unknown("unexpected tab mark operation"));
+            }
+            ExtensionOperation::Attach { tab_id }
             | ExtensionOperation::PrepareUserTab { tab_id }
             | ExtensionOperation::PrepareSessionTab { tab_id }
             | ExtensionOperation::PrepareFixedSessionTab { tab_id, .. } => Some(tab_id.to_string()),
@@ -3809,7 +3379,6 @@ impl Host {
                 | ExtensionOperation::CreateSessionPopupTab { .. }
                 | ExtensionOperation::SetSessionHeaders { .. }
                 | ExtensionOperation::ClearSessionHeaders
-                | ExtensionOperation::MarkTab { .. }
                 | ExtensionOperation::MoveMousePresentation { .. }
         ) && let Some(context) = context
         {
@@ -3873,41 +3442,8 @@ impl Host {
             | ExtensionRecoveredOperation::UploadAbandoned(_)) => {
                 self.apply_upload_completion(owner, provider, completion, upload)?
             }
-            ExtensionRecoveredOperation::Marked(ack) => {
-                let target = target
-                    .as_ref()
-                    .ok_or_else(|| unknown("tab mark ACK lost its target"))?;
-                let call = call
-                    .as_ref()
-                    .ok_or_else(|| unknown("tab mark ACK lost its epoch"))?;
-                if ack.host_session_id != owner.to_string()
-                    || ack.host_turn_id != call.turn
-                    || ack.generation != extension.identity().generation
-                    || ack.tab_id.to_string() != *target
-                    || ack.is_cleanup_only()
-                {
-                    return Err(unknown(
-                        "tab mark ACK changed its captured owner, turn or target",
-                    ));
-                }
-                if extension
-                    .capabilities()
-                    .is_ok_and(|caps| caps.logical_lease_persistence)
-                    && let Some(logical) = &ack.logical_lease
-                {
-                    self.tabs
-                        .get_mut(&browser.tab(target))
-                        .ok_or_else(|| unknown("mark projection lost its lease"))?
-                        .logical_lease = Some(logical.clone());
-                }
-                self.apply_mark_result(
-                    &browser.tab(target),
-                    owner,
-                    context,
-                    call.epoch,
-                    Some(mark_from_core(ack.status)),
-                    Ok(()),
-                )?;
+            ExtensionRecoveredOperation::Marked(_) => {
+                return Err(unknown("unexpected tab mark acknowledgement"));
             }
             ExtensionRecoveredOperation::SessionHeaders(proof) => {
                 let call = call
@@ -4019,7 +3555,6 @@ impl Host {
                 self.tabs.insert(
                     identity,
                     Lease {
-                        viewport: None,
                         input: None,
                         extension_sequence: Some(sequence),
                         creator: Creator {
@@ -4175,26 +3710,6 @@ impl Host {
             ExtensionRecoveredOperation::NotDispatched { message, .. }
             | ExtensionRecoveredOperation::Refused { message, .. }
             | ExtensionRecoveredOperation::ChromeRejected { message, .. } => {
-                if matches!(operation, ExtensionOperation::MarkTab { .. }) {
-                    let target = target
-                        .as_ref()
-                        .ok_or_else(|| unknown("rejected mark lost target"))?;
-                    let call = call
-                        .as_ref()
-                        .ok_or_else(|| unknown("rejected mark lost epoch"))?;
-                    self.apply_mark_result(
-                        &browser.tab(target),
-                        owner,
-                        context,
-                        call.epoch,
-                        None,
-                        if not_dispatched {
-                            Err(MarkFailure::NotDispatched)
-                        } else {
-                            Err(MarkFailure::Unknown(message.clone()))
-                        },
-                    )?;
-                }
                 if not_dispatched
                     && matches!(
                         operation,
@@ -4274,44 +3789,6 @@ impl Host {
                 reason, custody, ..
             } => {
                 self.apply_upload_unknown(owner, provider, completion, &custody)?;
-                if matches!(operation, ExtensionOperation::MarkTab { .. }) {
-                    let target = target
-                        .as_ref()
-                        .ok_or_else(|| unknown("unknown mark lost target"))?;
-                    let call = call
-                        .as_ref()
-                        .ok_or_else(|| unknown("unknown mark lost epoch"))?;
-                    let known = custody.marked.as_ref().is_some_and(|ack| {
-                        ack.host_session_id == owner.to_string()
-                            && ack.host_turn_id == call.turn
-                            && ack.generation == extension.identity().generation
-                            && ack.tab_id.to_string() == *target
-                            && (!extension
-                                .capabilities()
-                                .is_ok_and(|caps| caps.logical_lease_persistence)
-                                || ack.logical_lease.is_some())
-                    });
-                    // A captured late ACK may settle the retained intent for cleanup.
-                    // The originating API still reports Unknown, never delivery success.
-                    self.apply_mark_result(
-                        &browser.tab(target),
-                        owner,
-                        context,
-                        call.epoch,
-                        custody
-                            .marked
-                            .as_ref()
-                            .map(|ack| mark_from_core(ack.status)),
-                        if known {
-                            Ok(())
-                        } else {
-                            Err(MarkFailure::Unknown(reason.clone()))
-                        },
-                    )?;
-                }
-                if matches!(operation, ExtensionOperation::MarkTab { .. }) {
-                    return Ok(());
-                }
                 if let Some(proof) = custody.preparation {
                     self.apply_claim_preparation(owner, provider, context, proof)?;
                 }
@@ -4407,7 +3884,6 @@ impl Host {
                     let identity = browser.tab(&created.tab.id.to_string());
                     let sequence = self.allocate_extension_sequence()?;
                     self.tabs.entry(identity).or_insert(Lease {
-                        viewport: None,
                         input: None,
                         extension_sequence: Some(sequence),
                         creator: Creator {
@@ -4538,20 +4014,8 @@ impl Host {
                     }
                 }
             }
-            ExtensionRecoveredOperation::OrphanCdpCompletion { claim, .. } => {
-                for lease in self.tabs.values_mut().filter(|lease| {
-                    lease.creator.owner == owner && lease.creator.provider == *provider
-                }) {
-                    if let Some(state) = &mut lease.extension
-                        && state
-                            .physical_claim()
-                            .is_some_and(|owned| owned.claim_id() == claim)
-                    {
-                        state.presentation_error = Some(
-                            "late extension CDP completion retained; no replay authorized".into(),
-                        );
-                    }
-                }
+            ExtensionRecoveredOperation::OrphanCdpCompletion { .. } => {
+                tracing::warn!("late extension CDP completion retained");
             }
         }
         // Commit the fold before any ACK await. A retained old SDK receipt may
@@ -4591,7 +4055,7 @@ impl Host {
                 gates.push(call.controls.clone());
             }
             state.fold_activation();
-            // Epoch retirement cannot retire a different VM's current turn.
+            // Epoch retirement cannot retire another Run.
             // The actual epoch/claim gates still reject its old producers.
             let preserves_fixed = turn.zip(execution).is_some_and(|(turn, execution)| {
                 tabs.values().any(|lease| {
@@ -5547,7 +5011,6 @@ impl Host {
             None
         };
         if scope.context != operation(invocation)?
-            || scope.purpose == CallPurpose::FixedConfiguration
             || !matches!(&request.target, crate::BrowserPreparationTarget::FixedSessionTab { tab_id, scope_id }
                 if tab_id == &prepared.receipt.tab_id().to_string() && scope_id == prepared.receipt.scope_id())
         {
@@ -5715,14 +5178,10 @@ async fn dispatch_extension_popups(
         // previous invocation's spawn would give it the wrong operation owner.
         let result = effects.adopt_lease_child(request).await;
         let mut ledger = host.lock().await;
-        if result.as_ref().is_err_and(uncertain_popup) {
-            if let Some(state) = ledger
-                .tabs
-                .get_mut(&browser.tab(&tab_id.to_string()))
-                .and_then(|lease| lease.extension.as_mut())
-            {
-                state.presentation_error = result.as_ref().err().map(ToString::to_string);
-            }
+        if let Err(error) = &result
+            && uncertain_popup(error)
+        {
+            tracing::warn!(tab_id, %error, "extension popup adoption uncertain");
             // The terminal Unknown is not a physical drain. The actual Host
             // service retains its own extension/root custody; retain this original
             // metadata and its once marker independently as well.
@@ -5784,7 +5243,6 @@ async fn register(
         ProviderState {
             provider: provider.clone(),
             current_scope: None,
-            pending_viewport: None,
             retiring_scope: None,
             logical_active: None,
             session_group_title: None,
@@ -5916,7 +5374,7 @@ async fn register(
                         .and_then(|lease| lease.extension.as_mut())
                     {
                         state.active = false;
-                        state.presentation_error = Some(error.message);
+                        tracing::warn!(tab_id, error = %error.message, "extension tab state unknown");
                     }
                     drop(ledger);
                     let _ = refresh_control(&host, owner, &browser, tab_id, false).await;
@@ -6096,17 +5554,6 @@ pub(super) async fn drain_extension_cleanup(
 }
 
 impl Browsers {
-    pub(super) async fn drain_handoff_controls(&self) -> Result<(), ToolError> {
-        let drain = self.host().await.lock().await.seal_extension_controls(
-            self.owner,
-            None,
-            None,
-            None,
-            Some(ExtensionAdapterMode::Chatgpt),
-        );
-        drain.wait().await
-    }
-
     pub(super) async fn drain_extension_controls(
         &self,
         turn: Option<&str>,
@@ -6218,300 +5665,10 @@ impl Browsers {
                 .collect(),
         ))
     }
-    pub(super) async fn extension_exact_metadata(
+    pub(super) async fn reconcile_extension_provider(
         &self,
         provider: &Provider,
-        raw: &str,
-        call: BrowserCall<'_>,
-    ) -> Result<(String, super::TabInfo), ToolError> {
-        let id = cua_driver_core::browser::parse_browser_tab_id(raw)
-            .ok_or_else(|| failed("extension tab ID must convert to a positive safe integer"))?;
-        let (generation, rows) = self.extension_session_metadata(provider, call).await?;
-        let tab = rows
-            .into_iter()
-            .find(|tab| tab.id == id.to_string())
-            .ok_or_else(|| {
-                failed("tab_unavailable: raw tab is not in this session's visible metadata")
-            })?;
-        Ok((generation, tab))
-    }
-    pub(super) async fn extension_user_history(
-        &self,
-        browser_id: &str,
-        options: BrowserHistoryOptions,
-        call: BrowserCall<'_>,
-    ) -> Result<Value, ToolError> {
-        let provider = self
-            .providers(Some(browser_id))?
-            .pop()
-            .expect("selected provider");
-        let extension = provider
-            .extension()
-            .ok_or_else(|| failed("selected browser does not support browser-wide history"))?;
-        if !extension
-            .capabilities()
-            .map_err(provider::extension_error)?
-            .user_history
-        {
-            return Err(failed(
-                "selected browser does not support browser-wide history",
-            ));
-        }
-        let pending = session_surface_call(
-            self.host().await,
-            self.owner,
-            &provider,
-            self.epoch,
-            call,
-            true,
-        )
-        .await?;
-        pending
-            .authorization
-            .authorize_history(pending.request.clone(), pending.cancellation.clone())
-            .await?;
-        pending.check().await?;
-        pending
-            .authorization
-            .check_history(pending.request.clone(), pending.cancellation.clone())
-            .await?;
-        let mut params = serde_json::to_value(options).map_err(failed)?;
-        params
-            .as_object_mut()
-            .expect("history options object")
-            .retain(|_, value| !value.is_null());
-        let result = pending
-            .scope
-            .dispatch(pending.scope.control.user_history(params))
-            .await;
-        pending
-            .host
-            .lock()
-            .await
-            .reconcile_provider(self.owner, &provider, None)
-            .await?;
-        let result = result.map_err(provider::extension_error)?;
-        pending.check().await?;
-        pending
-            .authorization
-            .check_history(pending.request.clone(), pending.cancellation.clone())
-            .await?;
-        Ok(result)
-    }
-
-    pub(super) async fn name_session(
-        &self,
-        browser_id: &str,
-        name: &str,
-        call: BrowserCall<'_>,
-    ) -> Result<Value, ToolError> {
-        let name = name.trim_matches(|character| {
-            matches!(character,
-            '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' |
-            '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' |
-            '\u{205f}' | '\u{3000}' | '\u{feff}')
-        });
-        if name.is_empty() {
-            return Err(failed("name_session requires a name"));
-        }
-        let provider = self
-            .providers(Some(browser_id))?
-            .pop()
-            .expect("selected provider");
-        let extension = provider
-            .extension()
-            .ok_or_else(|| failed("selected browser does not support sessionName"))?;
-        let capabilities = extension
-            .capabilities()
-            .map_err(provider::extension_error)?;
-        if capabilities.created_presentation_owner != ExtensionEffectOwner::Host
-            && !capabilities.session_naming
-        {
-            return Err(failed("selected browser does not support sessionName"));
-        }
-        let pending = session_surface_call(
-            self.host().await,
-            self.owner,
-            &provider,
-            self.epoch,
-            call,
-            false,
-        )
-        .await?;
-        pending.check().await?;
-        if capabilities.created_presentation_owner == ExtensionEffectOwner::Provider {
-            let result = pending
-                .scope
-                .dispatch(pending.scope.control.name_session(name))
-                .await;
-            pending
-                .host
-                .lock()
-                .await
-                .reconcile_provider(self.owner, &provider, None)
-                .await?;
-            result.map_err(provider::extension_error)?;
-            pending.check().await?;
-            return Ok(Value::Null);
-        }
-        let browser = BrowserIdentity::of(&provider, &extension.identity().generation)?;
-        let groups = {
-            let mut host = pending.host.lock().await;
-            check_input(call.cancellation)?;
-            host.extension_preparation_current(&pending.scope, &pending.request)?;
-            host.extension
-                .get_mut(&(self.owner, browser.clone()))
-                .ok_or_else(|| failed("session presentation owner retired"))?
-                .session_group_title = Some(name.to_owned());
-            host.tabs
-                .iter()
-                .filter(|(identity, lease)| {
-                    identity.browser == browser
-                        && lease.creator.owner == self.owner
-                        && lease.creator.provider == provider
-                        && lease.origin == Origin::AgentCreated
-                        && matches!(lease.disposition, Disposition::Live)
-                })
-                .filter_map(|(_, lease)| {
-                    let state = lease.extension.as_ref()?;
-                    Some((
-                        lease.extension_sequence?,
-                        state.creation.clone()?,
-                        state.group.clone()?,
-                    ))
-                })
-                .collect::<Vec<_>>()
-        };
-        // Source behavior persists the requested title before a best-effort
-        // existing-group update. Lifetime/uncertain transport failures remain
-        // visible to the Host rather than becoming false cleanup proof.
-        let mut groups = groups;
-        groups.sort_by_key(|(sequence, _, _)| *sequence);
-        let mut updated = HashSet::new();
-        for (_, creation, group) in groups {
-            if !updated.insert(group.group_id()) {
-                continue;
-            }
-            pending.check().await?;
-            let result = pending
-                .scope
-                .dispatch(pending.scope.control.update_created_tab_group(
-                    &creation,
-                    &group,
-                    &ExtensionGroupPresentation {
-                        title: Some(name.to_owned()),
-                        color: None,
-                    },
-                ))
-                .await;
-            pending
-                .host
-                .lock()
-                .await
-                .reconcile_provider(self.owner, &provider, None)
-                .await?;
-            match result.as_ref().map_err(|error| error.as_ref()) {
-                Ok(_)
-                | Err(cua_driver_core::browser::ExtensionProviderError::ChromeRejected {
-                    ..
-                }) => break,
-                Err(cua_driver_core::browser::ExtensionProviderError::Refused { kind, .. })
-                    if matches!(
-                        kind.as_str(),
-                        "group_unavailable" | "tab_unavailable" | "creation_unavailable"
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(provider::extension_error(error)),
-            }
-        }
-        pending.check().await?;
-        Ok(Value::Null)
-    }
-
-    pub(super) async fn managed_tabs(
-        &self,
-        browser_id: &str,
-        call: BrowserCall<'_>,
-    ) -> Result<Value, ToolError> {
-        let provider = self.providers(Some(browser_id))?.pop().unwrap();
-        if provider.extension().is_none() {
-            let (_, tabs) = self.visible_inventory(&provider).await?;
-            return Ok(json!(
-                tabs.iter()
-                    .map(|tab| super::tab_info(&provider, tab))
-                    .collect::<Vec<_>>()
-            ));
-        }
-        let (_, rows) = self.extension_session_metadata(&provider, call).await?;
-        Ok(json!(
-            rows.iter()
-                .filter_map(|tab| tab.extension.as_ref())
-                .map(managed_tab_info)
-                .collect::<Vec<_>>()
-        ))
-    }
-    pub(super) fn command_browser_id<'a>(&'a self, command: &'a Command) -> Option<&'a str> {
-        match command {
-            Command::BrowserTab { browser_id, .. }
-            | Command::BrowserManagedTabs { browser_id }
-            | Command::BrowserSelectedTab { browser_id }
-            | Command::BrowserNameSession { browser_id, .. }
-            | Command::BrowserHistory { browser_id, .. }
-            | Command::BrowserViewportSet { browser_id, .. }
-            | Command::BrowserViewportReset { browser_id }
-            | Command::BrowserUserOpenTabs { browser_id }
-            | Command::BrowserUserGetTabContext { browser_id, .. }
-            | Command::BrowserUserClaimTab { browser_id, .. }
-            | Command::CreateBrowserTab { browser_id, .. } => Some(browser_id.as_str()),
-            Command::GetTab { options, .. } | Command::ListTabs { options } => {
-                options.browser.as_deref()
-            }
-            Command::Observe { handle, .. }
-            | Command::Action { handle, .. }
-            | Command::BrowserMarkTab { handle, .. }
-            | Command::BrowserScreenshot { handle, .. }
-            | Command::TabMetadata { handle }
-            | Command::ClipboardRead { handle }
-            | Command::ClipboardReadText { handle }
-            | Command::ClipboardWrite { handle, .. }
-            | Command::ClipboardWriteText { handle, .. }
-            | Command::GetJsDialog { handle }
-            | Command::HandleJsDialog { handle, .. }
-            | Command::BrowserEvaluate { handle, .. }
-            | Command::BrowserRead { handle, .. }
-            | Command::TabPageAssetsList { handle }
-            | Command::TabPageAssetsBundle { handle, .. }
-            | Command::BrowserCua { handle, .. }
-            | Command::BrowserWait { handle, .. }
-            | Command::BrowserMutation { handle, .. } => match handle {
-                Handle::Tab(id) => self.targets.get(id).map(|tab| tab.provider.id()),
-                Handle::App(_) => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(super) async fn reconcile_extension_command(
-        &mut self,
-        command: &Command,
     ) -> Result<(), ToolError> {
-        let selected = self
-            .command_browser_id(command)
-            .map(|id| {
-                self.providers(Some(id))
-                    .map(|mut providers| providers.pop())
-            })
-            .transpose()?
-            .flatten();
-        let Some(provider) = selected.filter(|provider| provider.extension().is_some()) else {
-            return Ok(());
-        };
-        self.reconcile_extension_provider(&provider).await
-    }
-
-    async fn reconcile_extension_provider(&self, provider: &Provider) -> Result<(), ToolError> {
         let host = self.host().await;
         register(&host, self.owner, provider).await?;
         if host
@@ -6526,140 +5683,6 @@ impl Browsers {
         }
         Ok(())
     }
-    pub(super) async fn user_tabs(&self, browser_id: &str) -> Result<Value, ToolError> {
-        let provider = self.providers(Some(browser_id))?.pop().unwrap();
-        let extension=provider.extension().ok_or_else(||failed("browser.user is not implemented for the configured CDP provider; select a connected extension adapter"))?;
-        let tabs = extension
-            .list_user_tabs()
-            .await
-            .map_err(provider::extension_error)?;
-        let tabs = ordered_user_tabs(
-            tabs,
-            extension
-                .capabilities()
-                .map_err(provider::extension_error)?
-                .user_tabs_order,
-        );
-        let identity = BrowserIdentity::of(&provider, &extension.identity().generation)?;
-        let host = self.host().await;
-        let ledger = host.lock().await;
-        ledger.known(&identity)?;
-        let mut result = Vec::new();
-        for tab in tabs {
-            if ledger.visible(&identity.tab(&tab.id.to_string()), self.owner) {
-                result.push(tab_info(&tab));
-            }
-        }
-        Ok(json!(result))
-    }
-    pub(super) async fn mark_tab(
-        &mut self,
-        handle: &str,
-        status: crate::protocol::BrowserTabMark,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &CancellationToken,
-        language: Language,
-    ) -> Result<Value, ToolError> {
-        let host = self.host().await;
-        let tab = self
-            .targets
-            .get_mut(handle)
-            .ok_or_else(|| failed("stale_tab: bind it again"))?;
-        if tab.provider.extension().is_none() {
-            return Err(failed("tab retention marks are unavailable for direct CDP"));
-        }
-        // Like normal claim use, this runs the already-authorized session
-        // preparer. Metadata-only attachment cannot stand in for a provider
-        // whose real requireSessionTab performs full preparation.
-        tab.prepare_extension_session(invocation, cancellation, language, ClaimIntent::Implicit)
-            .await?;
-        let identity = tab.identity()?;
-        let claim = tab
-            .extension_claim
-            .clone()
-            .ok_or_else(|| failed("tab mark requires its currently admitted physical claim"))?;
-        let issued = operation(invocation)?;
-        let scope = host.lock().await.extension_context(
-            self.owner,
-            &tab.provider,
-            issued.clone(),
-            self.epoch,
-            CallTarget::Tab {
-                origin: Origin::UserClaimed,
-                tab: Some(tab.info.id.clone()),
-            },
-            true,
-        )?;
-        let requested = match status {
-            crate::protocol::BrowserTabMark::Handoff => TabMark::Handoff,
-            crate::protocol::BrowserTabMark::Deliverable => TabMark::Deliverable,
-        };
-        if requested == TabMark::Handoff
-            && tab.provider.extension_adapter() == Some(ExtensionAdapterMode::Chatgpt)
-            && host
-                .lock()
-                .await
-                .tabs
-                .get(&identity)
-                .is_some_and(|lease| lease.provider_tab_id.is_none())
-        {
-            let observed = scope
-                .dispatch(scope.control.resolve_session_tab(&tab.info.id))
-                .await;
-            let mut ledger = host.lock().await;
-            ledger
-                .reconcile_provider(self.owner, &tab.provider, None)
-                .await?;
-            let observed = observed.map_err(provider::extension_error)?;
-            if observed.id.to_string() != identity.target {
-                return Err(unknown("retained page metadata changed its issued tab"));
-            }
-            let page_id = observed
-                .provider_tab_id
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| {
-                    failed("ChatGPT did not provide a stable identity for the retained page")
-                })?;
-            ledger
-                .tabs
-                .get_mut(&identity)
-                .ok_or_else(|| unknown("retained page lost its current custody"))?
-                .provider_tab_id = Some(page_id);
-        }
-        check_input(cancellation)?;
-        let attempt = host
-            .lock()
-            .await
-            .begin_mark(&identity, self.owner, &issued, self.epoch, requested)?;
-        let result = scope
-            .dispatch(scope.control.mark_tab(&claim, mark_to_core(requested)))
-            .await;
-        let no_dispatch = result
-            .as_ref()
-            .err()
-            .is_some_and(|error| scope.control.undispatched_control(error).is_some());
-        let mut ledger = host.lock().await;
-        ledger
-            .reconcile_provider(self.owner, &tab.provider, None)
-            .await?;
-        if ledger.mark_attempt_pending(&identity, self.owner, &attempt) {
-            let outcome = match &result {
-                Ok(_) => {
-                    return Err(unknown(
-                        "tab mark ACK was not folded into its exact issued ledger",
-                    ));
-                }
-                Err(_) if no_dispatch => Err(MarkFailure::NotDispatched),
-                Err(error) => Err(MarkFailure::Unknown(error.to_string())),
-            };
-            ledger.mark_result(&identity, self.owner, &attempt, outcome)?;
-        }
-        result.map_err(provider::extension_error)?;
-        tab.last_turn = invocation.turn().to_owned();
-        tab.last_execution = invocation.execution_correlation().clone();
-        Ok(Value::Null)
-    }
-
     pub(super) async fn check_download_tab_lease(
         &self,
         handle: &str,
@@ -6873,7 +5896,7 @@ impl Browsers {
         let (prepared_tab, fixed_presentation) = if capabilities.session_preparation
             == ExtensionSessionPreparation::ExplicitFixed
         {
-            let cursor = fixed_cursor_spec(&self.cursor_spec)?;
+            let cursor = fixed_cursor_spec(self.cursor_spec.as_deref())?;
             if invocation.browser_preparation_policy().effective_popup()
                 && invocation
                     .browser_host_effects()
@@ -6884,7 +5907,7 @@ impl Browsers {
                 ));
             }
             let prepared =
-                prepare_fixed_tab(&scope, &host, invocation, cancellation, id, &cursor).await?;
+                prepare_fixed_tab(&scope, &host, invocation, cancellation, id, cursor).await?;
             let request = scope
                 .authorize_preparation(
                     &host,
@@ -6900,7 +5923,7 @@ impl Browsers {
                 FixedPresentationScope::capture(&scope, request.clone(), invocation, cancellation)?;
             host.lock()
                 .await
-                .retain_fixed_services(&scope, &prepared, &cursor, invocation, &request)?;
+                .retain_fixed_services(&scope, &prepared, cursor, invocation, &request)?;
             (prepared.tab, Some(current))
         } else {
             {
@@ -6991,7 +6014,6 @@ impl Browsers {
                     generation,
                     info: provider::extension_tab(prepared_tab),
                 },
-                InitialState::Deferred,
                 invocation,
                 cancellation,
                 language,
@@ -7055,7 +6077,7 @@ impl Browsers {
         validate_url(&request.url)?;
         let browser = BrowserIdentity::of(&provider, &request.generation)?;
         let host = self.host().await;
-        let (scope, opener, source, viewport) = {
+        let (scope, opener, source) = {
             let mut ledger = host.lock().await;
             let completion = extension
                 .pending_operations()
@@ -7103,10 +6125,6 @@ impl Browsers {
                     "extension popup was not issued by its prepared source lease",
                 ));
             }
-            let viewport = ledger
-                .tabs
-                .get(&browser.tab(&request.opener_tab_id.to_string()))
-                .and_then(|lease| lease.viewport);
             let opener = actual.opener(&ledger, self.owner, &provider)?;
             // Only the real service InvocationContext supplies this operation;
             // the popup metadata and old preparation scope supply no cause ID.
@@ -7121,7 +6139,7 @@ impl Browsers {
                 },
                 true,
             )?;
-            (scope, opener, actual.clone(), viewport)
+            (scope, opener, actual.clone())
         };
         let preparation = scope
             .authorize_preparation(&host, invocation, source.preparation_target(), cancellation)
@@ -7163,12 +6181,6 @@ impl Browsers {
                 "extension popup source expired after child creation",
             ));
         }
-        host.lock()
-            .await
-            .tabs
-            .get_mut(&browser.tab(&created.tab.id.to_string()))
-            .ok_or_else(|| unknown("extension popup child lost its issued lease"))?
-            .viewport = viewport;
         let BoundExtensionCreated {
             response,
             handle,
@@ -7204,9 +6216,6 @@ impl Browsers {
             // under current global policy. It grants no destination Site read.
             child
                 .authorize(None, invocation, cancellation, language)
-                .await?;
-            child
-                .apply_pending_viewport(BrowserCall::new(invocation, cancellation, language))
                 .await?;
             origin.check_current(child).await?;
         }
@@ -7408,14 +6417,14 @@ impl Browsers {
                     "fixed popup relay requires actual Host lease-child support",
                 ));
             }
-            let cursor = fixed_cursor_spec(&self.cursor_spec)?;
+            let cursor = fixed_cursor_spec(self.cursor_spec.as_deref())?;
             let fixed = prepare_fixed_tab(
                 scope,
                 &host,
                 invocation,
                 cancellation,
                 created.tab.id,
-                &cursor,
+                cursor,
             )
             .await?;
             let request = scope
@@ -7433,7 +6442,7 @@ impl Browsers {
                 FixedPresentationScope::capture(scope, request.clone(), invocation, cancellation)?;
             host.lock()
                 .await
-                .retain_fixed_services(scope, &fixed, &cursor, invocation, &request)?;
+                .retain_fixed_services(scope, &fixed, cursor, invocation, &request)?;
             Some(presentation)
         } else {
             None
@@ -7460,7 +6469,6 @@ impl Browsers {
                     generation: extension.identity().generation.clone(),
                     info: provider::extension_tab(info),
                 },
-                InitialState::Deferred,
                 invocation,
                 cancellation,
                 language,
@@ -7491,7 +6499,6 @@ impl Browsers {
         &mut self,
         provider: Provider,
         url: Option<String>,
-        initial: InitialState,
         invocation: &crate::InvocationContext<'_>,
         cancellation: &CancellationToken,
         language: Language,
@@ -7600,7 +6607,7 @@ impl Browsers {
             .await?;
         let created = created.map_err(provider::extension_error)?;
         let BoundExtensionCreated {
-            response: mut bound,
+            response: bound,
             handle,
             identity,
         } = self
@@ -7627,28 +6634,12 @@ impl Browsers {
             state.logical_active = Some(identity.target);
         }
         if let Some(url) = url {
-            self.action(
+            self.navigate(
                 &handle,
-                Action::Navigate { url },
-                invocation,
-                &crate::cursor::Spec::default(),
-                cancellation,
-                language,
+                url,
+                BrowserCall::new(invocation, cancellation, language),
             )
             .await?;
-        }
-        if matches!(initial, InitialState::Observe) {
-            let observed = self
-                .observe(
-                    &handle,
-                    ObservationKind::Ax,
-                    false,
-                    invocation,
-                    cancellation,
-                    language,
-                )
-                .await?;
-            bound["state"] = observed["state"].clone();
         }
         Ok(bound)
     }
@@ -7695,38 +6686,18 @@ impl Tab {
         )
         .await
     }
-    pub(super) async fn extension_control_diagnostic(&self) -> Option<String> {
-        let identity = self.identity().ok()?;
-        self.cursor_host
-            .lock()
-            .await
-            .tabs
-            .get(&identity)
-            .and_then(|lease| lease.extension.as_ref())
-            .and_then(|state| state.presentation_error.clone())
-    }
     pub(super) async fn extension_cursor_presentation(
         &mut self,
         point: Option<[f64; 2]>,
-        operation: &str,
-    ) -> Result<Option<Value>, ToolError> {
-        self.extension_cursor_presentation_with_arrival(point, operation, None)
-            .await
-    }
-    pub(in crate::browser) async fn extension_cursor_presentation_with_arrival(
-        &mut self,
-        point: Option<[f64; 2]>,
-        operation: &str,
-        wait_for_arrival: Option<bool>,
-    ) -> Result<Option<Value>, ToolError> {
+    ) -> Result<bool, ToolError> {
         let Some(extension) = self.provider.extension().cloned() else {
-            return Ok(None);
+            return Ok(false);
         };
         let capabilities = extension
             .capabilities()
             .map_err(provider::extension_error)?;
         match capabilities.cursor_presentation_owner {
-            ExtensionEffectOwner::Host => return Ok(None),
+            ExtensionEffectOwner::Host => return Ok(false),
             ExtensionEffectOwner::Unavailable => {
                 return Err(failed(
                     "extension adapter does not provide cursor presentation",
@@ -7734,17 +6705,8 @@ impl Tab {
             }
             ExtensionEffectOwner::Provider => {}
         }
-        if operation != "update" {
-            return if matches!(operation, "hide" | "remove" | "finalize") {
-                Err(failed(
-                    "extension provider cursor hiding has no acknowledged transport operation",
-                ))
-            } else {
-                Ok(Some(json!({"providerManaged":true,"operation":operation})))
-            };
-        }
         let Some([x, y]) = point else {
-            return Ok(Some(json!({"providerManaged":true,"operation":operation})));
+            return Ok(true);
         };
         let current = self.frame().await?;
         if self.frame.as_ref() != Some(&current) {
@@ -7772,21 +6734,15 @@ impl Tab {
             false,
         )?;
         let shown = scope
-            .dispatch(
-                scope
-                    .control
-                    .move_mouse_presentation(&claim, x, y, wait_for_arrival),
-            )
+            .dispatch(scope.control.move_mouse_presentation(&claim, x, y, None))
             .await;
         self.cursor_host
             .lock()
             .await
             .reconcile_provider(self.cursor_owner, &self.provider, None)
             .await?;
-        let shown = shown.map_err(provider::extension_error)?;
-        Ok(Some(
-            json!({"providerManaged":true,"presentationAcknowledged":true,"point":[shown.requested_x,shown.requested_y]}),
-        ))
+        shown.map_err(provider::extension_error)?;
+        Ok(true)
     }
     /// Admit only an adapter whose existing attachment transport does not run
     /// content preparers. The caller has already obtained Host Metadata admission.
@@ -8370,7 +7326,7 @@ impl Tab {
                 .check_preparation(&host, invocation, &preparation, cancellation)
                 .await?;
             if capabilities.session_preparation == ExtensionSessionPreparation::ExplicitFixed {
-                let cursor = fixed_cursor_spec(&self.cursor_spec)?;
+                let cursor = fixed_cursor_spec(self.cursor_spec.as_deref())?;
                 if invocation.browser_preparation_policy().effective_popup()
                     && invocation
                         .browser_host_effects()
@@ -8381,7 +7337,7 @@ impl Tab {
                     ));
                 }
                 let prepared =
-                    prepare_fixed_tab(&scope, &host, invocation, cancellation, raw_id, &cursor)
+                    prepare_fixed_tab(&scope, &host, invocation, cancellation, raw_id, cursor)
                         .await?;
                 let request = scope
                     .authorize_preparation(
@@ -8402,7 +7358,7 @@ impl Tab {
                 )?);
                 host.lock()
                     .await
-                    .retain_fixed_services(&scope, &prepared, &cursor, invocation, &request)?;
+                    .retain_fixed_services(&scope, &prepared, cursor, invocation, &request)?;
                 self.capture_acquisition().await?;
                 self.origin_proof = None;
             } else if capabilities.session_preparation
@@ -8605,7 +7561,7 @@ impl Tab {
                 self.fixed_presentation = None;
             }
             ExtensionSessionPreparation::ExplicitFixed => {
-                let cursor = fixed_cursor_spec(&self.cursor_spec)?;
+                let cursor = fixed_cursor_spec(self.cursor_spec.as_deref())?;
                 let raw_id = cua_driver_core::browser::parse_browser_tab_id(&self.info.id)
                     .ok_or_else(|| failed("extension tab has an invalid raw ID"))?;
                 if invocation.browser_preparation_policy().effective_popup()
@@ -8618,7 +7574,7 @@ impl Tab {
                     ));
                 }
                 let fixed =
-                    prepare_fixed_tab(&scope, &host, invocation, cancellation, raw_id, &cursor)
+                    prepare_fixed_tab(&scope, &host, invocation, cancellation, raw_id, cursor)
                         .await?;
                 let request = scope
                     .authorize_preparation(
@@ -8639,7 +7595,7 @@ impl Tab {
                 )?);
                 host.lock()
                     .await
-                    .retain_fixed_services(&scope, &fixed, &cursor, invocation, &request)?;
+                    .retain_fixed_services(&scope, &fixed, cursor, invocation, &request)?;
             }
             _ => {
                 return Err(failed(
@@ -8905,15 +7861,6 @@ impl Tab {
                 self.clipboard_authorization = services.attachment;
                 self.dialog_host = services.effects;
                 self.attachment_settlement = services.settlement;
-                if let Some(bridge) = &self.clipboard
-                    && bridge.turn() == invocation.turn()
-                    && bridge.execution_correlation() == invocation.execution_correlation()
-                {
-                    bridge.update(
-                        self.clipboard_authorization.clone(),
-                        self.dialog_host.clone(),
-                    );
-                }
                 if let Some(controller) = &self.dialogs {
                     controller.host_effects(self.dialog_host.clone());
                 }
@@ -9094,13 +8041,8 @@ impl Tab {
                     // Host admission and frame proof without installing another renderer.
                     return Ok(());
                 }
-                let cursor = self
-                    .cursor_spec
-                    .as_ref()
-                    .map(|cursor| cursor.lock().unwrap().clone())
-                    .unwrap_or_default();
-                self.draw_cursor(&cursor, None, "idle", "control", language)
-                    .await?;
+                let cursor = self.cursor_spec.as_deref().cloned().unwrap_or_default();
+                self.draw_cursor(&cursor, None, language).await?;
                 let tree = self.request("Page.getFrameTree", json!({})).await?;
                 let frame = &tree["frameTree"]["frame"];
                 let actual = format!(
@@ -9149,267 +8091,6 @@ impl Tab {
         )
         .await
     }
-    pub(super) async fn admit_extension_close(
-        &self,
-        invocation: &crate::InvocationContext<'_>,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<ExtensionCloseAdmission>, ToolError> {
-        if self.provider.extension().is_none() {
-            return Ok(None);
-        }
-        check_input(cancellation)?;
-        let identity = self.identity()?;
-        let claim = self
-            .extension_claim
-            .clone()
-            .ok_or_else(|| failed("extension close requires a current owned claim"))?;
-        let context = operation(invocation)?;
-        if self.extension_host_operation.as_ref() != Some(&context) {
-            return Err(failed(
-                "extension close lacks its current admitted Host operation",
-            ));
-        }
-        let host = self.cursor_host.clone();
-        let scope = host.lock().await.extension_context(
-            self.cursor_owner,
-            &self.provider,
-            context,
-            self.cursor_epoch,
-            CallTarget::Tab {
-                origin: Origin::UserClaimed,
-                tab: Some(self.info.id.clone()),
-            },
-            false,
-        )?;
-        let request = scope
-            .authorize_preparation(
-                &host,
-                invocation,
-                crate::BrowserPreparationTarget::ClaimedTab {
-                    tab_id: self.info.id.clone(),
-                    claim_id: claim.claim_id().to_owned(),
-                },
-                cancellation,
-            )
-            .await?;
-        scope
-            .check_preparation(&host, invocation, &request, cancellation)
-            .await?;
-        if host.lock().await.fixed_cleanup_protected(
-            self.cursor_owner,
-            &identity,
-            &FixedCleanupPurpose::Turn {
-                turn: invocation.turn().to_owned(),
-                execution: invocation.execution_correlation().clone(),
-            },
-        )? {
-            return Err(ToolError::CleanupUnconfirmed(
-                "extension close preserves a newer actual fixed UI turn".into(),
-            ));
-        }
-        Ok(Some(ExtensionCloseAdmission {
-            scope,
-            claim,
-            identity,
-            request,
-        }))
-    }
-
-    pub(super) async fn close_extension_tab(
-        &mut self,
-        invocation: &crate::InvocationContext<'_>,
-        admission: ExtensionCloseAdmission,
-    ) -> Result<(), ToolError> {
-        let ExtensionCloseAdmission {
-            scope,
-            claim,
-            identity,
-            request,
-        } = admission;
-        let extension = self
-            .provider
-            .extension()
-            .ok_or_else(|| failed("extension provider required"))?
-            .clone();
-        if scope.context != operation(invocation)?
-            || scope.owner != self.cursor_owner
-            || scope.epoch != self.cursor_epoch
-            || scope.provider != self.provider
-            || identity != self.identity()?
-            || claim.is_cleanup_only()
-            || claim.generation() != self.generation
-            || self.extension_claim.as_ref().is_none_or(|current| {
-                current.claim_id() != claim.claim_id()
-                    || current.tab_id() != claim.tab_id()
-                    || current.target_id() != claim.target_id()
-                    || current.completion_id() != claim.completion_id()
-            })
-        {
-            return Err(unknown(
-                "extension close changed its issued source operation or claim",
-            ));
-        }
-        request.check_scope(
-            invocation.turn(),
-            invocation.execution_correlation(),
-            &scope.context.operation_id,
-        )?;
-        {
-            let ledger = self.cursor_host.lock().await;
-            let lease = ledger
-                .tabs
-                .get(&identity)
-                .ok_or_else(|| unknown("extension close lost its admitted cleanup lease"))?;
-            if lease.creator.owner != scope.owner
-                || lease.creator.provider != scope.provider
-                || lease.creator.generation != claim.generation()
-                || lease.creator.turn != scope.context.turn_id
-                || !matches!(lease.disposition, Disposition::Closing)
-                || lease
-                    .extension
-                    .as_ref()
-                    .and_then(|state| state.physical_claim())
-                    .is_none_or(|current| {
-                        current.claim_id() != claim.claim_id()
-                            || current.target_id() != claim.target_id()
-                            || current.completion_id() != claim.completion_id()
-                    })
-            {
-                return Err(unknown(
-                    "extension close lost its exact issued cleanup custody",
-                ));
-            }
-        }
-        // The caller entered Closing only after the one-use live admission.
-        // This is cleanup of that issued operation, not another grant/replay.
-        let header_liability = self
-            .cursor_host
-            .lock()
-            .await
-            .tabs
-            .get(&identity)
-            .and_then(|lease| lease.extension.as_ref())
-            .is_some_and(|state| state.preparation_effects.headers_may_exist);
-        if header_liability {
-            // A physical close ACK is not the scoped-header cleanup receipt.
-            let cleared = scope
-                .dispatch(scope.control.clear_scoped_headers(&claim))
-                .await;
-            self.cursor_host
-                .lock()
-                .await
-                .reconcile_provider(self.cursor_owner, &self.provider, None)
-                .await?;
-            if !cleared
-                .map_err(provider::extension_error)?
-                .cleanup_confirmed
-            {
-                return Err(ToolError::CleanupUnconfirmed(
-                    "extension preparation header cleanup remains unconfirmed before close".into(),
-                ));
-            }
-        }
-        if extension
-            .capabilities()
-            .map_err(provider::extension_error)?
-            .cursor_presentation_owner
-            == ExtensionEffectOwner::Host
-            || self
-                .cursor_host
-                .lock()
-                .await
-                .tabs
-                .get(&identity)
-                .and_then(|lease| lease.extension.as_ref())
-                .is_some_and(|state| {
-                    !matches!(state.fixed_preparation, FixedPreparation::NotAttempted)
-                })
-        {
-            self.cursor_host
-                .lock()
-                .await
-                .cleanup_extension_control(
-                    self.cursor_owner,
-                    &identity,
-                    FixedCleanupPurpose::Turn {
-                        turn: invocation.turn().to_owned(),
-                        execution: invocation.execution_correlation().clone(),
-                    },
-                )
-                .await?;
-        }
-        let drain = scope
-            .dispatch_retirement(scope.control.wait_claim_cdp_drained(&claim))
-            .await
-            .map_err(provider::extension_error)?;
-        {
-            let mut ledger = self.cursor_host.lock().await;
-            ledger
-                .tabs
-                .get_mut(&identity)
-                .and_then(|lease| lease.extension.as_mut())
-                .ok_or_else(|| unknown("extension close drain lost its exact claim"))?
-                .cdp_drain = Some(drain);
-            if ledger
-                .reconcile_provider(self.cursor_owner, &self.provider, None)
-                .await?
-            {
-                return Err(ToolError::CleanupUnconfirmed(
-                    "extension CDP settled but retained close custody is still pending".into(),
-                ));
-            }
-            let state = ledger
-                .tabs
-                .get(&identity)
-                .and_then(|lease| lease.extension.as_ref())
-                .ok_or_else(|| unknown("extension close lost its exact claim custody"))?;
-            if !state.closed {
-                ledger.begin_extension_cleanup(&identity)?;
-            }
-        }
-        let already_closed = self
-            .cursor_host
-            .lock()
-            .await
-            .tabs
-            .get(&identity)
-            .and_then(|lease| lease.extension.as_ref())
-            .is_some_and(|state| state.closed);
-        if !already_closed {
-            let closed = scope.dispatch(scope.control.close_tab(&claim)).await;
-            self.cursor_host
-                .lock()
-                .await
-                .reconcile_provider(self.cursor_owner, &self.provider, None)
-                .await?;
-            closed.map_err(provider::extension_error)?;
-        }
-        {
-            let mut ledger = self.cursor_host.lock().await;
-            ledger
-                .retire_extension_cleanup(
-                    self.cursor_owner,
-                    &self.provider,
-                    &identity,
-                    &scope.control,
-                )
-                .await?;
-            if ledger
-                .tabs
-                .get(&identity)
-                .and_then(|lease| lease.extension.as_ref())
-                .is_some_and(|state| !state.fixed_preparation.settled())
-            {
-                return Err(ToolError::CleanupUnconfirmed(
-                    "physical close cannot erase retained logical fixed uncertainty".into(),
-                ));
-            }
-            ledger.tabs.remove(&identity);
-        }
-        self.extension_claim = None;
-        drop(extension);
-        Ok(())
-    }
 }
 
 async fn refresh_control(
@@ -9445,9 +8126,7 @@ async fn refresh_control(
         (overlay, state.creation.clone())
     };
     let effects = overlay.effects.clone();
-    let failed_host = Arc::downgrade(host);
     let worker_host = Arc::downgrade(host);
-    let failed_identity = identity.clone();
     effects.spawn_guarded(
         Box::pin(async move {
             let Some(host) = worker_host.upgrade() else {
@@ -9518,89 +8197,7 @@ async fn refresh_control(
             Ok(())
         }),
         Box::new(move |error| {
-            if let Some(host) = failed_host.upgrade()
-                && let Ok(mut ledger) = host.try_lock()
-                && let Some(lease) = ledger.tabs.get_mut(&failed_identity)
-                && let Some(state) = &mut lease.extension
-            {
-                state.presentation_error =
-                    Some(format!("extension overlay admission refused: {error}"));
-            }
+            tracing::warn!(%error, "extension overlay admission refused");
         }),
     )
-}
-
-// Append in browser/extension.rs. This reuses the same metadata operation
-// registration, session ownership and current Host session-preparation check.
-impl Browsers {
-    pub(super) async fn set_browser_viewport(
-        &mut self,
-        browser_id: &str,
-        value: Option<crate::protocol::BrowserViewport>,
-        call: BrowserCall<'_>,
-    ) -> Result<Value, ToolError> {
-        let value = value
-            .map(crate::protocol::BrowserViewport::validate)
-            .transpose()
-            .map_err(failed)?;
-        let provider = self
-            .providers(Some(browser_id))?
-            .pop()
-            .expect("selected provider");
-        self.extension_session_metadata(&provider, call).await?;
-        let pending = session_metadata_call(
-            self.host().await,
-            self.owner,
-            &provider,
-            self.epoch,
-            call,
-            self.acquisition_history(&provider),
-        )
-        .await?;
-        pending.check().await?;
-        let browser = BrowserIdentity::of(&provider, pending.generation())?;
-        let identity = self.host().await.lock().await.set_viewport(
-            self.owner,
-            &browser,
-            call.invocation.turn(),
-            call.invocation.execution_correlation(),
-            value,
-        )?;
-        let Some(identity) = identity else {
-            return Ok(Value::Null);
-        };
-        let row = pending.resolve(&identity.target).await?;
-        let bound = self
-            .bind(
-                TabSource {
-                    provider,
-                    generation: pending.generation().to_owned(),
-                    info: provider::extension_tab(row),
-                },
-                InitialState::Deferred,
-                call.invocation,
-                call.cancellation,
-                call.language,
-            )
-            .await?;
-        let Handle::Tab(handle) =
-            serde_json::from_value(bound["handle"].clone()).map_err(failed)?
-        else {
-            unreachable!()
-        };
-        let tab = self
-            .targets
-            .get_mut(&handle)
-            .expect("viewport active tab bound");
-        tab.prepare_origin_transport(
-            call.invocation,
-            call.cancellation,
-            call.language,
-            ClaimIntent::Implicit,
-        )
-        .await?;
-        pending.check().await?;
-        super::capability::viewport::apply(tab, value).await?;
-        Ok(Value::Null)
-    }
 }

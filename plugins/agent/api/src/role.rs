@@ -247,6 +247,8 @@ pub enum RoleAvailability {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoleSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<maka_sandbox::workspace::HostCapabilities>,
     pub slug: RoleSlug,
     pub location: RoleLocation,
     pub scope: RoleScope,
@@ -307,6 +309,8 @@ pub struct RoleRead {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoleSave {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<maka_sandbox::workspace::HostCapabilities>,
     pub slug: RoleSlug,
     pub location: RoleLocation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +397,8 @@ pub enum AgentRoleToolAction {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentRoleToolInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability_ceiling: Option<maka_sandbox::workspace::HostCapabilities>,
     pub action: AgentRoleToolAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<RoleSlug>,

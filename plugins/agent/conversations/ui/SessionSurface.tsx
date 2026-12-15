@@ -1023,7 +1023,6 @@ export function createConversationUi(
     setCompactionPrompt: 'Save compaction instructions',
     setSystemPrompt: 'Save session prompt',
     stop: 'Stop response',
-    stopComputerApp: 'Stop computer access',
     trustProjectMcp: 'Update project MCP access',
     declineProjectMcp: 'Update project MCP access',
   };
@@ -1072,7 +1071,7 @@ export function createConversationUi(
   const isRevisionControlActive = (sessionId: string): boolean =>
     activeControls().has(`revision:${sessionId}`);
   const control: Control = async (method, input) => {
-    const urgent = method === 'stop' || method === 'stopComputerApp';
+    const urgent = method === 'stop';
     if (!urgent && !controlsKnown()) throw new ActionPending();
     const originals: any[] = urgent ? await host.pendingControls() : controls();
     const unresolved = originals.find(
@@ -1084,7 +1083,6 @@ export function createConversationUi(
         (method !== 'continueRun' ||
           (original.correlation.sourceRunId === input.sourceRunId &&
             original.correlation.sourceHighWater === input.sourceHighWater)) &&
-        (method !== 'stopComputerApp' || original.correlation.operationId === input.operationId) &&
         (method !== 'respond' || original.correlation.requestId === input.requestId),
     );
     const key = controlKey(method, input);
@@ -5359,7 +5357,6 @@ function projectComposerSession(
     editSend: owner.editSend,
     checkSend: owner.checkSend,
     dismissSend: owner.dismissSend,
-    computerAccess: owner.computerAccess,
     completion: projectComposerCompletion(
       host,
       { kind: 'session', sessionId: owner.sessionId },

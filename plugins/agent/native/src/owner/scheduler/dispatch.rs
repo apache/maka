@@ -786,6 +786,8 @@ impl Owner {
                         labels: vec![],
                         workspace,
                         permissions: approval.target().permissions.clone(),
+                        host_capabilities: Default::default(),
+                        host_capability_ceiling: Some(Default::default()),
                         native_access_before_external: None,
                         boundary_revision: 0,
                     },

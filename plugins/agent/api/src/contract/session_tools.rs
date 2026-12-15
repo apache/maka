@@ -41,6 +41,8 @@ const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSummary")]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "super::HostCapabilities::is_empty")]
+    pub host_capabilities: super::HostCapabilities,
     pub id: String,
     pub kind: SessionKind,
     pub title: String,
@@ -89,6 +91,7 @@ impl From<Session> for SessionSummary {
             backend: session.backend,
             has_system_prompt: session.has_system_prompt,
             permissions: session.permissions,
+            host_capabilities: session.host_capabilities,
             labels: session.labels,
             pinned: session.pinned,
             archived: session.archived,
@@ -462,6 +465,9 @@ pub struct SessionForkFrom {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCreateInput")]
 pub struct SessionCreateInput {
+    /// Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+    #[serde(default, skip_serializing_if = "super::HostCapabilities::is_empty")]
+    pub host_capabilities: super::HostCapabilities,
     /// Root that will own the new Session. Workspace paths are resolved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_root: Option<String>,

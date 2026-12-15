@@ -86,8 +86,7 @@
     "failed_turn_note_with_reason": "[Host] Dieser Durchgang ist fehlgeschlagen und endete hier: {reason}",
     "delegated_task_needs_attention": "Ihre delegierte Aufgabe (messageId: {message_id}) erfordert Aufmerksamkeit und ist noch nicht abgeschlossen. Prüfen Sie {instruction} im Rahmen Ihrer bestehenden Befugnisse; fragen Sie den Benutzer, falls menschliches Eingreifen erforderlich ist. Senden Sie die Aufgabe nicht erneut ab. Sie werden weiterhin benachrichtigt, wenn sie endet.",
     "delegated_task_ended": "Ihre delegierte Aufgabe (messageId: {message_id}) endete mit dem Status {status}. Für den vollständigen Kontext oder Tool-Ausgaben rufen Sie {read_uri} oder {session_read} auf.{inline_result}",
-    "operation_result_unknown": "Das Ergebnis des Vorgangs ist unbekannt. Prüfen Sie den aktuellen Zustand und fahren Sie von dort aus fort.",
-    "computer_repl_state_label": "REPL-Zustand"
+    "operation_result_unknown": "Das Ergebnis des Vorgangs ist unbekannt. Prüfen Sie den aktuellen Zustand und fahren Sie von dort aus fort."
   },
   "bot": {
     "list_separator": ", ",
@@ -149,7 +148,6 @@
     "run_script": "Skript ausführen",
     "stop_script": "Skript stoppen",
     "wait_script": "Auf Skript warten",
-    "reset_computer": "Computersitzung zurücksetzen",
     "use_computer": "Computer verwenden",
     "create_goal": "Ziel erstellen · {objective}",
     "search_history": "Unterhaltungsverlauf durchsuchen · {query}",
@@ -197,13 +195,11 @@
     "service_line": "Dienst: {tool} ({service}.{method})",
     "session_approval_line": "Anfrage aus Untersitzung: {summary}",
     "capability_line": "Funktion: {summary}",
-    "app_line": "App: {app}",
     "system_permission_line": "Systemberechtigung auf dem Desktop erforderlich: {grants} ({app}).",
     "form_notice": "Für diese Anfrage muss ein Formular in der Maka-Desktop-App ausgefüllt werden.",
     "approval_options_basic": "Antworten mit:\n1 / allow - Erlauben\n2 / deny - Ablehnen",
     "approval_options_once_session": "Antworten mit:\n1 / allow - Einmal erlauben\n2 / deny - Ablehnen\n3 / session - Für Sitzung erlauben",
     "approval_options_run_session": "Antworten mit:\n1 / allow - Für diesen Lauf erlauben\n2 / deny - Ablehnen\n3 / session - Für Sitzung erlauben",
-    "approval_options_app_always": "Antworten mit:\n1 / allow - Einmal erlauben\n2 / deny - Ablehnen\n3 / session - Für Sitzung erlauben\n4 / always - Immer erlauben",
     "system_permission_footer": "In den macOS-Systemeinstellungen erlauben oder mit cancel abbrechen.",
     "question_footer_single": "Mit einer Optionsnummer (z. B. 1) oder einer eigenen Antwort antworten.",
     "question_footer_multi": "Mit {count} Zeilen antworten (eine Optionsnummer oder Antwort pro Frage).",
@@ -225,7 +221,6 @@
     "kind_approval": "Genehmigung",
     "kind_question": "Frage",
     "kind_desktop": "Desktop",
-    "ambiguous_approval_always": "Kein eindeutiger Genehmigungsbefehl für #{id} erkannt. Bitte mit 1 / allow, 2 / deny, 3 / session oder 4 / always antworten.",
     "need_explicit_short_id": "Um eine Fehlbestätigung zu vermeiden, antworte bitte ausdrücklich mit #{id} allow oder #{id} deny.",
     "question_footer_background": "Antworte mit #{id} und einer Optionsnummer oder Antwort (z. B. #{id} 1 oder #{id} deine Antwort)."
   }

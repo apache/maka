@@ -204,39 +204,6 @@ function questionResult(value: unknown): ToolSection[] | null {
     : null;
 }
 
-function computerOutput(value: unknown, reset: boolean): ToolSection[] | null {
-  if (Array.isArray(value)) {
-    const text = value.flatMap((part: unknown) => {
-      const item = record(part);
-      return item?.kind === 'text' && typeof item.text === 'string' ? [item.text] : [];
-    });
-    const state = /^[^:\n]+:\s*"(fresh|ready|reset_required)"$/.exec(text.at(-1) ?? '')?.[1];
-    if (state) text.pop();
-    return [
-      ...section('Computer output', text.join('\n\n')),
-      ...(state === 'reset_required'
-        ? [
-            {
-              label: tr('Status'),
-              text: tr('Computer controls need to be reset.'),
-              tone: 'warning' as const,
-            },
-          ]
-        : reset && state === 'fresh'
-          ? [
-              {
-                label: tr('Status'),
-                text: tr('Computer controls reset.'),
-              },
-            ]
-          : []),
-    ];
-  }
-  const result = record(value);
-  if (result?.kind === 'completed') return [];
-  return section('Computer output', value);
-}
-
 export const serviceToolPresentations: Record<string, ActivityPresentation> = {
   'maka.workspace.Processes@1/health': {
     title: () => tr('Check background process'),
@@ -277,16 +244,13 @@ export const serviceToolPresentations: Record<string, ActivityPresentation> = {
     },
     result: questionResult,
   },
-  'maka.workspace.Computer@1/evaluate': {
-    title: () => tr('Use computer'),
+  'maka.workspace.Computer@1/desktop': {
+    title: () => 'Desktop',
     icon: 'app',
-    arguments: (value) => section('Script source', record(value)?.code, 'code'),
-    result: (value) => computerOutput(value, false),
   },
-  'maka.workspace.Computer@1/reset': {
-    title: () => tr('Reset computer session'),
-    icon: 'app',
-    result: (value) => computerOutput(value, true),
+  'maka.workspace.Computer@1/browser': {
+    title: () => 'Browser',
+    icon: 'globe',
   },
   'maka.notes.Notes@1/list': {
     title: () => tr('List notes'),

@@ -20,7 +20,6 @@
 import type {
   AgentAttachmentImageRead,
   AgentChecklist,
-  AgentComputerApps,
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
@@ -209,11 +208,6 @@ export interface ComposerProjectMcp {
   dismiss(): void;
 }
 
-export interface ComposerComputerAccess {
-  snapshot(): AgentComputerApps;
-  stop(operationId: string): Promise<void>;
-}
-
 /** A suggested draft is separate from the text the user is editing. */
 export interface ComposerPrediction {
   current(): { sourceTurnId: string; text: string } | null;
@@ -293,7 +287,6 @@ export interface ComposerSession<Element = unknown> {
   readonly projectMcp: ComposerProjectMcp;
   readonly checklist: ComposerChecklistSource;
   readonly goal?: ComposerGoal;
-  readonly computerAccess: ComposerComputerAccess;
   readonly completion: ComposerCompletionSource;
   draft(): string;
   previewImage(image: ComposerImagePreview): void;

@@ -115,9 +115,10 @@ export function ComputerStageView(props: {
     report: props.report,
   });
   const bindingId = computed(() => props.controller.snapshot()?.bindingId ?? null);
-  const hasContent = computed(
-    () => props.controller.targets().length > 0 || props.controller.fault() !== null,
-  );
+  const hasContent = computed(() => {
+    if (props.controller.finished()) return props.controller.hidden() || live.frames().size > 0;
+    return props.controller.targets().length > 0 || props.controller.fault() !== null;
+  });
   return (
     <If when={visible() && hasContent()}>
       <Each of={props.source() ? [props.source()!] : []} key={(owner) => owner}>

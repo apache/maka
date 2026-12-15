@@ -1178,9 +1178,7 @@ async fn approvals(
                 InteractionRequest::ClientCapability { target, .. } => {
                     format!("Approve {}", target.tool_name)
                 }
-                InteractionRequest::ComputerApp { display, .. } => {
-                    format!("Approve access to {}", display.name)
-                }
+                InteractionRequest::Historical { .. } => return None,
                 InteractionRequest::SystemPermission { application, .. } => {
                     format!("System permissions for {application}")
                 }

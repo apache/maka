@@ -17,7 +17,7 @@
  * under the License.
  */
 
-//! Cursor configuration shared with the desktop worker protocol.
+//! Cursor colors shared by browser and native renderers.
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "native-desktop")]
@@ -79,13 +79,4 @@ impl Color {
             Self::Cyan => [48, 170, 211, 255],
         }
     }
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Options {
-    pub label: Option<String>,
-    pub color: Option<Color>,
-    pub enabled: Option<bool>,
-    pub reduced_motion: Option<bool>,
 }

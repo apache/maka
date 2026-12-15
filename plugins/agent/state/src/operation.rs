@@ -76,18 +76,19 @@ pub(crate) fn read_reply_with_encoding(
 pub fn recovered_host_return(
     operation: &RecordedOperationReply,
     is_error: bool,
+    projection: maka_agent_facts::tool_output::OperationProjection,
 ) -> Result<ContentBlob, StoreError> {
     use maka_agent_facts::{
         artifact::ToolReturn,
         durable::SCHEMA_VERSION,
-        tool_output::{OperationProjection, StoredOperationReturn, StoredToolResult},
+        tool_output::{StoredOperationReturn, StoredToolResult},
     };
     ContentBlob::json(&ToolReturn {
         schema_version: SCHEMA_VERSION,
         artifacts: vec![],
         body: StoredToolResult::Operation(Box::new(StoredOperationReturn {
             operation: operation.clone(),
-            projection: OperationProjection::Result,
+            projection,
             is_error,
             loaded_tools: Default::default(),
         })),
@@ -97,18 +98,17 @@ pub fn recovered_host_return(
 pub fn recovered_cell_return(
     operation: &RecordedOperationReply,
     is_error: bool,
+    projection: maka_agent_facts::tool_output::OperationProjection,
 ) -> Result<ContentBlob, StoreError> {
     use maka_agent_facts::{
-        artifact::ToolReturn,
-        durable::SCHEMA_VERSION,
-        tool_output::{OperationProjection, StoredOperationReturn},
+        artifact::ToolReturn, durable::SCHEMA_VERSION, tool_output::StoredOperationReturn,
     };
     ContentBlob::json(&ToolReturn {
         schema_version: SCHEMA_VERSION,
         artifacts: vec![],
         body: StoredOperationReturn {
             operation: operation.clone(),
-            projection: OperationProjection::Result,
+            projection,
             is_error,
             loaded_tools: Default::default(),
         },

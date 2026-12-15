@@ -328,7 +328,6 @@ pub(super) async fn watch(
     let mut after = input.after;
     let mut queue_delivered = None;
     let mut interactions_delivered = None;
-    let mut apps_delivered = None;
     let mut stale = true;
     loop {
         let mut reader = owner.preview_reader(&input.session_id).await;
@@ -373,13 +372,6 @@ pub(super) async fn watch(
                     })?)
                     .await?;
                 interactions_delivered = Some(pending);
-            }
-            let apps = owner.computer_apps(&input.session_id).await?;
-            if apps_delivered.as_ref() != Some(&apps) {
-                context
-                    .emit(encode(DeliveryPage::ComputerApps { apps: apps.clone() })?)
-                    .await?;
-                apps_delivered = Some(apps);
             }
             stale = false;
             if after < cut.through_sequence {

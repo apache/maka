@@ -334,6 +334,8 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         has_system_prompt: session.configuration.system_prompt.is_some(),
         data_source: Box::new(data_source.clone()),
         permissions: session.configuration.permissions,
+        host_capabilities: session.configuration.host_capabilities,
+        host_capability_ceiling: session.configuration.host_capability_ceiling,
         boundary_revision: session.configuration.boundary_revision,
         binding: session.configuration.binding,
         activity,

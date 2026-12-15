@@ -413,7 +413,6 @@ import type {
   OperationReply,
   AgentPendingInteractions,
   AgentQueue,
-  AgentComputerApps,
   AgentCompactionProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import {
@@ -729,7 +728,6 @@ export function Conversation(props: ConversationProps) {
     revision: -1,
     entries: [],
   });
-  const computerApps = signal<AgentComputerApps>({ entries: [] });
   let interactionsFromStream = false;
   const error = createText();
   const ready = signal(false);
@@ -3360,10 +3358,6 @@ export function Conversation(props: ConversationProps) {
     if (page.kind === 'interactions') {
       interactionsFromStream = true;
       if (page.pending.revision >= interactions().revision) interactions.set(page.pending);
-      return;
-    }
-    if (page.kind === 'computer_apps') {
-      computerApps.set(page.apps);
       return;
     }
     if (page.kind === 'preview') {
@@ -6028,12 +6022,6 @@ export function Conversation(props: ConversationProps) {
     reconnect: () => retryTranscript(sessionId),
     attachmentMetadataFailed,
     retryAttachmentMetadata: () => retryAttachmentMetadata(sessionId),
-    computerAccess: {
-      snapshot: computerApps,
-      async stop(operationId) {
-        await props.control('stopComputerApp', { sessionId, operationId });
-      },
-    },
     draft,
     quotes,
     removeQuote(index) {

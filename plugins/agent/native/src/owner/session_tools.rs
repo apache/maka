@@ -1484,6 +1484,7 @@ impl Owner {
             return self
                 .fork_for_session_create(
                     Fork {
+                        host_capabilities: input.host_capabilities,
                         session_id: fork_source.session_id,
                         expected_revision,
                         position,
@@ -1587,6 +1588,7 @@ impl Owner {
                 labels: input.labels,
                 workspace,
             },
+            input.host_capabilities,
             operation,
             scope,
             relay,
@@ -1715,6 +1717,7 @@ impl Owner {
                             labels: new_labels,
                             pinned,
                             permissions: None,
+                            host_capabilities: None,
                         },
                         scope,
                         operation,

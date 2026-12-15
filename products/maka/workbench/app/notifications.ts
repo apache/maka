@@ -111,8 +111,6 @@ function waitingBody(record: InteractionRecord): string {
       return tr('Waiting for approval');
     case 'form':
       return labeled(tr('Awaiting form'), previewText(req.message));
-    case 'computer_app':
-      return labeled(tr('Awaiting permission'), previewText(req.display.name));
     case 'system_permission': {
       const labels: Record<string, string> = {
         accessibility: tr('Accessibility'),

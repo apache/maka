@@ -30,7 +30,6 @@ mod auxiliary;
 mod checkpoints;
 pub(crate) mod compaction;
 mod completions;
-mod computer_apps;
 mod context;
 mod continuation;
 mod creation;
@@ -218,6 +217,7 @@ impl Runs {
     }
 }
 struct AgentCaller {
+    host_capabilities: HostCapabilities,
     session_id: String,
     incognito: bool,
     permissions: WorkspacePermissions,
@@ -1088,6 +1088,9 @@ impl Owner {
             expected_basis: Some(view.spec.permission_basis),
         };
         Ok(Some(AgentCaller {
+            host_capabilities: caller
+                .host_capabilities
+                .intersect(view.spec.host_capabilities),
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
             permissions,
@@ -1129,6 +1132,7 @@ impl Owner {
     async fn create_for_session_tool(
         self: &Arc<Self>,
         input: Create,
+        host_capabilities: HostCapabilities,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         relay: Option<creation::Relay>,
@@ -1146,7 +1150,7 @@ impl Owner {
                     },
                 };
                 owner
-                    .create_inner(input, &operation, &scope, purpose)
+                    .create_with_delegation(input, &operation, &scope, purpose, host_capabilities)
                     .await
                     .map(creation::PreparedCreation::into_session_create)
             })
@@ -1159,6 +1163,24 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
         purpose: creation::Purpose,
+    ) -> Result<creation::PreparedCreation, String> {
+        self.create_with_delegation(
+            input,
+            operation,
+            scope,
+            purpose,
+            HostCapabilities::default(),
+        )
+        .await
+    }
+
+    async fn create_with_delegation(
+        &self,
+        input: Create,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+        purpose: creation::Purpose,
+        requested: HostCapabilities,
     ) -> Result<creation::PreparedCreation, String> {
         if self.store.checkpoint_execution().is_some()
             && (input.role.is_some()
@@ -1202,8 +1224,17 @@ impl Owner {
         if admission.state().await.closing {
             return Ok(creation::PreparedCreation::Rejected(Rejection::Closed));
         }
+        let caller = self.agent_caller(scope).await?;
+        let mut host_capability_ceiling = if managed.is_some()
+            || is_room
+            || matches!(purpose, creation::Purpose::CrossRoot { .. })
+        {
+            Some(HostCapabilities::default())
+        } else {
+            caller.as_ref().map(|caller| caller.host_capabilities)
+        };
         let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
-            match self.agent_caller(scope).await? {
+            match caller {
                 None => {
                     let defaults = self
                         .configuration
@@ -1409,6 +1440,12 @@ impl Owner {
                 .await?
             {
                 Ok(resolved) => {
+                    if let Some(limit) = resolved.host_capability_ceiling {
+                        host_capability_ceiling =
+                            Some(limit.intersect(
+                                host_capability_ceiling.unwrap_or(HostCapabilities::ALL),
+                            ));
+                    }
                     role_permissions = Some(resolved.permissions);
                     role_backend = resolved.backend;
                     Some(resolved.applied)
@@ -1457,6 +1494,11 @@ impl Owner {
         if let Some(role_permissions) = role_permissions {
             permissions.access = role_permissions.clip(permissions.access);
         }
+        let host_capabilities = if parent_session_id.is_some() {
+            requested.intersect(host_capability_ceiling.unwrap_or_default())
+        } else {
+            HostCapabilities::default()
+        };
         let native_effective =
             role_permissions.map_or(native_access, |role| role.clip(native_access));
         let native_access_before_external =
@@ -1520,6 +1562,8 @@ impl Owner {
                 labels: input.labels.clone(),
                 workspace: binding,
                 permissions: permissions.clone(),
+                host_capabilities,
+                host_capability_ceiling,
                 native_access_before_external,
                 boundary_revision: 0,
             },
@@ -1532,7 +1576,7 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         _operation: &maka_plugin_core::operation::RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
-        if input.permissions.is_some()
+        if (input.permissions.is_some() || input.host_capabilities.is_some())
             && !matches!(
                 scope.identity,
                 maka_capabilities::call::Identity::Remote { .. }
@@ -1588,6 +1632,7 @@ impl Owner {
         let invalidate_grants = input.permissions.as_ref().is_some_and(|change| {
             change.settings.access != configuration.permissions.access || change.revoke_grants
         });
+        let managed = self.store.checkpoint_execution().is_some();
         // Live Runs retain their original approval ceiling.
         let enabling_requests = input.permissions.as_ref().is_some_and(|change| {
             change.settings.request_permissions && !configuration.permissions.request_permissions
@@ -1615,7 +1660,9 @@ impl Owner {
             None
         };
         self.prepare_configuration(record, ordered, guard, move |configuration| {
-            if (input.permissions.is_none() && input.pinned.is_none())
+            if (input.permissions.is_none()
+                && input.host_capabilities.is_none()
+                && input.pinned.is_none())
                 || configuration.title != input.title
             {
                 configuration.title_is_manual = true;
@@ -1625,7 +1672,22 @@ impl Owner {
             if let Some(pinned) = input.pinned {
                 configuration.pinned = pinned;
             }
-            if invalidate_grants {
+            if let Some(change) = input.permissions {
+                if change.settings.access != configuration.permissions.access {
+                    configuration.native_access_before_external = None;
+                }
+                configuration.permissions = change.settings;
+            }
+            let previous = configuration.host_capabilities;
+            if let Some(requested) = input.host_capabilities {
+                configuration.host_capabilities = requested;
+            }
+            configuration.host_capabilities = if managed {
+                HostCapabilities::default()
+            } else {
+                configuration.effective_host_capabilities()
+            };
+            if invalidate_grants || previous != configuration.host_capabilities {
                 configuration.boundary_revision = configuration
                     .boundary_revision
                     .checked_add(1)
@@ -1635,12 +1697,6 @@ impl Owner {
                             "permission boundary revision exhausted".into(),
                         )
                     })?;
-            }
-            if let Some(change) = input.permissions {
-                if change.settings.access != configuration.permissions.access {
-                    configuration.native_access_before_external = None;
-                }
-                configuration.permissions = change.settings;
             }
             Ok(())
         })

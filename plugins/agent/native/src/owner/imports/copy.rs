@@ -230,6 +230,8 @@ impl Owner {
             labels,
             workspace: binding,
             permissions,
+            host_capabilities: Default::default(),
+            host_capability_ceiling: None,
             native_access_before_external,
             boundary_revision: 0,
         };

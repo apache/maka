@@ -100,11 +100,13 @@ export type RuntimeProtocol =
   | ExecutorSetupResult
   | ExecutorSetupProgress
   | ComputerConfiguration
-  | ComputerEvaluate
-  | ComputerReplState
-  | ComputerResult
+  | DesktopRequest
+  | BrowserRequest
+  | ComputerReply
   | ComputerWatchStage
   | ComputerStageSnapshot
+  | HostCapabilities
+  | DecisionPolicy
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -740,10 +742,6 @@ export type McpTransport =
         [k: string]: string | undefined;
       };
     };
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentWorkspaceAccess = 'read_only' | 'workspace_write' | 'danger_full_access';
 export type AgentToolInput = ('json' | 'skill' | 'web') | 'shell';
 export type AgentToolResult = 'json' | 'image' | 'computer';
@@ -1107,17 +1105,200 @@ export type ExecutorSetupProgress = {
  * Executables and transport addresses are exclusively Host configuration.
  */
 export type Desktop = 'auto' | 'local' | 'windows';
-export type ComputerReplState = 'fresh' | 'ready' | 'reset_required';
-export type ComputerResult =
+export type DesktopTarget =
+  | string
   | {
-      kind: 'completed';
-      artifact: string;
-      state: ComputerReplState;
+      app?: string | null;
+      windowId?: number | null;
+    };
+export type DesktopStep =
+  | {
+      op: 'apps';
     }
   | {
-      kind: 'failed';
-      message: string;
-      state: ComputerReplState;
+      op: 'windows';
+    }
+  | {
+      op: 'open';
+      app: string;
+    }
+  | {
+      op: 'observe';
+      include?: DesktopObserve;
+    }
+  | {
+      op: 'click';
+      target: ComputerTarget;
+      button?: ComputerButton;
+      count?: number | null;
+    }
+  | {
+      op: 'type';
+      text: string;
+      target?: ComputerTarget | null;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  | {
+      op: 'press';
+      keys: string;
+      durationMs?: number | null;
+    }
+  | {
+      op: 'hold';
+      target: string;
+    }
+  | {
+      op: 'release';
+      target: string;
+    }
+  | {
+      op: 'scroll';
+      dx?: number;
+      dy: number;
+      target?: ComputerTarget | null;
+    }
+  | {
+      op: 'drag';
+      from: ComputerTarget;
+      to: ComputerTarget;
+    }
+  | {
+      op: 'inspect';
+      /**
+       * @minItems 4
+       * @maxItems 4
+       */
+      rect: [number, number, number, number];
+    }
+  | {
+      op: 'wait';
+      ms: number;
+    };
+export type DesktopObserve = 'auto' | 'screenshot' | 'ax' | 'both' | 'none';
+export type ComputerTarget = string | [number, number];
+export type ComputerButton = 'left' | 'middle' | 'right';
+export type BrowserStep =
+  | {
+      op: 'tabs';
+      action?: ComputerTabs;
+      tab?: string | null;
+    }
+  | {
+      op: 'open';
+      url: string;
+    }
+  | {
+      op: 'navigate';
+      url: string;
+    }
+  | {
+      op: 'observe';
+      include?: BrowserInclude;
+    }
+  | {
+      op: 'click';
+      target: ComputerTarget;
+      button?: ComputerButton;
+      count?: number | null;
+    }
+  | {
+      op: 'type';
+      text: string;
+      target?: ComputerTarget | null;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  | {
+      op: 'press';
+      keys: string;
+      durationMs?: number | null;
+    }
+  | {
+      op: 'hold';
+      target: string;
+    }
+  | {
+      op: 'release';
+      target: string;
+    }
+  | {
+      op: 'scroll';
+      dx?: number;
+      dy: number;
+      target?: ComputerTarget | null;
+    }
+  | {
+      op: 'drag';
+      from: ComputerTarget;
+      to: ComputerTarget;
+    }
+  | {
+      op: 'inspect';
+      /**
+       * @minItems 4
+       * @maxItems 4
+       */
+      rect: [number, number, number, number];
+    }
+  | {
+      op: 'wait';
+      ms: number;
+    }
+  | {
+      op: 'eval_js';
+      script: string;
+    }
+  | {
+      op: 'upload';
+      target: ComputerTarget;
+      paths: string[];
+    }
+  | {
+      op: 'download';
+      target: ComputerTarget;
+      timeoutMs?: number | null;
+    };
+export type ComputerTabs = 'list' | 'attach' | 'release';
+export type BrowserInclude = 'auto' | 'screenshot' | 'dom' | 'both' | 'none';
+export type ComputerElement =
+  | {
+      id: string;
+      role: string;
+      name: string;
+      /**
+       * @minItems 2
+       * @maxItems 2
+       */
+      point: [number, number];
+    }
+  | {
+      role: string;
+      name: string;
+      type: string;
+    };
+export type ImageDetail = 'auto' | 'low' | 'high' | 'original';
+/**
+ * Canonical references; client admission must reject host-owned Session context.
+ */
+export type StorageRef =
+  | {
+      kind: 'session_context';
+      sessionId: string;
+      refId: string;
+    }
+  | {
+      kind: 'session_file';
+      sessionId: string;
+      relativePath: string;
+    }
+  | {
+      kind: 'workspace_file';
+      relativePath: string;
+    }
+  | {
+      kind: 'external_file';
+      absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
 export type ComputerPresentationResult =
@@ -3758,7 +3939,6 @@ export type AgentInteractionKind =
   | 'permissions'
   | 'form'
   | 'client_capability'
-  | 'computer_app'
   | 'system_permission';
 export type InteractionAnswer =
   | {
@@ -3802,13 +3982,6 @@ export type InteractionAnswer =
       decision: Decision;
     }
   | {
-      kind: 'computer_app';
-      decision: ComputerAppDecision;
-    }
-  | {
-      kind: 'computer_app_cancel';
-    }
-  | {
       kind: 'system_permission_cancel';
     };
 export type Decision = 'allow' | 'deny';
@@ -3827,7 +4000,6 @@ export type PermissionDecision =
  */
 export type PermissionScope = 'once' | 'run' | 'session';
 export type FormValue = string | number | boolean | string[];
-export type ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
 export type AgentInteractionResult =
   | {
       kind: 'recorded';
@@ -3885,14 +4057,9 @@ export type InteractionRequest =
       basis?: PermissionBasis | null;
     }
   | {
-      kind: 'computer_app';
+      kind: 'historical';
       toolUseId: string;
-      nativeOperationId: string;
-      target: GrantTarget;
-      basis: PermissionBasis;
-      display: ComputerAppDisplay;
-      allowAlways: boolean;
-      authorityRevision: number;
+      summary: string;
     }
   | {
       kind: 'system_permission';
@@ -3924,10 +4091,6 @@ export type SessionApprovalAnswer =
   | {
       kind: 'client_capability';
       decision: ApprovalAllow;
-    }
-  | {
-      kind: 'computer_app';
-      decision: ComputerAppApproval;
     };
 export type ApprovalAllow = 'allow';
 export type PermissionApproval = {
@@ -3935,7 +4098,6 @@ export type PermissionApproval = {
   permissions: Permissions;
   scope: PermissionScope;
 };
-export type ComputerAppApproval = 'once' | 'session' | 'always';
 export type AuthorizationObligation =
   | {
       kind: 'external';
@@ -4006,7 +4168,7 @@ export type FormField1 =
     };
 export type FormFormat = 'email' | 'uri' | 'date' | 'date-time';
 export type GrantCapability =
-  | ('browser' | 'computer_use' | 'computer_audio' | 'desktop_mcp' | 'mcp')
+  | ('browser' | 'computer_audio' | 'desktop_mcp' | 'mcp')
   | 'browser_download'
   | 'browser_history'
   | 'browser_upload';
@@ -4027,14 +4189,7 @@ export type GrantScope =
       kind: 'mcp_tool';
       serverId: string;
       toolName: string;
-    }
-  | {
-      kind: 'computer_app';
-      platform: ComputerAppPlatform;
-      applicationId: string;
     };
-export type ComputerAppPlatform = 'macos' | 'windows';
-export type ComputerAppRisk = 'low' | 'high';
 /**
  * A macOS privacy grant (TCC) that the Host process itself needs before native
  * Computer Use can run. This is operating-system state the user changes in
@@ -4089,8 +4244,8 @@ export type InteractionOutcome =
       committedAt: number;
     }
   | {
-      kind: 'computer_app_decision';
-      decision: ComputerAppDecision;
+      kind: 'historical_decision';
+      decision: string;
       committedAt: number;
     }
   | {
@@ -4794,10 +4949,6 @@ export type AgentDeliveryPage =
   | {
       kind: 'interactions';
       pending: AgentPendingInteractions;
-    }
-  | {
-      kind: 'computer_apps';
-      apps: AgentComputerApps;
     };
 /**
  * Current display material, independent of the durable Events cursor.
@@ -5303,7 +5454,6 @@ export type AgentToolImageFrame =
       kind: 'complete';
       detail?: ImageDetail | null;
     };
-export type ImageDetail = 'auto' | 'low' | 'high' | 'original';
 export type AgentToolImagePage = {
   kind: 'ready';
   through: number;
@@ -6769,17 +6919,65 @@ export interface ComputerBrowserPreparationHeader {
    */
   value: string;
 }
-export interface ComputerEvaluate {
-  code: string;
+export interface DesktopRequest {
+  target?: DesktopTarget | null;
+  observation?: string | null;
   /**
-   * Execution budget. Trusted consent and macOS/Windows native waits pause it.
-   * Ordinary asynchronous waits remain charged. Interrupted REPLs require reset.
+   * @maxItems 6
    */
-  timeout_ms?: number;
+  steps?:
+    | []
+    | [DesktopStep]
+    | [DesktopStep, DesktopStep]
+    | [DesktopStep, DesktopStep, DesktopStep]
+    | [DesktopStep, DesktopStep, DesktopStep, DesktopStep]
+    | [DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep]
+    | [DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep];
+  observe?: DesktopObserve;
+}
+export interface BrowserRequest {
+  tab?: string | null;
+  observation?: string | null;
   /**
-   * Short, user-facing description of this call, in the user’s language.
+   * @maxItems 6
    */
-  title?: string | null;
+  steps?:
+    | []
+    | [BrowserStep]
+    | [BrowserStep, BrowserStep]
+    | [BrowserStep, BrowserStep, BrowserStep]
+    | [BrowserStep, BrowserStep, BrowserStep, BrowserStep]
+    | [BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep]
+    | [BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep];
+  observe?: BrowserInclude;
+}
+export interface ComputerReply {
+  target?: string | null;
+  observation?: string | null;
+  executed: number;
+  stop?: ComputerStop | null;
+  unknownStep?: number | null;
+  elements: ComputerElement[];
+  frame?: ComputerFrame | null;
+  results: unknown[];
+  error?: string | null;
+}
+export interface ComputerStop {
+  reason: string;
+  nextStep: number;
+}
+export interface ComputerFrame {
+  width: number;
+  height: number;
+  image: ImageOutput;
+}
+/**
+ * Host-issued image evidence keeps bytes out of the canonical execution log.
+ */
+export interface ImageOutput {
+  detail?: ImageDetail | null;
+  mimeType: string;
+  ref: StorageRef;
 }
 export interface ComputerWatchStage {
   sessionId: string;
@@ -6790,12 +6988,23 @@ export interface ComputerStageSnapshot {
   revision: number;
   targets: ComputerStageTarget[];
   activeTargetId?: string | null;
+  phase?: 'idle' | 'live' | 'finished' | 'stopped' | null;
+  mode?: 'background' | 'browser' | 'drive' | null;
 }
 export interface ComputerStageTarget {
   id: string;
   revision: number;
   title: string;
   kind: ComputerStageTargetKind;
+}
+export interface HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
+export interface DecisionPolicy {
+  recommendTools: boolean;
+  recommendSkills: boolean;
+  computerRisk: boolean;
 }
 export interface ComputerWatchFrames {
   sessionId: string;
@@ -7243,10 +7452,6 @@ export interface ShellPolicy {
   preference: ShellPreference;
   executable: string;
   titles: boolean;
-}
-export interface DecisionPolicy {
-  recommendTools: boolean;
-  recommendSkills: boolean;
 }
 export interface PromptTemplate {
   id: string;
@@ -8225,6 +8430,8 @@ export interface MemoryMetadata {
   temporal: MemoryTemporal;
 }
 export interface AgentSession {
+  hostCapabilities?: HostCapabilities;
+  hostCapabilityCeiling?: HostCapabilities | null;
   incognito?: boolean;
   kind: AgentSessionKind;
   appliedRole?: AppliedRole | null;
@@ -8459,6 +8666,10 @@ export interface AgentProjectLocation {
   project: AgentProject | null;
 }
 export interface AgentFork {
+  /**
+   * Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+   */
+  hostCapabilities?: HostCapabilities;
   sessionId: string;
   expectedRevision: number;
   position: AgentForkPosition;
@@ -8489,6 +8700,7 @@ export interface AgentDirectory {
   path: string;
 }
 export interface AgentMetadata {
+  hostCapabilities?: HostCapabilities | null;
   /**
    * Omission preserves the conversation's position in the catalog.
    */
@@ -8813,12 +9025,6 @@ export interface GrantTarget {
   capability: GrantCapability;
   scope: GrantScope;
   [k: string]: unknown | undefined;
-}
-export interface ComputerAppDisplay {
-  name: string;
-  appPath: string;
-  risk?: ComputerAppRisk | null;
-  warning?: string | null;
 }
 export interface SystemPermissionApplicationLocation {
   fileUrl: string;
@@ -9321,19 +9527,6 @@ export interface AgentQueueEntry {
   messageId: string;
   kind: AgentQueueKind;
   preview: string;
-}
-export interface AgentComputerApps {
-  entries: AgentComputerAppActivityState[];
-}
-export interface AgentComputerAppActivityState {
-  activity: ComputerAppActivity;
-  stopped: boolean;
-}
-export interface ComputerAppActivity {
-  execution: ExecutionIdentity;
-  operationId: string;
-  target: GrantTarget;
-  display: ComputerAppDisplay;
 }
 export interface AgentQueueMessage {
   sessionId: string;

@@ -1180,10 +1180,6 @@ export type AgentListRootSessionsOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentListRootSessionsOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentListRootSessionsOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -2260,10 +2256,6 @@ export type AgentRespondBotChoiceOutput_AgentSendRejection =
   | 'skills_unavailable'
   | 'turn_stopped'
   | 'original_operation_unsettled';
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentRestoreSessionCheckpointInput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -2802,10 +2794,6 @@ export type AgentSaveRoleOutput_RoleAvailability =
 export type AgentSessionCheckpointRestoreReceiptInput_InstanceId = string[];
 export type AgentSessionCheckpointRestoreReceiptInput_Transport = 'local' | 'remote';
 export type AgentSessionCheckpointRestoreReceiptInput_RecoveryProtocol = 'journal_v1';
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionCheckpointRestoreReceiptInput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -2997,10 +2985,6 @@ export type AgentSessionListOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentSessionListOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionListOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -3140,10 +3124,6 @@ export type AgentSessionManageOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentSessionManageOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionManageOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -3540,10 +3520,6 @@ export type AgentSessionReadOutput_ThinkingLevel =
  * Runtime-native effort, not a Host model's closed reasoning enum.
  */
 export type AgentSessionReadOutput_ExecutorEffort = string;
-/**
- * Session sandbox policy. Full access disables isolation and permits Computer Use
- * without additional application, browser or audio consent.
- */
 export type AgentSessionReadOutput_AgentWorkspaceAccess =
   | 'read_only'
   | 'workspace_write'
@@ -3605,14 +3581,9 @@ export type AgentSessionReadOutput_InteractionRequest =
       basis?: AgentSessionReadOutput_PermissionBasis | null;
     }
   | {
-      kind: 'computer_app';
+      kind: 'historical';
       toolUseId: string;
-      nativeOperationId: string;
-      target: AgentSessionReadOutput_GrantTarget;
-      basis: AgentSessionReadOutput_PermissionBasis;
-      display: AgentSessionReadOutput_ComputerAppDisplay;
-      allowAlways: boolean;
-      authorityRevision: number;
+      summary: string;
     }
   | {
       kind: 'system_permission';
@@ -3647,10 +3618,6 @@ export type AgentSessionReadOutput_SessionApprovalAnswer =
   | {
       kind: 'client_capability';
       decision: AgentSessionReadOutput_ApprovalAllow;
-    }
-  | {
-      kind: 'computer_app';
-      decision: AgentSessionReadOutput_ComputerAppApproval;
     };
 export type AgentSessionReadOutput_ApprovalAllow = 'allow';
 export type AgentSessionReadOutput_PermissionApproval = {
@@ -3675,7 +3642,6 @@ export type AgentSessionReadOutput_Network =
  * not authority inferred from a command string or a plugin-supplied Session ID.
  */
 export type AgentSessionReadOutput_PermissionScope = 'once' | 'run' | 'session';
-export type AgentSessionReadOutput_ComputerAppApproval = 'once' | 'session' | 'always';
 export type AgentSessionReadOutput_AuthorizationObligation =
   | {
       kind: 'external';
@@ -3749,7 +3715,7 @@ export type AgentSessionReadOutput_FormField1 =
     };
 export type AgentSessionReadOutput_FormFormat = 'email' | 'uri' | 'date' | 'date-time';
 export type AgentSessionReadOutput_GrantCapability =
-  | ('browser' | 'computer_use' | 'computer_audio' | 'desktop_mcp' | 'mcp')
+  | ('browser' | 'computer_audio' | 'desktop_mcp' | 'mcp')
   | 'browser_download'
   | 'browser_history'
   | 'browser_upload';
@@ -3770,14 +3736,7 @@ export type AgentSessionReadOutput_GrantScope =
       kind: 'mcp_tool';
       serverId: string;
       toolName: string;
-    }
-  | {
-      kind: 'computer_app';
-      platform: AgentSessionReadOutput_ComputerAppPlatform;
-      applicationId: string;
     };
-export type AgentSessionReadOutput_ComputerAppPlatform = 'macos' | 'windows';
-export type AgentSessionReadOutput_ComputerAppRisk = 'low' | 'high';
 /**
  * A macOS privacy grant (TCC) that the Host process itself needs before native
  * Computer Use can run. This is operating-system state the user changes in
@@ -3832,8 +3791,8 @@ export type AgentSessionReadOutput_InteractionOutcome =
       committedAt: number;
     }
   | {
-      kind: 'computer_app_decision';
-      decision: AgentSessionReadOutput_ComputerAppDecision;
+      kind: 'historical_decision';
+      decision: string;
       committedAt: number;
     }
   | {
@@ -3856,7 +3815,6 @@ export type AgentSessionReadOutput_PermissionDecision =
       scope: AgentSessionReadOutput_PermissionScope;
     };
 export type AgentSessionReadOutput_FormValue = string | number | boolean | string[];
-export type AgentSessionReadOutput_ComputerAppDecision = 'once' | 'session' | 'always' | 'deny';
 export type AgentSessionReadOutput_ClosureReason =
   | 'steered'
   | 'run_stopped'
@@ -4722,6 +4680,7 @@ export interface ServiceMethods {
        * Lean agent-facing tool input for reading or managing file-driven Agent Roles.
        */
       input: {
+        hostCapabilityCeiling?: AgentAgentRoleInput_HostCapabilities | null;
         action: AgentAgentRoleInput_AgentRoleToolAction;
         slug?: AgentAgentRoleInput_RoleSlug | null;
         location?: AgentAgentRoleInput_RoleLocation | null;
@@ -5074,11 +5033,6 @@ export interface ServiceMethods {
         compactionPrompt: string;
         defaultCompactionPrompt: string;
       };
-    };
-    computerApps: {
-      mode: 'query';
-      input: Runtime.AgentSessionRead;
-      output: Runtime.AgentComputerApps;
     };
     context: {
       mode: 'query';
@@ -6661,6 +6615,7 @@ export interface ServiceMethods {
     saveRole: {
       mode: 'mutation';
       input: {
+        hostCapabilityCeiling?: AgentSaveRoleInput_HostCapabilities | null;
         slug: AgentSaveRoleInput_RoleSlug;
         location: AgentSaveRoleInput_RoleLocation;
         sessionId?: string | null;
@@ -6763,6 +6718,10 @@ export interface ServiceMethods {
     sessionCreate: {
       mode: 'mutation';
       input: {
+        /**
+         * Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+         */
+        hostCapabilities?: AgentSessionCreateInput_HostCapabilities;
         /**
          * Root that will own the new Session. Workspace paths are resolved there.
          */
@@ -7096,14 +7055,6 @@ export interface ServiceMethods {
     stop: {
       mode: 'mutation';
       input: Runtime.AgentStop;
-      output: Runtime.AgentStopped;
-    };
-    stopComputerApp: {
-      mode: 'mutation';
-      input: {
-        sessionId: string;
-        operationId: string;
-      };
       output: Runtime.AgentStopped;
     };
     submitMessage: {
@@ -8931,10 +8882,15 @@ export interface ServiceMethods {
     };
   };
   workspaceComputer: {
-    evaluate: {
+    browser: {
       mode: 'mutation';
-      input: Runtime.ComputerEvaluate;
-      output: Runtime.ComputerResult;
+      input: Runtime.BrowserRequest;
+      output: Runtime.ComputerReply;
+    };
+    desktop: {
+      mode: 'mutation';
+      input: Runtime.DesktopRequest;
+      output: Runtime.ComputerReply;
     };
     presentTarget: {
       mode: 'mutation';
@@ -8945,16 +8901,6 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.ComputerReadFrame;
       output: Runtime.ComputerFrameResult;
-    };
-    reset: {
-      mode: 'mutation';
-      input: {};
-      output: Runtime.ComputerResult;
-    };
-    state: {
-      mode: 'query';
-      input: {};
-      output: Runtime.ComputerReplState;
     };
     watchFrames: {
       mode: 'subscription';
@@ -9042,6 +8988,10 @@ export interface ServiceMethods {
     };
   };
 }
+export interface AgentAgentRoleInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentAgentRoleInput_AgentExecutorSelection {
   executor: string;
   settings: AgentAgentRoleInput_ExecutorSettings;
@@ -9055,6 +9005,7 @@ export interface AgentAgentRoleInput_ExecutorSettings {
   runtime?: string | null;
 }
 export interface AgentAgentRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentAgentRoleOutput_HostCapabilities | null;
   slug: AgentAgentRoleOutput_RoleSlug;
   location: AgentAgentRoleOutput_RoleLocation;
   scope: AgentAgentRoleOutput_RoleScope;
@@ -9069,6 +9020,10 @@ export interface AgentAgentRoleOutput_RoleSummary {
   skills?: string[];
   availability: AgentAgentRoleOutput_RoleAvailability;
   overridden?: boolean;
+}
+export interface AgentAgentRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentAgentRoleOutput_AgentExecutorSelection {
   executor: string;
@@ -9497,6 +9452,7 @@ export interface AgentDeleteRoleOutput_RoleDetail {
   digest: string;
 }
 export interface AgentDeleteRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentDeleteRoleOutput_HostCapabilities | null;
   slug: AgentDeleteRoleOutput_RoleSlug;
   location: AgentDeleteRoleOutput_RoleLocation;
   scope: AgentDeleteRoleOutput_RoleScope;
@@ -9511,6 +9467,10 @@ export interface AgentDeleteRoleOutput_RoleSummary {
   skills?: string[];
   availability: AgentDeleteRoleOutput_RoleAvailability;
   overridden?: boolean;
+}
+export interface AgentDeleteRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentDeleteRoleOutput_AgentExecutorSelection {
   executor: string;
@@ -9543,6 +9503,10 @@ export interface AgentDeliverRootOperationInput_Operation {
 }
 export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
   /**
+   * Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+   */
+  hostCapabilities?: AgentDeliverRootOperationInput_HostCapabilities;
+  /**
    * Root that will own the new Session. Workspace paths are resolved there.
    */
   targetRoot?: string | null;
@@ -9571,6 +9535,10 @@ export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
    * Seed the new conversation from an existing Session prefix instead of starting empty.
    */
   forkFrom?: AgentDeliverRootOperationInput_AgentSessionForkFrom | null;
+}
+export interface AgentDeliverRootOperationInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentDeliverRootOperationInput_AgentExecutorSelection {
   executor: string;
@@ -10019,6 +9987,7 @@ export interface AgentHostPermissionsOutput_HostGrantState {
   state: AgentHostPermissionsOutput_HostPermissionState;
 }
 export interface AgentListRootSessionsOutput_AgentSessionSummary {
+  hostCapabilities?: AgentListRootSessionsOutput_HostCapabilities;
   id: string;
   kind: AgentListRootSessionsOutput_AgentSessionKind;
   title: string;
@@ -10036,6 +10005,10 @@ export interface AgentListRootSessionsOutput_AgentSessionSummary {
   archived: boolean;
   revision: number;
   updatedAt: number;
+}
+export interface AgentListRootSessionsOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentListRootSessionsOutput_AgentExecutorSelection {
   executor: string;
@@ -10629,6 +10602,7 @@ export interface AgentRoleOutput_RoleDetail {
   digest: string;
 }
 export interface AgentRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentRoleOutput_HostCapabilities | null;
   slug: AgentRoleOutput_RoleSlug;
   location: AgentRoleOutput_RoleLocation;
   scope: AgentRoleOutput_RoleScope;
@@ -10643,6 +10617,10 @@ export interface AgentRoleOutput_RoleSummary {
   skills?: string[];
   availability: AgentRoleOutput_RoleAvailability;
   overridden?: boolean;
+}
+export interface AgentRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentRoleOutput_AgentExecutorSelection {
   executor: string;
@@ -10667,6 +10645,7 @@ export interface AgentRoleOutput_RoleBackendDisplay {
   backend?: AgentRoleOutput_AgentBackendPreference | null;
 }
 export interface AgentRolesOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentRolesOutput_HostCapabilities | null;
   slug: AgentRolesOutput_RoleSlug;
   location: AgentRolesOutput_RoleLocation;
   scope: AgentRolesOutput_RoleScope;
@@ -10681,6 +10660,10 @@ export interface AgentRolesOutput_RoleSummary {
   skills?: string[];
   availability: AgentRolesOutput_RoleAvailability;
   overridden?: boolean;
+}
+export interface AgentRolesOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentRolesOutput_AgentExecutorSelection {
   executor: string;
@@ -10775,6 +10758,10 @@ export interface AgentSaveGitHubTokenOutput_AgentGitHubAuthStatus {
   authenticated: boolean;
   tokenSource: AgentSaveGitHubTokenOutput_AgentGitHubTokenSource | null;
 }
+export interface AgentSaveRoleInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentSaveRoleInput_AgentExecutorSelection {
   executor: string;
   settings: AgentSaveRoleInput_ExecutorSettings;
@@ -10793,6 +10780,7 @@ export interface AgentSaveRoleOutput_RoleDetail {
   digest: string;
 }
 export interface AgentSaveRoleOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentSaveRoleOutput_HostCapabilities | null;
   slug: AgentSaveRoleOutput_RoleSlug;
   location: AgentSaveRoleOutput_RoleLocation;
   scope: AgentSaveRoleOutput_RoleScope;
@@ -10807,6 +10795,10 @@ export interface AgentSaveRoleOutput_RoleSummary {
   skills?: string[];
   availability: AgentSaveRoleOutput_RoleAvailability;
   overridden?: boolean;
+}
+export interface AgentSaveRoleOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentSaveRoleOutput_AgentExecutorSelection {
   executor: string;
@@ -10943,6 +10935,10 @@ export interface AgentSessionCheckpointRestoreReceiptOutput_AgentCheckpointWorks
   warning: AgentSessionCheckpointRestoreReceiptOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentSessionCheckpointRestoreReceiptOutput_AgentHistoryCheckpointObject;
 }
+export interface AgentSessionCreateInput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
+}
 export interface AgentSessionCreateInput_AgentExecutorSelection {
   executor: string;
   settings: AgentSessionCreateInput_ExecutorSettings;
@@ -10970,6 +10966,7 @@ export interface AgentSessionGroupsOutput_AgentSessionGroup {
   updatedAt: number;
 }
 export interface AgentSessionListOutput_AgentSessionSummary {
+  hostCapabilities?: AgentSessionListOutput_HostCapabilities;
   id: string;
   kind: AgentSessionListOutput_AgentSessionKind;
   title: string;
@@ -10987,6 +10984,10 @@ export interface AgentSessionListOutput_AgentSessionSummary {
   archived: boolean;
   revision: number;
   updatedAt: number;
+}
+export interface AgentSessionListOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentSessionListOutput_AgentExecutorSelection {
   executor: string;
@@ -11019,6 +11020,7 @@ export interface AgentSessionManageInput_ModelSelection {
   [k: string]: unknown | undefined;
 }
 export interface AgentSessionManageOutput_AgentSessionSummary {
+  hostCapabilities?: AgentSessionManageOutput_HostCapabilities;
   id: string;
   kind: AgentSessionManageOutput_AgentSessionKind;
   title: string;
@@ -11036,6 +11038,10 @@ export interface AgentSessionManageOutput_AgentSessionSummary {
   archived: boolean;
   revision: number;
   updatedAt: number;
+}
+export interface AgentSessionManageOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentSessionManageOutput_AgentExecutorSelection {
   executor: string;
@@ -11160,6 +11166,7 @@ export interface AgentSessionReadInput_AgentSessionRowLookup {
   field?: AgentSessionReadInput_HistoryField;
 }
 export interface AgentSessionReadOutput_AgentSessionSummary {
+  hostCapabilities?: AgentSessionReadOutput_HostCapabilities;
   id: string;
   kind: AgentSessionReadOutput_AgentSessionKind;
   title: string;
@@ -11177,6 +11184,10 @@ export interface AgentSessionReadOutput_AgentSessionSummary {
   archived: boolean;
   revision: number;
   updatedAt: number;
+}
+export interface AgentSessionReadOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentSessionReadOutput_AgentExecutorSelection {
   executor: string;
@@ -11317,12 +11328,6 @@ export interface AgentSessionReadOutput_GrantTarget {
   capability: AgentSessionReadOutput_GrantCapability;
   scope: AgentSessionReadOutput_GrantScope;
   [k: string]: unknown | undefined;
-}
-export interface AgentSessionReadOutput_ComputerAppDisplay {
-  name: string;
-  appPath: string;
-  risk?: AgentSessionReadOutput_ComputerAppRisk | null;
-  warning?: string | null;
 }
 export interface AgentSessionReadOutput_SystemPermissionApplicationLocation {
   fileUrl: string;
@@ -11577,6 +11582,7 @@ export interface AgentWatchBotOutboxOutput_AgentBotChoiceOption {
   description?: string | null;
 }
 export interface AgentWatchRolesOutput_RoleSummary {
+  hostCapabilityCeiling?: AgentWatchRolesOutput_HostCapabilities | null;
   slug: AgentWatchRolesOutput_RoleSlug;
   location: AgentWatchRolesOutput_RoleLocation;
   scope: AgentWatchRolesOutput_RoleScope;
@@ -11591,6 +11597,10 @@ export interface AgentWatchRolesOutput_RoleSummary {
   skills?: string[];
   availability: AgentWatchRolesOutput_RoleAvailability;
   overridden?: boolean;
+}
+export interface AgentWatchRolesOutput_HostCapabilities {
+  desktop?: boolean;
+  browser?: boolean;
 }
 export interface AgentWatchRolesOutput_AgentExecutorSelection {
   executor: string;
@@ -11678,6 +11688,7 @@ export interface SettingsAssistantPreferencesOutput_ShellPolicy {
 export interface SettingsAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
+  computerRisk: boolean;
 }
 export interface SettingsAssistantPreferencesOutput_PromptTemplate {
   id: string;
@@ -12176,6 +12187,7 @@ export interface SettingsWatchAssistantPreferencesOutput_ShellPolicy {
 export interface SettingsWatchAssistantPreferencesOutput_DecisionPolicy {
   recommendTools: boolean;
   recommendSkills: boolean;
+  computerRisk: boolean;
 }
 export interface SettingsWatchAssistantPreferencesOutput_PromptTemplate {
   id: string;

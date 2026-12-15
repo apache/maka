@@ -70,9 +70,7 @@ import { Icon } from './Icon';
 import { CapabilityRequest, computerCapability } from './CapabilityRequest';
 import { SessionApprovalRequest, interactionPermissions } from './SessionApprovalRequest';
 import { FormRequest } from './FormRequest';
-import { ComputerAppRequest } from './ComputerAppRequest';
 import { SystemPermissionRequest } from './SystemPermissionRequest';
-import { computerAppOptions } from './interaction-computer-app';
 import {
   parseQuickToolsApprovalRows,
   parseQuickToolsBindingClientId,
@@ -191,18 +189,7 @@ export function interactionOutcomeSummary(outcome: InteractionOutcome): UiText {
       ? uiMessage('Capability allowed')
       : uiMessage('Capability denied');
   if (outcome.kind === 'system_permission_granted') return uiMessage('System permissions granted');
-  if (outcome.kind === 'computer_app_decision')
-    return outcome.decision === 'deny'
-      ? uiMessage('Application access denied')
-      : uiMessage('Application access allowed · {scope}', {
-          scope: uiMessage(
-            outcome.decision === 'once'
-              ? 'This call'
-              : outcome.decision === 'session'
-                ? 'This session'
-                : 'Always',
-          ),
-        });
+  if (outcome.kind === 'historical_decision') return outcome.decision;
   return uiMessage('Request closed · {reason}', { reason: outcome.reason.replaceAll('_', ' ') });
 }
 
@@ -289,10 +276,6 @@ export function InteractionComposer({
     const current = request();
     return current?.kind === 'client_capability' ? current : null;
   };
-  const computerAppRequest = () => {
-    const current = request();
-    return current?.kind === 'computer_app' ? current : null;
-  };
   const systemPermissionRequest = () => {
     const current = request();
     return current?.kind === 'system_permission' ? current : null;
@@ -328,8 +311,7 @@ export function InteractionComposer({
   });
   // A cancel answer has a kind of its own; it applies to its request kind.
   const cancels = (answer: InteractionAnswer) =>
-    (answer.kind === 'computer_app_cancel' && !!computerAppRequest()) ||
-    (answer.kind === 'system_permission_cancel' && !!systemPermissionRequest());
+    answer.kind === 'system_permission_cancel' && !!systemPermissionRequest();
   const sameRecord = (value: InteractionRecord | null | undefined) =>
     value?.execution.sessionId === sessionId && value?.requestId === requestId;
   const ownsAction = (owner: InteractionOwner) =>
@@ -343,7 +325,6 @@ export function InteractionComposer({
     approvalRequest() ||
     formRequest() ||
     capabilityRequest() ||
-    computerAppRequest() ||
     systemPermissionRequest()
       ? JSON.stringify(request())
       : null;
@@ -656,8 +637,6 @@ export function InteractionComposer({
       return form().answer;
     } else if (current.kind === 'client_capability' && computerCapability(current)) {
       return { kind: 'client_capability', decision: 'allow' };
-    } else if (current.kind === 'computer_app') {
-      return { kind: 'computer_app', decision: 'session' };
     }
     return null;
   };
@@ -682,7 +661,6 @@ export function InteractionComposer({
     if (kind === 'form') return { kind, action: 'decline' };
     if (kind === 'client_capability' && computerCapability(capabilityRequest()!))
       return { kind, decision: 'deny' };
-    if (kind === 'computer_app') return { kind, decision: 'deny' };
     return null;
   };
   const deny = () => {
@@ -708,18 +686,9 @@ export function InteractionComposer({
         'service_approval',
         'form',
         'client_capability',
-        'computer_app',
-        'computer_app_cancel',
         'system_permission_cancel',
       ].includes(answer.kind) &&
       rendered.requestJSON !== responseIdentity()
-    )
-      return;
-    if (
-      answer.kind === 'computer_app' &&
-      !computerAppOptions(computerAppRequest()!).some(
-        (option) => JSON.stringify(option.answer) === rendered.answerJSON,
-      )
     )
       return;
     if (
@@ -781,7 +750,7 @@ export function InteractionComposer({
           question: tr('A question for you'),
           form: tr('Form request'),
           client_capability: tr('Capability request'),
-          computer_app: tr('Application access request'),
+          historical: tr('Review request'),
           system_permission: tr('System permission request'),
         }[current.kind]
       : tr('Review request');
@@ -1327,9 +1296,6 @@ export function InteractionComposer({
                 <If when={request()?.kind === 'client_capability'}>
                   <CapabilityRequest request={capabilityRequest()!} sessionId={sessionId} />
                 </If>
-                <If when={computerAppRequest()}>
-                  <ComputerAppRequest request={computerAppRequest()!} />
-                </If>
                 <If when={systemPermissionRequest()}>
                   <SystemPermissionRequest
                     request={systemPermissionRequest()!}
@@ -1422,23 +1388,6 @@ export function InteractionComposer({
               gap: 8,
             }}
           >
-            <If when={computerAppRequest() && !record()?.outcome}>
-              <InteractionAction
-                label={tr('Cancel request')}
-                disabled={blocked()}
-                onPress={answerBinding({ kind: 'computer_app_cancel' })}
-              />
-              <Each of={computerAppOptions(computerAppRequest()!)}>
-                {(option) => (
-                  <InteractionAction
-                    label={renderText(option().label)}
-                    primary={option().answer.decision === 'session'}
-                    disabled={blocked()}
-                    onPress={answerBinding(option().answer)}
-                  />
-                )}
-              </Each>
-            </If>
             <If when={request()?.kind === 'form' && !record()?.outcome}>
               <InteractionAction
                 label={tr('Cancel request')}

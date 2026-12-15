@@ -19,20 +19,12 @@
 
 use super::*;
 use crate::preview::{
-    Capture, CaptureFuture, CapturedImage, ForegroundAuthority, PresentationArea,
-    PresentationFuture, PresentationResult, PreviewAuthority, PreviewKind, PreviewRegistry,
-    PreviewSubject,
+    Capture, CaptureFuture, ForegroundAuthority, PresentationArea, PresentationFuture,
+    PresentationResult, PreviewAuthority, PreviewKind, PreviewRegistry, PreviewSubject,
 };
 use std::sync::Arc;
 
 impl Browsers {
-    pub(crate) fn retire_browser_preview(&self, browser: &str, registry: &PreviewRegistry) {
-        for (handle, tab) in &self.targets {
-            if tab.provider.id() == browser {
-                registry.remove(self.epoch, handle);
-            }
-        }
-    }
     pub(crate) fn publish_preview(
         &self,
         handle: &str,
@@ -50,7 +42,7 @@ impl Browsers {
         registry.register(
             self.epoch,
             handle.to_owned(),
-            PreviewKind::Tab,
+            PreviewKind::Tab(proof.origin()),
             tab.info.url.clone(),
             Arc::new(BrowserCapture {
                 socket: connection.socket().clone(),
@@ -354,10 +346,10 @@ impl Capture for BrowserCapture {
             if data.len() > 44 * 1024 * 1024 {
                 return Err(failed("preview browser image exceeds byte limit"));
             }
-            base64::engine::general_purpose::STANDARD
+            let bytes = base64::engine::general_purpose::STANDARD
                 .decode(data)
-                .map(CapturedImage::Encoded)
-                .map_err(failed)
+                .map_err(failed)?;
+            crate::preview::normalize(bytes).await
         })
     }
 }

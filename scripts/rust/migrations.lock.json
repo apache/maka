@@ -397,6 +397,10 @@
       "plugins/agent/state/migrations/0100_catalog_sort_projection.sql": {
         "version": 100,
         "sha384": "e1b08289a62ba38c7a8bec4cef7c31d66209b121842a4fb885f46515086e04b805d0113e8c565c873d7a278922883b93"
+      },
+      "plugins/agent/state/migrations/0101_computer_capabilities.sql": {
+        "version": 101,
+        "sha384": "3f2b959aef06698744802e11475ebfde6cd60ec557ea38deac95c1401bbb28e86dc8844bdaf4f8210f1802a5b1924d4d"
       }
     },
     "checkpoint-repository": {
@@ -473,6 +477,10 @@
       "plugins/settings/store/migrations/0014_channel_outbox_recipient_seq.sql": {
         "version": 14,
         "sha384": "7f85161333c123b51fb6be9d9a218909e7b911520456c772b313043dd17b031307feb4751da6831e431edf7927832020"
+      },
+      "plugins/settings/store/migrations/0015_computer_risk.sql": {
+        "version": 15,
+        "sha384": "a7db84ac1fcc5ff4928703a03f3e854d68d2f5de9d3ed2cb77067e5cc7823ca9b90d4d0e8d9b2b3830fca76d283f4519"
       }
     },
     "deployment": {

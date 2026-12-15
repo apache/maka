@@ -26,42 +26,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "ComputerEvaluate")]
-#[serde(deny_unknown_fields)]
-pub struct Evaluate {
-    pub code: String,
-    /// Execution budget. Trusted consent and macOS/Windows native waits pause it.
-    /// Ordinary asynchronous waits remain charged. Interrupted REPLs require reset.
-    #[serde(default = "default_timeout")]
-    #[schemars(range(min = 1))]
-    pub timeout_ms: u64,
-    /// Short, user-facing description of this call, in the user’s language.
-    pub title: Option<String>,
-}
-fn default_timeout() -> u64 {
-    30_000
-}
-
+mod steps;
+pub use steps::*;
 pub fn validate(name: &str, input: &Value) -> Result<(), String> {
-    match name {
-        "cua_repl" => {
-            let input: Evaluate =
-                serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
-            if input.timeout_ms == 0
-                || std::time::Instant::now()
-                    .checked_add(std::time::Duration::from_millis(input.timeout_ms))
-                    .is_none()
-            {
-                return Err("Cua timeout_ms must be positive and representable".into());
-            }
-            Ok(())
-        }
-        "cua_reset" if input.as_object().is_some_and(|v| v.is_empty()) => Ok(()),
-        _ => Err("unknown Computer Use tool or invalid input".into()),
+    let count = match name {
+        "Desktop" => serde_json::from_value::<DesktopRequest>(input.clone())
+            .map_err(|e| e.to_string())?
+            .steps
+            .len(),
+        "Browser" => serde_json::from_value::<BrowserRequest>(input.clone())
+            .map_err(|e| e.to_string())?
+            .steps
+            .len(),
+        _ => return Err("Unknown computer tool".into()),
+    };
+    if count > 6 {
+        return Err("At most six steps per batch".into());
     }
+    Ok(())
 }
-
 pub const IMPLEMENTATION: &str = "maka.workspace.computer";
 pub const EXPORT: &str = "computer";
 
@@ -134,39 +117,14 @@ pub struct BrowserPreparationHeader {
     pub value: String,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[schemars(rename = "ComputerReplState")]
-pub enum ReplState {
-    Fresh,
-    Ready,
-    ResetRequired,
-}
-
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-#[schemars(rename = "ComputerResult")]
-pub enum ResultValue {
-    /// Immutable output in this original invocation's Session/Turn. The explicit
-    /// Agent output projection consumes it; the identifier is not a read grant.
-    Completed {
-        artifact: String,
-        state: ReplState,
-    },
-    Failed {
-        message: String,
-        state: ReplState,
-    },
-}
-
 pub fn target() -> maka_agent_facts::interaction::GrantTarget {
     use maka_agent_facts::interaction::{GrantCapability, GrantScope, GrantTarget};
     GrantTarget {
         provider_id: "maka_workspace_computer".into(),
         contract_id: "maka_workspace_computer_v1".into(),
         server_id: "maka_workspace_computer".into(),
-        tool_name: "cua_repl".into(),
-        capability: GrantCapability::ComputerUse,
+        tool_name: "Browser".into(),
+        capability: GrantCapability::Browser,
         scope: GrantScope::Capability {},
     }
 }
@@ -235,7 +193,6 @@ pub fn configuration_schema() -> Value {
     schemars::schema_for!(Configuration).into()
 }
 pub fn contract() -> Contract {
-    let empty = serde_json::json!({"type":"object","properties":{},"additionalProperties":false});
     Contract {
         name: "maka.workspace.Computer".into(),
         version: 1,
@@ -249,36 +206,8 @@ pub fn contract() -> Contract {
                     "presentTarget",
                     MethodMode::Mutation,
                 ),
-                (
-                    "evaluate".into(),
-                    Method {
-                        mode: MethodMode::Mutation,
-                        input: schemars::schema_for!(Evaluate).into(),
-                        output: schemars::schema_for!(ResultValue).into(),
-                        progress: None,
-                        resources: BTreeMap::new(),
-                    },
-                ),
-                (
-                    "reset".into(),
-                    Method {
-                        mode: MethodMode::Mutation,
-                        input: empty.clone().into(),
-                        output: schemars::schema_for!(ResultValue).into(),
-                        progress: None,
-                        resources: BTreeMap::new(),
-                    },
-                ),
-                (
-                    "state".into(),
-                    Method {
-                        mode: MethodMode::Query,
-                        input: empty.clone().into(),
-                        output: schemars::schema_for!(ReplState).into(),
-                        progress: None,
-                        resources: BTreeMap::new(),
-                    },
-                ),
+                stage::method::<DesktopRequest, ComputerReply>("desktop", MethodMode::Mutation),
+                stage::method::<BrowserRequest, ComputerReply>("browser", MethodMode::Mutation),
             ]),
         },
     }

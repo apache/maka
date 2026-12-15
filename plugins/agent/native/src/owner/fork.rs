@@ -286,23 +286,30 @@ impl Owner {
         } else {
             self.mcp_projects.base_ready().await
         };
-        let (incognito, parent_session_id, tools, permissions, caller_fence) =
-            match self.agent_caller(scope).await? {
-                None => (
-                    parent.incognito,
-                    None,
-                    parent.tools,
-                    parent.permissions,
-                    None,
-                ),
-                Some(caller) => (
-                    parent.incognito || caller.incognito,
-                    Some(caller.session_id),
-                    intersect_tools(parent.tools, caller.tools),
-                    cap_permissions(parent.permissions, &caller.permissions),
-                    Some(caller.fence),
-                ),
-            };
+        let caller = self.agent_caller(scope).await?;
+        let ceiling = if self.store.checkpoint_execution().is_some() {
+            HostCapabilities::default()
+        } else {
+            caller.as_ref().map_or(parent.host_capabilities, |caller| {
+                parent.host_capabilities.intersect(caller.host_capabilities)
+            })
+        };
+        let (incognito, parent_session_id, tools, permissions, caller_fence) = match caller {
+            None => (
+                parent.incognito,
+                None,
+                parent.tools,
+                parent.permissions,
+                None,
+            ),
+            Some(caller) => (
+                parent.incognito || caller.incognito,
+                Some(caller.session_id),
+                intersect_tools(parent.tools, caller.tools),
+                cap_permissions(parent.permissions, &caller.permissions),
+                Some(caller.fence),
+            ),
+        };
         let tools = tools.map(|names| {
             names
                 .into_iter()
@@ -341,6 +348,8 @@ impl Owner {
             labels: input.labels,
             workspace,
             permissions,
+            host_capabilities: input.host_capabilities.intersect(ceiling),
+            host_capability_ceiling: Some(ceiling),
             native_access_before_external,
             boundary_revision: 0,
         };

@@ -17,9 +17,7 @@
  * under the License.
  */
 
-// Fixed projection called on the existing injected utility object. DOM handles
-// live only in the caller's CDP object group; stable references belong to Tab.
-function visibleDom(request) {
+function visibleDom(request, protectedInput) {
   const view = window.visualViewport;
   const viewport = view
     ? [view.offsetLeft, view.offsetTop, view.offsetLeft + view.width, view.offsetTop + view.height]
@@ -58,29 +56,9 @@ function visibleDom(request) {
     'tab',
     'textbox',
   ]);
-  const attributes = [
-    'aria-disabled',
-    'aria-label',
-    'contenteditable',
-    'href',
-    'name',
-    'placeholder',
-    'role',
-    'title',
-    'type',
-    'value',
-  ];
-  const booleans = ['checked', 'disabled', 'multiple', 'readonly', 'required', 'selected'];
   const omitted = new Set(['noscript', 'script', 'style', 'template']);
   const name = (element) => (element.localName || element.nodeName || '').toLowerCase();
   const space = (text) => text.replace(/\s+/g, ' ').trim();
-  const escape = (text) =>
-    text
-      .replace(/[\t\n\f\r]+/g, ' ')
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;');
   const rectangle = (element) => {
     const style = window.getComputedStyle(element);
     if (
@@ -156,30 +134,29 @@ function visibleDom(request) {
         frames.push({
           order: ordinal,
           element,
-          rect: bounds,
+          rect: [
+            bounds[0] + element.clientLeft, bounds[1] + element.clientTop,
+            bounds[2] - element.clientLeft, bounds[3] - element.clientTop,
+          ],
           size: [
             element.clientWidth > 0 ? element.clientWidth : bounds[2] - bounds[0],
             element.clientHeight > 0 ? element.clientHeight : bounds[3] - bounds[1],
           ],
         });
     }
-    if (interactive(element) && rectangle(element)) {
-      const values = [];
-      for (const attribute of attributes) {
-        if (attribute === 'value' && this.makaProtectedInput(element)) continue;
-        const value = element.getAttribute(attribute);
-        if (value !== null && value !== '') values.push(attribute + '="' + escape(value) + '"');
-      }
-      for (const attribute of booleans)
-        if (element.hasAttribute(attribute)) values.push(attribute + '="true"');
-      const label = text(element);
-      const prefix =
-        '<' + tag + ' node_id=__maka_dom_ref__' + (values.length ? ' ' + values.join(' ') : '');
-      const line = label ? prefix + '>' + escape(label) + '</' + tag + '>' : prefix + ' />';
-      const length = line.length + (items.length ? 1 : 0);
+    const rect = interactive(element) && rectangle(element);
+    if (rect) {
+      const role = element.getAttribute('role') || (tag === 'a' ? 'link' : tag);
+      const description = element.getAttribute('aria-label') || (!protectedInput(element) && text(element)) ||
+        element.getAttribute('placeholder') || element.getAttribute('title') || element.getAttribute('alt') || '';
+      const length = role.length + description.length;
       if (characters + length > request.maxChars) full = true;
       else {
-        items.push({ element, line, order: ordinal });
+        const point = [
+          (Math.max(rect[0], clip[0]) + Math.min(rect[2], clip[2])) / 2,
+          (Math.max(rect[1], clip[1]) + Math.min(rect[3], clip[3])) / 2,
+        ];
+        items.push({ element, role, name: description, point, order: ordinal });
         characters += length;
       }
     }

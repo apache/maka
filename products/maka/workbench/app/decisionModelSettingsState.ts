@@ -75,6 +75,7 @@ export function decisionProtocolPreset(protocol: DecisionsProtocol): DecisionPro
 const DEFAULT_DECISION_POLICY: DecisionPolicy = {
   recommendTools: true,
   recommendSkills: true,
+  computerRisk: false,
 };
 
 export function createDecisionModelSettings(

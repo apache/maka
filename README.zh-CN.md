@@ -62,7 +62,7 @@ cargo build --release --locked -p maka-cli -p maka-python-runtime
 
 无桌面环境的服务器可追加 `--no-default-features`，一并跳过依赖 X11 开发库的 Linux `native-desktop` Computer Use 特性。
 
-在 WSL 环境下，`just run` 默认不编译 Linux 本地 `native-desktop` 驱动，Computer Use 会桥接到宿主机 Windows 桌面。源码运行时需通过 `MAKA_CUA_WINDOWS_EXECUTABLE` 指定同版本 Windows `maka.exe` 的 WSL 绝对路径，详见 [Computer Use](platform/computer-use/README.zh-CN.md)。
+Desktop 操作目前需要 macOS。Browser 通过 CDP 或 Chrome 扩展连接，详见 [Computer Use](platform/computer-use/README.zh-CN.md)。
 
 ## 目录结构
 

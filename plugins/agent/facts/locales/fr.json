@@ -86,8 +86,7 @@
     "failed_turn_note_with_reason": "[Host] Ce tour a échoué et s'est arrêté ici : {reason}",
     "delegated_task_needs_attention": "Votre tâche déléguée (messageId: {message_id}) requiert votre attention et n'est pas terminée. Inspectez {instruction} dans les limites de votre autorité existante ; demandez à l'utilisateur si une intervention humaine est requise. Ne réexpédiez pas la tâche. Vous serez toujours notifié lorsqu'elle se terminera.",
     "delegated_task_ended": "Votre tâche déléguée (messageId: {message_id}) s'est terminée avec le statut {status}. Pour le contexte complet ou les sorties d'outils, appelez {read_uri} ou {session_read}.{inline_result}",
-    "operation_result_unknown": "Le résultat de l'opération est inconnu. Vérifiez l'état actuel et poursuivez à partir de là.",
-    "computer_repl_state_label": "État REPL"
+    "operation_result_unknown": "Le résultat de l'opération est inconnu. Vérifiez l'état actuel et poursuivez à partir de là."
   },
   "bot": {
     "list_separator": ", ",
@@ -149,7 +148,6 @@
     "run_script": "Exécuter le script",
     "stop_script": "Arrêter le script",
     "wait_script": "Attendre le script",
-    "reset_computer": "Réinitialiser la session ordinateur",
     "use_computer": "Utiliser l'ordinateur",
     "create_goal": "Créer un objectif · {objective}",
     "search_history": "Rechercher dans l'historique des conversations · {query}",
@@ -197,13 +195,11 @@
     "service_line": "Service : {tool} ({service}.{method})",
     "session_approval_line": "Demande de session enfant : {summary}",
     "capability_line": "Capacité : {summary}",
-    "app_line": "Application : {app}",
     "system_permission_line": "Autorisation système requise sur l'ordinateur : {grants} ({app}).",
     "form_notice": "Cette demande nécessite de remplir un formulaire dans l'application de bureau Maka.",
     "approval_options_basic": "Répondez avec :\n1 / allow - Autoriser\n2 / deny - Refuser",
     "approval_options_once_session": "Répondez avec :\n1 / allow - Autoriser une fois\n2 / deny - Refuser\n3 / session - Autoriser pour la session",
     "approval_options_run_session": "Répondez avec :\n1 / allow - Autoriser pour cette exécution\n2 / deny - Refuser\n3 / session - Autoriser pour la session",
-    "approval_options_app_always": "Répondez avec :\n1 / allow - Autoriser une fois\n2 / deny - Refuser\n3 / session - Autoriser pour la session\n4 / always - Toujours autoriser",
     "system_permission_footer": "Accordez cette autorisation dans Réglages Système macOS, ou répondez cancel pour annuler.",
     "question_footer_single": "Répondez par un numéro d'option (ex. 1) ou saisissez votre propre réponse.",
     "question_footer_multi": "Répondez sur {count} lignes (un numéro d'option ou une réponse par question).",
@@ -225,7 +221,6 @@
     "kind_approval": "Approbation",
     "kind_question": "Question",
     "kind_desktop": "Bureau",
-    "ambiguous_approval_always": "Commande d'approbation explicite non reconnue pour #{id}. Répondez avec 1 / allow, 2 / deny, 3 / session ou 4 / always.",
     "need_explicit_short_id": "Pour éviter toute erreur d'approbation, confirmez explicitement avec #{id} allow ou #{id} deny.",
     "question_footer_background": "Répondez avec #{id} suivi d'un numéro d'option ou d'une réponse (ex. #{id} 1 ou #{id} votre réponse)."
   }

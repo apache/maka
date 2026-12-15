@@ -38,8 +38,6 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/app/Bootstrap.tsx",
     "products/maka/workbench/app/ComputerPermissionSetupEntry.tsx",
     "products/maka/workbench/app/App.tsx",
-    "products/maka/workbench/app/ComputerAppControls.tsx",
-    "products/maka/workbench/app/ComputerAppRequest.tsx",
     "products/maka/workbench/app/CapabilityRequest.tsx",
     "products/maka/workbench/tests/fixtures/current-file-reveal.tsx",
     "products/maka/workbench/tests/fixtures/csv-table-viewer.tsx",
