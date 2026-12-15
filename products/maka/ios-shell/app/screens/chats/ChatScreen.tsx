@@ -25,6 +25,7 @@ import {
   fontScale,
   keyboardFrame,
   keymap,
+  lifecycle,
   List,
   platform,
   reduceMotion,
@@ -39,6 +40,7 @@ import {
   type InputRef,
   type JSX,
   type ListRef,
+  untracked,
 } from 'nsh';
 import { Input, MenuButton, NavPage, Sheet, TextView, type MenuButtonItem } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
@@ -61,6 +63,7 @@ import {
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
+import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { QuestionForm } from '../../ui/QuestionForm';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
 import {
@@ -98,12 +101,14 @@ import {
   hostStatusKind,
   hostStatusText,
   isHostConnected,
+  isPairingModalOpen,
   manualHostConnection,
   openChatLink,
   savedHosts,
   showToast,
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
+import { roomPlacement, roomVisitDestination } from '../../state/roomVisit';
 import { watchSideQuestions, type ScopedSession } from '../../state/sessions';
 import {
   createSideDraft,
@@ -129,6 +134,7 @@ import {
   isPreviewableImage,
   type DraftAttachment,
 } from '../../state/attachments';
+import { ReplyImagePreview } from './ReplyImagePreview';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal';
 import {
   AttachmentStrip,
@@ -138,6 +144,7 @@ import {
   attachmentPickerItems,
   attachmentStripReserve,
 } from './AttachmentStrip';
+import { DropHighlight, DropSheet } from './ChatDrop';
 import {
   formatInlineMention,
   roomMemberId,
@@ -185,6 +192,9 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
+import { createMessageSelection, unchanged } from './messageSelection';
+import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
+import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -465,8 +475,27 @@ function CollapsibleActivity(props: {
               </Text>
             }
           >
-            <ThinkingMark size={14} />
-            <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+            <ThinkingMark
+              size={20}
+              surface="inline-card"
+              state={() =>
+                props.live?.waiting
+                  ? 'waiting'
+                  : (props.live?.runningTools ?? 0) > 0
+                    ? 'working'
+                    : 'thinking'
+              }
+            />
+            <If
+              when={!props.live?.waiting}
+              else={
+                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                  {summaryText()}
+                </Text>
+              }
+            >
+              <ShimmerText text={summaryText()} style={type.footnote} surface="inline-card" />
+            </If>
           </If>
           <If when={canExpand()}>
             <Icon
@@ -518,16 +547,28 @@ function CollapsibleActivity(props: {
                   <>
                     <If when={thought()}>
                       {(thought) => (
-                        <Text
-                          style={{
-                            ...type.footnote,
-                            color: token('muted-foreground'),
-                            lineHeight: 19,
-                            minWidth: 0,
+                        <TextView
+                          markdown={thought().text}
+                          options={{
+                            streaming: Boolean(props.live),
+                            preserveLineBreaks: true,
                           }}
-                        >
-                          {thought().text}
-                        </Text>
+                          streamReveal={
+                            props.live ? { ...THINKING_STREAM_PRESET, active: true } : undefined
+                          }
+                          styles={{
+                            root: {
+                              ...type.footnote,
+                              color: token('muted-foreground'),
+                              lineHeight: 19,
+                            },
+                            paragraph: {
+                              ...type.footnote,
+                              color: token('muted-foreground'),
+                              lineHeight: 19,
+                            },
+                          }}
+                        />
                       )}
                     </If>
                     <If when={tool()}>
@@ -722,7 +763,7 @@ export function ChatScreen(
     queueExpanded.set(true);
     composerSheet.set('pending');
   };
-  const followLatest = signal(true);
+  const followLatest = signal(!ctrl.isRoom());
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
   const reading = createReadingDrag();
@@ -798,7 +839,13 @@ export function ChatScreen(
   const attachments = sideDraft
     ? undefined
     : createAttachmentComposer(rootId, sessionId, props.active, generation, dictation.active);
-  const composerAvailable = () => props.active() && picker() === null && !attachments?.picking();
+  const composerAvailable = () =>
+    props.active() &&
+    !selection.active() &&
+    picker() === null &&
+    !attachments?.picking() &&
+    !drop?.review();
+
   const members = computed(
     () => new Map(ctrl.roomState()?.members.map((member) => [roomMemberId(member), member])),
   );
@@ -884,7 +931,7 @@ export function ChatScreen(
     if (!target || target.generation !== generation() || !canSendTemplate()) return;
     picker.set(null);
     void ctrl.sendTemplate(text).then((sent) => {
-      if (sent && props.active()) scrollToBottom(false);
+      if (sent && props.active() && !selection.active()) scrollToBottom(false);
     });
   };
   const send = (
@@ -913,7 +960,7 @@ export function ChatScreen(
     if (sideDraft) void sideDraft.submit();
     else
       void ctrl.sendMessage(delivery, target).then((sent) => {
-        if (sent && props.active()) scrollToBottom(false);
+        if (sent && props.active() && !selection.active()) scrollToBottom(false);
       });
   };
   let unbindSend: (() => void) | undefined;
@@ -1428,6 +1475,7 @@ export function ChatScreen(
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
+    openedTranscript = true;
     ctrl.leaveRoomWindow();
     cancelJump();
     followLatest.set(true);
@@ -1467,12 +1515,6 @@ export function ChatScreen(
     if (props.active() && pagingDrag !== undefined && pagingDrag === generation()) startEarlier();
   };
 
-  effect(() => {
-    if (openedTranscript || !ctrl.historyLoaded()) return;
-    openedTranscript = true;
-    scrollToBottom(false);
-  });
-
   const expandedUserMessages = signal<ReadonlySet<string>>(new Set());
   const toggleUserMessage = (key: string) =>
     expandedUserMessages.update((previous) => {
@@ -1499,6 +1541,78 @@ export function ChatScreen(
   const liveFence = () => {
     const fence = ctrl.historyFence();
     if (props.active() && fence?.generation === generation()) return fence;
+  };
+  const selectionGeneration = () =>
+    !pending && !ctrl.isRoom() && hostOnline() ? liveFence()?.generation : undefined;
+  const replyImage = signal<readonly HistoryRow[] | null>(null);
+  const previewImage = (rows: readonly HistoryRow[]) => {
+    if (replyImage()) return;
+    if (!withinPreviewBudget(rows)) {
+      showToast(tr('This reply is too large for one image.'));
+      return;
+    }
+    inputRef?.blur();
+    replyImage.set(rows);
+  };
+  const shareScope = computed(() =>
+    props.active() && !ctrl.isRoom() ? { generation: generation() } : undefined,
+  );
+  effect(() => {
+    shareScope();
+    cleanup(() => replyImage.set(null));
+  });
+  const selection = createMessageSelection({
+    previewImage,
+    generation: selectionGeneration,
+    turns,
+    hasMoreBefore,
+    expanded: (key) => expandedUserMessages().has(key),
+    compact: () => windowSize().width < 600,
+  });
+  const drop = attachments?.dropTarget(
+    () =>
+      ctrl.observation()?.session.archived === false &&
+      !selection.active() &&
+      !ctrl.sending() &&
+      !dictation.active() &&
+      !queueEditor() &&
+      moving() === null &&
+      !composerSheet() &&
+      !attachmentPreview.state() &&
+      !replyImage() &&
+      !picker() &&
+      !goalOpen() &&
+      !familyOpen() &&
+      !sideList() &&
+      !thinkingOpen() &&
+      !detailsOpen() &&
+      !tocOpen(),
+  );
+  effect(() => {
+    if (drop?.review()) inputRef?.blur();
+  });
+  const dropHint = () =>
+    drop?.listening() && drop.hovering() ? tr('Release to preview') : undefined;
+  // Short pages hide the context pill. Reuse the title there instead of covering messages.
+  const headerTitle = () =>
+    (compact() || keyboardFrame().height ? dropHint() : undefined) ?? sessionTitle();
+  const canSelect = () =>
+    selectionGeneration() !== undefined &&
+    composerAvailable() &&
+    !dictation.active() &&
+    !composing() &&
+    !queueEditor() &&
+    !ctrl.sending();
+  const startSelecting = (turn?: DisplayTurn) => {
+    if (!canSelect()) return;
+    const initial = turn && selection.candidate(turn);
+    if (turn && !initial) return;
+    inputRef?.blur();
+    suggestions.focused.set(false);
+    unbindComposerSend();
+    closeThinking();
+    composerSheet.set(null);
+    selection.enter(initial);
   };
   const readFoldedTurn = (anchor: AgentHistoryChunk, fence: HistoryFence) => {
     const key = anchor.runId ?? historyAddressKey(anchor.position);
@@ -1694,13 +1808,21 @@ export function ChatScreen(
     inputRef?.setSelection(range.start, range.end);
     inputRef?.insertText(formatInlineMention(roomMemberId(member), member.title));
   };
-  const AssistantBody = (props: { row: HistoryRow; projected: boolean }) => (
+  const AssistantBody = (props: {
+    row: HistoryRow;
+    projected: boolean;
+    share?: ReplyShare;
+    onSelectMessages?: () => void;
+  }) => (
     <View style={{ gap: 2 }}>
       <MessageBody
         rootId={rootId}
         row={props.row}
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
+        share={props.share}
+        onSelectMessages={isFinalBody(props.row) ? props.onSelectMessages : undefined}
+        selecting={selection.active()}
         limitReached={quoteLimitReached()}
         onQuote={quoteMessage}
         onAskSide={props.projected && canBranch() && rowAnchor(props.row) ? askAboutRow : undefined}
@@ -1765,10 +1887,67 @@ export function ChatScreen(
   );
 
   let headSize: { key: string; height: number } | undefined;
+  const selectionPositions = computed(
+    () => new Map(turns().map((turn, index) => [turn.key, index + 1])),
+  );
   const AgentTranscriptItem = (props: { turn: DisplayTurn }) => {
+    const candidate = computed(() => selection.candidate(props.turn));
+    let mounted = true;
+    cleanup(() => {
+      mounted = false;
+    });
+    const share = computed(() => {
+      if (ctrl.isRoom() || selection.active() || props.turn.role !== 'assistant') return;
+      const reply = candidate();
+      if (!reply) return;
+      return replyShare(
+        reply,
+        () => {
+          const scope = shareScope();
+          return () =>
+            mounted &&
+            !!scope &&
+            scope === shareScope() &&
+            !selection.active() &&
+            unchanged(reply, candidate());
+        },
+        previewImage,
+      );
+    });
+    const select = () => startSelecting(props.turn);
+    return (
+      <View style={{ flexDirection: 'row' }}>
+        <If when={selection.active() ? candidate() : undefined}>
+          {(message) => (
+            <MessageCheckbox
+              sender={props.turn.role === 'user' ? tr('You') : 'Maka'}
+              position={selectionPositions().get(props.turn.key)!}
+              selected={selection.selected(message())}
+              disabled={selection.busy()}
+              onPress={() => selection.toggle(message())}
+            />
+          )}
+        </If>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <AgentMessage
+            turn={props.turn}
+            share={share()}
+            onSelectMessages={canSelect() && candidate() ? select : undefined}
+          />
+        </View>
+      </View>
+    );
+  };
+  const AgentMessage = (props: {
+    turn: DisplayTurn;
+    share?: ReplyShare;
+    onSelectMessages?: () => void;
+  }) => {
     const measureHead = (height: number) => {
       if (props.turn.key === turns()[0]?.key) headSize = { key: props.turn.key, height };
     };
+    const hasReply = () =>
+      props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key);
     const detail = () => activityDetail(props.turn.activityKey);
     const expanded = () => expandedTurns().has(props.turn.activityKey);
     const bodies = computed(() =>
@@ -1802,14 +1981,19 @@ export function ChatScreen(
               )}
             />
             <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => <AssistantBody row={row()} projected />}
+              {(row) => (
+                <AssistantBody
+                  row={row()}
+                  projected
+                  share={props.share}
+                  onSelectMessages={props.onSelectMessages}
+                />
+              )}
             </Each>
-            <If
-              when={
-                props.turn.bodies.length && (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-              }
-            >
+            <If when={!selection.active() && hasReply()}>
               <ReplyActions
+                onSelectMessages={props.onSelectMessages}
+                share={props.share}
                 bodies={props.turn.bodies}
                 loadBodies={props.turn.folded ? () => fullReply(props.turn.folded!) : undefined}
                 limitReached={quoteLimitReached()}
@@ -1832,11 +2016,18 @@ export function ChatScreen(
               <UserMessageBody
                 text={() => row().text}
                 expanded={expandedUserMessages().has(props.turn.key)}
-                onToggle={() => toggleUserMessage(props.turn.key)}
+                onToggle={() => {
+                  if (selection.busy()) return;
+                  const message = selection.candidate(props.turn);
+                  if (message && selection.selected(message)) selection.toggle(message);
+                  toggleUserMessage(props.turn.key);
+                }}
               >
                 <MessageBody
                   rootId={rootId}
                   row={row()}
+                  selecting={selection.active()}
+                  onSelectMessages={props.onSelectMessages}
                   limitReached={quoteLimitReached()}
                   onQuote={quoteMessage}
                 />
@@ -1877,6 +2068,9 @@ export function ChatScreen(
       const actions = runActions();
       return [
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(canSelect()
+          ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
+          : []),
         ...(familyAvailable()
           ? [
               {
@@ -1940,8 +2134,10 @@ export function ChatScreen(
     { equals: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
   );
   const selectNavigationAction = (id: string) => {
-    if (!props.active()) return;
+    if (!props.active() || selection.active()) return;
     switch (id) {
+      case 'select-messages':
+        return startSelecting();
       case 'files':
         return openFiles();
       case 'family':
@@ -1995,36 +2191,42 @@ export function ChatScreen(
 
   // NavPage reapplies platform props by object identity, even when only the title was read again.
   const nativeHeader = computed(() => ({
-    headerRightItems: sideDraft
-      ? []
-      : [
-          ctrl.isRoom()
-            ? { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openDetails }
-            : { key: 'files', symbol: 'folder', label: tr('Files & Changes'), onPress: openFiles },
-          ...(canBringBack()
-            ? [
-                {
-                  key: 'bring-main',
-                  symbol: 'link',
-                  label: bringBackLabel(),
-                  onPress: () => void bringBack(),
+    headerRightItems:
+      sideDraft || selection.active()
+        ? []
+        : [
+            ctrl.isRoom()
+              ? { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openDetails }
+              : {
+                  key: 'files',
+                  symbol: 'folder',
+                  label: tr('Files & Changes'),
+                  onPress: openFiles,
                 },
-              ]
-            : []),
-          {
-            key: 'more',
-            transitionId: 'chats-overflow',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
-              label,
-              symbol: icon ?? undefined,
-              disabled: Boolean(disabled),
-              destructive,
-              onSelect: () => selectNavigationAction(id),
-            })),
-          },
-        ],
+            ...(canBringBack()
+              ? [
+                  {
+                    key: 'bring-main',
+                    symbol: 'link',
+                    label: bringBackLabel(),
+                    onPress: () => void bringBack(),
+                  },
+                ]
+              : []),
+            {
+              key: 'more',
+              transitionId: 'chats-overflow',
+              symbol: 'ellipsis.circle',
+              label: tr('More'),
+              menu: navigationMenu().map(({ id, label, icon, disabled, destructive }) => ({
+                label,
+                symbol: icon ?? undefined,
+                disabled: Boolean(disabled),
+                destructive,
+                onSelect: () => selectNavigationAction(id),
+              })),
+            },
+          ],
   }));
   const headerActions = () => (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
@@ -2076,9 +2278,9 @@ export function ChatScreen(
   return (
     <NavPage
       style={{ flex: 1 }}
-      title={sessionTitle()}
+      title={headerTitle()}
       headerTitle={
-        fitsTitleStatus() && titleStatus() ? (
+        !dropHint() && fitsTitleStatus() && titleStatus() ? (
           <View
             accessible
             role="header"
@@ -2118,10 +2320,10 @@ export function ChatScreen(
       header={
         <ScreenHeader
           compact
-          title={sessionTitle()}
+          title={headerTitle()}
           backLabel={sideDraft ? tr('Cancel') : props.backToChat ? tr('Back') : tr('Chats')}
           onBack={sideDraft?.busy() ? undefined : props.onBack}
-          trailing={sideDraft ? undefined : headerActions()}
+          trailing={sideDraft || selection.active() ? undefined : headerActions()}
         />
       }
     >
@@ -2225,7 +2427,60 @@ export function ChatScreen(
     const showRoomPins = () => !compact() && !ctrl.roomWindow() && roomPins().length > 0;
     const roomHeader = () => ctrl.jumping() || ctrl.roomWindow() || showRoomPins();
     const transcriptTop = () => (roomHeader() ? 8 : contextBottom());
+    const firstUnread = signal<string>();
+    const roomForeground = () =>
+      props.active() && lifecycle() === 'active' && !isPairingModalOpen();
+    effect(() => {
+      if (!ctrl.isRoom()) {
+        if (!openedTranscript && ctrl.historyLoaded()) scrollToBottom(false);
+        return;
+      }
+      if (openedTranscript || !props.active() || !ctrl.historyLoaded()) return;
+      const connection = generation();
+      if (connection === undefined) return;
+      let live = true;
+      const current = () => live && generation() === connection && props.active();
+      const placement = roomPlacement(
+        () => current() && !openedTranscript && !ctrl.roomWindow(),
+        roomForeground,
+      );
+      cleanup(() => {
+        live = false;
+        placement.resume();
+      });
+      effect(placement.resume);
+      void untracked(async () => {
+        const plan = await ctrl.beginRoomVisit(connection, placement).catch((cause) => {
+          if (current()) console.warn('Could not locate the Room read position', cause);
+        });
+        if (!current()) return;
+        if (plan && plan.kind !== 'none') firstUnread.set(plan.target);
+        const place = () => {
+          if (plan?.kind === 'place') {
+            if (plan.window) ctrl.roomWindow.set(plan.window);
+            const destination = roomVisitDestination(transcript(), plan.target);
+            const list = transcriptRef();
+            if (destination.kind === 'message' && list) {
+              openedTranscript = true;
+              // A clamped jump may emit no scroll event. Let the list apply its end threshold.
+              followLatest.set(plan.window === null);
+              list.scrollToIndex({
+                index: destination.index,
+                viewOffset: transcriptTop() + 80,
+                animated: false,
+              });
+              return;
+            }
+            firstUnread.set(undefined);
+          }
+          if (ctrl.historyLoaded()) scrollToBottom(false);
+        };
+        placement.schedule(() => untracked(place));
+      });
+    });
+
     const jumpTo = async (key: string, page = false) => {
+      if (ctrl.isRoom()) openedTranscript = true;
       detailsOpen.set(false);
       tocOpen.set(false);
       pagingDrag = undefined;
@@ -2694,6 +2949,37 @@ export function ChatScreen(
       />
     );
 
+    function BottomDock(dock: { children?: JSX.Element }) {
+      return (
+        <View
+          testID={selection.active() ? 'chat-selection-bar' : 'chat-composer'}
+          ios={{
+            scrollEdgeElement: transcriptRef()
+              ? { scrollView: transcriptRef()!, edge: 'bottom' }
+              : undefined,
+          }}
+          onLayout={({ bounds }) =>
+            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
+          }
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+            paddingLeft: left(),
+            paddingRight: right(),
+            paddingBottom: bottomGap(),
+            pointerEvents: 'box-none',
+          }}
+        >
+          <If when={!selection.active()} else={<MessageSelectionBar selection={selection} />}>
+            {dock.children}
+          </If>
+        </View>
+      );
+    }
+
     function ComposerSheet(props: {
       title: string;
       scrollId: string;
@@ -2777,6 +3063,10 @@ export function ChatScreen(
 
     return (
       <View
+        nativeID={drop?.listening() ? 'maka-chat-drop' : undefined}
+        onFileDragEnter={drop?.listening() ? drop.enter : undefined}
+        onFileDragLeave={drop?.listening() ? drop.leave : undefined}
+        onFileDrop={drop?.listening() ? drop.receive : undefined}
         onLayout={({ bounds }) => pageHeight.set(bounds.size.height)}
         style={{ flex: 1, backgroundColor: token('canvas') }}
       >
@@ -2813,7 +3103,9 @@ export function ChatScreen(
           estimatedItemSize={100}
           style={{ flex: 1 }}
           keyboardShouldPersistTaps="handled"
-          maintainVisibleContentPosition={followLatest() ? { autoscrollToBottomThreshold: 64 } : {}}
+          maintainVisibleContentPosition={
+            !selection.active() && followLatest() ? { autoscrollToBottomThreshold: 64 } : {}
+          }
           onLoadMoreAtStart={loadEarlierFromDrag}
           loadMoreAtStartThreshold={0.2}
           onLayout={({ bounds }) =>
@@ -2823,6 +3115,7 @@ export function ChatScreen(
             folded.set(reading.contentHeight(folded(), size.height))
           }
           onScrollDragStart={({ offset }) => {
+            if (ctrl.isRoom()) openedTranscript = true;
             if (props.active() && showContext()) reading.start();
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
@@ -2834,6 +3127,7 @@ export function ChatScreen(
           }}
           onScrollDragEnd={reading.end}
           onScroll={({ offset, delta, size, contentSize }) => {
+            if (ctrl.isRoom() && !openedTranscript) return;
             const end = contentSize.height - size.height;
             folded.set(reading.move(folded(), delta.y, offset.y, contentSize.height, size.height));
             const nearEnd = end - offset.y <= 64;
@@ -2998,6 +3292,14 @@ export function ChatScreen(
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <TextView
                       markdown={ctrl.livePreview().body}
+                      options={{
+                        streaming: true,
+                        preserveLineBreaks: true,
+                      }}
+                      streamReveal={{
+                        ...CHAT_STREAM_PRESET,
+                        active: isRunning(),
+                      }}
                       classes={{ codeBlockHeader: 'px-3 text-foreground' }}
                       codeBlockActions={[{ id: 'copy', label: tr('Copy') }]}
                       selectable
@@ -3050,25 +3352,50 @@ export function ChatScreen(
                     </If>
                   }
                 >
-                  <RoomTranscriptItem
-                    rootId={rootId}
-                    message={(row() as RoomTranscriptRow).message}
-                    members={transcriptMembers()}
-                    pinned={
-                      ctrl.roomState()
-                        ? pinIds().has(row().key)
-                        : !!(row() as RoomTranscriptRow).message.pinned
-                    }
-                    disabled={roomDisabled()}
-                    reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
-                    replyName={replyName}
-                    onJump={(id) => void jumpTo(id)}
-                    onReply={startReply}
-                    change={(action) => void ctrl.changeRoom(action)}
-                    onPreview={openRemotePreview}
-                    expanded={expandedUserMessages().has(row().key)}
-                    onToggle={() => toggleUserMessage(row().key)}
-                  />
+                  <View>
+                    <If when={firstUnread() === row().key}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 10,
+                          paddingBottom: 12,
+                        }}
+                      >
+                        <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
+                        <Text
+                          style={{
+                            ...type.footnote,
+                            color: token('glass-accent'),
+                            flexShrink: 1,
+                            textAlign: 'center',
+                          }}
+                        >
+                          {tr('New messages')}
+                        </Text>
+                        <View style={{ flex: 1, height: 1, backgroundColor: token('separator') }} />
+                      </View>
+                    </If>
+                    <RoomTranscriptItem
+                      rootId={rootId}
+                      message={(row() as RoomTranscriptRow).message}
+                      members={transcriptMembers()}
+                      pinned={
+                        ctrl.roomState()
+                          ? pinIds().has(row().key)
+                          : !!(row() as RoomTranscriptRow).message.pinned
+                      }
+                      disabled={roomDisabled()}
+                      reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                      replyName={replyName}
+                      onJump={(id) => void jumpTo(id)}
+                      onReply={startReply}
+                      change={(action) => void ctrl.changeRoom(action)}
+                      onPreview={openRemotePreview}
+                      expanded={expandedUserMessages().has(row().key)}
+                      onToggle={() => toggleUserMessage(row().key)}
+                    />
+                  </View>
                 </If>
               )}
             </Each>
@@ -3090,20 +3417,26 @@ export function ChatScreen(
               testID="chat-context"
               style={{
                 maxWidth: '100%',
-                width: contextPins().length ? '100%' : 'auto',
+                width: !dropHint() && contextPins().length ? '100%' : 'auto',
                 alignItems: 'center',
                 pointerEvents: 'box-none',
               }}
             >
               <If
-                when={contextPins().length}
+                when={!dropHint() && contextPins().length}
                 else={
                   <View
                     class="transition-opacity duration-150 motion-reduce:transition-none"
                     onLayout={({ bounds }) => pillHeight.set(Math.ceil(bounds.size.height))}
                     style={{
                       opacity:
-                        folded() && !foldedStatus() && hostOnline() && !ctrl.forking() ? 0 : 1,
+                        !dropHint() &&
+                        folded() &&
+                        !foldedStatus() &&
+                        hostOnline() &&
+                        !ctrl.forking()
+                          ? 0
+                          : 1,
                       ...glassSurfaceStyle(spacing.pillRadius),
                       maxWidth: '100%',
                       paddingHorizontal: 10,
@@ -3128,7 +3461,7 @@ export function ChatScreen(
                         textOverflow: 'ellipsis',
                       }}
                     >
-                      {foldedStatus() ?? subtitleLine()}
+                      {dropHint() ?? foldedStatus() ?? subtitleLine()}
                     </Text>
                   </View>
                 }
@@ -3148,7 +3481,13 @@ export function ChatScreen(
           </View>
         </If>
 
-        <If when={(quoteJump() || (!compact() && showLatest())) && !suggestions.visible()}>
+        <If
+          when={
+            !selection.active() &&
+            (quoteJump() || (!compact() && showLatest())) &&
+            !suggestions.visible()
+          }
+        >
           <View
             style={{
               position: 'absolute',
@@ -3195,28 +3534,7 @@ export function ChatScreen(
           </View>
         </If>
 
-        <View
-          testID="chat-composer"
-          ios={{
-            scrollEdgeElement: transcriptRef()
-              ? { scrollView: transcriptRef()!, edge: 'bottom' }
-              : undefined,
-          }}
-          onLayout={({ bounds }) =>
-            composerLayout.set({ compact: compact(), height: Math.ceil(bounds.size.height) })
-          }
-          style={{
-            position: 'absolute',
-            left: 0,
-            right: 0,
-            bottom: 0,
-            marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
-            paddingLeft: left(),
-            paddingRight: right(),
-            paddingBottom: bottomGap(),
-            pointerEvents: 'box-none',
-          }}
-        >
+        <BottomDock>
           <If when={draft().reply}>
             {(reply) => (
               <RoomReplyBar
@@ -3399,9 +3717,9 @@ export function ChatScreen(
               </View>
             </View>
           </View>
-        </View>
+        </BottomDock>
 
-        <If when={!sideDraft}>
+        <If when={!sideDraft && !selection.active()}>
           <InputAccessoryView nativeID={accessoryId} style={{ backgroundColor: 'transparent' }}>
             <View
               style={{
@@ -3576,6 +3894,13 @@ export function ChatScreen(
           </InputAccessoryView>
         </If>
 
+        <If when={dropHint()}>
+          <DropHighlight top={insets().top} bottom={bottomInset()} />
+        </If>
+        <Each of={drop?.review() ? [drop.review()!] : []} key={(review) => review.entries[0].key}>
+          {(review) => <DropSheet review={review()} computer={hostName()} title={sessionTitle()} />}
+        </Each>
+
         <If when={moving() !== null}>
           <MoveToGroupSheet
             rootId={rootId}
@@ -3741,6 +4066,9 @@ export function ChatScreen(
           >
             {pendingDock(true)}
           </ChatSheet>
+        </If>
+        <If when={replyImage()}>
+          {(rows) => <ReplyImagePreview rows={rows()} close={() => replyImage.set(null)} />}
         </If>
         <If when={attachmentPreview.state() !== null}>
           <AttachmentPreviewModal

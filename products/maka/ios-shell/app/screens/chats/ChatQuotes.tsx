@@ -35,6 +35,7 @@ import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
@@ -158,20 +159,27 @@ export function MessageBody(props: {
   row: HistoryRow;
   inlineImage?: ReplyImages['inlineImage'];
   onPreviewImage?: ReplyImages['onPreviewImage'];
+  share?: ReplyShare;
+  selecting?: boolean;
+  onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text?: string) => boolean;
 }) {
-  const selection = signal<{ body: string; text: string } | null>(null);
+  const selection = signal<{ key: string; body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
     const selected = selection();
-    return selected?.body === props.row.text && isQuotable(props.row) ? selected.text : '';
+    return selected?.key === props.row.key &&
+      selected.body === props.row.text &&
+      isQuotable(props.row)
+      ? selected.text
+      : '';
   };
   let area: ViewRef | undefined;
   const sourceId = () =>
     props.row.first.offset > 0 || props.row.last.offset > 0 ? props.row.key : undefined;
   const quoteSelection = () => {
-    const text = selectedExcerpt();
+    const text = trimHostWhitespace(selectedExcerpt());
     if (text && !props.limitReached && props.onQuote(props.row, text)) {
       selection.set(null);
       area?.clearSelection();
@@ -179,7 +187,7 @@ export function MessageBody(props: {
   };
 
   const askSide = () => {
-    if (props.onAskSide?.(props.row, selectedExcerpt() || undefined)) {
+    if (props.onAskSide?.(props.row, trimHostWhitespace(selectedExcerpt()) || undefined)) {
       selection.set(null);
       area?.clearSelection();
     }
@@ -189,13 +197,13 @@ export function MessageBody(props: {
     <View>
       <View
         ref={(ref) => (area = ref)}
-        selectable
+        selectable={!props.selecting}
         onSelectionChange={({ text }) => {
           const excerpt = trimHostWhitespace(text);
-          selection.set(excerpt ? { body: props.row.text, text: excerpt } : null);
+          selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
         selectionMenu={
-          isQuotable(props.row)
+          !props.selecting && isQuotable(props.row)
             ? [
                 {
                   label: tr('Add to quotes'),
@@ -203,6 +211,29 @@ export function MessageBody(props: {
                   disabled: props.limitReached,
                   onSelect: quoteSelection,
                 },
+                ...(props.onSelectMessages
+                  ? [
+                      {
+                        label: tr('Select messages'),
+                        symbol: 'checkmark.circle',
+                        onSelect: props.onSelectMessages,
+                      },
+                    ]
+                  : []),
+                ...(props.share && isFinalBody(props.row)
+                  ? [
+                      {
+                        label: tr('Share or export selection…'),
+                        symbol: 'square.and.arrow.up',
+                        onSelect: () => {
+                          const text = selectedExcerpt();
+                          selection.set(null);
+                          area?.clearSelection();
+                          void props.share?.onSelection(text);
+                        },
+                      },
+                    ]
+                  : []),
                 ...(props.onAskSide
                   ? [
                       {
@@ -249,7 +280,7 @@ export function MessageBody(props: {
           </Text>
         </If>
       </View>
-      <If when={selectedExcerpt()}>
+      <If when={!props.selecting && selectedExcerpt()}>
         <Button
           accessibilityLabel={tr('Add to quotes')}
           disabled={props.limitReached}
@@ -283,6 +314,8 @@ const replyActionStyle = {
 
 export function ReplyActions(props: {
   bodies: readonly HistoryRow[];
+  share?: ReplyShare;
+  onSelectMessages?: () => void;
   loadBodies?: () => Promise<HistoryRow[] | undefined>;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
@@ -354,10 +387,22 @@ export function ReplyActions(props: {
           <Icon name="quote" color={token('muted-foreground')} size={16} />
         </Button>
       </If>
+      <If when={props.share}>
+        {(share) => (
+          <Button
+            accessibilityLabel={tr('Share or export full reply…')}
+            class="active:opacity-60"
+            style={replyActionStyle}
+            onPress={() => void share().onSelect()}
+          >
+            <Icon name="share" color={token('muted-foreground')} size={16} />
+          </Button>
+        )}
+      </If>
     </View>
   );
   return (
-    <If when={props.onAskSide} else={actions}>
+    <If when={props.onAskSide || props.share} else={actions}>
       {/* Keep UIKit's context recognizer off the selectable text. */}
       <ContextMenu
         trigger={actions}
@@ -373,10 +418,26 @@ export function ReplyActions(props: {
                 },
               ]
             : []),
-          { id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' },
+          ...(props.share
+            ? [
+                {
+                  id: props.share.id,
+                  label: tr('Share or export full reply…'),
+                  icon: 'square.and.arrow.up',
+                },
+              ]
+            : []),
+          ...(props.onSelectMessages
+            ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
+            : []),
+          ...(props.onAskSide
+            ? [{ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' }]
+            : []),
         ]}
         onSelect={({ id }) => {
-          if (id === 'ask-side') props.onAskSide?.();
+          if (id === props.share?.id) void props.share.onSelect();
+          else if (id === 'select-messages') props.onSelectMessages?.();
+          else if (id === 'ask-side') props.onAskSide?.();
           else if (id === 'quote') quoteReply();
           else if (id === 'copy') copyReply();
         }}
