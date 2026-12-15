@@ -8585,6 +8585,7 @@ dependencies = [
  "maka-wsl-bridge",
  "nsh-updater",
  "reqwest",
+ "same-file",
  "semver",
  "serde",
  "serde_json",

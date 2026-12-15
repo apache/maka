@@ -19,7 +19,6 @@
 
 use super::ServerUp;
 use crate::deployment::remote_update;
-use maka_event_log::root::FileLease;
 use maka_host_runtime::HostError;
 use maka_remote_transport::maka_server::{ApplyServerUpdate, CommitServerUpdate, ServerUpdates};
 use maka_updater::{BuildInfo, Channel, StagedUpdate};
@@ -88,27 +87,15 @@ fn installer(
     if !installation.can_install() {
         return Err("Maka installation is not writable; update manually.".into());
     }
-    let shell = exe.with_file_name(format!("maka-desktop-shell{}", env::consts::EXE_SUFFIX));
-    if !shell.is_file() {
-        return Err("In-place updates require a dedicated Maka installation directory.".into());
-    }
-    #[cfg(target_os = "macos")]
-    let root = maka_updater::app_bundle(&exe).expect("verified app bundle");
-    #[cfg(not(target_os = "macos"))]
-    let root = exe.parent().expect("verified installation");
-    let root = root.to_owned();
+    dedicated_installation(installation.root())?;
+    let root = installation.root().to_owned();
     Ok(Box::new(move |version| {
         let sender = sender.clone();
         let paths = paths.clone();
         let root = root.clone();
         let installation = installation.clone();
         Box::pin(async move {
-            let (lease, temp, cwd) = tokio::task::spawn_blocking(move || {
-                let cwd = env::current_dir()?;
-                let lease = protect_installation(&root, &paths, &cwd)?;
-                Ok::<_, HostError>((lease, tempfile::tempdir()?, cwd))
-            })
-            .await??;
+            let temp = tokio::task::spawn_blocking(tempfile::tempdir).await??;
             let available = remote_update::check(&BuildInfo::current())
                 .await?
                 .filter(|update| update.version == version)
@@ -117,15 +104,17 @@ fn installer(
             let staged = maka_updater::stage(installation, archive).await;
             tokio::task::spawn_blocking(move || temp.close()).await??;
             let staged = staged?;
+            let cwd = tokio::task::spawn_blocking(move || {
+                let cwd = env::current_dir()?;
+                protect_installation(&root, &paths, &cwd)?;
+                dedicated_installation(&root)?;
+                Ok::<_, HostError>(cwd)
+            })
+            .await??;
             Ok(Box::pin(async move {
                 let (reply, result) = oneshot::channel();
                 sender
-                    .send(Handoff {
-                        staged,
-                        lease,
-                        cwd,
-                        reply,
-                    })
+                    .send(Handoff { staged, cwd, reply })
                     .await
                     .map_err(|_| "Maka Server stopped before update")?;
                 result.await?
@@ -134,11 +123,63 @@ fn installer(
     }))
 }
 
+#[cfg(target_os = "macos")]
+fn dedicated_installation(root: &Path) -> Result<(), HostError> {
+    if !Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--deep"])
+        .arg(root)
+        .status()?
+        .success()
+    {
+        return Err("Server updates require an intact signed Maka.app bundle.".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dedicated_installation(root: &Path) -> Result<(), HostError> {
+    #[cfg(windows)]
+    let binaries = [
+        "maka.exe",
+        "maka-desktop-shell.exe",
+        "maka-python-worker.exe",
+        "maka-service.exe",
+    ];
+    #[cfg(not(windows))]
+    let binaries = ["maka", "maka-desktop-shell", "maka-python-worker"];
+    if !binaries.iter().all(|name| root.join(name).is_file()) {
+        return Err("Server updates require the complete Maka distribution.".into());
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let packaged = binaries.contains(&name.as_ref())
+            || matches!(
+                name.as_ref(),
+                "LICENSE" | "NOTICE" | "DISCLAIMER" | "THIRD_PARTY_NOTICES.txt"
+            )
+            || (!cfg!(windows) && matches!(name.as_ref(), "maka.png" | "install.sh"))
+            || (cfg!(windows)
+                && (matches!(
+                    name.as_ref(),
+                    "unins000.exe" | "unins000.dat" | "unins000.msg"
+                ) || name.starts_with(".nsh-updater-old-")));
+        if !packaged || !entry.file_type()?.is_file() {
+            return Err(
+                "Server updates require a dedicated Maka installation without additional files."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn protect_installation(
     root: &Path,
     paths: &[Option<PathBuf>],
     cwd: &Path,
-) -> Result<FileLease, HostError> {
+) -> Result<(), HostError> {
     let cwd = cwd.canonicalize()?;
     if cwd.starts_with(root) && cwd != root {
         return Err(
@@ -153,24 +194,18 @@ fn protect_installation(
             );
         }
     }
-    let mut name = root
-        .file_name()
-        .ok_or("missing installation directory name")?
-        .to_owned();
-    name.push(".update.lock");
-    Ok(FileLease::acquire(&root.with_file_name(name))?)
+    Ok(())
 }
 
 pub(super) struct Handoff {
     staged: StagedUpdate,
-    lease: FileLease,
     cwd: PathBuf,
     reply: oneshot::Sender<Result<(), HostError>>,
 }
 
 impl Handoff {
     pub(super) async fn install(self) -> Option<Command> {
-        match maka_updater::finish_with_guard(self.staged, self.lease).await {
+        match maka_updater::finish(self.staged).await {
             Ok(executable) => {
                 let _ = self.reply.send(Ok(()));
                 let mut command = Command::new(executable);
@@ -222,8 +257,27 @@ pub(super) async fn restart(command: Command) -> Result<(), HostError> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn replacement_excludes_live_server_state_and_concurrent_writers() {
+    fn shared_bin_directories_are_not_replaceable() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["maka", "maka-desktop-shell", "maka-python-worker"] {
+            std::fs::write(
+                dir.path()
+                    .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
+                b"fixture",
+            )
+            .unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::write(dir.path().join("maka-service.exe"), b"fixture").unwrap();
+        dedicated_installation(dir.path()).unwrap();
+        std::fs::write(dir.path().join("start-server.sh"), b"custom script").unwrap();
+        assert!(dedicated_installation(dir.path()).is_err());
+    }
+
+    #[test]
+    fn replacement_excludes_live_server_state() {
         let fixture = tempfile::tempdir().unwrap();
         let cwd = fixture.path().canonicalize().unwrap();
         let installation = cwd.join("Maka");
@@ -232,9 +286,6 @@ mod tests {
         std::fs::write(&tls, b"fixture").unwrap();
         assert!(protect_installation(&installation, &[Some(tls)], &cwd).is_err());
         let paths = [Some(cwd.clone())];
-        let owner = protect_installation(&installation, &paths, &cwd).unwrap();
-        assert!(protect_installation(&installation, &paths, &cwd).is_err());
-        drop(owner);
         protect_installation(&installation, &paths, &cwd).unwrap();
     }
 }

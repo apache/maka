@@ -23,7 +23,7 @@ use maka_host_runtime::{
     HostError,
     application::host::update::{Context, Phase, Policy, Request, Status, Target},
 };
-use maka_updater::{AvailableUpdate, BuildInfo, Channel, Installation};
+use maka_updater::{AvailableUpdate, BuildInfo, Channel};
 use std::sync::Arc;
 
 pub(crate) async fn check(info: &BuildInfo) -> Result<Option<AvailableUpdate>, HostError> {
@@ -51,9 +51,7 @@ pub(super) async fn execute(update: &AvailableUpdate, args: &[String]) -> Result
         ("maka", "maka")
     };
     let root = temp.path().join(folder);
-    let installation =
-        Installation::directory(&root, &root.join(binary)).ok_or("invalid Host archive layout")?;
-    let staged = maka_updater::stage(installation, archive).await?;
+    let staged = maka_updater::unpack_host(root, binary, archive).await?;
     let executable = staged.scratch_dir().join(folder).join(binary);
     let result = policy::worker::execute(&executable, args).await;
     tokio::task::spawn_blocking(move || {

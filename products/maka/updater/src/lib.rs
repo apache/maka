@@ -28,7 +28,7 @@ pub mod wsl;
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
-use nsh_updater::install::Staged;
+use nsh_updater::install::{Installation as Package, Staged};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
@@ -39,7 +39,62 @@ use std::{
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
 
-pub use nsh_updater::install::{Installation, Staged as StagedUpdate};
+#[derive(Clone, Debug)]
+pub struct Installation {
+    package: Package,
+    root: PathBuf,
+    executable: PathBuf,
+    original: std::sync::Arc<same_file::Handle>,
+}
+
+impl Installation {
+    fn open(root: PathBuf, executable: &Path) -> Result<Self, Error> {
+        let package = Package::directory(&root, executable)
+            .ok_or_else(|| Error::NotInstallable("invalid installation directory".into()))?;
+        Ok(Self {
+            package,
+            root,
+            executable: executable.to_owned(),
+            original: std::sync::Arc::new(same_file::Handle::from_path(executable)?),
+        })
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.package.can_install()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn lock(&self) -> Result<maka_event_log::root::FileLease, Error> {
+        let mut name = self
+            .root
+            .file_name()
+            .ok_or_else(|| Error::NotInstallable("missing installation directory name".into()))?
+            .to_owned();
+        name.push(".update.lock");
+        let lease = maka_event_log::root::FileLease::acquire(&self.root.with_file_name(name))?;
+        if *self.original != same_file::Handle::from_path(&self.executable)? {
+            return Err(Error::NotInstallable(
+                "installation changed; restart before updating".into(),
+            ));
+        }
+        Ok(lease)
+    }
+}
+
+#[derive(Debug)]
+pub struct StagedUpdate {
+    installation: Installation,
+    staged: Staged,
+}
+
+impl StagedUpdate {
+    pub fn scratch_dir(&self) -> &Path {
+        self.staged.scratch_dir()
+    }
+}
 
 /// Application identifier shared across desktop bundles and `latest.json`.
 pub const APP_ID: &str = "org.apache.maka.desktop";
@@ -404,8 +459,7 @@ fn installation_root_and_rel(exe: &Path) -> Result<(PathBuf, PathBuf), Error> {
 
 pub fn installation_for_executable(exe: &Path) -> Result<Installation, Error> {
     let (root, _) = installation_root_and_rel(exe)?;
-    Installation::directory(&root, exe)
-        .ok_or_else(|| Error::NotInstallable("installation directory is not valid".into()))
+    Installation::open(root, exe)
 }
 
 /// Resolves the current running process's self-updatable installation.
@@ -966,18 +1020,37 @@ where
     Ok(final_path)
 }
 
+pub async fn unpack_host(
+    root: PathBuf,
+    binary: &'static str,
+    archive: PathBuf,
+) -> Result<Staged, Error> {
+    tokio::task::spawn_blocking(move || {
+        let package = Package::directory(&root, &root.join(binary))
+            .ok_or_else(|| Error::NotInstallable("invalid Host archive layout".into()))?;
+        Ok(package.stage(&archive)?)
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
+}
+
 /// Unpacks and verifies `archive` beside `installation` without modifying
 /// the installed files yet. Runs blocking filesystem/codesign work off the
 /// async executor.
-pub async fn stage(installation: Installation, archive: PathBuf) -> Result<Staged, Error> {
-    tokio::task::spawn_blocking(move || installation.stage(&archive))
-        .await
-        .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-        .map_err(Error::from)
+pub async fn stage(installation: Installation, archive: PathBuf) -> Result<StagedUpdate, Error> {
+    tokio::task::spawn_blocking(move || {
+        let staged = installation.package.stage(&archive)?;
+        Ok(StagedUpdate {
+            installation,
+            staged,
+        })
+    })
+    .await
+    .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
 }
 
 /// Swaps a verified staged update into place off the async executor.
-pub async fn finish(staged: Staged) -> Result<PathBuf, Error> {
+pub async fn finish(staged: StagedUpdate) -> Result<PathBuf, Error> {
     finish_with_guard(staged, ()).await
 }
 
@@ -986,16 +1059,16 @@ pub async fn finish(staged: Staged) -> Result<PathBuf, Error> {
 /// blocking thread until `staged.finish()` actually returns, even if the
 /// awaiting future is cancelled.
 pub async fn finish_with_guard<G: Send + 'static>(
-    staged: Staged,
+    staged: StagedUpdate,
     guard: G,
 ) -> Result<PathBuf, Error> {
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        staged.finish()
+        let _lease = staged.installation.lock()?;
+        staged.staged.finish().map_err(Error::from)
     })
     .await
     .map_err(|e| Error::Io(io::Error::other(e.to_string())))?
-    .map_err(Error::from)
 }
 
 /// Exclusive writer lease on a State Root held across installation file swaps
@@ -1597,6 +1670,25 @@ mod tests {
         assert!(install.can_install());
     }
 
+    #[test]
+    fn installation_rejects_concurrent_and_superseded_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Maka");
+        std::fs::create_dir(&root).unwrap();
+        let launcher = root.join("maka");
+        let shell = root.join("shell");
+        std::fs::write(&launcher, b"launcher").unwrap();
+        std::fs::write(&shell, b"shell").unwrap();
+        let server = Installation::open(root.clone(), &launcher).unwrap();
+        let desktop = Installation::open(root, &shell).unwrap();
+        let lease = server.lock().unwrap();
+        assert!(desktop.lock().is_err());
+        std::fs::rename(&shell, shell.with_extension("old")).unwrap();
+        std::fs::write(&shell, b"replacement").unwrap();
+        drop(lease);
+        assert!(matches!(desktop.lock(), Err(Error::NotInstallable(_))));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn stage_and_finish_replaces_directory_from_tar_gz_archive() {
@@ -1637,10 +1729,12 @@ mod tests {
             builder.into_inner().unwrap().finish().unwrap();
         }
 
-        let install = Installation::directory(&installed, &exe).unwrap();
+        let install = Installation::open(installed.clone(), &exe).unwrap();
+        let stale = stage(install.clone(), archive_path.clone()).await.unwrap();
         let staged = stage(install, archive_path).await.unwrap();
         let replaced_exe = finish(staged).await.unwrap();
         assert_eq!(replaced_exe, exe);
+        assert!(matches!(finish(stale).await, Err(Error::NotInstallable(_))));
         assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho new\n");
         assert_eq!(
             std::fs::read(installed.join("maka")).unwrap(),
