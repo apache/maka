@@ -61,15 +61,19 @@ define_class!(
         #[unsafe(method(tabBarController:shouldSelectViewController:))]
         fn should_select(&self, tabs: &UITabBarController, target: &UIViewController) -> bool {
             if self.ivars().applying.get() {
-                return true;
+                true
+            } else if unsafe {
+                // SAFETY: read the nullable selection on the main thread.
+                tabs.selectedViewController()
             }
-            // SAFETY: read the nullable selection on the main thread.
-            if unsafe { tabs.selectedViewController() }.is_some_and(|vc| std::ptr::eq(&*vc, target)) {
+            .is_some_and(|vc| std::ptr::eq(&*vc, target))
+            {
                 self.ivars().context.emit("reselect", json!(tabs.selectedIndex()));
                 // The controlled stack handles pop-to-root, not both it and UIKit.
-                return false;
+                false
+            } else {
+                true
             }
-            true
         }
 
         #[unsafe(method(tabBarController:didSelectViewController:))]
