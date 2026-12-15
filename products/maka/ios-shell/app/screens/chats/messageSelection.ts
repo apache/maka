@@ -94,7 +94,10 @@ export function createMessageSelection(source: {
       return;
     }
     if (current.busy || !current.picked.size) return;
-    const available = source.turns().map(candidate).filter((message) => message !== undefined);
+    const available = source
+      .turns()
+      .map(candidate)
+      .filter((message) => message !== undefined);
     const picked = retainAvailable(current.picked, available, unchanged);
     if (picked.size !== current.picked.size) {
       state.set({ ...current, picked });
