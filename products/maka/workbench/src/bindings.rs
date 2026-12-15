@@ -921,7 +921,25 @@ impl ApplicationHost {
                 remote_access::sync_builtin_fleet(&owner).await?;
             }
             let snapshot = owner.fleet.server_directory(scope).await?;
-            serde_json::to_value(snapshot).map_err(|error| error.to_string())
+            let mut directory =
+                serde_json::to_value(&snapshot).map_err(|error| error.to_string())?;
+            for (entry, host) in directory["hosts"]
+                .as_array_mut()
+                .expect("directory hosts")
+                .iter_mut()
+                .zip(&snapshot.snapshot.hosts)
+            {
+                let fact = |prefix: &str| {
+                    host.capabilities
+                        .iter()
+                        .find_map(|cap| cap.strip_prefix(prefix))
+                };
+                entry["version"] = serde_json::json!(fact("maka-version:"));
+                entry["contractMismatch"] = fact("agent-contract:")
+                    .is_some_and(|digest| digest != maka_agent_api::CONTRACT_DIGEST.as_str())
+                    .into();
+            }
+            Ok(directory)
         })
         .await
     }
