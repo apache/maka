@@ -5439,8 +5439,11 @@ mod tests {
     /// tests can register a unique family without racing other tests.
     fn renamed_pacifico(name: &str) -> Vec<u8> {
         assert_eq!(name.len(), "Pacifico".len());
-        let mut data =
-            include_bytes!("../../../examples/gallery/fonts/Pacifico-Regular.ttf").to_vec();
+        let mut data = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+        )
+        .expect("Pacifico-Regular.ttf fixture");
         let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
         let mut name_table = None;
         let mut head_table = None;
@@ -5793,6 +5796,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn registered_font_resolves_and_renders_after_input_creation() {
         use nsh_core::TextEngine;
 

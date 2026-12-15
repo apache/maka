@@ -21,13 +21,15 @@ pub(super) struct Latest(pub(super) HistoryNamespace, pub(super) HistoryCut);
 impl Query for Latest {
     type Output = Option<RunSource>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1)?;
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        let (_, Some(namespace_id)) =
+            sql::validate_cut_resolved(c, &self.0.owner, &self.0.session, &self.1)?
         else {
             return Ok(None);
         };
-        let run:Option<String>=c.query_row("SELECT h.run FROM agent_session_history h INDEXED BY agent_session_history_historical WHERE h.namespace_id=? AND h.historical=1 AND h.sequence<=? ORDER BY h.sequence DESC LIMIT 1",params![namespace_id,sql::bind_u64(self.1.through_sequence)?],|r|r.get(0)).optional()?;
+        let run: Option<String> = c
+            .prepare_cached("SELECT h.run FROM agent_session_history h INDEXED BY agent_session_history_historical WHERE h.namespace_id=?1 AND h.historical=1 AND h.sequence<=?2 ORDER BY h.sequence DESC LIMIT 1")?
+            .query_row(params![namespace_id, sql::bind_u64(self.1.through_sequence)?], |r| r.get(0))
+            .optional()?;
         let Some(run) = run else { return Ok(None) };
         let source = sql::run_source(c, &self.0, sql::identity(run)?)?;
         if !sql::historical_backend(&source.spec)? || source.spec.origin == RunOrigin::Local {
@@ -257,13 +259,13 @@ pub(super) struct EventExists(
 impl Query for EventExists {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1)?;
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        let (_, Some(namespace_id)) =
+            sql::validate_cut_resolved(c, &self.0.owner, &self.0.session, &self.1)?
         else {
             return Ok(false);
         };
-        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM agent_session_history WHERE namespace_id=? AND sequence=? AND sequence<=?)",params![namespace_id,sql::bind_u64(self.2)?,sql::bind_u64(self.1.through_sequence)?],|r|r.get(0))?)
+        Ok(c.prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2 AND sequence<=?3)")?
+            .query_row(params![namespace_id, sql::bind_u64(self.2)?, sql::bind_u64(self.1.through_sequence)?], |r| r.get(0))?)
     }
 }
 
@@ -277,15 +279,14 @@ pub(super) struct TerminatedAt(
 impl Query for TerminatedAt {
     type Output = Option<(UnixMillis, Terminal)>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1)?;
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        let (_, Some(namespace_id)) =
+            sql::validate_cut_resolved(c, &self.0.owner, &self.0.session, &self.1)?
         else {
             return Ok(None);
         };
         let row: Option<(u32, Vec<u8>, String)> = c
+            .prepare_cached(TERMINATED_AT_SQL)?
             .query_row(
-                TERMINATED_AT_SQL,
                 params![
                     namespace_id,
                     self.2.to_string(),
@@ -356,17 +357,16 @@ pub(super) struct FinalAttemptAt(
 impl Query for FinalAttemptAt {
     type Output = Option<ModelAttemptId>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
-        else {
+        let owner = serde_json::to_string(&self.0.owner)?;
+        let Some(namespace_id) = crate::namespace::find_id(c, &owner, &self.0.session)? else {
             return Ok(None);
         };
         let attempt: Option<String> = c
+            .prepare_cached(FINAL_ATTEMPT_AT_SQL)?
             .query_row(
-                FINAL_ATTEMPT_AT_SQL,
                 params![
                     self.2.to_string(),
-                    serde_json::to_string(&self.0.owner)?,
+                    owner,
                     self.0.session,
                     sql::bind_u64(self.1.through_sequence)?,
                     namespace_id,
@@ -402,21 +402,29 @@ impl Query for CompletedWorkAt {
     type Output = Option<CompletedWork>;
 
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::validate_cut(c, &self.namespace.owner, &self.namespace.session, &self.cut)?;
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.namespace.owner, &self.namespace.session)?
+        let (owner, Some(namespace_id)) = sql::validate_cut_resolved(
+            c,
+            &self.namespace.owner,
+            &self.namespace.session,
+            &self.cut,
+        )?
         else {
             return Ok(None);
         };
         let run = self.run.to_string();
         let through = sql::bind_u64(self.cut.through_sequence)?;
-        let Some(attempt) =
-            FinalAttemptAt(self.namespace.clone(), self.cut.clone(), self.run).execute(c)?
-        else {
+        let attempt: Option<String> = c
+            .prepare_cached(FINAL_ATTEMPT_AT_SQL)?
+            .query_row(
+                params![&run, &owner, &self.namespace.session, through, namespace_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(attempt): Option<ModelAttemptId> = attempt.map(sql::identity).transpose()? else {
             return Ok(None);
         };
         let (thoughts, messages, tools, earlier_output): (u64, u64, u64, u64) =
-            c.query_row(
+            c.prepare_cached(
                 r#"WITH visible AS (
                      SELECT d.sequence, d.role, d.internal, d.body,
                             coalesce(json_extract(d.origin_json,'$.kind'),'') IN
@@ -433,18 +441,22 @@ impl Query for CompletedWorkAt {
                           count(CASE WHEN role='"assistant"' AND NOT internal AND attempt<>?5 THEN 1 END)
                    FROM visible
                    HAVING count(CASE WHEN role='"assistant"' AND NOT internal AND attempt=?5 THEN 1 END)>0"#,
-                params![namespace_id,self.turn,through,run,attempt.to_string()],
+            )?
+            .query_row(
+                params![namespace_id, self.turn, through, &run, attempt.to_string()],
                 |row| Ok((sql::read_u64(row, 0)?, sql::read_u64(row, 1)?, sql::read_u64(row, 2)?, sql::read_u64(row, 3)?)),
-            ).optional()?.unwrap_or_default();
+            )
+            .optional()?
+            .unwrap_or_default();
         if earlier_output + thoughts + tools + messages == 0 {
             return Ok(None);
         }
         let bindings = params![namespace_id, self.namespace.session, run, through];
-        let image_count = c.query_row(
-            &format!("SELECT count(DISTINCT b.artifact) {TOOL_IMAGE_BINDINGS}"),
-            bindings,
-            |row| sql::read_u64(row, 0),
-        )?;
+        let image_count = c
+            .prepare_cached(&format!(
+                "SELECT count(DISTINCT b.artifact) {TOOL_IMAGE_BINDINGS}"
+            ))?
+            .query_row(bindings, |row| sql::read_u64(row, 0))?;
         let mut images = c.prepare_cached(&format!(
             "SELECT DISTINCT h.sequence,h.fact_id {TOOL_IMAGE_BINDINGS} ORDER BY h.sequence DESC LIMIT 4"
         ))?;
@@ -530,20 +542,21 @@ pub(super) struct ReportedModelAt(
 impl Query for ReportedModelAt {
     type Output = Option<String>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        sql::validate_cut(c, &self.0.owner, &self.0.session, &self.1)?;
-        let Some(namespace_id) =
-            crate::namespace::find_owner_id(c, &self.0.owner, &self.0.session)?
+        let (_, Some(namespace_id)) =
+            sql::validate_cut_resolved(c, &self.0.owner, &self.0.session, &self.1)?
         else {
             return Ok(None);
         };
         let row: Option<(u32, Vec<u8>, String)> = c
-            .query_row(
+            .prepare_cached(
                 "SELECT f.schema_version,maka_content_bytes(b.payload,b.encoding),b.content_sha256
              FROM agent_session_history h INDEXED BY agent_session_history_run
              JOIN agent_facts f ON f.sequence=h.sequence
              JOIN contents b ON b.id=f.body_content_id
              WHERE h.namespace_id=?1 AND h.run=?2 AND h.step=?3
                AND h.kind='model_closed' AND h.kind NOT IN ('cell','external_task_observed','external_effect') AND h.attempt=?4 AND h.sequence<=?5",
+            )?
+            .query_row(
                 params![
                     namespace_id,
                     self.2.to_string(),
@@ -583,10 +596,12 @@ impl Query for ProjectedToolAt {
     type Output = Option<crate::fold::Tool>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let row: Option<String> = c
-            .query_row(
+            .prepare_cached(
                 "SELECT maka_content_text(t.body,t.body_encoding) FROM agent_tools t JOIN agent_runs r ON r.run=t.run
              JOIN agent_facts f ON f.run=r.run AND f.revision=r.revision
              WHERE t.run=?1 AND t.key=?2 AND r.owner=?3 AND r.session=?4 AND f.sequence<=?5",
+            )?
+            .query_row(
                 params![
                     self.2.to_string(),
                     crate::fold::tool_key(&self.3),
@@ -612,10 +627,12 @@ impl Query for ProjectedCellAt {
     type Output = Option<maka_agent_facts::cells::CellView>;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
         let row: Option<String> = c
-            .query_row(
+            .prepare_cached(
                 "SELECT maka_content_text(t.body,t.body_encoding) FROM agent_cells t JOIN agent_runs r ON r.run=t.run
              JOIN agent_facts f ON f.run=r.run AND f.revision=r.revision
              WHERE t.run=?1 AND t.cell=?2 AND r.owner=?3 AND r.session=?4 AND f.sequence<=?5",
+            )?
+            .query_row(
                 params![
                     self.2.to_string(),
                     self.3.to_string(),

@@ -140,9 +140,11 @@ describe('ASF source release verification', () => {
     }
   });
 
-  test('rejects Category X and unknown nested package manifest licenses', async () => {
+  test('rejects Category X, Category B, and unknown nested package manifest licenses', async () => {
     for (const [license, expected] of [
       ['AGPL-3.0-only', /Category X/],
+      ['OFL-1.1', /Cannot safely classify license/],
+      ['MPL-2.0', /Cannot safely classify license/],
       ['LicenseRef-Unknown', /Cannot safely classify license/],
     ]) {
       const fixture = createFixtureCandidate({

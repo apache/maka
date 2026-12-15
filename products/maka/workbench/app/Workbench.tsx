@@ -82,6 +82,21 @@ export const canDockBrowser = (withPreview = false, cardWidth = 0) =>
     BROWSER_MIN +
     GAP +
     (withPreview && canDockPreview(cardWidth) ? PREVIEW_MIN + GAP : 0);
+export const isBrowserDocked = (options: {
+  expanded: boolean;
+  previewShown?: boolean;
+  previewFullscreen?: boolean;
+  cardWidth?: number;
+}) => {
+  const fullscreen = options.previewFullscreen ?? false;
+  return (
+    options.expanded &&
+    canDockBrowser(
+      Boolean(options.previewShown) && !fullscreen,
+      fullscreen ? 0 : (options.cardWidth ?? 0),
+    )
+  );
+};
 export const canDockPreview = (cardWidth = 0) =>
   available() >= CENTER_DOCK_WIDTH + cardWidth + PREVIEW_MIN + GAP;
 /** Side conversations that fit beside the selected one at the panels' minimum widths. */
@@ -289,7 +304,12 @@ export function Workbench(props: {
   const cardWidth = () => (card() ? sideCardWidth() : 0);
   const preview = () => props.previewShown() && canDockPreview(cardWidth());
   const browser = () =>
-    props.expanded() && canDockBrowser(props.previewShown() && !fullscreen(), cardWidth());
+    isBrowserDocked({
+      expanded: props.expanded(),
+      previewShown: props.previewShown(),
+      previewFullscreen: fullscreen(),
+      cardWidth: cardWidth(),
+    });
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
   const cardAtRight = () => !preview() && visibleSideCount() === 0;

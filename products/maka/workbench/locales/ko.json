@@ -4671,5 +4671,16 @@
   "Start task from note": "노트로 작업 시작",
   "Change note status": "노트 상태 변경",
   "Clear status": "상태 지우기",
-  "Current conversation cannot accept input right now": "현재 대화에서는 지금 입력을 받을 수 없습니다"
+  "Current conversation cannot accept input right now": "현재 대화에서는 지금 입력을 받을 수 없습니다",
+  "Single choice": "단일 선택",
+  "Multiple choice": "복수 선택",
+  "Decided": "결정됨",
+  "Add a note (optional)": "메모 추가(선택 사항)",
+  "Submit decision": "결정 제출",
+  "Selected": "선택됨",
+  "Workspace is unavailable right now. Try again.": "작업 공간을 현재 사용할 수 없습니다. 다시 시도하세요.",
+  "Model is unavailable right now. Try again.": "모델을 현재 사용할 수 없습니다. 다시 시도하세요.",
+  "That option is no longer valid.": "해당 옵션은 더 이상 유효하지 않습니다.",
+  "Your note is too long. Shorten it and try again.": "메모가 너무 깁니다. 줄인 후 다시 시도하세요.",
+  "Could not submit your decision. Try again.": "결정을 제출하지 못했습니다. 다시 시도하세요."
 }

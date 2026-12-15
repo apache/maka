@@ -4322,15 +4322,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn explicit_features_change_ligature_measurement() {
         let engine = CoreTextEngine::default();
         // Pacifico's GSUB substitutes ff with a narrower ligature.
         // Unlike a system font, this OFL fixture is identical on every host.
-        engine
-            .register_font(include_bytes!(
-                "../../../examples/gallery/fonts/Pacifico-Regular.ttf"
-            ))
-            .unwrap();
+        let font = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+        )
+        .expect("OFL font fixture");
+        engine.register_font(&font).unwrap();
         let width = |settings| {
             let mut text = AttributedText::default();
             text.push(
