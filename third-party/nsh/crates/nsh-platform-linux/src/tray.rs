@@ -139,17 +139,35 @@ struct Entry {
     action: Option<(u32, Option<MenuRole>)>,
 }
 
-/// The tray, while the app has one.
-struct Shown {
-    surface: Weak<Surface>,
+/// One published D-Bus identity for the tray item. Rebinding on `ItemIsMenu`
+/// switches gives hosts such as Waybar 0.11.0 a fresh service name so they
+/// create a new proxy and re-read `ItemIsMenu` instead of ignoring a duplicate
+/// registration for the same name.
+struct Binding {
+    id: u64,
     bus: gio::DBusConnection,
+    /// Object registrations owned by this binding (non-empty when it owns a
+    /// private bus connection in a Flatpak sandbox).
     registrations: Vec<gio::RegistrationId>,
     /// The well-known name owned for the item; `None` when it goes by `bus`'s
     /// unique name ([`sandboxed`]), and `bus` is its own, closed with it.
     owner: Option<gio::OwnerId>,
-    /// Stops watching for the tray's watcher.
+    /// Stops watching for the tray's watcher for this binding.
     unwatch: Box<dyn FnOnce()>,
     name: String,
+}
+
+/// The tray, while the app has one.
+struct Shown {
+    surface: Weak<Surface>,
+    /// Object registrations on the shared session bus when not sandboxed.
+    shared_registrations: Vec<gio::RegistrationId>,
+    /// Active D-Bus identity announced to `org.kde.StatusNotifierWatcher`.
+    binding: Binding,
+    /// Last accepted D-Bus identity kept alive while a fresh binding registers
+    /// after an `ItemIsMenu` switch, preserving close-to-tray and allowing safe
+    /// rollback if the refresh is refused.
+    previous: Option<Binding>,
     title: String,
     tooltip: String,
     /// The tray's title as text (`XAyatanaLabel`): the panel draws it right
@@ -173,19 +191,39 @@ struct Shown {
 /// Where the item stands with the watcher. A pending attempt is forgotten when
 /// its watcher goes, so that watcher's late reply can't count. A refresh after
 /// an accepted registration keeps [`tray_registered`] true until the watcher
-/// refuses or leaves.
+/// refuses without a live fallback or leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Registration {
     Absent,
-    Pending { attempt: u64, was_accepted: bool },
-    Accepted,
+    Pending {
+        binding: u64,
+        attempt: u64,
+        was_accepted: bool,
+    },
+    Accepted {
+        binding: u64,
+    },
+}
+
+/// Follow-up binding cleanup decided by [`Registration::finish`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishAction {
+    /// Stale or mismatched reply: leave bindings untouched.
+    Ignore,
+    /// New binding accepted: retire any previous fallback binding.
+    AcceptAndRetirePrevious,
+    /// Refresh refused while a live fallback exists: retire the failed new
+    /// binding and restore the previous accepted binding.
+    RollbackToPrevious,
+    /// Refused with no live fallback: report the tray lost.
+    Refused,
 }
 
 impl Registration {
     fn is_registered(self) -> bool {
         matches!(
             self,
-            Self::Accepted
+            Self::Accepted { .. }
                 | Self::Pending {
                     was_accepted: true,
                     ..
@@ -193,23 +231,42 @@ impl Registration {
         )
     }
 
-    fn begin(self, attempt: u64) -> Self {
+    fn begin(self, binding: u64, attempt: u64) -> Self {
         Self::Pending {
+            binding,
             attempt,
             was_accepted: self.is_registered(),
         }
     }
 
-    fn finish(self, attempt: u64, accepted: bool) -> Option<Self> {
+    fn finish(
+        self,
+        binding: u64,
+        attempt: u64,
+        accepted: bool,
+        previous_binding: Option<u64>,
+    ) -> (Self, FinishAction) {
         match self {
             Self::Pending {
-                attempt: current, ..
-            } if current == attempt => Some(if accepted {
-                Self::Accepted
-            } else {
-                Self::Absent
-            }),
-            _ => None,
+                binding: current_binding,
+                attempt: current_attempt,
+                was_accepted,
+            } if current_binding == binding && current_attempt == attempt => {
+                if accepted {
+                    (
+                        Self::Accepted { binding },
+                        FinishAction::AcceptAndRetirePrevious,
+                    )
+                } else if was_accepted && let Some(prev) = previous_binding {
+                    (
+                        Self::Accepted { binding: prev },
+                        FinishAction::RollbackToPrevious,
+                    )
+                } else {
+                    (Self::Absent, FinishAction::Refused)
+                }
+            }
+            _ => (self, FinishAction::Ignore),
         }
     }
 }
@@ -218,6 +275,7 @@ thread_local! {
     static TRAY: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ATTEMPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static BINDING_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ON_LOST: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
@@ -243,43 +301,80 @@ fn next_attempt() -> u64 {
     })
 }
 
-/// Starts a registration with a watcher that just appeared.
-fn begin_registration() -> Option<u64> {
-    let attempt = next_attempt();
-    TRAY.with(|t| {
-        t.borrow_mut().as_mut().map(|shown| {
-            shown.registration = shown.registration.begin(attempt);
-            attempt
-        })
+fn next_binding_id() -> u64 {
+    BINDING_ID.with(|id| {
+        id.set(id.get() + 1);
+        id.get()
     })
 }
 
-/// Records a watcher's answer, if `attempt` is still the one awaited.
-fn finish_registration(attempt: u64, accepted: bool) {
-    let refused = TRAY.with(|t| {
+fn service_name(pid: u32, generation: u64) -> String {
+    format!("org.kde.StatusNotifierItem-{pid}-{generation}")
+}
+
+/// Starts a registration for `binding` with a watcher that just appeared.
+fn begin_registration(binding: u64) -> Option<u64> {
+    let attempt = next_attempt();
+    TRAY.with(|t| {
+        let mut tray = t.borrow_mut();
+        let shown = tray.as_mut().filter(|shown| shown.binding.id == binding)?;
+        shown.registration = shown.registration.begin(binding, attempt);
+        Some(attempt)
+    })
+}
+
+/// Records a watcher's answer, if `binding` and `attempt` are still awaited.
+fn finish_registration(binding: u64, attempt: u64, accepted: bool) {
+    let (retired, refused) = TRAY.with(|t| {
         let mut tray = t.borrow_mut();
         let Some(shown) = tray.as_mut() else {
-            return false;
+            return (None, false);
         };
-        let Some(next) = shown.registration.finish(attempt, accepted) else {
-            return false;
-        };
+        if shown.binding.id != binding {
+            return (None, false);
+        }
+        let previous_id = shown.previous.as_ref().map(|prev| prev.id);
+        let (next, action) = shown
+            .registration
+            .finish(binding, attempt, accepted, previous_id);
         shown.registration = next;
-        !accepted
+        match action {
+            FinishAction::Ignore => (None, false),
+            FinishAction::AcceptAndRetirePrevious => (shown.previous.take(), false),
+            FinishAction::RollbackToPrevious => {
+                let Some(previous) = shown.previous.take() else {
+                    return (None, false);
+                };
+                let failed = std::mem::replace(&mut shown.binding, previous);
+                (Some(failed), false)
+            }
+            FinishAction::Refused => (shown.previous.take(), true),
+        }
     });
+    if let Some(retired) = retired {
+        retire_binding(retired);
+    }
     if refused {
         notify_lost();
     }
 }
 
-/// The watcher left the bus.
-fn withdraw_registration() {
-    let lost = TRAY.with(|t| {
-        t.borrow_mut().as_mut().is_some_and(|shown| {
-            shown.registration = Registration::Absent;
-            true
-        })
+/// The watcher left the bus for `binding`.
+fn withdraw_registration(binding: u64) {
+    let (retired, lost) = TRAY.with(|t| {
+        let mut tray = t.borrow_mut();
+        let Some(shown) = tray.as_mut() else {
+            return (None, false);
+        };
+        if shown.binding.id != binding {
+            return (None, false);
+        }
+        shown.registration = Registration::Absent;
+        (shown.previous.take(), true)
     });
+    if let Some(retired) = retired {
+        retire_binding(retired);
+    }
     if lost {
         notify_lost();
     }
@@ -307,7 +402,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         item_is_menu: Option<bool>,
         label: String,
         revision: u32,
-        reregister: Option<(gio::DBusConnection, String, u64)>,
+        rebind: Option<(gio::DBusConnection, bool)>,
     }
 
     let (app_id, app_name) = crate::notifications::app();
@@ -325,17 +420,13 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         shown.entries = entries.take().unwrap_or_default();
         shown.revision += 1;
         shown.generation = generation;
-        let reregister = (item_is_menu.is_some() && shown.registration != Registration::Absent)
-            .then(|| {
-                let attempt = next_attempt();
-                shown.registration = shown.registration.begin(attempt);
-                (shown.bus.clone(), shown.name.clone(), attempt)
-            });
+        let rebind = (item_is_menu.is_some() && shown.registration != Registration::Absent)
+            .then(|| (shown.binding.bus.clone(), shown.binding.owner.is_none()));
         Some(Update {
             item_is_menu,
             label: shown.label.clone(),
             revision: shown.revision,
-            reregister,
+            rebind,
         })
     });
     if let Some(update) = update {
@@ -354,15 +445,46 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
                 Some(item_is_menu_changed_args(item_is_menu)),
             );
         }
-        if let Some((bus, name, attempt)) = update.reregister {
-            register(&bus, &name, attempt);
-        }
         emit(
             MENU_PATH,
             MENU_INTERFACE,
             "LayoutUpdated",
             Some((update.revision, 0i32).to_variant()),
         );
+        if let Some((shared_bus, is_sandboxed)) = update.rebind {
+            let fresh = if is_sandboxed {
+                create_sandbox_binding(generation)
+            } else {
+                bind_identity(&shared_bus, Vec::new(), generation, false)
+            };
+            if let Some(new_binding) = fresh {
+                let retired = TRAY.with(|t| {
+                    let mut t = t.borrow_mut();
+                    let Some(shown) = t.as_mut() else {
+                        return Some(new_binding);
+                    };
+                    if shown.generation != generation || shown.registration == Registration::Absent
+                    {
+                        return Some(new_binding);
+                    }
+                    let new_id = new_binding.id;
+                    let attempt = next_attempt();
+                    let old = std::mem::replace(&mut shown.binding, new_binding);
+                    let retired = if shown.registration.is_registered() && shown.previous.is_none()
+                    {
+                        shown.previous = Some(old);
+                        None
+                    } else {
+                        Some(old)
+                    };
+                    shown.registration = shown.registration.begin(new_id, attempt);
+                    retired
+                });
+                if let Some(retired) = retired {
+                    retire_binding(retired);
+                }
+            }
+        }
     } else {
         let bus = if sandboxed() {
             own_bus()
@@ -413,17 +535,7 @@ fn own_bus() -> Result<gio::DBusConnection, glib::Error> {
     )
 }
 
-/// Registers the item and its menu on `bus` and owns its name (or, in a
-/// sandbox, goes by `bus`'s unique name).
-fn publish(
-    bus: &gio::DBusConnection,
-    surface: &std::rc::Rc<Surface>,
-    tray: &Tray,
-    entries: Vec<Entry>,
-    generation: u64,
-    app_id: &str,
-    app_name: &str,
-) -> Option<Shown> {
+fn register_objects(bus: &gio::DBusConnection) -> Option<Vec<gio::RegistrationId>> {
     let info = gio::DBusNodeInfo::for_xml(XML).ok()?;
     let mut registrations = Vec::new();
     for (path, interface) in [(ITEM_PATH, ITEM_INTERFACE), (MENU_PATH, MENU_INTERFACE)] {
@@ -453,24 +565,36 @@ fn publish(
             }
         }
     }
+    Some(registrations)
+}
+
+fn bind_identity(
+    bus: &gio::DBusConnection,
+    registrations: Vec<gio::RegistrationId>,
+    generation: u64,
+    use_unique_name: bool,
+) -> Option<Binding> {
+    let id = next_binding_id();
     // The name hosts know the item by; it disappears with the process (in a
     // sandbox, with the connection).
-    let (name, owner) = match sandboxed().then(|| bus.unique_name()).flatten() {
-        Some(unique) => (unique.to_string(), None),
-        None => {
-            let name = format!(
-                "org.kde.StatusNotifierItem-{}-{generation}",
-                std::process::id()
-            );
-            let owner = gio::bus_own_name_on_connection(
-                bus,
-                &name,
-                gio::BusNameOwnerFlags::NONE,
-                |_, _| {},
-                |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
-            );
-            (name, Some(owner))
-        }
+    let (name, owner) = if use_unique_name {
+        let Some(unique) = bus.unique_name() else {
+            registrations
+                .into_iter()
+                .for_each(|reg| drop(bus.unregister_object(reg)));
+            return None;
+        };
+        (unique.to_string(), None)
+    } else {
+        let name = service_name(std::process::id(), generation);
+        let owner = gio::bus_own_name_on_connection(
+            bus,
+            &name,
+            gio::BusNameOwnerFlags::NONE,
+            |_, _| {},
+            |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
+        );
+        (name, Some(owner))
     };
     // Registers with every watcher that appears, the one there now first.
     let watched = name.clone();
@@ -479,12 +603,83 @@ fn publish(
         WATCHER,
         gio::BusNameWatcherFlags::NONE,
         move |bus, _, _| {
-            if let Some(attempt) = begin_registration() {
-                register(&bus, &watched, attempt);
+            if let Some(attempt) = begin_registration(id) {
+                register(&bus, &watched, id, attempt);
             }
         },
-        |_, _| withdraw_registration(),
+        move |_, _| withdraw_registration(id),
     );
+    Some(Binding {
+        id,
+        bus: bus.clone(),
+        registrations,
+        owner,
+        unwatch: Box::new(move || gio::bus_unwatch_name(watcher)),
+        name,
+    })
+}
+
+fn create_sandbox_binding(generation: u64) -> Option<Binding> {
+    let bus = match own_bus() {
+        Ok(bus) => bus,
+        Err(e) => {
+            log::warn!("nsh: no session bus for the tray icon refresh: {e}");
+            return None;
+        }
+    };
+    let Some(registrations) = register_objects(&bus) else {
+        bus.close(gio::Cancellable::NONE, |_| {});
+        return None;
+    };
+    let Some(binding) = bind_identity(&bus, registrations, generation, true) else {
+        bus.close(gio::Cancellable::NONE, |_| {});
+        return None;
+    };
+    Some(binding)
+}
+
+fn retire_binding(binding: Binding) {
+    for id in binding.registrations {
+        let _ = binding.bus.unregister_object(id);
+    }
+    (binding.unwatch)();
+    // Hosts drop an item whose name leaves the bus.
+    match binding.owner {
+        Some(owner) => gio::bus_unown_name(owner),
+        None => binding.bus.close(gio::Cancellable::NONE, |result| {
+            if let Err(e) = result {
+                log::warn!("nsh: cannot close the tray icon's bus connection: {e}");
+            }
+        }),
+    }
+    let _ = binding.name;
+}
+
+/// Registers the item and its menu on `bus` and owns its name (or, in a
+/// sandbox, goes by `bus`'s unique name).
+fn publish(
+    bus: &gio::DBusConnection,
+    surface: &std::rc::Rc<Surface>,
+    tray: &Tray,
+    entries: Vec<Entry>,
+    generation: u64,
+    app_id: &str,
+    app_name: &str,
+) -> Option<Shown> {
+    let registrations = register_objects(bus)?;
+    let use_unique_name = sandboxed() && bus.unique_name().is_some();
+    let (shared_registrations, binding_registrations) = if use_unique_name {
+        (Vec::new(), registrations)
+    } else {
+        (registrations, Vec::new())
+    };
+    let Some(binding) = bind_identity(bus, binding_registrations, generation, use_unique_name)
+    else {
+        shared_registrations
+            .into_iter()
+            .for_each(|id| drop(bus.unregister_object(id)));
+        return None;
+    };
     let title = if app_name.is_empty() {
         app_id.to_owned()
     } else {
@@ -492,11 +687,9 @@ fn publish(
     };
     Some(Shown {
         surface: std::rc::Rc::downgrade(surface),
-        bus: bus.clone(),
-        registrations,
-        owner,
-        unwatch: Box::new(move || gio::bus_unwatch_name(watcher)),
-        name,
+        shared_registrations,
+        binding,
+        previous: None,
         title,
         tooltip: tray.tooltip.clone(),
         label: label(tray),
@@ -516,7 +709,7 @@ fn label(tray: &Tray) -> String {
 }
 
 /// Tells the watcher about the item called `name`.
-fn register(bus: &gio::DBusConnection, name: &str, attempt: u64) {
+fn register(bus: &gio::DBusConnection, name: &str, binding: u64, attempt: u64) {
     bus.call(
         Some(WATCHER),
         WATCHER_PATH,
@@ -531,7 +724,7 @@ fn register(bus: &gio::DBusConnection, name: &str, attempt: u64) {
             if let Err(e) = &result {
                 log::warn!("nsh: the tray's watcher refused the icon: {e}");
             }
-            finish_registration(attempt, result.is_ok());
+            finish_registration(binding, attempt, result.is_ok());
         },
     );
 }
@@ -554,20 +747,13 @@ fn remove() {
     let Some(shown) = TRAY.with(|t| t.borrow_mut().take()) else {
         return;
     };
-    for id in shown.registrations {
-        let _ = shown.bus.unregister_object(id);
+    for id in shown.shared_registrations {
+        let _ = shown.binding.bus.unregister_object(id);
     }
-    (shown.unwatch)();
-    // Hosts drop an item whose name leaves the bus.
-    match shown.owner {
-        Some(owner) => gio::bus_unown_name(owner),
-        None => shown.bus.close(gio::Cancellable::NONE, |result| {
-            if let Err(e) = result {
-                log::warn!("nsh: cannot close the tray icon's bus connection: {e}");
-            }
-        }),
+    retire_binding(shown.binding);
+    if let Some(previous) = shown.previous {
+        retire_binding(previous);
     }
-    let _ = shown.name;
 }
 
 /// Loads the icon at [`SIDES`], then shows it.
@@ -684,7 +870,7 @@ fn pixmap(square: &[u8], dark: bool, template: bool, side: u32) -> (i32, i32, Ve
 }
 
 fn emit(path: &str, interface: &str, signal: &str, args: Option<glib::Variant>) {
-    let bus = TRAY.with(|t| t.borrow().as_ref().map(|s| s.bus.clone()));
+    let bus = TRAY.with(|t| t.borrow().as_ref().map(|s| s.binding.bus.clone()));
     if let Some(bus) = bus {
         let _ = bus.emit_signal(None, path, interface, signal, args.as_ref());
     }
@@ -1081,28 +1267,211 @@ mod tests {
     }
 
     #[test]
-    fn registration_preserves_registered_state_during_refresh() {
+    fn registration_preserves_registered_state_during_refresh_and_rolls_back_on_refusal() {
         let initial = Registration::Absent;
         assert!(!initial.is_registered());
 
-        let first = initial.begin(1);
+        let first = initial.begin(1, 1);
         assert!(!first.is_registered());
-        let accepted = first.finish(1, true).expect("matching attempt");
-        assert_eq!(accepted, Registration::Accepted);
+        let (accepted, action) = first.finish(1, 1, true, None);
+        assert_eq!(accepted, Registration::Accepted { binding: 1 });
+        assert_eq!(action, FinishAction::AcceptAndRetirePrevious);
         assert!(accepted.is_registered());
 
-        // Refreshing after acceptance keeps tray_registered() true across overlapping attempts.
-        let refresh = accepted.begin(2);
+        // Refreshing with a new binding keeps tray_registered() true across overlapping switches.
+        let refresh = accepted.begin(2, 2);
         assert!(refresh.is_registered());
-        let superseded = refresh.begin(3);
+        let superseded = refresh.begin(3, 3);
         assert!(superseded.is_registered());
-        assert_eq!(superseded.finish(2, false), None);
+        // Stale reply for the superseded binding is ignored.
+        assert_eq!(
+            superseded.finish(2, 2, false, Some(1)),
+            (superseded, FinishAction::Ignore)
+        );
         assert!(superseded.is_registered());
 
-        assert_eq!(superseded.finish(3, true), Some(Registration::Accepted));
-        let refused = superseded.finish(3, false).expect("matching attempt");
+        // Refusal with a live fallback rolls back cleanly instead of dropping close-to-tray.
+        let (rolled_back, rollback_action) = superseded.finish(3, 3, false, Some(1));
+        assert_eq!(rolled_back, Registration::Accepted { binding: 1 });
+        assert_eq!(rollback_action, FinishAction::RollbackToPrevious);
+        assert!(rolled_back.is_registered());
+
+        // Acceptance retires the previous fallback binding.
+        let (switched, switch_action) = superseded.finish(3, 3, true, Some(1));
+        assert_eq!(switched, Registration::Accepted { binding: 3 });
+        assert_eq!(switch_action, FinishAction::AcceptAndRetirePrevious);
+        assert!(switched.is_registered());
+
+        // Refusal with no fallback drops to Absent and reports loss.
+        let (refused, refused_action) = first.finish(1, 1, false, None);
         assert_eq!(refused, Registration::Absent);
+        assert_eq!(refused_action, FinishAction::Refused);
         assert!(!refused.is_registered());
+    }
+
+    #[test]
+    fn waybar_cached_item_is_menu_switches_both_directions_and_preserves_close_to_tray() {
+        use std::collections::HashMap;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum PrimaryClick {
+            OpenMenu,
+            Activate(u32),
+            IgnoredLateActivate,
+        }
+
+        // Models Waybar 0.11.0 + StatusNotifierWatcher:
+        // - Duplicate RegisterStatusNotifierItem(same_name) returns Ok without re-announcing.
+        // - Panel caches ItemIsMenu once when creating the proxy and ignores PropertiesChanged.
+        struct WaybarPanel {
+            proxies: HashMap<String, bool>,
+        }
+
+        impl WaybarPanel {
+            fn new() -> Self {
+                Self {
+                    proxies: HashMap::new(),
+                }
+            }
+
+            fn register_service(
+                &mut self,
+                name: &str,
+                live_item_is_menu: bool,
+                allow: bool,
+            ) -> bool {
+                if !allow {
+                    return false;
+                }
+                // Duplicate registration path replies Ok without re-creating the proxy.
+                self.proxies
+                    .entry(name.to_owned())
+                    .or_insert(live_item_is_menu);
+                true
+            }
+
+            fn unregister_service(&mut self, name: &str) {
+                self.proxies.remove(name);
+            }
+
+            fn primary_click(&self, name: &str, live_click: u32) -> PrimaryClick {
+                if *self.proxies.get(name).expect("registered proxy") {
+                    PrimaryClick::OpenMenu
+                } else if live_click != 0 {
+                    PrimaryClick::Activate(live_click)
+                } else {
+                    PrimaryClick::IgnoredLateActivate
+                }
+            }
+        }
+
+        let pid = 4242;
+        let mut panel = WaybarPanel::new();
+        let mut generation = 1u64;
+        let mut binding_id = 1u64;
+        let mut attempt = 1u64;
+        let mut active_name = service_name(pid, generation);
+        let mut active_id = binding_id;
+        let mut previous: Option<(u64, String)> = None;
+        let mut click = 0u32; // Start in Menu mode (ItemIsMenu = true).
+        let mut reg = Registration::Absent.begin(active_id, attempt);
+
+        assert!(panel.register_service(&active_name, click == 0, true));
+        let (next_reg, _) = reg.finish(active_id, attempt, true, previous.as_ref().map(|p| p.0));
+        reg = next_reg;
+        assert!(reg.is_registered());
+        assert_eq!(panel.proxies.len(), 1);
+        assert_eq!(
+            panel.primary_click(&active_name, click),
+            PrimaryClick::OpenMenu
+        );
+
+        // Direction 1: Menu -> Quick Launcher (ItemIsMenu: true -> false).
+        generation += 1;
+        click = 42;
+        binding_id += 1;
+        attempt += 1;
+        let new_name = service_name(pid, generation);
+        assert_ne!(new_name, active_name);
+        previous = Some((active_id, std::mem::replace(&mut active_name, new_name)));
+        active_id = binding_id;
+        reg = reg.begin(active_id, attempt);
+        // Close-to-tray remains active throughout the refresh window.
+        assert!(reg.is_registered());
+
+        let accepted = panel.register_service(&active_name, click == 0, true);
+        let (next_reg, action) =
+            reg.finish(active_id, attempt, accepted, previous.as_ref().map(|p| p.0));
+        reg = next_reg;
+        assert_eq!(action, FinishAction::AcceptAndRetirePrevious);
+        if let Some((_, old_name)) = previous.take() {
+            panel.unregister_service(&old_name);
+        }
+        assert!(reg.is_registered());
+        assert_eq!(panel.proxies.len(), 1);
+        assert_eq!(
+            panel.primary_click(&active_name, click),
+            PrimaryClick::Activate(42)
+        );
+
+        // Direction 2: Quick Launcher -> Menu (ItemIsMenu: false -> true).
+        generation += 1;
+        click = 0;
+        binding_id += 1;
+        attempt += 1;
+        let menu_name = service_name(pid, generation);
+        assert_ne!(menu_name, active_name);
+        previous = Some((active_id, std::mem::replace(&mut active_name, menu_name)));
+        active_id = binding_id;
+        reg = reg.begin(active_id, attempt);
+        assert!(reg.is_registered());
+        // A late Activate arriving on the old proxy mid-switch is safely ignored when click == 0.
+        assert_eq!(
+            panel.primary_click(&previous.as_ref().unwrap().1, click),
+            PrimaryClick::IgnoredLateActivate
+        );
+
+        let accepted = panel.register_service(&active_name, click == 0, true);
+        let (next_reg, action) =
+            reg.finish(active_id, attempt, accepted, previous.as_ref().map(|p| p.0));
+        reg = next_reg;
+        assert_eq!(action, FinishAction::AcceptAndRetirePrevious);
+        if let Some((_, old_name)) = previous.take() {
+            panel.unregister_service(&old_name);
+        }
+        assert!(reg.is_registered());
+        assert_eq!(panel.proxies.len(), 1);
+        assert_eq!(
+            panel.primary_click(&active_name, click),
+            PrimaryClick::OpenMenu
+        );
+
+        // Failed refresh preserves close-to-tray by rolling back to the previous accepted binding.
+        generation += 1;
+        binding_id += 1;
+        attempt += 1;
+        let failed_name = service_name(pid, generation);
+        previous = Some((active_id, std::mem::replace(&mut active_name, failed_name)));
+        active_id = binding_id;
+        reg = reg.begin(active_id, attempt);
+        assert!(reg.is_registered());
+
+        let accepted = panel.register_service(&active_name, false, false);
+        let (next_reg, action) =
+            reg.finish(active_id, attempt, accepted, previous.as_ref().map(|p| p.0));
+        reg = next_reg;
+        assert_eq!(action, FinishAction::RollbackToPrevious);
+        let (prev_id, prev_name) = previous.take().expect("fallback binding");
+        panel.unregister_service(&active_name);
+        active_id = prev_id;
+        active_name = prev_name;
+        assert_eq!(reg, Registration::Accepted { binding: active_id });
+        assert!(reg.is_registered());
+        assert_eq!(panel.proxies.len(), 1);
+        assert_eq!(
+            panel.primary_click(&active_name, click),
+            PrimaryClick::OpenMenu
+        );
     }
 }
 
