@@ -76,6 +76,7 @@ fn sample_available(version: &str) -> AvailableUpdate {
         version: version.to_owned(),
         notes: None,
         highlights: None,
+        highlights_localized: None,
         release_url: None,
         url: format!("https://example.invalid/maka-{version}.tar.gz"),
         sha256: None,
@@ -1158,6 +1159,7 @@ async fn whats_new_lifecycle_covers_first_install_upgrade_silent_nightly_and_dev
         .cache_release_notes(
             "0.4.0",
             "## Highlights\n- Faster startup\n- Improved workspace preview",
+            None,
             Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating"),
         )
         .await
@@ -1221,6 +1223,7 @@ async fn whats_new_lifecycle_covers_first_install_upgrade_silent_nightly_and_dev
     n1.cache_release_notes(
         "0.3.0-nightly.20261212.82",
         "- Notable nightly change",
+        None,
         Some("https://github.com/apache/maka/releases/tag/nightly"),
     )
     .await
@@ -1263,6 +1266,10 @@ async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdow
                 Ok(Some(maka_updater::FetchedReleaseNotes {
                     version,
                     notes: "- Single-flight notes".into(),
+                    highlights_localized: Some(std::collections::BTreeMap::from([(
+                        "zh-CN".into(),
+                        "- 单飞加载中文更新日志".into(),
+                    )])),
                     url: Some(
                         "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into(),
                     ),
@@ -1285,6 +1292,14 @@ async fn load_release_notes_deduplicates_concurrent_fetches_and_respects_shutdow
     assert_eq!(
         s1.whats_new.as_ref().and_then(|wn| wn.notes.as_deref()),
         Some("- Single-flight notes")
+    );
+    assert_eq!(
+        s1.whats_new
+            .as_ref()
+            .and_then(|wn| wn.highlights_localized.as_ref())
+            .and_then(|map| map.get("zh-CN"))
+            .map(String::as_str),
+        Some("- 单飞加载中文更新日志")
     );
     assert_eq!(s1.whats_new, s2.whats_new);
 
@@ -1332,12 +1347,22 @@ async fn cached_release_notes_stores_single_entry_and_rejects_unsafe_urls() {
         .cache_release_notes(
             "0.4.0",
             "Old notes",
+            None,
             Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating"),
         )
         .await
         .unwrap();
+    let localized = std::collections::BTreeMap::from([
+        ("zh_cn".to_owned(), "- 中文更新亮点".to_owned()),
+        ("invalid key!".to_owned(), "- ignored".to_owned()),
+    ]);
     controller
-        .cache_release_notes("0.6.0", "New notes", Some("javascript:alert(1)"))
+        .cache_release_notes(
+            "0.6.0",
+            "New notes",
+            Some(&localized),
+            Some("javascript:alert(1)"),
+        )
         .await
         .unwrap();
 
@@ -1346,5 +1371,34 @@ async fn cached_release_notes_stores_single_entry_and_rejects_unsafe_urls() {
     let entry = raw["cachedReleaseNotes"].as_object().unwrap();
     assert_eq!(entry["version"], "0.6.0");
     assert_eq!(entry["notes"], "New notes");
+    assert_eq!(entry["highlightsLocalized"]["zh-CN"], "- 中文更新亮点");
+    assert!(entry["highlightsLocalized"].get("invalid key!").is_none());
     assert!(entry.get("url").is_none());
+
+    // Reloading persisted localized cache populates WhatsNewSnapshot.highlights_localized.
+    let reloaded = build_controller_in(dir.path(), &data_dir, "0.6.0", Channel::Release);
+    let wn = reloaded.snapshot().whats_new.expect("whats_new");
+    assert_eq!(wn.notes.as_deref(), Some("New notes"));
+    assert_eq!(
+        wn.highlights_localized,
+        Some(std::collections::BTreeMap::from([(
+            "zh-CN".into(),
+            "- 中文更新亮点".into()
+        )]))
+    );
+
+    // Legacy desktop-updater.json without highlightsLocalized loads cleanly.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_data = legacy_dir.path().join("client");
+    std::fs::create_dir_all(&legacy_data).unwrap();
+    std::fs::write(
+        legacy_data.join(PREFERENCES_FILE),
+        r#"{"lastSeenVersion":"0.3.0","cachedReleaseNotes":{"version":"0.4.0","notes":"- Legacy English only"}}"#,
+    )
+    .unwrap();
+    let legacy = build_controller_in(legacy_dir.path(), &legacy_data, "0.4.0", Channel::Release);
+    let legacy_wn = legacy.snapshot().whats_new.expect("legacy whats_new");
+    assert!(legacy_wn.should_present);
+    assert_eq!(legacy_wn.notes.as_deref(), Some("- Legacy English only"));
+    assert_eq!(legacy_wn.highlights_localized, None);
 }

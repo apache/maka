@@ -281,6 +281,8 @@ import {
 } from '../../../../products/maka/workbench/app/notificationActivation';
 import {
   collectUnread,
+  isBotFamilySession,
+  runWithConcurrency,
   watchNotifications,
   type BotHead,
   type UnreadSummary,
@@ -2720,11 +2722,19 @@ export function createConversationUi(
         activeOrUnread.ready() ? activeOrUnread() : null,
       );
       notificationSessionsRef.set(notificationSessions);
-      notificationRootSessionsRef.set(() =>
-        activeOrUnread.ready()
-          ? activeOrUnread().filter((row) => row.parentSessionId === null || row.pinned)
-          : null,
-      );
+      notificationRootSessionsRef.set(() => {
+        if (!activeOrUnread.ready()) return null;
+        const rows = activeOrUnread();
+        const botId = botHead()?.sessionId ?? botSession() ?? null;
+        const parents = botId
+          ? new Map(rows.map((row) => [row.id, row.parentSessionId ?? null]))
+          : undefined;
+        return rows.filter(
+          (row) =>
+            (row.parentSessionId === null || row.pinned) &&
+            !isBotFamilySession(row, botId, parents),
+        );
+      });
       const pressed = signal<string | null>(null);
       effect(() => {
         const id = pressed();
@@ -3268,7 +3278,6 @@ export function createConversationUi(
     if (targets.length === 0 && !bot) return;
     markingRead.set(true);
     void (async () => {
-      let firstError: unknown = null;
       const tasks: Array<() => Promise<void>> = targets.map(
         (session) => () => markOneSessionRead(session),
       );
@@ -3278,18 +3287,7 @@ export function createConversationUi(
           returned('markBotRead', reply.reply);
         });
       }
-      const workers = Array.from({ length: Math.min(4, tasks.length) }, async () => {
-        for (;;) {
-          const task = tasks.shift();
-          if (!task || !alive) return;
-          try {
-            await task();
-          } catch (reason) {
-            if (firstError === null) firstError = reason;
-          }
-        }
-      });
-      await Promise.all(workers);
+      const firstError = await runWithConcurrency(tasks, 4, () => alive);
       if (!alive) return;
       markingRead.set(false);
       if (firstError !== null) {
@@ -5428,8 +5426,6 @@ function projectComposerSession(
     setQuoteNote: owner.setQuoteNote,
     focusedQuote: owner.focusedQuote,
     focusQuote: owner.focusQuote,
-    askSideWithQuotes: owner.askSideWithQuotes,
-    canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
     openAttachment: owner.openAttachment,
     editable: owner.editable,

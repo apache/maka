@@ -8581,6 +8581,7 @@ dependencies = [
  "libc",
  "maka-event-log",
  "maka-host-runtime",
+ "maka-i18n",
  "maka-network",
  "maka-wsl-bridge",
  "nsh-updater",
