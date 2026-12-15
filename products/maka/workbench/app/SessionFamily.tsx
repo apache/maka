@@ -33,7 +33,7 @@ import { ContextMenu, Menu, Popover } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
@@ -305,7 +305,12 @@ function FamilyPopover(props: {
                                   </If>
                                 }
                               >
-                                <LoadingIndicator size={12} label={tr('Working')} />
+                                <AgentLoader
+                                  state={() => 'working'}
+                                  size={13}
+                                  surface={() => C.card}
+                                  nudgeY={0}
+                                />
                               </If>
                             </View>
                             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -563,7 +568,7 @@ export function SessionFamilyTrigger(props: {
             </If>
             <If when={stats().working > 0}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
-                <LoadingIndicator size={12} label={tr('Working')} />
+                <AgentLoader state={() => 'working'} size={13} surface={() => C.card} nudgeY={0} />
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('{count} running', { count: stats().working })}
                 </Text>
