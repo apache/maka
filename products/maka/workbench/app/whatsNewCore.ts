@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import { negotiateLocale, normalizeLocaleTag } from '../../../../packages/plugin-sdk/src/i18n.ts';
+
 const INLINE_CODE_RE = /\x60([^\x60]+)\x60/g;
 const CODE_FENCE = '\x60\x60\x60';
 
@@ -79,20 +81,85 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
   return bullets.length > 0 ? bullets : paragraphs.slice(0, maxItems);
 }
 
-export type PreUpdateHighlightSource = {
-  highlights?: string | null;
+export type LocalizedHighlightsMap = Readonly<Record<string, string>>;
+
+function lookupLocalizedEntry(
+  localized: LocalizedHighlightsMap | null | undefined,
+  targetTag: string,
+): string | null {
+  if (!localized || typeof localized !== 'object') return null;
+  const direct = localized[targetTag];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const targetLower = targetTag.toLowerCase();
+  for (const [key, value] of Object.entries(localized)) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    const normalized = normalizeLocaleTag(key);
+    if (normalized && normalized.toLowerCase() === targetLower) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Selects the localized release highlights matching `locale` (negotiated via
+ * `@maka-agent/plugin-sdk`'s `negotiateLocale`), falling back to `fallback`
+ * (English `highlights`) whenever no matching translation is present.
+ */
+export function resolveLocalizedHighlights(
+  fallback: string | null | undefined,
+  highlightsLocalized: LocalizedHighlightsMap | null | undefined,
+  locale?: string | null,
+): string | null {
+  const trimmedFallback = typeof fallback === 'string' && fallback.trim() ? fallback.trim() : null;
+  if (highlightsLocalized && typeof locale === 'string' && locale.trim()) {
+    const negotiated = negotiateLocale(locale);
+    const matched = lookupLocalizedEntry(highlightsLocalized, negotiated);
+    if (matched) return matched;
+    if (negotiated === 'zh-HK') {
+      const traditional = lookupLocalizedEntry(highlightsLocalized, 'zh-TW');
+      if (traditional) return traditional;
+    }
+  }
+  return trimmedFallback;
+}
+
+export type WhatsNewNotesSource = {
+  notes?: string | null;
+  highlightsLocalized?: LocalizedHighlightsMap | null;
 };
 
 /**
- * Extracts pre-update preview highlights from an available update's `highlights` field.
+ * Resolves post-update What's New notes for the active UI locale, falling back to English `notes`.
+ */
+export function resolveWhatsNewNotes(
+  source: WhatsNewNotesSource | null | undefined,
+  locale?: string | null,
+): string | null {
+  if (!source) return null;
+  return resolveLocalizedHighlights(source.notes, source.highlightsLocalized, locale);
+}
+
+export type PreUpdateHighlightSource = {
+  highlights?: string | null;
+  highlightsLocalized?: LocalizedHighlightsMap | null;
+};
+
+/**
+ * Extracts pre-update preview highlights from an available update's `highlights` /
+ * `highlightsLocalized` fields for the active UI locale.
  * Visual ellipsis truncation is handled natively by `numberOfLines: 1` + `textOverflow: 'ellipsis'`.
  */
 export function extractPreUpdateHighlights(
   source: PreUpdateHighlightSource | null | undefined,
   maxItems = 3,
+  locale?: string | null,
 ): string[] {
   if (!source) return [];
-  return summarizeReleaseNotes(source.highlights, maxItems);
+  const text = resolveLocalizedHighlights(source.highlights, source.highlightsLocalized, locale);
+  return summarizeReleaseNotes(text, maxItems);
 }
 
 const GITHUB_RELEASE_TAG_PATH_RE = /^\/[^/]+\/[^/]+\/releases\/tag\/([^/]+)\/?$/;

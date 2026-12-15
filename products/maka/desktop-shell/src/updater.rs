@@ -37,6 +37,7 @@ use maka_updater::{
 use nsh_engine::{HostChannel, JsonValue};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -92,6 +93,8 @@ pub(crate) struct WhatsNewSnapshot {
     pub should_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     pub release_url: String,
 }
 
@@ -476,7 +479,8 @@ impl Controller {
             current_version: info.version.clone(),
             should_present,
             previous_version: upgraded,
-            notes: cached.map(|entry| entry.notes.clone()),
+            notes: cached.and_then(|entry| (!entry.notes.is_empty()).then(|| entry.notes.clone())),
+            highlights_localized: cached.and_then(|entry| entry.highlights_localized.clone()),
             release_url,
         })
     }
@@ -570,6 +574,7 @@ impl Controller {
         &self,
         version: &str,
         notes: &str,
+        highlights_localized: Option<&BTreeMap<String, String>>,
         url: Option<&str>,
     ) -> Result<Snapshot, String> {
         if self.info.channel == Channel::Dev {
@@ -580,7 +585,7 @@ impl Controller {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .prefs_store
-                .plan_cache_release_notes(version, notes, url)
+                .plan_cache_release_notes(version, notes, highlights_localized, url)
                 .map(|next| (guard.prefs_store.path().to_path_buf(), next))
         };
         let mut changed_current = false;
@@ -589,13 +594,20 @@ impl Controller {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.prefs_store.commit(next_state);
             if version == self.info.version
-                && let Some((notes, cached_url)) = guard
+                && let Some((notes, localized, cached_url)) = guard
                     .prefs_store
                     .cached_release_notes(&self.info.version)
-                    .map(|cached| (cached.notes.clone(), cached.url.clone()))
+                    .map(|cached| {
+                        (
+                            (!cached.notes.is_empty()).then(|| cached.notes.clone()),
+                            cached.highlights_localized.clone(),
+                            cached.url.clone(),
+                        )
+                    })
                 && let Some(wn) = guard.snapshot.whats_new.as_mut()
             {
-                wn.notes = Some(notes);
+                wn.notes = notes;
+                wn.highlights_localized = localized;
                 if let Some(cached_url) = cached_url {
                     wn.release_url = cached_url;
                 }
@@ -618,13 +630,17 @@ impl Controller {
         if self.info.channel == Channel::Dev {
             return;
         }
-        let Some(highlights) = available
+        let highlights = available
             .highlights
             .as_deref()
-            .and_then(maka_updater::truncate_release_notes)
-        else {
+            .and_then(maka_updater::truncate_release_notes);
+        let highlights_localized = available
+            .highlights_localized
+            .as_ref()
+            .and_then(maka_updater::sanitize_highlights_localized);
+        if highlights.is_none() && highlights_localized.is_none() {
             return;
-        };
+        }
         let version = available.version.clone();
         let release_url = available
             .release_url
@@ -633,7 +649,12 @@ impl Controller {
         let controller = Arc::clone(self);
         self.runtime.spawn(async move {
             let _ = controller
-                .cache_release_notes(&version, &highlights, Some(&release_url))
+                .cache_release_notes(
+                    &version,
+                    highlights.as_deref().unwrap_or(""),
+                    highlights_localized.as_ref(),
+                    Some(&release_url),
+                )
                 .await;
         });
     }
@@ -648,16 +669,33 @@ impl Controller {
                 let highlights = available
                     .highlights
                     .as_deref()
-                    .and_then(maka_updater::truncate_release_notes)?;
+                    .and_then(maka_updater::truncate_release_notes);
+                let highlights_localized = available
+                    .highlights_localized
+                    .as_ref()
+                    .and_then(maka_updater::sanitize_highlights_localized);
+                if highlights.is_none() && highlights_localized.is_none() {
+                    return None;
+                }
                 let release_url = available.release_url.clone().unwrap_or_else(|| {
                     maka_updater::release_page_url(&self.info, Some(&available.version))
                 });
-                Some((available.version.clone(), highlights, release_url))
+                Some((
+                    available.version.clone(),
+                    highlights,
+                    highlights_localized,
+                    release_url,
+                ))
             })
         };
-        if let Some((version, highlights, release_url)) = pending {
+        if let Some((version, highlights, highlights_localized, release_url)) = pending {
             let _ = self
-                .cache_release_notes(&version, &highlights, Some(&release_url))
+                .cache_release_notes(
+                    &version,
+                    highlights.as_deref().unwrap_or(""),
+                    highlights_localized.as_ref(),
+                    Some(&release_url),
+                )
                 .await;
         }
     }
@@ -669,7 +707,7 @@ impl Controller {
             || current
                 .whats_new
                 .as_ref()
-                .is_none_or(|wn| wn.notes.is_some())
+                .is_none_or(|wn| wn.notes.is_some() || wn.highlights_localized.is_some())
         {
             return Ok(current);
         }
@@ -684,7 +722,7 @@ impl Controller {
             || current
                 .whats_new
                 .as_ref()
-                .is_none_or(|wn| wn.notes.is_some())
+                .is_none_or(|wn| wn.notes.is_some() || wn.highlights_localized.is_some())
         {
             return Ok(current);
         }
@@ -701,8 +739,13 @@ impl Controller {
         if *shutdown.borrow() {
             return Ok(self.snapshot());
         }
-        self.cache_release_notes(&fetched.version, &fetched.notes, fetched.url.as_deref())
-            .await
+        self.cache_release_notes(
+            &fetched.version,
+            &fetched.notes,
+            fetched.highlights_localized.as_ref(),
+            fetched.url.as_deref(),
+        )
+        .await
     }
 
     fn take_pending_background_check(&self) -> bool {

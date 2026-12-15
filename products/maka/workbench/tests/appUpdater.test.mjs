@@ -477,7 +477,59 @@ test('sameSnapshot tracks available highlights and releaseUrl changes without re
   });
   assert.equal(sameSnapshot(base, changedReleaseUrl), false);
 
-  // Legacy payload omitting highlights and releaseUrl remains equal to itself.
+  const withLocalized = makeSnapshot({
+    ...base,
+    available: {
+      ...base.available,
+      highlightsLocalized: { 'zh-CN': '- 启动更快' },
+    },
+  });
+  assert.equal(sameSnapshot(base, withLocalized), false);
+  assert.equal(
+    sameSnapshot(
+      withLocalized,
+      makeSnapshot({
+        ...base,
+        available: {
+          ...base.available,
+          highlightsLocalized: { 'zh-CN': '- 启动更快' },
+        },
+      }),
+    ),
+    true,
+  );
+
+  // WhatsNew localized highlights are normalized and compared accurately.
+  const normalizedLocalized = normalizeSnapshot(
+    makeSnapshot({
+      whatsNew: {
+        currentVersion: '0.4.0',
+        shouldPresent: true,
+        notes: '- Faster startup',
+        highlightsLocalized: {
+          'zh-CN': '  - 启动更快  ',
+          ja: '   ',
+        },
+        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+      },
+    }),
+  );
+  assert.deepEqual(normalizedLocalized.whatsNew?.highlightsLocalized, { 'zh-CN': '- 启动更快' });
+
+  const changedWhatsNewLocalized = normalizeSnapshot(
+    makeSnapshot({
+      whatsNew: {
+        currentVersion: '0.4.0',
+        shouldPresent: true,
+        notes: '- Faster startup',
+        highlightsLocalized: { 'zh-CN': '- 启动更快\n- 侧边栏更新提示' },
+        releaseUrl: 'https://github.com/apache/maka/releases/tag/v0.4.0-incubating',
+      },
+    }),
+  );
+  assert.equal(sameSnapshot(normalizedLocalized, changedWhatsNewLocalized), false);
+
+  // Legacy payload omitting highlights, highlightsLocalized, and releaseUrl remains equal to itself.
   const legacy = makeSnapshot({ status: 'available' });
   assert.equal(sameSnapshot(legacy, makeSnapshot({ status: 'available' })), true);
 });

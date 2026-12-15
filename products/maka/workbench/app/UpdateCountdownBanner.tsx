@@ -21,7 +21,7 @@ import { cleanup, effect, platform, signal, Text, View, windowSize } from 'nsh';
 import { appUpdater, remainingCountdownSeconds } from './appUpdater';
 import { PANEL_INSET } from './chrome';
 import { Icon } from './Icon';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import {
   actionFocusStyle,
   Button,
@@ -72,7 +72,7 @@ export function UpdateCountdownBanner() {
     return available;
   };
   const highlights = () =>
-    extractPreUpdateHighlights(matchedAvailable(), 2).map((text, index) => ({
+    extractPreUpdateHighlights(matchedAvailable(), 2, currentLocale()).map((text, index) => ({
       id: `${index}:${text}`,
       text,
     }));

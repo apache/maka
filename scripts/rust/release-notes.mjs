@@ -30,6 +30,7 @@ const execFile = promisify(execFileCallback);
  * Kept below MAX_RELEASE_NOTES_BYTES (32 KiB) in products/maka/updater/src/lib.rs.
  */
 export const DEFAULT_MAX_HIGHLIGHTS_BYTES = 24 * 1024;
+export const MAX_LOCALIZED_HIGHLIGHTS_ENTRIES = 16;
 export const DEFAULT_TRUNCATION_NOTICE = '_...truncated; see full changelog on GitHub._';
 
 const GITHUB_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -45,6 +46,11 @@ const TRAILING_PR_RE =
 const FULL_CHANGELOG_LINE_RE = /^\*\*Full Changelog\*\*:\s+https:\/\/github\.com\/\S+$/;
 const BULLET_LINE_RE = /^(?:[-*+]|\d+\.)\s+/;
 const FENCE_LINE_RE = /^(?:`{3,}|~{3,})/;
+const UNSAFE_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g;
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const LOCALIZED_HIGHLIGHTS_HEADINGS = {
+  'zh-CN': '### 更新亮点',
+};
 
 const CATEGORY_SECTIONS = [
   { key: 'breaking', title: 'Breaking Changes' },
@@ -241,15 +247,79 @@ function renderGroupedSections(grouped) {
 }
 
 /**
+ * Normalizes a BCP 47 locale tag for manifest `highlightsLocalized` keys.
+ * Returns null for invalid tags or unsafe prototype property names.
+ */
+export function normalizeReleaseLocaleTag(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 35 || FORBIDDEN_OBJECT_KEYS.has(trimmed)) return null;
+  const parts = trimmed.replaceAll('_', '-').split('-');
+  const first = parts[0];
+  if (!first || !/^[a-zA-Z]{2,3}$/.test(first)) return null;
+  const out = [first.toLowerCase()];
+  let inExtension = false;
+  for (let i = 1; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!/^[a-zA-Z0-9]{1,8}$/.test(part)) return null;
+    if (part.length === 1) {
+      inExtension = true;
+      out.push(part.toLowerCase());
+    } else if (inExtension) {
+      out.push(part.toLowerCase());
+    } else if (i === 1 && /^[a-zA-Z]{4}$/.test(part)) {
+      out.push(part[0].toUpperCase() + part.slice(1).toLowerCase());
+    } else if (/^[a-zA-Z]{2}$/.test(part) || /^[0-9]{3}$/.test(part)) {
+      out.push(part.toUpperCase());
+    } else {
+      out.push(part.toLowerCase());
+    }
+  }
+  const normalized = out.join('-');
+  return FORBIDDEN_OBJECT_KEYS.has(normalized) ? null : normalized;
+}
+
+function stripUnsafeControlChars(text) {
+  return text.replace(UNSAFE_CONTROL_RE, '');
+}
+
+/**
+ * Demotes top-level # / ## headings outside code fences to ### so user-supplied
+ * notes cannot collide with RELEASE_NOTES_END_HEADINGS in products/maka/updater/src/lib.rs.
+ */
+export function demoteTopLevelHeadings(markdown) {
+  if (typeof markdown !== 'string') return '';
+  const trimmed = stripUnsafeControlChars(markdown).replace(/\r\n/g, '\n').trim();
+  if (!trimmed) return '';
+
+  let inFence = false;
+  return trimmed
+    .split('\n')
+    .map((line) => {
+      const t = line.trim();
+      if (FENCE_LINE_RE.test(t)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence || !t) return line;
+      if (/^\s*#{1,2}\s+/.test(line)) {
+        return line.replace(/^(\s*)#{1,2}(\s+)/, '$1###$2');
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+/**
  * Formats optional maintainer notes so they:
  * 1. Demote top-level # / ## headings outside code fences to ### (preventing
  *    collisions with RELEASE_NOTES_END_HEADINGS in products/maka/updater/src/lib.rs).
- * 2. Emit non-list paragraphs as bullets under ### Highlights so desktop
+ * 2. Emit non-list paragraphs as bullets under a heading so desktop
  *    WhatsNew summarizeReleaseNotes() prioritizes maintainer highlights.
  */
-function formatManualHighlights(extraNotes) {
+function formatManualHighlights(extraNotes, defaultHeading = '### Highlights') {
   if (typeof extraNotes !== 'string') return '';
-  const trimmed = extraNotes.replace(/\r\n/g, '\n').trim();
+  const trimmed = stripUnsafeControlChars(extraNotes).replace(/\r\n/g, '\n').trim();
   if (!trimmed) return '';
 
   let inFence = false;
@@ -270,7 +340,49 @@ function formatManualHighlights(extraNotes) {
   });
 
   const body = normalizedLines.join('\n');
-  return /^#{1,6}\s+/.test(body) ? body : '### Highlights\n\n' + body;
+  return /^#{1,6}\s+/.test(body) ? body : defaultHeading + '\n\n' + body;
+}
+
+/**
+ * Formats and bounds optional maintainer localized highlights (e.g. zh-CN) within maxBytes.
+ */
+export function formatLocalizedHighlights(
+  rawNotes,
+  locale = 'zh-CN',
+  maxBytes = DEFAULT_MAX_HIGHLIGHTS_BYTES,
+) {
+  const normalizedLocale = normalizeReleaseLocaleTag(locale) ?? 'zh-CN';
+  const heading = LOCALIZED_HIGHLIGHTS_HEADINGS[normalizedLocale] ?? '### Highlights';
+  const formatted = formatManualHighlights(rawNotes, heading);
+  return formatted ? truncateMarkdownBytes(formatted, maxBytes) : '';
+}
+
+/**
+ * Sanitizes and bounds an optional highlightsLocalized map for latest.json and RELEASE_NOTES.md.
+ * Returns null when no valid non-empty localized entry remains.
+ */
+export function sanitizeLocalizedHighlights(localized, maxBytes = DEFAULT_MAX_HIGHLIGHTS_BYTES) {
+  if (!localized || typeof localized !== 'object' || Array.isArray(localized)) return null;
+  const entries = [];
+  for (const [rawKey, rawValue] of Object.entries(localized)) {
+    if (typeof rawValue !== 'string') continue;
+    const key = normalizeReleaseLocaleTag(rawKey);
+    if (!key) continue;
+    const cleaned = truncateMarkdownBytes(
+      stripUnsafeControlChars(rawValue).replace(/\r\n/g, '\n'),
+      maxBytes,
+    );
+    if (!cleaned) continue;
+    entries.push([key, cleaned]);
+  }
+  if (entries.length === 0) return null;
+  entries.sort(([a], [b]) => a.localeCompare(b));
+  const out = {};
+  for (const [key, value] of entries) {
+    if (Object.keys(out).length >= MAX_LOCALIZED_HIGHLIGHTS_ENTRIES && !(key in out)) break;
+    out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /**

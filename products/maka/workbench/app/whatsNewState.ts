@@ -19,10 +19,10 @@
 
 import { openUrl, platform, signal, untracked } from 'nsh';
 import { appUpdater, type WhatsNewSnapshot } from './appUpdater';
-import { tr } from './locale';
+import { currentLocale, tr } from './locale';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
-import { openSafeWhatsNewUrl } from './whatsNewCore';
+import { openSafeWhatsNewUrl, resolveWhatsNewNotes, summarizeReleaseNotes } from './whatsNewCore';
 
 const AUTO_BANNER_SETTLE_MS = 1800;
 
@@ -32,10 +32,12 @@ export function createWhatsNewController(options?: {
     'supported' | 'init' | 'whatsNew' | 'isInstalling' | 'dismissWhatsNew' | 'loadReleaseNotes'
   >;
   isTerminal?: () => boolean;
+  getLocale?: () => string;
   settleMs?: number;
 }) {
   const updater = options?.updater ?? appUpdater;
   const isTerminal = options?.isTerminal ?? (() => platform.idiom === 'terminal');
+  const getLocale = options?.getLocale ?? currentLocale;
   const settleMs = options?.settleMs ?? AUTO_BANNER_SETTLE_MS;
 
   const panelOpen = signal(false);
@@ -67,6 +69,10 @@ export function createWhatsNewController(options?: {
 
   const snapshot = (): WhatsNewSnapshot | null => updater.whatsNew();
 
+  const notes = (): string => resolveWhatsNewNotes(snapshot(), getLocale()) ?? '';
+
+  const highlights = (maxItems = 2): string[] => summarizeReleaseNotes(notes(), maxItems);
+
   const bannerVisible = (): boolean => {
     if (isTerminal() || !updater.supported) return false;
     if (!settled() || panelOpen() || dismissedLocally() || updater.isInstalling()) return false;
@@ -75,7 +81,7 @@ export function createWhatsNewController(options?: {
 
   const ensureNotesLoaded = () => {
     const current = snapshot();
-    if (!current || current.notes || loadingNotes()) return;
+    if (!current || current.notes || current.highlightsLocalized || loadingNotes()) return;
     loadingNotes.set(true);
     void updater.loadReleaseNotes().finally(() => {
       loadingNotes.set(false);
@@ -118,6 +124,8 @@ export function createWhatsNewController(options?: {
   return {
     init,
     snapshot,
+    notes,
+    highlights,
     bannerVisible,
     panelOpen,
     loadingNotes,

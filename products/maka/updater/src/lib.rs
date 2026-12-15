@@ -31,6 +31,7 @@ use maka_host_runtime::application::host::Client as HostClient;
 use nsh_updater::install::Staged;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -161,6 +162,9 @@ impl BuildInfo {
 
 /// Upper bound on persisted/displayed release notes payload size.
 pub const MAX_RELEASE_NOTES_BYTES: usize = 32 * 1024;
+/// Upper bound on localized highlight entries accepted from an update manifest or local cache.
+pub const MAX_LOCALIZED_HIGHLIGHTS_ENTRIES: usize = 16;
+const MAX_LOCALE_TAG_LEN: usize = 35;
 const MAX_RELEASE_API_BYTES: usize = 256 * 1024;
 
 /// Update offered for this machine and channel.
@@ -171,6 +175,8 @@ pub struct AvailableUpdate {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlights: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
     pub url: String,
@@ -184,6 +190,8 @@ pub struct AvailableUpdate {
 pub struct FetchedReleaseNotes {
     pub version: String,
     pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlights_localized: Option<BTreeMap<String, String>>,
     pub url: Option<String>,
 }
 
@@ -282,9 +290,24 @@ pub fn is_safe_github_release_url(raw: &str, repo: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
+fn strip_unsafe_control_chars(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+    {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    std::borrow::Cow::Owned(
+        raw.chars()
+            .filter(|&ch| !ch.is_ascii_control() || matches!(ch, '\n' | '\r' | '\t'))
+            .collect(),
+    )
+}
+
 /// Normalizes and bounds release notes text to `MAX_RELEASE_NOTES_BYTES` on a UTF-8 boundary.
 pub fn truncate_release_notes(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let cleaned = strip_unsafe_control_chars(raw);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -297,6 +320,92 @@ pub fn truncate_release_notes(raw: &str) -> Option<String> {
     }
     let sliced = trimmed[..end].trim_end();
     (!sliced.is_empty()).then(|| sliced.to_owned())
+}
+
+/// Normalizes a BCP 47 locale tag into canonical casing (matching `@maka-agent/plugin-sdk`).
+pub fn normalize_locale_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_LOCALE_TAG_LEN || !trimmed.is_ascii() {
+        return None;
+    }
+    let replaced = trimmed.replace('_', "-");
+    let mut parts = replaced.split('-');
+    let first = parts.next()?;
+    if !(2..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out = vec![first.to_ascii_lowercase()];
+    let mut in_extension = false;
+    for (idx, part) in parts.enumerate() {
+        if part.is_empty() || part.len() > 8 || !part.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        if part.len() == 1 {
+            in_extension = true;
+            out.push(part.to_ascii_lowercase());
+        } else if in_extension {
+            out.push(part.to_ascii_lowercase());
+        } else if idx == 0 && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = part.chars();
+            let mut title = String::with_capacity(4);
+            if let Some(ch) = chars.next() {
+                title.push(ch.to_ascii_uppercase());
+            }
+            for ch in chars {
+                title.push(ch.to_ascii_lowercase());
+            }
+            out.push(title);
+        } else if (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            out.push(part.to_ascii_uppercase());
+        } else {
+            out.push(part.to_ascii_lowercase());
+        }
+    }
+    Some(out.join("-"))
+}
+
+/// Sanitizes an optional localized highlights map: validates/normalizes BCP 47 keys,
+/// bounds each entry to `MAX_RELEASE_NOTES_BYTES`, and caps entry count.
+pub fn sanitize_highlights_localized(
+    raw: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (key, value) in raw {
+        let Some(locale) = normalize_locale_tag(key) else {
+            continue;
+        };
+        let Some(cleaned) = truncate_release_notes(value) else {
+            continue;
+        };
+        if out.len() >= MAX_LOCALIZED_HIGHLIGHTS_ENTRIES && !out.contains_key(&locale) {
+            continue;
+        }
+        out.insert(locale, cleaned);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_highlights_localized_value(value: &serde_json::Value) -> Option<BTreeMap<String, String>> {
+    let map = value.as_object()?;
+    let mut out = BTreeMap::new();
+    for (key, entry) in map {
+        let Some(text) = entry.as_str() else {
+            continue;
+        };
+        let Some(locale) = normalize_locale_tag(key) else {
+            continue;
+        };
+        let Some(cleaned) = truncate_release_notes(text) else {
+            continue;
+        };
+        if out.len() >= MAX_LOCALIZED_HIGHLIGHTS_ENTRIES && !out.contains_key(&locale) {
+            continue;
+        }
+        out.insert(locale, cleaned);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn is_valid_github_repo(repo: &str) -> bool {
@@ -579,19 +688,21 @@ pub async fn check_with_config(
         .filter(|repo| is_valid_github_repo(repo))
         .or_else(|| repo_from_github_url(&manifest_url));
     let extras = parse_manifest_highlights(&manifest_bytes, &available.version, repo_hint);
-    let (highlights, release_url) = match extras {
+    let (highlights, highlights_localized, release_url) = match extras {
         ManifestHighlightsLookup::Matched {
             highlights,
+            highlights_localized,
             release_url,
-        } => (highlights, release_url),
+        } => (highlights, highlights_localized, release_url),
         ManifestHighlightsLookup::VersionMismatch | ManifestHighlightsLookup::Unavailable => {
-            (None, None)
+            (None, None, None)
         }
     };
     Ok(Some(AvailableUpdate {
         version: available.version,
         notes: available.notes,
         highlights,
+        highlights_localized,
         release_url,
         url: available.url,
         sha256: available.sha256,
@@ -624,28 +735,43 @@ struct ManifestHighlightsPayload {
     #[serde(default)]
     highlights: Option<serde_json::Value>,
     #[serde(default)]
+    highlights_localized: Option<serde_json::Value>,
+    #[serde(default)]
     release_url: Option<serde_json::Value>,
 }
 
+const RELEASE_NOTES_ZH_CN_HEADING: &str = "## Notes (简体中文)";
 const RELEASE_NOTES_END_HEADINGS: &[&str] = &[
+    RELEASE_NOTES_ZH_CN_HEADING,
+    "## Downloads",
+    "## Install (Current Nightly)",
+    "## Previous Nightly",
+    "## Apache Incubator Disclaimer",
+];
+const RELEASE_NOTES_ZH_CN_END_HEADINGS: &[&str] = &[
+    "## Notes",
     "## Downloads",
     "## Install (Current Nightly)",
     "## Previous Nightly",
     "## Apache Incubator Disclaimer",
 ];
 
-/// Extracts only the user-facing `## Notes` section produced by `nightly-manifest.mjs`,
-/// preserving user `## ` subheadings and stopping only at subsequent template sections
-/// outside fenced code blocks.
-fn extract_user_notes_section(body: &str) -> Option<String> {
+/// Extracts a named top-level `## ` section produced by `nightly-manifest.mjs`,
+/// preserving nested headings and fenced code blocks until one of `end_headings`
+/// appears outside a code fence.
+fn extract_markdown_section(
+    body: &str,
+    start_heading: &str,
+    end_headings: &[&str],
+) -> Option<String> {
     let normalized = body.replace("\r\n", "\n");
-    let mut in_notes = false;
+    let mut in_section = false;
     let mut active_fence: Option<(char, usize)> = None;
     let mut lines = Vec::new();
     for line in normalized.lines() {
         let trimmed = line.trim();
         if let Some((fence_char, fence_len)) = active_fence {
-            if in_notes {
+            if in_section {
                 lines.push(line);
             }
             let close_len = trimmed
@@ -661,27 +787,39 @@ fn extract_user_notes_section(body: &str) -> Option<String> {
             let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
             if len >= 3 && (first == '~' || !trimmed[len..].contains('`')) {
                 active_fence = Some((first, len));
-                if in_notes {
+                if in_section {
                     lines.push(line);
                 }
                 continue;
             }
         }
-        if !in_notes {
-            if trimmed == "## Notes" {
-                in_notes = true;
+        if !in_section {
+            if trimmed == start_heading {
+                in_section = true;
             }
             continue;
         }
-        if RELEASE_NOTES_END_HEADINGS.contains(&trimmed) {
+        if end_headings.contains(&trimmed) {
             break;
         }
         lines.push(line);
     }
-    if !in_notes {
+    if !in_section {
         return None;
     }
     truncate_release_notes(&lines.join("\n"))
+}
+
+fn extract_user_notes_section(body: &str) -> Option<String> {
+    extract_markdown_section(body, "## Notes", RELEASE_NOTES_END_HEADINGS)
+}
+
+fn extract_zh_cn_notes_section(body: &str) -> Option<String> {
+    extract_markdown_section(
+        body,
+        RELEASE_NOTES_ZH_CN_HEADING,
+        RELEASE_NOTES_ZH_CN_END_HEADINGS,
+    )
 }
 
 fn parse_github_release_notes(
@@ -690,16 +828,22 @@ fn parse_github_release_notes(
     repo: &str,
 ) -> Option<FetchedReleaseNotes> {
     let payload: GitHubReleasePayload = serde_json::from_slice(bytes).ok()?;
-    let notes = payload
+    let notes = payload.body.as_deref().and_then(extract_user_notes_section);
+    let highlights_localized = payload
         .body
         .as_deref()
-        .and_then(extract_user_notes_section)?;
+        .and_then(extract_zh_cn_notes_section)
+        .map(|zh| BTreeMap::from([("zh-CN".to_owned(), zh)]));
+    if notes.is_none() && highlights_localized.is_none() {
+        return None;
+    }
     let url = payload
         .html_url
         .filter(|candidate| is_safe_github_release_url(candidate, repo));
     Some(FetchedReleaseNotes {
         version: version.to_owned(),
-        notes,
+        notes: notes.unwrap_or_default(),
+        highlights_localized,
         url,
     })
 }
@@ -708,6 +852,7 @@ fn parse_github_release_notes(
 enum ManifestHighlightsLookup {
     Matched {
         highlights: Option<String>,
+        highlights_localized: Option<BTreeMap<String, String>>,
         release_url: Option<String>,
     },
     VersionMismatch,
@@ -733,6 +878,10 @@ fn parse_manifest_highlights(
         .as_ref()
         .and_then(serde_json::Value::as_str)
         .and_then(truncate_release_notes);
+    let highlights_localized = payload
+        .highlights_localized
+        .as_ref()
+        .and_then(parse_highlights_localized_value);
     let release_url = payload
         .release_url
         .as_ref()
@@ -744,6 +893,7 @@ fn parse_manifest_highlights(
         .map(str::to_owned);
     ManifestHighlightsLookup::Matched {
         highlights,
+        highlights_localized,
         release_url,
     }
 }
@@ -823,25 +973,24 @@ pub async fn fetch_release_notes(
     {
         match parse_manifest_highlights(&manifest_bytes, version, Some(repo)) {
             ManifestHighlightsLookup::Matched {
-                highlights: Some(notes),
+                highlights,
+                highlights_localized,
                 release_url,
             } => {
-                return Ok(Some(FetchedReleaseNotes {
-                    version: version.to_owned(),
-                    notes,
-                    url: Some(release_url.unwrap_or(fallback_url)),
-                }));
-            }
-            ManifestHighlightsLookup::Matched {
-                highlights: None, ..
-            }
-            | ManifestHighlightsLookup::VersionMismatch => {
+                if highlights.is_some() || highlights_localized.is_some() {
+                    return Ok(Some(FetchedReleaseNotes {
+                        version: version.to_owned(),
+                        notes: highlights.unwrap_or_default(),
+                        highlights_localized,
+                        url: Some(release_url.unwrap_or(fallback_url)),
+                    }));
+                }
                 // Routine nightly builds without highlights stay silent rather than surfacing boilerplate.
                 if info.channel == Channel::Nightly {
                     return Ok(None);
                 }
             }
-            ManifestHighlightsLookup::Unavailable => {
+            ManifestHighlightsLookup::VersionMismatch | ManifestHighlightsLookup::Unavailable => {
                 if info.channel == Channel::Nightly {
                     return Ok(None);
                 }
@@ -1568,6 +1717,7 @@ mod tests {
             version: "0.2.0-nightly.20261121.3".into(),
             notes: None,
             highlights: None,
+            highlights_localized: None,
             release_url: None,
             url: format!("{base}/bad.tar.gz"),
             sha256: Some("0".repeat(64)),
@@ -1780,6 +1930,7 @@ mod tests {
             version: "0.2.0-nightly.99".into(),
             notes: None,
             highlights: None,
+            highlights_localized: None,
             release_url: None,
             url: format!("http://{addr}/maka.tar.gz"),
             sha256: Some("0".repeat(64)),
@@ -1898,6 +2049,7 @@ mod tests {
             ),
             ManifestHighlightsLookup::Matched {
                 highlights: None,
+                highlights_localized: None,
                 release_url: Some("https://github.com/apache/maka/releases/tag/nightly".into()),
             }
         );
@@ -1914,6 +2066,35 @@ mod tests {
             parse_manifest_highlights(release_with_highlights, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: Some("- Faster startup\n- Improved workspace preview".into()),
+                highlights_localized: None,
+                release_url: Some(
+                    "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
+                ),
+            }
+        );
+
+        // Release manifest with localized highlights normalizes keys and filters malformed entries.
+        let bilingual_release = r####"{
+            "id": "org.apache.maka.desktop",
+            "version": "0.4.0",
+            "highlights": "- Faster startup",
+            "highlightsLocalized": {
+                "zh_cn": "### 更新亮点\n\n- 启动更快\u0000",
+                "bad key!": "- ignored",
+                "ja": "   ",
+                "fr": 42
+            },
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"####
+            .as_bytes();
+        assert_eq!(
+            parse_manifest_highlights(bilingual_release, "0.4.0", Some("apache/maka")),
+            ManifestHighlightsLookup::Matched {
+                highlights: Some("- Faster startup".into()),
+                highlights_localized: Some(BTreeMap::from([(
+                    "zh-CN".into(),
+                    "### 更新亮点\n\n- 启动更快".into(),
+                )])),
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
@@ -1940,6 +2121,7 @@ mod tests {
             parse_manifest_highlights(untrusted_url, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: Some("- Fix crash".into()),
+                highlights_localized: None,
                 release_url: None,
             }
         );
@@ -1948,12 +2130,14 @@ mod tests {
         let array_highlights = br###"{
             "version": "0.4.0",
             "highlights": ["Faster startup", "Improved PDF preview"],
+            "highlightsLocalized": ["not", "an", "object"],
             "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
         }"###;
         assert_eq!(
             parse_manifest_highlights(array_highlights, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: None,
+                highlights_localized: None,
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
@@ -1969,6 +2153,7 @@ mod tests {
             parse_manifest_highlights(malformed_highlights, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: None,
+                highlights_localized: None,
                 release_url: Some(
                     "https://github.com/apache/maka/releases/tag/v0.4.0-incubating".into()
                 ),
@@ -1985,13 +2170,14 @@ mod tests {
             parse_manifest_highlights(malformed_release_url, "0.4.0", Some("apache/maka")),
             ManifestHighlightsLookup::Matched {
                 highlights: Some("- Fix crash".into()),
+                highlights_localized: None,
                 release_url: None,
             }
         );
     }
 
     #[test]
-    fn available_update_deserializes_legacy_payload_without_highlights_or_release_url() {
+    fn available_update_deserializes_legacy_and_localized_payloads() {
         let legacy_json = r###"{
             "version": "0.3.1",
             "notes": "Bug fixes",
@@ -2003,7 +2189,50 @@ mod tests {
         assert_eq!(parsed.version, "0.3.1");
         assert_eq!(parsed.notes.as_deref(), Some("Bug fixes"));
         assert_eq!(parsed.highlights, None);
+        assert_eq!(parsed.highlights_localized, None);
         assert_eq!(parsed.release_url, None);
+        let serialized_legacy = serde_json::to_value(&parsed).expect("serialize legacy");
+        assert!(serialized_legacy.get("highlightsLocalized").is_none());
+
+        let localized_json = r###"{
+            "version": "0.4.0",
+            "notes": "Apache Maka 0.4.0",
+            "highlights": "- Faster startup",
+            "highlightsLocalized": { "zh-CN": "- 启动更快" },
+            "releaseUrl": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating",
+            "url": "https://github.com/apache/maka/releases/download/v0.4.0-incubating/Maka.tar.gz",
+            "sha256": null,
+            "size": 2048
+        }"###;
+        let parsed_localized: AvailableUpdate =
+            serde_json::from_str(localized_json).expect("localized json");
+        assert_eq!(
+            parsed_localized.highlights_localized,
+            Some(BTreeMap::from([("zh-CN".into(), "- 启动更快".into())]))
+        );
+    }
+
+    #[test]
+    fn parse_github_release_notes_extracts_bilingual_sections_separately() {
+        let bilingual_body = r####"{
+            "body": "## Release Info\n- **Version**: `0.4.0`\n\n## Notes\n\n### Highlights\n\n- Faster startup\n\n## Notes (简体中文)\n\n### 更新亮点\n\n- 启动速度提升\n\n## Downloads\n| macOS |",
+            "html_url": "https://github.com/apache/maka/releases/tag/v0.4.0-incubating"
+        }"####
+            .as_bytes();
+        let parsed =
+            parse_github_release_notes(bilingual_body, "0.4.0", "apache/maka").expect("parsed");
+        assert_eq!(parsed.notes, "### Highlights\n\n- Faster startup");
+        assert_eq!(
+            parsed.highlights_localized,
+            Some(BTreeMap::from([(
+                "zh-CN".into(),
+                "### 更新亮点\n\n- 启动速度提升".into(),
+            )]))
+        );
+        assert_eq!(
+            parsed.url.as_deref(),
+            Some("https://github.com/apache/maka/releases/tag/v0.4.0-incubating")
+        );
     }
 
     #[test]
