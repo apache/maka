@@ -1519,4 +1519,143 @@ mod tests {
             .unwrap();
         app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
     }
+
+    #[test]
+    fn reply_footer_timestamps_render_for_assistant_and_bot_without_duplicates() {
+        use nsh_core::platform::{Environment, HourCycle, Idiom, LocaleSettings, Os, TimeZone};
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_2000z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_105_600);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::UTC;
+        locale_settings.hour_cycle = HourCycle::H23;
+        // Tall viewport keeps all fixture rows unclipped so scoped assertions inspect every branch.
+        let mut app = start_export_fixture(
+            "reply-footer-timestamp.tsx",
+            (800.0, 1800.0),
+            Some(nsh_engine::Clock::manual(dec_12_2000z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        app.wait_for("id:msg-desktop >> text:19:30").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-desktop >> text:19:30 >> nth=1")
+                .unwrap(),
+            "desktop assistant timestamp should appear once"
+        );
+
+        app.wait_for("id:msg-quick >> text:19:31 · quick-model · 1.2s")
+            .unwrap();
+
+        app.wait_for("id:msg-compact >> text:19:32").unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-compact >> text:19:32 >> nth=1")
+                .unwrap(),
+            "compact assistant reply must not render duplicate timestamps"
+        );
+
+        // Streaming live row has actionRow open via hasSources, yet must withhold timestamp until finalOutput.
+        app.wait_for("id:msg-streaming >> text:Streaming assistant answer")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-streaming >> text:19:33")
+                .unwrap(),
+            "streaming assistant row must not display a footer timestamp before completion"
+        );
+
+        app.wait_for("id:msg-invalid-ts >> text:only-model · 0.8s")
+            .unwrap();
+
+        app.wait_for("id:msg-local-quick >> text:19:39 · 0.4s · local-model")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:msg-local-quick >> text:/19:39/ >> nth=1")
+                .unwrap(),
+            "localQuickReply must not render duplicate timestamps"
+        );
+
+        app.wait_for("id:bot-text >> text:19:34").unwrap();
+        app.wait_for("id:bot-text >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-text >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-text >> role:button[Ask beside]")
+            .unwrap();
+
+        app.wait_for("id:bot-attachment >> text:19:35").unwrap();
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-attachment >> role:button[{action}]"))
+                    .unwrap(),
+                "attachment-only BotReply must not expose {action}"
+            );
+        }
+
+        app.wait_for("id:bot-choice >> text:19:36").unwrap();
+        app.wait_for("id:bot-choice >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-choice >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-choice >> role:button[Ask beside]")
+            .unwrap();
+
+        app.wait_for("id:bot-discovery >> text:Proactive discovery")
+            .unwrap();
+        app.wait_for("id:bot-discovery >> text:19:40").unwrap();
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-discovery >> role:button[{action}]"))
+                    .unwrap(),
+                "discovery-only BotReply must not expose {action}"
+            );
+        }
+
+        assert!(
+            !app.screen().matches("id:bot-empty >> text:19:37").unwrap(),
+            "empty BotReply must not render a footer timestamp"
+        );
+        for action in ["Copy message", "Quote message", "Ask beside"] {
+            assert!(
+                !app.screen()
+                    .matches(&format!("id:bot-empty >> role:button[{action}]"))
+                    .unwrap(),
+                "empty BotReply must not expose {action}"
+            );
+        }
+
+        app.wait_for("id:bot-invalid-ts >> text:Bot invalid timestamp reply")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Copy message]")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Quote message]")
+            .unwrap();
+        app.wait_for("id:bot-invalid-ts >> role:button[Ask beside]")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:bot-invalid-ts >> text:/NaN|Invalid Date/")
+                .unwrap(),
+            "invalid BotReply timestamp must not render NaN or Invalid Date"
+        );
+
+        app.wait_for("id:bot-compact >> text:19:38 · 0.5s · bot-model")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("id:bot-compact >> text:/19:38/ >> nth=1")
+                .unwrap(),
+            "compact BotReply must not render duplicate timestamps"
+        );
+    }
 }

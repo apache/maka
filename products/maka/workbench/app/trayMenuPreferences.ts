@@ -25,9 +25,13 @@ import {
   type TrayStateCell,
 } from './trayMenuCore';
 
+export interface TrayLauncherToggleOptions {
+  readonly fromTrayClick?: boolean;
+}
+
 interface TrayActionsProvider {
   newConversation(): void;
-  toggleLauncher(): void;
+  toggleLauncher(options?: TrayLauncherToggleOptions): void;
   openMakaBot(): void;
   openSettings(page?: string): void;
   checkForUpdates(): void;

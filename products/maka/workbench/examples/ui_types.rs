@@ -53,6 +53,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/messages-dock.tsx",
     "products/maka/workbench/tests/fixtures/discovery.tsx",
     "products/maka/workbench/tests/fixtures/local-day-clock.tsx",
+    "products/maka/workbench/tests/fixtures/reply-footer-timestamp.tsx",
     "products/maka/workbench/tests/fixtures/selection-context-copy.tsx",
     "products/maka/workbench/tests/fixtures/stage-quotes.tsx",
     "products/maka/workbench/tests/fixtures/model-select.tsx",
