@@ -8668,7 +8668,7 @@ export interface AgentProjectLocation {
 }
 export interface AgentFork {
   /**
-   * Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+   * Optional narrowing within the source session's authority. Omit to inherit the source session's host capabilities.
    */
   hostCapabilities?: HostCapabilities;
   sessionId: string;

@@ -671,7 +671,7 @@ export function createConversationUi(
   const pendingHostCapabilities = computed(() => pending()?.hostCapabilities);
   const draftHost = computed(() =>
     draftHostPermissions(
-      draftAccess(),
+      isExternalBackend(pendingBackend()) ? 'danger_full_access' : draftAccess(),
       pendingRole(),
       isExternalBackend(pendingBackend()) ? {} : (pendingHostCapabilities() ?? {}),
     ),
@@ -1322,8 +1322,8 @@ export function createConversationUi(
           pendingRole() !== null ||
           pendingAccess() !== null ||
           pendingRequests() !== null ||
-          pendingHostCapabilities()?.desktop ||
-          pendingHostCapabilities()?.browser ||
+          pendingHostCapabilities()?.desktop === false ||
+          pendingHostCapabilities()?.browser === false ||
           pendingModelChosen())
       ) {
         overlay.set(null);
@@ -1636,7 +1636,6 @@ export function createConversationUi(
             updatePending({
               access,
               ...(roleDeviated ? { role: null } : {}),
-              ...(access === 'read_only' ? { hostCapabilities: {} } : {}),
             });
             rememberDefaultAccess(access);
           }
@@ -4643,11 +4642,6 @@ export function createConversationUi(
                           if (pendingSending()) return;
                           const patch: Partial<Omit<PendingDraft, 'revision'>> = {
                             role,
-                            hostCapabilities: draftHostPermissions(
-                              draftAccess(),
-                              role,
-                              draftHost().hostCapabilities,
-                            ).hostCapabilities,
                           };
                           if (role.backendDisplay?.backend) {
                             patch.backend = role.backendDisplay.backend;

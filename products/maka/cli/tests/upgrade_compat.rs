@@ -3444,8 +3444,7 @@ async fn verify_legacy_computer() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         let config: Value = serde_json::from_str(&config)?;
         assert_eq!(config["tools"], json!(["Desktop", "Browser"]));
-        assert_ne!(config["hostCapabilities"]["desktop"], true);
-        assert_ne!(config["hostCapabilities"]["browser"], true);
+        assert!(config.get("hostCapabilities").is_none());
         let eligible: i64 = c.query_row(
             "SELECT eligible FROM agent_interaction_outcomes WHERE request='legacy-app'",
             [],
@@ -4539,16 +4538,29 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(original, json!([]), "later pin changed historical Run admission");
 
         let session=&observed["session"];
-        assert_eq!(session["hostCapabilities"],json!({"desktop":false,"browser":false}));
-        if computer {
-            let updated=call(&client,"agent","metadata",json!({
+        let expected_default = if session["permissions"]["access"] == "read_only" {
+            json!({"desktop":false,"browser":false})
+        } else {
+            json!({"desktop":true,"browser":true})
+        };
+        assert_eq!(session["hostCapabilities"], expected_default);
+        if computer && session["permissions"]["access"] != "read_only" {
+            let disabled=call(&client,"agent","metadata",json!({
                 "sessionId":manifest.primary_session_id,"expectedRevision":session["revision"],
+                "title":session["title"],"labels":session["labels"],
+                "hostCapabilities":{"desktop":false,"browser":true}
+            }), Attachments::new()).await;
+            assert_eq!(disabled["kind"],"committed","{disabled}");
+            assert_eq!(disabled["session"]["hostCapabilities"],json!({"desktop":false,"browser":true}));
+            assert_eq!(disabled["session"]["permissions"],session["permissions"]);
+            let reenabled=call(&client,"agent","metadata",json!({
+                "sessionId":manifest.primary_session_id,"expectedRevision":disabled["session"]["revision"],
                 "title":session["title"],"labels":session["labels"],
                 "hostCapabilities":{"desktop":true,"browser":true}
             }), Attachments::new()).await;
-            assert_eq!(updated["kind"],"committed","{updated}");
-            assert_eq!(updated["session"]["hostCapabilities"],json!({"desktop":true,"browser":true}));
-            assert_eq!(updated["session"]["permissions"],session["permissions"]);
+            assert_eq!(reenabled["kind"],"committed","{reenabled}");
+            assert_eq!(reenabled["session"]["hostCapabilities"],json!({"desktop":true,"browser":true}));
+            assert_eq!(reenabled["session"]["permissions"],session["permissions"]);
         }
 
         let followup = call(

@@ -41,7 +41,7 @@ const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionSummary")]
 pub struct SessionSummary {
-    #[serde(default, skip_serializing_if = "super::HostCapabilities::is_empty")]
+    #[serde(default)]
     pub host_capabilities: super::HostCapabilities,
     pub id: String,
     pub kind: SessionKind,
@@ -465,8 +465,11 @@ pub struct SessionForkFrom {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionCreateInput")]
 pub struct SessionCreateInput {
-    /// Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
-    #[serde(default, skip_serializing_if = "super::HostCapabilities::is_empty")]
+    /// Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
+    #[serde(
+        default = "super::HostCapabilities::all",
+        skip_serializing_if = "super::HostCapabilities::is_all"
+    )]
     pub host_capabilities: super::HostCapabilities,
     /// Root that will own the new Session. Workspace paths are resolved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]

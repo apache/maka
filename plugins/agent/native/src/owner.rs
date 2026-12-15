@@ -1482,12 +1482,11 @@ impl Owner {
                     session_create_tool: true
                 }
             );
-        let host_capabilities = if permissions.access != WorkspaceAccess::ReadOnly
-            && (delegated
-                || matches!(
-                    scope.identity,
-                    maka_capabilities::call::Identity::Remote { .. }
-                )) {
+        let host_capabilities = if delegated
+            || matches!(
+                scope.identity,
+                maka_capabilities::call::Identity::Remote { .. }
+            ) {
             input
                 .host_capabilities
                 .intersect(host_capability_ceiling.unwrap_or(HostCapabilities::ALL))
@@ -1673,16 +1672,18 @@ impl Owner {
                 }
                 configuration.permissions = change.settings;
             }
-            let previous = configuration.host_capabilities;
+            let previous_effective = configuration.effective_host_capabilities();
             if let Some(requested) = input.host_capabilities {
                 configuration.host_capabilities = requested;
             }
-            configuration.host_capabilities = if managed {
-                HostCapabilities::default()
-            } else {
-                configuration.effective_host_capabilities()
-            };
-            if invalidate_grants || previous != configuration.host_capabilities {
+            if managed {
+                configuration.host_capabilities = HostCapabilities::default();
+            } else if let Some(ceiling) = configuration.host_capability_ceiling {
+                configuration.host_capabilities =
+                    configuration.host_capabilities.intersect(ceiling);
+            }
+            let next_effective = configuration.effective_host_capabilities();
+            if invalidate_grants || previous_effective != next_effective {
                 configuration.boundary_revision = configuration
                     .boundary_revision
                     .checked_add(1)

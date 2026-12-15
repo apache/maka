@@ -52,7 +52,10 @@ pub struct StoredSessionConfiguration {
     pub labels: Vec<String>,
     pub workspace: BindingRef,
     pub permissions: WorkspacePermissions,
-    #[serde(default, skip_serializing_if = "HostCapabilities::is_empty")]
+    #[serde(
+        default = "HostCapabilities::all",
+        skip_serializing_if = "HostCapabilities::is_all"
+    )]
     pub host_capabilities: HostCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_capability_ceiling: Option<HostCapabilities>,
@@ -94,7 +97,10 @@ pub struct ResolvedConfiguration {
     pub workspace: Workspace,
     pub binding: BindingStamp,
     pub permissions: WorkspacePermissions,
-    #[serde(default, skip_serializing_if = "HostCapabilities::is_empty")]
+    #[serde(
+        default = "HostCapabilities::all",
+        skip_serializing_if = "HostCapabilities::is_all"
+    )]
     pub host_capabilities: HostCapabilities,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_capability_ceiling: Option<HostCapabilities>,
@@ -192,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_modes_do_not_grant_host_access_and_tool_lists_only_narrow_it() {
+    fn host_capabilities_default_on_respect_explicit_off_ceiling_tools_and_read_only() {
         let mut stored: StoredSessionConfiguration = serde_json::from_value(sample_stored_json(
             serde_json::json!({"tools": ["Desktop", "Browser"]}),
         ))
@@ -213,9 +219,18 @@ mod tests {
                 )
                 .unwrap()
         };
+        assert!(resolve(stored.clone()).allows_tool("Desktop"));
+        assert!(resolve(stored.clone()).allows_tool("Browser"));
+
         stored.permissions.access = WorkspaceAccess::DangerFullAccess;
+        stored.host_capabilities = HostCapabilities::NONE;
         assert!(!resolve(stored.clone()).allows_tool("Desktop"));
         assert!(!resolve(stored.clone()).allows_tool("Browser"));
+        let serialized = serde_json::to_value(&stored).unwrap();
+        assert_eq!(
+            serialized["hostCapabilities"],
+            serde_json::json!({"desktop": false, "browser": false})
+        );
 
         stored.permissions.access = WorkspaceAccess::WorkspaceWrite;
         stored.host_capabilities = HostCapabilities::ALL;

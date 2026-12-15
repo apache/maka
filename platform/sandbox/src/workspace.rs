@@ -50,10 +50,23 @@ pub struct HostCapabilities {
 }
 
 impl HostCapabilities {
+    pub const NONE: Self = Self {
+        desktop: false,
+        browser: false,
+    };
+
     pub const ALL: Self = Self {
         desktop: true,
         browser: true,
     };
+
+    pub const fn all() -> Self {
+        Self::ALL
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.desktop && self.browser
+    }
 
     pub fn intersect(self, ceiling: Self) -> Self {
         Self {

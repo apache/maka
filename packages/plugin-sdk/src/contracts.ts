@@ -10454,8 +10454,8 @@ export const contracts: {
               hostCapabilities: {
                 $ref: '#/$defs/HostCapabilities',
                 default: {
-                  desktop: false,
-                  browser: false,
+                  desktop: true,
+                  browser: true,
                 },
               },
               incognito: {
@@ -12502,7 +12502,7 @@ export const contracts: {
                 properties: {
                   hostCapabilities: {
                     description:
-                      "Explicit delegation within the caller's authority. Omit to leave desktop and browser off.",
+                      "Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.",
                     $ref: '#/$defs/HostCapabilities',
                   },
                   targetRoot: {
@@ -15980,7 +15980,7 @@ export const contracts: {
             properties: {
               hostCapabilities: {
                 description:
-                  "Explicit delegation within the caller's authority. Omit to leave desktop and browser off.",
+                  "Optional narrowing within the source session's authority. Omit to inherit the source session's host capabilities.",
                 $ref: '#/$defs/HostCapabilities',
               },
               sessionId: {
@@ -30204,6 +30204,10 @@ export const contracts: {
                 properties: {
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
                   },
                   id: {
                     type: 'string',
@@ -58794,7 +58798,7 @@ export const contracts: {
             properties: {
               hostCapabilities: {
                 description:
-                  "Explicit delegation within the caller's authority. Omit to leave desktop and browser off.",
+                  "Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.",
                 $ref: '#/$defs/HostCapabilities',
               },
               targetRoot: {
@@ -60153,6 +60157,10 @@ export const contracts: {
                 properties: {
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
                   },
                   id: {
                     type: 'string',
@@ -60935,6 +60943,10 @@ export const contracts: {
                 properties: {
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
                   },
                   id: {
                     type: 'string',
@@ -63050,6 +63062,10 @@ export const contracts: {
                 properties: {
                   hostCapabilities: {
                     $ref: '#/$defs/HostCapabilities',
+                    default: {
+                      desktop: false,
+                      browser: false,
+                    },
                   },
                   id: {
                     type: 'string',

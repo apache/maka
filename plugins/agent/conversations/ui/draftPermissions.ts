@@ -46,8 +46,8 @@ export function draftHostPermissions(
   return {
     hostCapabilityCeiling,
     hostCapabilities: {
-      desktop: selected.desktop === true && hostCapabilityCeiling?.desktop !== false,
-      browser: selected.browser === true && hostCapabilityCeiling?.browser !== false,
+      desktop: selected.desktop !== false && hostCapabilityCeiling?.desktop !== false,
+      browser: selected.browser !== false && hostCapabilityCeiling?.browser !== false,
     },
   };
 }
@@ -88,8 +88,8 @@ export function draftPermissionChange(
     settings.access !== session.permissions.access ||
     settings.requestPermissions !== session.permissions.requestPermissions;
   const hostChanged =
-    hostCapabilities.desktop !== (session.hostCapabilities?.desktop ?? false) ||
-    hostCapabilities.browser !== (session.hostCapabilities?.browser ?? false);
+    hostCapabilities.desktop !== (session.hostCapabilities?.desktop ?? true) ||
+    hostCapabilities.browser !== (session.hostCapabilities?.browser ?? true);
   if (!sandboxChanged && !hostChanged) return null;
   return {
     sessionId: session.id,

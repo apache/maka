@@ -60,7 +60,7 @@ export function createSessionPermissions(host: Host, sessionId: string, control:
     error.set('');
     if (
       capability
-        ? (current.hostCapabilities?.[capability.name] ?? false) === capability.value
+        ? (current.hostCapabilities?.[capability.name] ?? true) === capability.value
         : merged.access === current.permissions.access &&
           merged.requestPermissions === current.permissions.requestPermissions
     )
@@ -73,8 +73,8 @@ export function createSessionPermissions(host: Host, sessionId: string, control:
       ...(capability
         ? {
             hostCapabilities: {
-              desktop: current.hostCapabilities?.desktop ?? false,
-              browser: current.hostCapabilities?.browser ?? false,
+              desktop: current.hostCapabilities?.desktop ?? true,
+              browser: current.hostCapabilities?.browser ?? true,
               [capability.name]: capability.value,
             },
           }

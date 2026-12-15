@@ -6719,7 +6719,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: {
         /**
-         * Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+         * Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
          */
         hostCapabilities?: AgentSessionCreateInput_HostCapabilities;
         /**
@@ -9503,7 +9503,7 @@ export interface AgentDeliverRootOperationInput_Operation {
 }
 export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
   /**
-   * Explicit delegation within the caller's authority. Omit to leave desktop and browser off.
+   * Optional narrowing within the caller's authority. Omit to inherit the caller's host capabilities.
    */
   hostCapabilities?: AgentDeliverRootOperationInput_HostCapabilities;
   /**

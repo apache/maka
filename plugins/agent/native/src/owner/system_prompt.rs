@@ -688,29 +688,30 @@ mod tests {
             "---\nname: Reader\npermissions: read_only\n---\nRead only.",
         )
         .unwrap();
-        for (role, desktop, browser, expected) in [
-            (None, true, false, json!({"desktop":true,"browser":false})),
+        for (role, requested, expected) in [
+            (None, None, json!({"desktop":true,"browser":true})),
             (
-                Some("web"),
-                true,
-                true,
-                json!({"desktop":false,"browser":true}),
+                None,
+                Some(json!({"desktop": true, "browser": false})),
+                json!({"desktop":true,"browser":false}),
             ),
+            (Some("web"), None, json!({"desktop":false,"browser":true})),
             (
                 Some("reader"),
-                true,
-                true,
+                None,
                 json!({"desktop":false,"browser":false}),
             ),
         ] {
-            let input = json!({
+            let mut input = json!({
                 "title": "New conversation",
                 "automaticTitle": true,
                 "labels": [],
                 "role": role,
-                "hostCapabilities": { "desktop": desktop, "browser": browser },
                 "workspace": { "kind":"directory","path": harness.ws_dir }
             });
+            if let Some(host_capabilities) = requested {
+                input["hostCapabilities"] = host_capabilities;
+            }
             let created = harness.mutate(&user, "create", input).await.unwrap();
             assert_eq!(created["kind"], "created", "{created}");
             let observed = harness

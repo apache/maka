@@ -1118,16 +1118,10 @@ async fn case(
     assert_eq!(created["kind"], "created");
     let session = created["session"]["id"].as_str().unwrap();
     let session_info = &created["session"];
-    assert_ne!(session_info["hostCapabilities"]["desktop"], true);
-    assert_ne!(session_info["hostCapabilities"]["browser"], true);
-    let enabled = mutate(&clients[0], "agent", "metadata", json!({
-        "sessionId":session, "expectedRevision":session_info["revision"], "title":session_info["title"],"labels":[],
-        "hostCapabilities":{"desktop":true,"browser":true}
-    }), Attachments::new()).await?;
     assert_eq!(
-        enabled["session"]["hostCapabilities"],
+        session_info["hostCapabilities"],
         json!({"desktop":true,"browser":true}),
-        "{enabled}"
+        "{session_info}"
     );
     let nonce = model.lock().unwrap().nonce.clone();
     let sent = mutate(&clients[0], "agent", "send", json!({"sessionId":session,"message":format!("Run the CodeMode durability scenario {nonce}."),"delivery":"queue"}), Attachments::new()).await?;
