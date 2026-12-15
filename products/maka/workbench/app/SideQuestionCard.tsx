@@ -19,9 +19,11 @@
 
 import {
   cleanup,
-  effect,
   createAnimatedValue,
+  Easing,
+  effect,
   keymap,
+  reduceMotion,
   signal,
   Text,
   View,
@@ -37,7 +39,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import { Icon } from './Icon';
-import { StreamText } from './StreamText';
+import { STREAM_TOKENS } from './streamPacing';
 import { sendBlockNotice } from '../../../../plugins/agent/composer/ui/sendBlockNotice';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
@@ -241,6 +243,33 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
+  const opacity = createAnimatedValue(reduceMotion() ? 1 : 0);
+  const translateY = createAnimatedValue(
+    reduceMotion() ? 0 : captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+  );
+  const label = () => props.title() || tr('Side question');
+  effect(() => {
+    label();
+    opacity.stop();
+    translateY.stop();
+    if (reduceMotion()) {
+      opacity.set(1);
+      translateY.set(0);
+      return;
+    }
+    opacity.set(0);
+    translateY.set(captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm);
+    const timing = {
+      duration: STREAM_TOKENS.rise.durationMs,
+      easing: Easing.bezier(0, 0, 0.2, 1),
+    };
+    void opacity.timing(1, timing);
+    void translateY.timing(0, timing);
+  });
+  cleanup(() => {
+    opacity.stop();
+    translateY.stop();
+  });
   return (
     <View
       style={{
@@ -255,17 +284,25 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
       }}
     >
       <Icon name="ask" color={C.secondary} size={14} />
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <StreamText
-          text={() => props.title() || tr('Side question')}
-          effect="rise"
-          unit="phrase"
-          animateOnAppear
-          fontSize={captionTextStyle.fontSize}
-          color={() => C.secondary}
-          style={{ ...captionTextStyle, fontWeight: fontWeights.medium }}
-          textProps={{ numberOfLines: 1, textOverflow: 'ellipsis' }}
-        />
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          opacity,
+          transform: [{ translateY }],
+        }}
+      >
+        <Text
+          style={{
+            ...captionTextStyle,
+            fontWeight: fontWeights.medium,
+            color: C.secondary,
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {label()}
+        </Text>
       </View>
       <If when={props.expand !== undefined}>
         <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />

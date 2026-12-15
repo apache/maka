@@ -46,7 +46,7 @@ impl StreamRevealHost {
     }
 }
 
-fn start_demo() -> nsh_testing::Headless {
+fn start_demo(reduce_motion: bool) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(StreamRevealHost));
@@ -72,6 +72,7 @@ fn start_demo() -> nsh_testing::Headless {
         environment: Environment {
             os: Os::MacOs,
             idiom: Idiom::Desktop,
+            reduce_motion,
             ..Environment::default()
         },
         ui_sets: sets,
@@ -83,7 +84,7 @@ fn start_demo() -> nsh_testing::Headless {
 
 #[test]
 fn wait_skips_fast_first_chunk_and_stream_surfaces_settle_cleanly() {
-    let mut app = start_demo();
+    let mut app = start_demo(false);
     app.wait_for("role:button[Replay stream]").unwrap();
 
     // 1. Fast first chunk (<300ms) skips the wait figure completely.
@@ -123,5 +124,71 @@ fn wait_skips_fast_first_chunk_and_stream_surfaces_settle_cleanly() {
     assert!(
         settled_texts.iter().all(|t| !t.contains('\u{FFFC}')),
         "expected all animated units to settle into plain text, got: {settled_texts:?}"
+    );
+}
+
+#[test]
+fn unmounting_earlier_markdown_does_not_freeze_draining_reply() {
+    let mut app = start_demo(false);
+    app.wait_for("role:button[Owner handoff]").unwrap();
+    app.press("role:button[Owner handoff]").unwrap();
+    for _ in 0..12 {
+        app.run_for(Duration::from_millis(150)).unwrap();
+    }
+    app.wait_for("text:/finish after owner handoff!/").unwrap();
+}
+
+#[test]
+fn fenced_code_block_and_following_text_appear_while_stream_stays_open() {
+    let mut app = start_demo(false);
+    app.wait_for("role:button[Live code fence]").unwrap();
+    app.press("role:button[Live code fence]").unwrap();
+    for _ in 0..12 {
+        app.run_for(Duration::from_millis(150)).unwrap();
+    }
+    app.wait_for("text:/let x = 1;/").unwrap();
+    app.wait_for("text:/After fence visible while open/")
+        .unwrap();
+}
+
+#[test]
+fn running_terminal_decode_and_emoji_thinking_peek_settle_on_pause() {
+    let mut app = start_demo(false);
+    app.wait_for("role:button[Live pause and emoji]").unwrap();
+    app.press("role:button[Live pause and emoji]").unwrap();
+    for _ in 0..10 {
+        app.run_for(Duration::from_millis(150)).unwrap();
+    }
+    app.wait_for("text:/listening port 8000/").unwrap();
+    app.wait_for("text:/ABCDEF🔍!/").unwrap();
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .all(|t| !t.contains('\u{FFFD}') && !t.contains('\u{FFFC}')),
+        "expected clean settled emoji and decoded digits without U+FFFD/U+FFFC: {texts:?}"
+    );
+}
+
+#[test]
+fn side_header_equal_length_replace_updates_under_reduced_motion_and_wait_reentry() {
+    let mut app = start_demo(true);
+    app.wait_for("role:button[Replace side title]").unwrap();
+    app.wait_for("text:Side question").unwrap();
+    app.press("role:button[Replace side title]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    app.wait_for("text:Title changes").unwrap();
+
+    let mut live_app = start_demo(false);
+    live_app.wait_for("role:button[Wait reentry]").unwrap();
+    live_app.press("role:button[Wait reentry]").unwrap();
+    for _ in 0..6 {
+        live_app.run_for(Duration::from_millis(100)).unwrap();
+    }
+    assert!(
+        live_app.screen().matches("label:Reentry thinking") == Ok(true)
+            || live_app.screen().matches("text:Reentry thinking") == Ok(true),
+        "expected wait indicator to recover when re-activated mid-exit: {:?}",
+        live_app.screen().texts()
     );
 }

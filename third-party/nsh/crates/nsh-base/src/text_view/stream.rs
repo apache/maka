@@ -21,7 +21,11 @@
 //! advances by whole units on a single shared animation-frame loop, and styles
 //! only the active trailing units until they settle back into plain text.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use nsh_core::{
     element::{Owner, Spawned, cleanup},
@@ -38,9 +42,7 @@ pub enum StreamEffect {
     SoftEdge,
     /// Trailing letters briefly cycle through width-matched stand-in glyphs.
     Decode,
-    /// Trailing letters rasterize through coarse-to-fine pixel blocks.
-    PixelTrail,
-    /// Units fade in while a subtle blur clears in the first 60% of the fade.
+    /// Units fade smoothly in place on native text runs without reflow.
     #[default]
     BlurIn,
     /// Phrases rise into place while opacity and a gentle blur clear.
@@ -96,9 +98,6 @@ pub struct StreamReveal {
     /// Blur-in duration in milliseconds (default 400).
     #[prop(default = 400.0)]
     pub blur_duration_ms: f32,
-    /// Blur-in initial blur radius in em (default 0.09, ~1.5px at 16px).
-    #[prop(default = 0.09)]
-    pub blur_em: f32,
     /// Rise duration in milliseconds (default 500).
     #[prop(default = 500.0)]
     pub rise_duration_ms: f32,
@@ -124,7 +123,6 @@ impl Default for StreamReveal {
             flicker_ms: 55.0,
             strength: 0.55,
             blur_duration_ms: 400.0,
-            blur_em: 0.09,
             rise_duration_ms: 500.0,
             rise_em: 0.13,
             rise_blur_em: 0.06,
@@ -165,19 +163,30 @@ impl StreamClock {
     fn unsubscribe(id: u64) {
         STREAM_CLOCK.with(|cell| {
             let mut clock = cell.borrow_mut();
-            clock.subscribers.retain(|(sid, _, _)| *sid != id);
-            if clock.subscribers.is_empty() {
-                clock.scheduled = None;
-            }
-        });
-    }
-
-    fn wake() {
-        STREAM_CLOCK.with(|cell| {
-            let mut clock = cell.borrow_mut();
-            clock.subscribers.retain(|(_, owner, _)| owner.is_live());
-            if !clock.subscribers.is_empty() {
-                clock.ensure_scheduled();
+            let mut removed_owner = None;
+            clock.subscribers.retain(|(sid, owner, _)| {
+                if *sid == id {
+                    removed_owner = Some(*owner);
+                    false
+                } else {
+                    owner.is_live()
+                }
+            });
+            let must_reset = match &clock.scheduled {
+                Some((host, _)) => {
+                    clock.subscribers.is_empty() || !host.is_live() || removed_owner == Some(*host)
+                }
+                None => false,
+            };
+            if must_reset {
+                // Spawned::Drop does not cancel its task; cancel explicitly before
+                // handing off to a surviving subscriber Owner.
+                if let Some((_, handle)) = clock.scheduled.take() {
+                    handle.cancel();
+                }
+                if !clock.subscribers.is_empty() {
+                    clock.ensure_scheduled();
+                }
             }
         });
     }
@@ -185,7 +194,9 @@ impl StreamClock {
     fn clear_stale_schedule(&mut self) {
         if let Some((owner, _)) = &self.scheduled {
             if !owner.is_live() {
-                self.scheduled = None;
+                if let Some((_, handle)) = self.scheduled.take() {
+                    handle.cancel();
+                }
             }
         }
     }
@@ -203,8 +214,8 @@ impl StreamClock {
         else {
             return;
         };
-        // Always spawn on a component-scoped Owner (never an ephemeral effect run Owner)
-        // so subsequent chunk updates do not cancel the in-flight frame callback.
+        // Spawn on a component-scoped Owner rather than an ephemeral effect run Owner
+        // so chunk updates do not cancel the in-flight frame callback.
         let handle = host_owner.run(|| {
             request_animation_frame(|instant| {
                 let (now_ms, cbs) = STREAM_CLOCK.with(|cell| {
@@ -229,6 +240,7 @@ impl StreamClock {
                 if any_active {
                     STREAM_CLOCK.with(|cell| {
                         let mut clock = cell.borrow_mut();
+                        clock.subscribers.retain(|(_, owner, _)| owner.is_live());
                         if !clock.subscribers.is_empty() {
                             clock.ensure_scheduled();
                         }
@@ -257,7 +269,10 @@ pub(super) struct RevealFrame {
 struct StreamInner {
     raw: SharedString,
     shown_bytes: usize,
-    shown_visible_chars: usize,
+    doc_visible_chars: usize,
+    parse_pending: bool,
+    awaiting_render_frames: u8,
+    needs_initial_settle: bool,
     front_chars: f64,
     rate: f64,
     carry: f64,
@@ -266,9 +281,7 @@ struct StreamInner {
     was_active: bool,
     initialized: bool,
     config: Option<StreamReveal>,
-    /// Start char offset -> (birth timestamp ms, exclusive end char offset).
     births: HashMap<usize, (f64, usize)>,
-    /// All characters strictly below this offset have completely settled.
     settled_before: usize,
 }
 
@@ -277,7 +290,10 @@ impl StreamInner {
         Self {
             raw: SharedString::default(),
             shown_bytes: 0,
-            shown_visible_chars: 0,
+            doc_visible_chars: 0,
+            parse_pending: false,
+            awaiting_render_frames: 0,
+            needs_initial_settle: false,
             front_chars: 0.0,
             rate: 110.0,
             carry: 0.0,
@@ -298,7 +314,7 @@ impl StreamInner {
         match cfg.effect {
             StreamEffect::BlurIn => cfg.blur_duration_ms.max(1.0) as f64,
             StreamEffect::Rise => cfg.rise_duration_ms.max(1.0) as f64,
-            StreamEffect::SoftEdge | StreamEffect::Decode | StreamEffect::PixelTrail => 0.0,
+            StreamEffect::SoftEdge | StreamEffect::Decode => 0.0,
         }
     }
 
@@ -312,17 +328,12 @@ impl StreamInner {
                 if cfg.tint <= 0.001 { edge } else { 2.4 * edge }
             }
             StreamEffect::Decode => cfg.tail.max(1.0) as f64,
-            StreamEffect::PixelTrail => 12.0,
             StreamEffect::BlurIn | StreamEffect::Rise => 0.0,
         }
     }
 
     fn is_front_driven(effect: StreamEffect, reduced: bool) -> bool {
-        !reduced
-            && matches!(
-                effect,
-                StreamEffect::SoftEdge | StreamEffect::Decode | StreamEffect::PixelTrail
-            )
+        !reduced && matches!(effect, StreamEffect::SoftEdge | StreamEffect::Decode)
     }
 
     fn birth_time(&mut self, key: usize, end_offset: usize, now_ms: f64) -> f64 {
@@ -341,7 +352,7 @@ impl StreamInner {
         if Self::is_front_driven(cfg.effect, reduced) {
             let clear = Self::front_clear_distance(cfg, reduced);
             let cleared = (self.front_chars - clear).floor().max(0.0) as usize;
-            self.settled_before = self.settled_before.max(cleared);
+            self.settled_before = self.settled_before.max(cleared.min(self.doc_visible_chars));
             return;
         }
         let dur = Self::max_effect_duration_ms(cfg, reduced);
@@ -359,13 +370,16 @@ impl StreamInner {
         if oldest_active != usize::MAX {
             self.settled_before = self.settled_before.max(oldest_active);
             let cutoff = self.settled_before;
-            // Keep expired entries after oldest_active so they are never re-born as new.
+            // Retain expired entries past oldest_active so they are not re-born as new.
             self.births.retain(|&offset, _| offset >= cutoff);
         } else {
             if max_expired_end > 0 {
                 self.settled_before = self.settled_before.max(max_expired_end);
-            } else if self.shown_bytes >= self.raw.len() && !cfg.active {
-                self.settled_before = self.settled_before.max(self.shown_visible_chars);
+            } else if !self.parse_pending
+                && self.awaiting_render_frames == 0
+                && self.shown_bytes >= self.raw.len()
+            {
+                self.settled_before = self.settled_before.max(self.doc_visible_chars);
             }
             self.births.clear();
         }
@@ -376,14 +390,14 @@ impl StreamInner {
 #[derive(Clone)]
 pub(super) struct StreamController {
     inner: Rc<RefCell<StreamInner>>,
+    wake: Rc<dyn Fn()>,
     /// Paced Markdown slice fed to the incremental parser.
     pub markdown: Signal<Option<SharedString>>,
     /// Active animation frame snapshot; `None` when fully settled or disabled.
     pub frame: Signal<Option<RevealFrame>>,
     /// Screen-reader busy flag while streaming or draining.
     pub busy: Signal<bool>,
-    /// Flips to true once when a streaming reply finishes so screen readers
-    /// make a single polite announcement.
+    /// Flips to true once when a streaming reply finishes and its final document is live.
     pub announced: Signal<bool>,
 }
 
@@ -397,8 +411,11 @@ impl StreamController {
         let frame = signal(None::<RevealFrame>);
         let busy = signal(false);
         let announced = signal(false);
+        let component_owner = Owner::current();
+        let clock_id: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
 
         let tick_inner = inner.clone();
+        let tick_clock_id = clock_id.clone();
         let tick_cb: Rc<dyn Fn(f64) -> bool> = Rc::new(move |now_ms: f64| {
             let reduced = reduce_motion();
             let mut st = tick_inner.borrow_mut();
@@ -409,6 +426,9 @@ impl StreamController {
                 }
                 if busy.get_untracked() {
                     busy.set(false);
+                }
+                if let Some(id) = tick_clock_id.take() {
+                    StreamClock::unsubscribe(id);
                 }
                 return false;
             };
@@ -428,6 +448,7 @@ impl StreamController {
 
             let speed = cfg.speed.clamp(20.0, 600.0) as f64;
             let mut advanced_markdown: Option<SharedString> = None;
+            let mut blocked_on_phrase = false;
 
             if backlog_chars > 0.0 {
                 if cfg.active {
@@ -448,7 +469,7 @@ impl StreamController {
                     let Some((unit_end, unit_chars)) =
                         next_unit_end(&st.raw, released_bytes, cfg.unit, cfg.active)
                     else {
-                        // Incomplete phrase still arriving; wait until its terminator lands.
+                        blocked_on_phrase = true;
                         break;
                     };
                     if st.carry >= unit_chars as f64 || (!cfg.active && st.carry >= 1.0) {
@@ -459,17 +480,10 @@ impl StreamController {
                     }
                 }
 
-                if cfg.active {
-                    released_bytes = hold_incomplete_code_fence(&st.raw, released_bytes);
-                }
                 if released_bytes > st.shown_bytes {
                     let owned = st.raw[..released_bytes].to_owned();
-                    let char_count = owned.chars().count();
                     st.shown_bytes = released_bytes;
-                    st.shown_visible_chars = char_count;
-                    if st.front_chars < char_count as f64 {
-                        st.front_chars = char_count as f64;
-                    }
+                    st.awaiting_render_frames = st.awaiting_render_frames.max(1);
                     advanced_markdown = Some(SharedString::from(owned));
                 }
             } else {
@@ -478,9 +492,14 @@ impl StreamController {
 
             let is_front = StreamInner::is_front_driven(cfg.effect, reduced);
             let clear_dist = StreamInner::front_clear_distance(cfg, reduced);
-            let target_front = st.shown_visible_chars as f64 + clear_dist;
+            let target_front = st.doc_visible_chars as f64 + clear_dist;
+            let releasable_backlog = st.shown_bytes < raw_len && !blocked_on_phrase;
 
-            if is_front && !cfg.active && st.shown_bytes >= raw_len && st.front_chars < target_front
+            if is_front
+                && !releasable_backlog
+                && !st.parse_pending
+                && st.awaiting_render_frames == 0
+                && st.front_chars < target_front
             {
                 let advance = st.rate.max(speed) * dt;
                 st.front_chars = (st.front_chars + advance).min(target_front);
@@ -488,11 +507,19 @@ impl StreamController {
 
             st.prune_settled(cfg, now_ms, reduced);
 
-            let effects_active = if is_front {
-                st.front_chars < target_front - 0.01 || st.shown_bytes < raw_len || cfg.active
-            } else {
-                st.has_active_birth(cfg, now_ms, reduced) || st.shown_bytes < raw_len || cfg.active
-            };
+            let awaiting_render = st.awaiting_render_frames > 0;
+            let effects_active = releasable_backlog
+                || st.parse_pending
+                || awaiting_render
+                || if is_front {
+                    st.front_chars < target_front - 0.01
+                } else {
+                    st.has_active_birth(cfg, now_ms, reduced)
+                };
+
+            if advanced_markdown.is_none() && !st.parse_pending && st.awaiting_render_frames > 0 {
+                st.awaiting_render_frames -= 1;
+            }
 
             let next_frame = if effects_active {
                 Some(RevealFrame {
@@ -503,13 +530,14 @@ impl StreamController {
                     active: cfg.active || st.shown_bytes < raw_len,
                 })
             } else {
-                st.settled_before = st.settled_before.max(st.shown_visible_chars);
+                st.settled_before = st.settled_before.max(st.doc_visible_chars);
                 st.births.clear();
                 st.last_frame_ms = None;
                 None
             };
 
-            let still_busy = cfg.active || st.shown_bytes < raw_len;
+            let still_busy =
+                cfg.active || st.shown_bytes < raw_len || st.parse_pending || awaiting_render;
             let just_finished = !still_busy && st.was_active;
             if just_finished {
                 st.was_active = false;
@@ -526,14 +554,36 @@ impl StreamController {
             if just_finished && !announced.get_untracked() {
                 announced.set(true);
             }
+            if next_frame.is_none() {
+                if let Some(id) = tick_clock_id.take() {
+                    StreamClock::unsubscribe(id);
+                }
+            }
             next_frame.is_some()
         });
 
-        let component_owner = Owner::current();
-        let clock_id = StreamClock::subscribe(component_owner, tick_cb);
-        cleanup(move || StreamClock::unsubscribe(clock_id));
+        let sub_clock_id = clock_id.clone();
+        let sub_cb = tick_cb.clone();
+        let wake: Rc<dyn Fn()> = Rc::new(move || {
+            if sub_clock_id.get().is_none() && component_owner.is_live() {
+                let id = StreamClock::subscribe(component_owner, sub_cb.clone());
+                sub_clock_id.set(Some(id));
+            }
+        });
+
+        let unsub_clock_id = clock_id.clone();
+        let unsubscribe = Rc::new(move || {
+            if let Some(id) = unsub_clock_id.take() {
+                StreamClock::unsubscribe(id);
+            }
+        });
+
+        let cleanup_unsub = unsubscribe.clone();
+        cleanup(move || cleanup_unsub());
 
         let eff_inner = inner.clone();
+        let eff_wake = wake.clone();
+        let eff_unsub = unsubscribe.clone();
         effect(move || {
             let raw_opt = source.get();
             let cfg_opt = reveal.get();
@@ -543,14 +593,19 @@ impl StreamController {
                 let mut st = eff_inner.borrow_mut();
                 st.raw = SharedString::default();
                 st.shown_bytes = 0;
-                st.shown_visible_chars = 0;
+                st.doc_visible_chars = 0;
+                st.parse_pending = false;
+                st.awaiting_render_frames = 0;
+                st.needs_initial_settle = false;
                 st.front_chars = 0.0;
                 st.births.clear();
                 st.settled_before = 0;
                 st.config = None;
                 st.initialized = false;
                 st.was_active = false;
+                st.last_frame_ms = None;
                 drop(st);
+                eff_unsub();
                 markdown.set(None);
                 frame.set(None);
                 busy.set(false);
@@ -561,14 +616,17 @@ impl StreamController {
                 let mut st = eff_inner.borrow_mut();
                 st.raw = raw.clone();
                 st.shown_bytes = raw.len();
-                st.shown_visible_chars = raw.chars().count();
-                st.front_chars = st.shown_visible_chars as f64;
-                st.settled_before = st.shown_visible_chars;
+                st.needs_initial_settle = true;
+                st.awaiting_render_frames = 0;
+                st.front_chars = st.doc_visible_chars as f64;
+                st.settled_before = usize::MAX;
                 st.births.clear();
                 st.config = None;
                 st.initialized = true;
                 st.was_active = false;
+                st.last_frame_ms = None;
                 drop(st);
+                eff_unsub();
                 markdown.set(Some(raw));
                 frame.set(None);
                 busy.set(false);
@@ -583,13 +641,11 @@ impl StreamController {
                 st.initialized = true;
                 st.raw = raw.clone();
                 st.rate = cfg.speed.clamp(20.0, 600.0) as f64;
-                // Pace the first chunk smoothly when mounting a brand-new live stream,
-                // while rendering settled history or already-long streams immediately.
                 let pace_initial = cfg.active && !raw.is_empty() && raw.chars().count() <= 160;
                 st.shown_bytes = if pace_initial { 0 } else { raw.len() };
-                st.shown_visible_chars = st.raw[..st.shown_bytes].chars().count();
-                st.front_chars = st.shown_visible_chars as f64;
-                st.settled_before = st.shown_visible_chars;
+                st.needs_initial_settle = !pace_initial;
+                st.settled_before = if pace_initial { 0 } else { usize::MAX };
+                st.front_chars = 0.0;
                 st.was_active = cfg.active;
                 st.ended_at_ms = None;
                 let initial_md = if pace_initial {
@@ -600,8 +656,10 @@ impl StreamController {
                 drop(st);
                 markdown.set(Some(initial_md));
                 busy.set(cfg.active);
-                if cfg.active {
-                    StreamClock::wake();
+                if pace_initial {
+                    eff_wake();
+                } else {
+                    eff_unsub();
                 }
                 return;
             }
@@ -609,21 +667,26 @@ impl StreamController {
             let is_append = raw.len() >= st.raw.len() && raw.starts_with(st.raw.as_str());
             if !is_append {
                 st.raw = raw.clone();
-                let pace_reset = cfg.active && raw.chars().count() <= 160;
+                let pace_reset = cfg.active && !raw.is_empty() && raw.chars().count() <= 160;
                 st.shown_bytes = if pace_reset { 0 } else { raw.len() };
-                st.shown_visible_chars = st.raw[..st.shown_bytes].chars().count();
-                st.front_chars = st.shown_visible_chars as f64;
-                st.settled_before = st.shown_visible_chars;
+                st.needs_initial_settle = !pace_reset;
+                st.settled_before = if pace_reset { 0 } else { usize::MAX };
+                st.front_chars = 0.0;
                 st.births.clear();
                 st.carry = 0.0;
+                st.awaiting_render_frames = 0;
                 st.ended_at_ms = None;
                 st.was_active = cfg.active;
+                st.last_frame_ms = None;
                 let immediate = SharedString::from(st.raw[..st.shown_bytes].to_owned());
                 drop(st);
                 markdown.set(Some(immediate));
                 busy.set(cfg.active);
-                if cfg.active {
-                    StreamClock::wake();
+                if pace_reset {
+                    eff_wake();
+                } else {
+                    frame.set(None);
+                    eff_unsub();
                 }
                 return;
             }
@@ -637,8 +700,12 @@ impl StreamController {
                 st.ended_at_ms = None;
             }
 
-            let needs_tick = cfg.active
-                || st.shown_bytes < st.raw.len()
+            let has_backlog = st.shown_bytes < st.raw.len();
+            let needs_finish_flush = !cfg.active && st.was_active;
+            let needs_tick = has_backlog
+                || needs_finish_flush
+                || st.parse_pending
+                || st.awaiting_render_frames > 0
                 || !st.births.is_empty()
                 || frame.get_untracked().is_some();
             drop(st);
@@ -647,16 +714,51 @@ impl StreamController {
                 busy.set(true);
             }
             if needs_tick {
-                StreamClock::wake();
+                eff_wake();
             }
         });
 
         Self {
             inner,
+            wake,
             markdown,
             frame,
             busy,
             announced,
+        }
+    }
+
+    pub(super) fn sync_document(&self, total_visible_chars: usize, pending: bool) {
+        let mut should_wake = false;
+        {
+            let mut st = self.inner.borrow_mut();
+            let prev_chars = st.doc_visible_chars;
+            st.doc_visible_chars = total_visible_chars;
+            st.parse_pending = pending;
+            if !pending {
+                if st.needs_initial_settle {
+                    st.needs_initial_settle = false;
+                    st.settled_before = total_visible_chars;
+                    st.front_chars = total_visible_chars as f64;
+                } else if st.config.is_some() {
+                    if total_visible_chars > prev_chars {
+                        if st.settled_before >= prev_chars
+                            || st.front_chars < total_visible_chars as f64
+                        {
+                            st.front_chars = total_visible_chars as f64;
+                        }
+                        st.awaiting_render_frames = st.awaiting_render_frames.max(1);
+                        should_wake = true;
+                    } else if st.was_active
+                        && (st.awaiting_render_frames > 0 || !st.config.is_some_and(|c| c.active))
+                    {
+                        should_wake = true;
+                    }
+                }
+            }
+        }
+        if should_wake {
+            (self.wake)();
         }
     }
 
@@ -755,9 +857,8 @@ pub(super) fn render_stream_text(
     match frame.config.effect {
         StreamEffect::SoftEdge => render_soft_edge(frame, base_offset, s, fg),
         StreamEffect::Decode => render_decode(frame, base_offset, s, fg),
-        StreamEffect::BlurIn => render_blur_in(ctrl, frame, base_offset, s, font_size, fg),
+        StreamEffect::BlurIn => render_blur_in(ctrl, frame, base_offset, s, fg),
         StreamEffect::Rise => render_rise(ctrl, frame, base_offset, s, font_size, fg),
-        StreamEffect::PixelTrail => render_soft_edge(frame, base_offset, s, fg),
     }
 }
 
@@ -897,6 +998,7 @@ fn render_decode(frame: RevealFrame, base_offset: usize, s: &str, fg: AdaptiveCo
             .relative()
             .items_center()
             .justify_center()
+            .copy_text(ch.to_string())
             .child(text(ch.to_string()).text_color(AdaptiveColor::TRANSPARENT))
             .child(
                 text(glyph.to_string())
@@ -913,17 +1015,17 @@ fn render_decode(frame: RevealFrame, base_offset: usize, s: &str, fg: AdaptiveCo
     text("").children(children).into_element()
 }
 
+// Inline <View> attachments with CoreImage blur break CoreText CJK punctuation
+// kerning and subpixel font smoothing on macOS, causing visible jumps when the
+// attachment unmounts; draw via native text_color runs so layout stays fixed.
 fn render_blur_in(
     ctrl: &StreamController,
     frame: RevealFrame,
     base_offset: usize,
     s: &str,
-    font_size: f32,
     fg: AdaptiveColor,
 ) -> AnyElement {
     let dur = frame.config.blur_duration_ms.max(1.0) as f64;
-    let max_blur = font_size * frame.config.blur_em.max(0.0);
-
     let mut children: Vec<AnyElement> = Vec::new();
     let mut plain_start: Option<usize> = None;
 
@@ -948,26 +1050,12 @@ fn render_blur_in(
         if let Some(ps) = plain_start.take() {
             children.push(text(s[ps..byte_start].to_owned()).into_element());
         }
-
         let opacity = ease_out(p) as f32;
-        let blur_p = (p / 0.6).min(1.0);
-        let blur_px = max_blur * (1.0 - ease_out(blur_p) as f32);
-
-        if blur_px > 0.05 {
-            push_word_attachments(&mut children, piece, |word| {
-                view()
-                    .opacity(opacity)
-                    .blur(px(blur_px))
-                    .child(text(word.to_owned()))
-                    .into_element()
-            });
-        } else {
-            children.push(
-                text(piece.to_owned())
-                    .text_color(fg.opacity(opacity))
-                    .into_element(),
-            );
-        }
+        children.push(
+            text(piece.to_owned())
+                .text_color(fg.opacity(opacity))
+                .into_element(),
+        );
     }
 
     if let Some(ps) = plain_start {
@@ -1022,7 +1110,10 @@ fn render_rise(
 
         if dy > 0.05 || blur_px > 0.05 {
             push_word_attachments(&mut children, piece, |word| {
-                let mut v = view().opacity(e).translate_y(px(dy));
+                let mut v = view()
+                    .opacity(e)
+                    .translate_y(px(dy))
+                    .copy_text(word.to_owned());
                 if blur_px > 0.05 {
                     v = v.blur(px(blur_px));
                 }
@@ -1182,10 +1273,10 @@ pub(crate) fn next_unit_end(
             let mut chars = 0;
             let mut found_boundary = false;
             let mut iter = rest.char_indices().peekable();
-            while let Some((_, ch)) = iter.next() {
+            while let Some((rel_idx, ch)) = iter.next() {
                 end += ch.len_utf8();
                 chars += 1;
-                if is_phrase_terminator(ch) || ch == '\n' {
+                if is_phrase_terminator_at(s, start + rel_idx, ch) || ch == '\n' {
                     while let Some(&(_, next)) = iter.peek() {
                         if is_closing_punct(next) || next == ' ' || next == '\t' {
                             iter.next();
@@ -1258,6 +1349,26 @@ fn is_phrase_terminator(c: char) -> bool {
         c,
         ',' | '.' | ';' | ':' | '!' | '?' | '，' | '。' | '；' | '：' | '！' | '？'
     )
+}
+
+fn is_phrase_terminator_at(s: &str, byte_idx: usize, ch: char) -> bool {
+    if !is_phrase_terminator(ch) {
+        return false;
+    }
+    if ch == '.' || ch == ',' {
+        let prev_digit = s[..byte_idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_digit());
+        let next_digit = s[byte_idx + ch.len_utf8()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit());
+        if prev_digit && next_digit {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_combining_mark(c: char) -> bool {
@@ -1422,58 +1533,16 @@ impl AlphaMul for Rgba {
     }
 }
 
-/// Holds back a newly opened fenced code block until its first complete line
-/// (a newline after the opening fence line) has arrived in `raw`, so an empty
-/// or half-line code block never flashes in.
-pub(crate) fn hold_incomplete_code_fence(raw: &str, proposed_end: usize) -> usize {
-    let slice = &raw[..proposed_end];
-    let mut fence: Option<(u8, usize, usize, bool)> = None;
-    let mut pos = 0usize;
-    for line in slice.split_inclusive('\n') {
-        let has_nl = line.ends_with('\n');
-        let trimmed = line.trim_end_matches(['\r', '\n']).trim_start();
-        if let Some((ch, len, start, has_line)) = fence {
-            let closes = trimmed.bytes().take_while(|&b| b == ch).count() >= len
-                && trimmed.trim_start_matches(ch as char).trim().is_empty();
-            if closes {
-                fence = None;
-            } else if has_nl {
-                fence = Some((ch, len, start, true));
-            } else if !has_line {
-                return start;
-            }
-        } else {
-            let b = trimmed.as_bytes().first().copied();
-            if matches!(b, Some(b'`') | Some(b'~')) {
-                let ch = b.unwrap();
-                let len = trimmed.bytes().take_while(|&x| x == ch).count();
-                if len >= 3 {
-                    if !has_nl {
-                        return pos;
-                    }
-                    fence = Some((ch, len, pos, false));
-                }
-            }
-        }
-        pos += line.len();
-    }
-    if let Some((_, _, start, false)) = fence {
-        return start;
-    }
-    proposed_end
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn code_fence_waits_for_first_complete_line() {
-        let s = "Hello\n\n```rs\nlet x = 1;\n```";
-        assert_eq!(hold_incomplete_code_fence(s, 11), 7);
-        assert_eq!(hold_incomplete_code_fence(s, 13), 7);
-        assert_eq!(hold_incomplete_code_fence(s, 20), 7);
-        assert_eq!(hold_incomplete_code_fence(s, 24), 24);
-    }
     use super::*;
+
+    #[test]
+    fn phrase_units_keep_decimals_and_thousands_intact() {
+        let s = "Value is 3.14 and 1,000 today. Next.";
+        let (end, _) = next_unit_end(s, 0, StreamUnit::Phrase, true).unwrap();
+        assert_eq!(&s[..end], "Value is 3.14 and 1,000 today. ");
+    }
 
     #[test]
     fn word_units_treat_cjk_as_single_char_with_closing_punctuation() {

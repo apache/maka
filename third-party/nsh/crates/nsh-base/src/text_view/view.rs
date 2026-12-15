@@ -911,6 +911,26 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 out
             })
         });
+        effect({
+            let stream = stream.clone();
+            move || {
+                let total = block_offsets.with(|o| o.last().copied().unwrap_or(0));
+                let pending = parsed.pending.get();
+                stream.sync_document(total, pending);
+            }
+        });
+        effect({
+            let announced = stream.announced;
+            move || {
+                if announced.get() {
+                    let text = document.source.with_untracked(|p| p.document.plain_text());
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        announce_for_accessibility(trimmed.to_owned());
+                    }
+                }
+            }
+        });
         let first_active_block = computed({
             let stream = stream.clone();
             move || {
@@ -921,12 +941,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     if count == 0 {
                         return None;
                     }
-                    for i in 0..count {
-                        if offsets[i + 1] > settled {
-                            return Some(i);
-                        }
-                    }
-                    Some(count - 1)
+                    let idx = offsets[1..].partition_point(|&end| end <= settled);
+                    (idx < count).then_some(idx)
                 })
             }
         });
@@ -1147,16 +1163,6 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 move || AccessibilityState {
                     busy: busy.get(),
                     ..AccessibilityState::default()
-                }
-            })
-            .accessibility_live_region({
-                let announced = stream.announced;
-                move || {
-                    if announced.get() {
-                        nsh_core::LiveRegion::Polite
-                    } else {
-                        nsh_core::LiveRegion::None
-                    }
                 }
             })
             .selectable(props.selectable)
@@ -1984,15 +1990,33 @@ impl Cx {
                             ),
                         )
                         .child(dynamic(move || match block.get() {
-                            Block::Details { summary, .. } => summary_cx
-                                .paragraph(&summary, &summary_key, false)
-                                .into_element(),
+                            Block::Details { summary, .. } => {
+                                let mut cur = summary_cx.clone();
+                                cur.stream_frame = summary_cx.active_reveal_frame();
+                                if cur.stream_frame.is_some() {
+                                    cur.stream_offset
+                                        .set(summary_cx.stream_block_start.map_or(0, |s| s.get()));
+                                }
+                                cur.paragraph(&summary, &summary_key, false).into_element()
+                            }
                             _ => unreachable!(),
                         })),
                     )
                     .child(dynamic(move || {
                         shown.get().then(|| {
-                            cx.blocks(
+                            let mut body_cx = cx.clone();
+                            if let Some(parent_start) = cx.stream_block_start {
+                                body_cx.stream_block_start = Some(computed(move || {
+                                    let summary_len = block.with(|b| match b {
+                                        Block::Details { summary, .. } => {
+                                            super::stream::inlines_char_count(summary)
+                                        }
+                                        _ => 0,
+                                    });
+                                    parent_start.get() + summary_len
+                                }));
+                            }
+                            body_cx.blocks(
                                 view().flex_col().gap(px(BLOCK_GAP)),
                                 children,
                                 key.clone(),
@@ -2222,6 +2246,18 @@ impl Cx {
                 .filter(|(_, b)| !terminal || !blank_in_terminal(b))
                 .collect::<Vec<_>>()
         });
+        let child_offsets = computed(move || {
+            blocks.with(|list| {
+                let mut out = Vec::with_capacity(list.len() + 1);
+                let mut acc = 0usize;
+                out.push(0);
+                for b in list {
+                    acc += super::stream::block_char_count(b);
+                    out.push(acc);
+                }
+                out
+            })
+        });
         let cx = self.clone();
         let empty_caret_cx = self.clone();
         column
@@ -2236,12 +2272,15 @@ impl Cx {
                     });
                     let last =
                         computed(move || tail.get() && index.get() + 1 == rows.with(Vec::len));
-                    let el = cx.block(
-                        block,
-                        format!("{key}.{}", item.get_untracked().0),
-                        last,
-                        before,
-                    );
+                    let raw_index = item.get_untracked().0;
+                    let mut child_cx = cx.clone();
+                    if let Some(parent_start) = cx.stream_block_start {
+                        child_cx.stream_block_start = Some(computed(move || {
+                            parent_start.get()
+                                + child_offsets.with(|o| o.get(raw_index).copied().unwrap_or(0))
+                        }));
+                    }
+                    let el = child_cx.block(block, format!("{key}.{raw_index}"), last, before);
                     let list_depth = cx.list_depth.get();
                     view()
                         .flex_col()
@@ -2430,6 +2469,25 @@ impl Cx {
                 cache.borrow_mut().update(items, last)
             })
         });
+        let item_offsets = computed(move || {
+            block.with(|b| match b {
+                Block::List { items, .. } => {
+                    let mut out = Vec::with_capacity(items.len() + 1);
+                    let mut acc = 0usize;
+                    out.push(0);
+                    for it in items {
+                        acc += it
+                            .children
+                            .iter()
+                            .map(super::stream::block_char_count)
+                            .sum::<usize>();
+                        out.push(acc);
+                    }
+                    out
+                }
+                _ => vec![0],
+            })
+        });
         let key = key.to_owned();
         let depth = self.list_depth.get();
         let cx = self.clone();
@@ -2437,24 +2495,31 @@ impl Cx {
             items,
             |r| r.index,
             move |item, _| {
+                let r_index = item.with_untracked(|r| r.index);
+                let item_active = computed({
+                    let cx = cx.clone();
+                    move || {
+                        if !cx.stream_active.is_some_and(|a| a.get()) {
+                            return false;
+                        }
+                        let base = cx.stream_block_start.map_or(0, |s| s.get());
+                        let end =
+                            base + item_offsets.with(|o| o.get(r_index + 1).copied().unwrap_or(0));
+                        cx.stream.frame.get().is_some() && end > cx.stream.settled_before()
+                    }
+                });
                 let cx = cx.clone();
                 let key = key.clone();
                 dynamic(move || {
                     let mut item_cx = cx.clone();
-                    item_cx.stream_frame = cx.active_reveal_frame();
-                    if item_cx.stream_frame.is_some() {
+                    if item_active.get() {
+                        item_cx.stream_frame = cx.stream.frame.get();
                         let base = cx.stream_block_start.map_or(0, |s| s.get());
-                        let r_index = item.with(|r| r.index);
-                        let before_chars = block.with(|b| match b {
-                            Block::List { items, .. } => items
-                                .iter()
-                                .take(r_index)
-                                .flat_map(|it| it.children.iter())
-                                .map(super::stream::block_char_count)
-                                .sum::<usize>(),
-                            _ => 0,
-                        });
-                        item_cx.stream_offset.set(base + before_chars);
+                        let start =
+                            base + item_offsets.with(|o| o.get(r_index).copied().unwrap_or(0));
+                        item_cx.stream_offset.set(start);
+                    } else {
+                        item_cx.stream_frame = None;
                     }
                     item.with(|r| {
                         if r.tail {
@@ -4154,45 +4219,62 @@ impl Cx {
                     .into_element()
             }
             Inline::Image(image) => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
                 let link = self.link.borrow().clone();
                 self.image(image, link, ImageFlow::Inline(self.line.get()), key)
             }
-            Inline::Math { tex } => match &self.render_math {
-                Some(render) => render
-                    .render(
-                        format!("math:{key}"),
-                        TextViewMath {
-                            tex: tex.clone().into(),
-                            display: false,
-                        },
-                    )
-                    .into_element(),
-                // A terminal reads the formula as text (`16.7 ms`), not
-                // its source.
-                None if is_terminal() => self
-                    .part(text(super::tex_text::tex_text(tex)), Part::Math)
-                    .into_element(),
-                // Typeset in the line, its middle on the text's; a copy
-                // of the text keeps its source in place.
-                None => match self.formula(tex, false, BODY_SIZE) {
-                    Some(formula) => self
-                        .part(
-                            view()
-                                .flex_row()
-                                .align_middle()
-                                .label(tex.clone())
-                                .copy_text(format!("${tex}$"))
-                                .child(formula),
-                            Part::Math,
+            Inline::Math { tex } => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset
+                        .set(self.stream_offset.get() + tex.chars().count());
+                }
+                match &self.render_math {
+                    Some(render) => render
+                        .render(
+                            format!("math:{key}"),
+                            TextViewMath {
+                                tex: tex.clone().into(),
+                                display: false,
+                            },
                         )
                         .into_element(),
-                    None => self
-                        .part(code_span(text(tex.clone())), Part::Math)
+                    // A terminal reads the formula as text (`16.7 ms`), not
+                    // its source.
+                    None if is_terminal() => self
+                        .part(text(super::tex_text::tex_text(tex)), Part::Math)
                         .into_element(),
-                },
-            },
-            Inline::Break => text("\n").into_element(),
+                    // Typeset in the line, its middle on the text's; a copy
+                    // of the text keeps its source in place.
+                    None => match self.formula(tex, false, BODY_SIZE) {
+                        Some(formula) => self
+                            .part(
+                                view()
+                                    .flex_row()
+                                    .align_middle()
+                                    .label(tex.clone())
+                                    .copy_text(format!("${tex}$"))
+                                    .child(formula),
+                                Part::Math,
+                            )
+                            .into_element(),
+                        None => self
+                            .part(code_span(text(tex.clone())), Part::Math)
+                            .into_element(),
+                    },
+                }
+            }
+            Inline::Break => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
+                text("\n").into_element()
+            }
             Inline::FootnoteReference { label, index } => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
                 let url = SharedString::from(format!("#footnote-{label}"));
                 let target = element_ref();
                 // A terminal has one text size: the number in brackets,
@@ -4215,6 +4297,9 @@ impl Cx {
                 .into_element()
             }
             Inline::Custom(node) => {
+                if self.stream_frame.is_some() {
+                    self.stream_offset.set(self.stream_offset.get() + 1);
+                }
                 if let Some(el) = self.plugins.render(node) {
                     return self.attachment(el, &node.source);
                 }

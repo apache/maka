@@ -22,6 +22,7 @@ import { cleanup, mount, Scroll, setColorScheme, signal, Text, View } from 'nsh'
 import type { Row } from '../../app/history';
 import { ThinkingPeek, WaitIndicator } from '../../app/Loading';
 import { MarkdownBody } from '../../app/MarkdownBody';
+import { SideHeader } from '../../app/SideQuestionCard';
 import { StreamText } from '../../app/StreamText';
 import { Button, C, captionTextStyle, codeTextStyle, fontWeights, radius } from '../../app/ui';
 
@@ -55,6 +56,14 @@ function StreamRevealDemo() {
   const terminalRunning = signal(false);
   const titleText = signal('');
   const suggestionText = signal('');
+  const showFirstReply = signal(false);
+  const firstReplyText = signal('');
+  const firstReplyStreaming = signal(false);
+  const showSecondReply = signal(false);
+  const secondReplyText = signal('');
+  const secondReplyStreaming = signal(false);
+  const sideTitle = signal('Side question');
+  const waitInstant = signal(false);
   const timers: ReturnType<typeof setTimeout>[] = [];
 
   const clearTimers = () => {
@@ -82,8 +91,8 @@ function StreamRevealDemo() {
       waiting.set(false);
       thinkingText.set(THINKING_CHUNKS[0]!);
     });
-    schedule(2100, () => thinkingText.set(THINKING_CHUNKS[0]! + THINKING_CHUNKS[1]!));
-    schedule(2600, () => thinkingText.set(THINKING_CHUNKS.join('')));
+    schedule(2850, () => thinkingText.set(THINKING_CHUNKS[0]! + THINKING_CHUNKS[1]!));
+    schedule(3300, () => thinkingText.set(THINKING_CHUNKS.join('')));
 
     // Uneven bursty chunks for main Markdown answer.
     schedule(2700, () => answerText.set(ANSWER_CHUNKS[0]!));
@@ -132,6 +141,71 @@ function StreamRevealDemo() {
     setColorScheme(next ? 'dark' : 'light');
   };
 
+  const startOwnerHandoffTest = () => {
+    clearTimers();
+    showFirstReply.set(true);
+    firstReplyText.set('First reply streaming body');
+    firstReplyStreaming.set(true);
+    showSecondReply.set(true);
+    secondReplyText.set('Start ');
+    secondReplyStreaming.set(true);
+    schedule(80, () => {
+      secondReplyText.set('Start remaining content should finish after owner handoff!');
+    });
+    schedule(160, () => {
+      secondReplyStreaming.set(false);
+    });
+    schedule(200, () => {
+      showFirstReply.set(false);
+    });
+  };
+
+  const startCodeFenceLiveTest = () => {
+    clearTimers();
+    answerStreaming.set(true);
+    answerText.set('Intro\n\n```rs\nlet x = 1;\n```\n\nAfter fence visible while open');
+  };
+
+  const startLivePauseAndEmojiTest = () => {
+    clearTimers();
+    terminalRunning.set(true);
+    terminalText.set('booting...\n');
+    schedule(80, () => terminalText.set('booting...\nlistening port 8000\n'));
+    thinkingText.set('A');
+    schedule(80, () => thinkingText.set('ABCDEF🔍!'));
+  };
+
+  const triggerSideTitleReplace = () => {
+    sideTitle.set('Title changes');
+  };
+
+  const startWaitReentryTest = () => {
+    clearTimers();
+    waitInstant.set(true);
+    schedule(80, () => waitInstant.set(false));
+    schedule(160, () => waitInstant.set(true));
+  };
+
+  const firstRow = (): Row => ({
+    key: 'first-reply',
+    messageId: 'first-msg',
+    role: 'assistant',
+    field: 'body',
+    text: firstReplyText(),
+    prefix: true,
+    closedAt: firstReplyStreaming() ? null : 1,
+  });
+
+  const secondRow = (): Row => ({
+    key: 'second-reply',
+    messageId: 'second-msg',
+    role: 'assistant',
+    field: 'body',
+    text: secondReplyText(),
+    prefix: true,
+    closedAt: secondReplyStreaming() ? null : 1,
+  });
+
   const row = (): Row => ({
     key: 'demo-answer',
     messageId: 'demo-msg',
@@ -157,7 +231,6 @@ function StreamRevealDemo() {
             text={() => titleText() || 'Maka Streaming Text'}
             effect="rise"
             unit="phrase"
-            animateOnAppear
             fontSize={16}
             color={() => C.text}
             style={{ fontSize: 16, lineHeight: 22, fontWeight: fontWeights.semibold }}
@@ -200,11 +273,46 @@ function StreamRevealDemo() {
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{dark() ? 'Light' : 'Dark'}</Text>
           </Button>
+          <Button accessibilityLabel="Owner handoff" onPress={startOwnerHandoffTest}>
+            <Text style={captionTextStyle}>Handoff</Text>
+          </Button>
+          <Button accessibilityLabel="Live code fence" onPress={startCodeFenceLiveTest}>
+            <Text style={captionTextStyle}>Fence</Text>
+          </Button>
+          <Button accessibilityLabel="Live pause and emoji" onPress={startLivePauseAndEmojiTest}>
+            <Text style={captionTextStyle}>PauseEmoji</Text>
+          </Button>
+          <Button accessibilityLabel="Replace side title" onPress={triggerSideTitleReplace}>
+            <Text style={captionTextStyle}>SideTitle</Text>
+          </Button>
+          <Button accessibilityLabel="Wait reentry" onPress={startWaitReentryTest}>
+            <Text style={captionTextStyle}>WaitReentry</Text>
+          </Button>
         </View>
       </View>
 
       <Scroll style={{ flex: 1 }} contentStyle={{ gap: 16 }}>
         <WaitIndicator active={waiting} />
+        <WaitIndicator active={waitInstant} skipThresholdMs={0} label={() => 'Reentry thinking'} />
+        <SideHeader title={sideTitle} close={() => {}} />
+        <If when={showFirstReply()}>
+          <MarkdownBody
+            row={firstRow}
+            sourceId="first-source"
+            sessionId="demo-session"
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </If>
+        <If when={showSecondReply()}>
+          <MarkdownBody
+            row={secondRow}
+            sourceId="second-source"
+            sessionId="demo-session"
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </If>
 
         <If when={thinkingText().length > 0}>
           <View style={{ padding: 12, borderRadius: radius(10), backgroundColor: C.card, gap: 4 }}>
@@ -253,7 +361,6 @@ function StreamRevealDemo() {
               text={suggestionText}
               effect="rise"
               unit="phrase"
-              animateOnAppear
               color={() => C.secondary}
               style={captionTextStyle}
             />

@@ -204,6 +204,7 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
+              let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
               });
@@ -281,11 +282,14 @@ export function MarkdownBody(props: {
                       streamReveal={(() => {
                         if (props.text !== undefined || props.interactiveBlocks === false)
                           return undefined;
+                        const active = isStreaming();
+                        if (active) sawStreaming = true;
+                        if (!sawStreaming) return undefined;
                         const r = props.row();
                         const thinking = r.field === 'thinking' || r.role === 'thinking';
                         return {
                           ...(thinking ? THINKING_STREAM_PRESET : CHAT_STREAM_PRESET),
-                          active: isStreaming(),
+                          active,
                         };
                       })()}
                       labels={{ table: tr('Markdown table'), copied: tr('Copied') }}

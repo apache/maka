@@ -19,26 +19,8 @@
 
 import type { CanvasRenderingContext2D } from 'nsh';
 
-export type StreamEffectKind = 'softEdge' | 'decode' | 'pixelTrail' | 'blurIn' | 'rise';
+export type StreamEffectKind = 'softEdge' | 'decode' | 'blurIn' | 'rise';
 export type StreamUnitKind = 'letter' | 'word' | 'phrase';
-
-export interface StreamRevealConfig {
-  active: boolean;
-  effect: StreamEffectKind;
-  unit: StreamUnitKind;
-  speed?: number;
-  edge?: number;
-  tint?: number;
-  hueSpan?: number;
-  tail?: number;
-  flickerMs?: number;
-  strength?: number;
-  blurDurationMs?: number;
-  blurEm?: number;
-  riseDurationMs?: number;
-  riseEm?: number;
-  riseBlurEm?: number;
-}
 
 export const STREAM_TOKENS = {
   speedCharsPerSec: 110,
@@ -60,11 +42,6 @@ export const STREAM_TOKENS = {
     tailLetters: 7,
     flickerMs: 55,
     strength: 0.48,
-    hueSpanDeg: 120,
-    lightL: 0.62,
-    lightC: 0.21,
-    darkL: 0.8,
-    darkC: 0.15,
   },
   blurIn: {
     durationMs: 400,
@@ -96,7 +73,6 @@ export const CHAT_STREAM_PRESET = {
   unit: 'word' as const,
   speed: STREAM_TOKENS.speedCharsPerSec,
   blurDurationMs: STREAM_TOKENS.blurIn.durationMs,
-  blurEm: STREAM_TOKENS.blurIn.blurEm,
 };
 
 export const THINKING_STREAM_PRESET = {
@@ -106,24 +82,6 @@ export const THINKING_STREAM_PRESET = {
   edge: STREAM_TOKENS.softEdge.edgeLetters,
   tint: STREAM_TOKENS.softEdge.tint,
   hueSpan: STREAM_TOKENS.softEdge.hueSpanDeg,
-};
-
-export const TERMINAL_STREAM_PRESET = {
-  effect: 'decode' as const,
-  unit: 'letter' as const,
-  speed: STREAM_TOKENS.speedCharsPerSec,
-  tail: STREAM_TOKENS.decode.tailLetters,
-  flickerMs: STREAM_TOKENS.decode.flickerMs,
-  strength: STREAM_TOKENS.decode.strength,
-};
-
-export const SHORT_TEXT_STREAM_PRESET = {
-  effect: 'rise' as const,
-  unit: 'phrase' as const,
-  speed: STREAM_TOKENS.speedCharsPerSec,
-  riseDurationMs: STREAM_TOKENS.rise.durationMs,
-  riseEm: STREAM_TOKENS.rise.distanceEm,
-  riseBlurEm: STREAM_TOKENS.rise.blurEm,
 };
 
 type FrameCallback = (nowMs: number) => boolean;
@@ -162,12 +120,6 @@ export function subscribeStreamFrame(cb: FrameCallback): () => void {
       frameHandle = null;
     }
   };
-}
-
-export function nowTimestampMs(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
 }
 
 /** Exact CSS cubic-bezier(0, 0, 0.2, 1) ease-out curve. */
@@ -256,10 +208,19 @@ export function nextStreamUnitEnd(
   let chars = 0;
   let found = false;
   while (end < text.length) {
+    const chPos = end;
     const ch = String.fromCodePoint(text.codePointAt(end)!);
     end += ch.length;
     chars += 1;
-    if (PHRASE_END.has(ch) || ch === '\n') {
+    const numericSep =
+      (ch === '.' || ch === ',') &&
+      chPos > 0 &&
+      end < text.length &&
+      text[chPos - 1]! >= '0' &&
+      text[chPos - 1]! <= '9' &&
+      text[end]! >= '0' &&
+      text[end]! <= '9';
+    if ((!numericSep && PHRASE_END.has(ch)) || ch === '\n') {
       while (
         end < text.length &&
         (CLOSING_PUNCT.has(text[end]!) || text[end] === ' ' || text[end] === '\t')
@@ -340,11 +301,6 @@ function oklabToRgbaCss(L: number, a: number, b: number, alpha: number): string 
   return `rgba(${r}, ${g}, ${bl}, ${aa.toFixed(3)})`;
 }
 
-export function oklchToRgbaCss(L: number, C: number, hDeg: number, alpha: number): string {
-  const rad = (hDeg * Math.PI) / 180;
-  return oklabToRgbaCss(L, C * Math.cos(rad), C * Math.sin(rad), alpha);
-}
-
 export function mixHexWithOklch(
   baseHex: string,
   L: number,
@@ -362,9 +318,6 @@ export function mixHexWithOklch(
   return oklabToRgbaCss(bL + (L - bL) * w, bA + (aA - bA) * w, bB + (aB - bB) * w, alpha);
 }
 
-// Maka's 5-stroke geometric mark in its 16-unit box: crown bar, outer Λ, inner V.
-// The inner fold endpoints (4.95, 8.5) and (11.05, 8.5) sit directly on the
-// outer Λ legs, forming a physically closed 4-edge diamond loop inside the mark.
 const WAIT_CROWN: readonly [number, number, number, number] = [6.1, 1.3, 9.9, 1.3];
 const WAIT_OUTER_PEAK: readonly (readonly [number, number])[] = [
   [1.35, 14.35],
@@ -409,12 +362,6 @@ function sampleClosedLoop(phase: number): [number, number] {
   return [WAIT_CLOSED_LOOP[0]![0], WAIT_CLOSED_LOOP[0]![1]];
 }
 
-/**
- * Draws Maka's geometric mark in pure ink with a single continuous tapered ink
- * comet tracing the physically closed inner diamond (apex -> right waist ->
- * valley -> left waist -> apex) so the last step returns directly to the start
- * with zero jumps or cuts. The crown bar breathes softly as the head crests the apex.
- */
 export function drawWaitMark(
   ctx: CanvasRenderingContext2D,
   size: number,

@@ -49,7 +49,17 @@ type Segment =
   | { kind: 'decode'; real: string; standin: string; color: string }
   | { kind: 'motion'; text: string; opacity: number; translateY: number; blurPx: number };
 
-/** Non-Markdown paced streaming text with Decode, Soft edge, Blur in, or Rise. */
+function alignCodePointFloor(str: string, index: number): number {
+  let idx = Math.max(0, Math.min(str.length, Math.floor(index)));
+  if (idx > 0 && idx < str.length) {
+    const code = str.charCodeAt(idx);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      idx -= 1;
+    }
+  }
+  return idx;
+}
+
 export function StreamText(props: {
   text: () => string;
   active?: () => boolean;
@@ -60,24 +70,22 @@ export function StreamText(props: {
   color?: () => string;
   style?: object;
   textProps?: object;
-  /** Animate text that is already present on mount or replaces the previous value (titles, suggestions). */
-  animateOnAppear?: boolean;
 }) {
   const speed = props.speed ?? STREAM_TOKENS.speedCharsPerSec;
   const fontSize = props.fontSize ?? 14;
+  const raw = signal('');
   const shownLen = signal(0);
   const frontPos = signal(0);
   const tickNow = signal<number | null>(null);
   const animating = signal(false);
 
-  let raw = '';
   let initialized = false;
   let rate: number = speed;
   let carry = 0;
   let lastFrameMs: number | null = null;
   let endedAtMs: number | null = null;
   let settledBefore = 0;
-  let pendingBirth = false;
+  let awaitingRender = false;
   const births = new Map<number, { born: number; end: number }>();
 
   const birthTime = (offset: number, end: number, nowMs: number): number => {
@@ -114,6 +122,7 @@ export function StreamText(props: {
       unsub = null;
     }
     lastFrameMs = null;
+    awaitingRender = false;
     animating.set(false);
   };
 
@@ -122,6 +131,7 @@ export function StreamText(props: {
     if (unsub) return;
     animating.set(true);
     unsub = subscribeStreamFrame((nowMs) => {
+      const curRaw = untracked(raw);
       const active = props.active?.() ?? false;
       const dtSec =
         lastFrameMs === null
@@ -131,7 +141,7 @@ export function StreamText(props: {
 
       const prevShown = untracked(shownLen);
       const step = stepStreamPacer({
-        raw,
+        raw: curRaw,
         active,
         unit: props.unit,
         speed,
@@ -147,21 +157,34 @@ export function StreamText(props: {
       endedAtMs = step.endedAtMs;
 
       let nextFront = untracked(frontPos);
-      if (step.shown > prevShown) {
+      const advanced = step.shown > prevShown;
+      if (advanced) {
         shownLen.set(step.shown);
-        if (nextFront < step.shown) nextFront = step.shown;
+        if (settledBefore >= prevShown || nextFront < step.shown) {
+          nextFront = step.shown;
+        }
+        awaitingRender = true;
       }
 
+      const blockedOnPhrase =
+        step.shown < curRaw.length &&
+        nextStreamUnitEnd(curRaw, step.shown, props.unit, active) === null;
+      const hasReleasableBacklog = step.shown < curRaw.length && !blockedOnPhrase;
+
       const frontDriven = isFrontDriven();
-      const targetFront = step.shown + clearDistance();
-      if (frontDriven && !active && step.shown >= raw.length && nextFront < targetFront) {
+      const clearDist = clearDistance();
+      const targetFront = step.shown + clearDist;
+      if (frontDriven && !hasReleasableBacklog && nextFront < targetFront) {
         nextFront = Math.min(targetFront, nextFront + Math.max(rate, speed) * dtSec);
       }
       frontPos.set(nextFront);
 
       let hasActiveBirth = false;
       if (frontDriven) {
-        settledBefore = Math.max(settledBefore, Math.floor(nextFront - clearDistance()));
+        settledBefore = Math.max(
+          settledBefore,
+          alignCodePointFloor(curRaw, Math.min(step.shown, nextFront - clearDist)),
+        );
       } else {
         const dur = durationMs();
         let oldest = Number.POSITIVE_INFINITY;
@@ -181,19 +204,21 @@ export function StreamText(props: {
           }
         } else {
           if (maxExpiredEnd > 0) settledBefore = Math.max(settledBefore, maxExpiredEnd);
-          else if (!active && step.shown >= raw.length)
+          else if (!awaitingRender && step.shown >= curRaw.length)
             settledBefore = Math.max(settledBefore, step.shown);
           births.clear();
         }
       }
 
-      const hadPendingBirth = pendingBirth;
-      pendingBirth = false;
+      const keepForRender = awaitingRender;
+      if (!advanced) {
+        awaitingRender = false;
+      }
+
       tickNow.set(nowMs);
       const stillRunning =
-        active ||
-        step.shown < raw.length ||
-        hadPendingBirth ||
+        hasReleasableBacklog ||
+        keepForRender ||
         (frontDriven ? nextFront < targetFront - 0.01 : hasActiveBirth);
       if (!stillRunning) {
         settledBefore = Math.max(settledBefore, step.shown);
@@ -211,8 +236,10 @@ export function StreamText(props: {
   effect(() => {
     const next = props.text();
     const active = props.active?.() ?? false;
+    const prevRaw = untracked(raw);
+
     if (platform.idiom === 'terminal') {
-      raw = next;
+      raw.set(next);
       shownLen.set(next.length);
       frontPos.set(next.length);
       settledBefore = next.length;
@@ -220,59 +247,42 @@ export function StreamText(props: {
     }
     if (!initialized) {
       initialized = true;
-      raw = next;
-      if (props.animateOnAppear && next.length > 0 && !reduceMotion()) {
-        shownLen.set(next.length);
-        frontPos.set(0);
-        settledBefore = 0;
-        births.clear();
-        endedAtMs = null;
-        pendingBirth = true;
-        ensureLoop();
-      } else {
-        shownLen.set(next.length);
-        frontPos.set(next.length + clearDistance());
-        settledBefore = next.length;
-      }
+      raw.set(next);
+      shownLen.set(next.length);
+      frontPos.set(next.length + clearDistance());
+      settledBefore = next.length;
       return;
     }
 
-    const isAppend = next.length >= raw.length && next.startsWith(raw);
+    const isAppend = next.length >= prevRaw.length && next.startsWith(prevRaw);
     if (!isAppend) {
-      raw = next;
+      raw.set(next);
       births.clear();
       carry = 0;
       rate = speed;
-      if (props.animateOnAppear && next.length > 0 && !reduceMotion()) {
-        shownLen.set(next.length);
-        frontPos.set(0);
-        settledBefore = 0;
-        endedAtMs = null;
-        pendingBirth = true;
-        ensureLoop();
-      } else {
-        const initShown = active && next.length === 0 ? 0 : next.length;
-        shownLen.set(initShown);
-        frontPos.set(initShown);
-        settledBefore = initShown;
-        if (active) ensureLoop();
-        else stopLoop();
-      }
+      awaitingRender = false;
+      const initShown = active && next.length === 0 ? 0 : next.length;
+      shownLen.set(initShown);
+      frontPos.set(initShown + clearDistance());
+      settledBefore = initShown;
+      stopLoop();
       return;
     }
 
-    raw = next;
+    raw.set(next);
     if (active) {
       endedAtMs = null;
     }
-    if (active || untracked(shownLen) < raw.length || animating()) {
+    const curShown = untracked(shownLen);
+    if (curShown < next.length || animating()) {
       ensureLoop();
     }
   });
 
   const segments = computed<Segment[]>(() => {
+    const curRaw = raw();
     const shown = shownLen();
-    const visible = raw.slice(0, shown);
+    const visible = curRaw.slice(0, shown);
     if (!visible) return [];
     if (!animating()) return [{ kind: 'plain', text: visible }];
 
@@ -299,11 +309,10 @@ export function StreamText(props: {
             out.push({ kind: 'plain', text: visible.slice(plainStart, idx) });
             plainStart = null;
           }
-          const alpha = easeOutCubicBezier(p);
           out.push({
             kind: 'tinted',
             text: visible.slice(idx, unit.end),
-            color: mixHexWithOklch(baseColor, 0, 0, 0, 0, alpha),
+            color: hexWithAlpha(baseColor, easeOutCubicBezier(p)),
           });
         }
         idx = unit.end;
@@ -313,74 +322,85 @@ export function StreamText(props: {
     }
 
     if (props.effect === 'softEdge') {
-      const { edgeLetters, tint, hueSpanDeg, lightL, lightC, darkL, darkC } =
-        STREAM_TOKENS.softEdge;
-      const clear = tint <= 0.001 ? edgeLetters : 2.4 * edgeLetters;
-      const L = dark ? darkL : lightL;
-      const chC = dark ? darkC : lightC;
-      const plainEnd = Math.max(0, Math.min(visible.length, Math.floor(front - clear)));
+      const edge = STREAM_TOKENS.softEdge.edgeLetters;
+      const tint = STREAM_TOKENS.softEdge.tint;
+      const clear = tint <= 0.001 ? edge : 2.4 * edge;
+      const L = dark ? STREAM_TOKENS.softEdge.darkL : STREAM_TOKENS.softEdge.lightL;
+      const Cch = dark ? STREAM_TOKENS.softEdge.darkC : STREAM_TOKENS.softEdge.lightC;
+      const plainEnd = alignCodePointFloor(visible, Math.max(settledBefore, front - clear));
       if (plainEnd > 0) out.push({ kind: 'plain', text: visible.slice(0, plainEnd) });
-      for (let i = plainEnd; i < visible.length; i++) {
-        const ch = visible[i]!;
+      for (let i = plainEnd; i < visible.length; ) {
+        const cp = visible.codePointAt(i)!;
+        const ch = String.fromCodePoint(cp);
         const dist = Math.max(0, front - i);
         if (dist >= clear || /\s/.test(ch)) {
           out.push({ kind: 'plain', text: ch });
-          continue;
+        } else {
+          const opacity = Math.max(0, Math.min(1, dist / edge));
+          const u = Math.max(0, Math.min(1, dist / clear));
+          const mixW = tint * (1 - u * u);
+          const color =
+            mixW <= 0.001
+              ? hexWithAlpha(baseColor, opacity)
+              : mixHexWithOklch(
+                  baseColor,
+                  L,
+                  Cch,
+                  300 + STREAM_TOKENS.softEdge.hueSpanDeg * (0.5 - u),
+                  mixW,
+                  opacity,
+                );
+          out.push({ kind: 'tinted', text: ch, color });
         }
-        const opacity = Math.min(1, dist / edgeLetters);
-        const u = Math.min(1, dist / clear);
-        const mixW = tint * (1 - u * u);
-        const color =
-          mixW <= 0.001
-            ? hexWithAlpha(baseColor, opacity)
-            : mixHexWithOklch(baseColor, L, chC, 300 + hueSpanDeg * (0.5 - u), mixW, opacity);
-        out.push({
-          kind: 'tinted',
-          text: ch,
-          color,
-        });
+        i += ch.length;
       }
       return out;
     }
 
     if (props.effect === 'decode') {
-      const { tailLetters, flickerMs, strength } = STREAM_TOKENS.decode;
-      const tick = Math.floor(nowMs / flickerMs);
-      const plainEnd = Math.max(0, Math.min(visible.length, Math.floor(front - tailLetters)));
+      const tail = STREAM_TOKENS.decode.tailLetters;
+      const tick = Math.floor(nowMs / STREAM_TOKENS.decode.flickerMs);
+      const plainEnd = alignCodePointFloor(visible, Math.max(settledBefore, front - tail));
       if (plainEnd > 0) out.push({ kind: 'plain', text: visible.slice(0, plainEnd) });
-      for (let i = plainEnd; i < visible.length; i++) {
-        const ch = visible[i]!;
+      for (let i = plainEnd; i < visible.length; ) {
+        const cp = visible.codePointAt(i)!;
+        const ch = String.fromCodePoint(cp);
         const dist = Math.max(0, front - i);
-        if (dist >= tailLetters || /\s/.test(ch)) {
+        if (dist >= tail || /\s/.test(ch)) {
           out.push({ kind: 'plain', text: ch });
-          continue;
+        } else {
+          const t = Math.max(0, Math.min(1, dist / tail));
+          const opacity = STREAM_TOKENS.decode.strength * (0.45 + 0.55 * t);
+          out.push({
+            kind: 'decode',
+            real: ch,
+            standin: pickDecodeStandin(ch, i, tick),
+            color: hexWithAlpha(baseColor, opacity),
+          });
         }
-        const t = Math.min(1, dist / tailLetters);
-        const alpha = strength * (0.45 + 0.55 * t);
-        out.push({
-          kind: 'decode',
-          real: ch,
-          standin: pickDecodeStandin(ch, i, tick),
-          color: hexWithAlpha(baseColor, alpha),
-        });
+        i += ch.length;
       }
       return out;
     }
 
-    // Blur in or Rise
-    const dur = durationMs();
     const isRise = props.effect === 'rise';
-    const maxBlur = fontSize * (isRise ? STREAM_TOKENS.rise.blurEm : STREAM_TOKENS.blurIn.blurEm);
+    const dur = isRise ? STREAM_TOKENS.rise.durationMs : STREAM_TOKENS.blurIn.durationMs;
     const maxDy = isRise ? fontSize * STREAM_TOKENS.rise.distanceEm : 0;
+    const maxBlur = fontSize * (isRise ? STREAM_TOKENS.rise.blurEm : STREAM_TOKENS.blurIn.blurEm);
     let idx = 0;
     let plainStart: number | null = null;
     while (idx < visible.length) {
       const unit = nextStreamUnitEnd(visible, idx, props.unit, false);
       if (!unit) break;
       const piece = visible.slice(idx, unit.end);
+      if (!piece.trim()) {
+        if (plainStart === null) plainStart = idx;
+        idx = unit.end;
+        continue;
+      }
       const born = birthTime(idx, unit.end, nowMs);
       const p = Math.max(0, Math.min(1, (nowMs - born) / dur));
-      if (p >= 1 || /^\s+$/.test(piece)) {
+      if (p >= 1) {
         if (plainStart === null) plainStart = idx;
       } else {
         if (plainStart !== null) {
@@ -388,44 +408,40 @@ export function StreamText(props: {
           plainStart = null;
         }
         const e = easeOutCubicBezier(p);
-        const blurPx = isRise
-          ? maxBlur * (1 - e)
-          : maxBlur *
-            (1 - easeOutCubicBezier(Math.min(1, p / STREAM_TOKENS.blurIn.blurClearFraction)));
-        const dy = maxDy * (1 - e);
-        if (blurPx > 0.05 || dy > 0.05) {
-          // Split whitespace out so words stay single-line and wrap like settled text.
-          let wIdx = 0;
-          while (wIdx < piece.length) {
-            const ch = piece[wIdx]!;
-            if (/\s/.test(ch)) {
-              let end = wIdx + 1;
-              while (end < piece.length && /\s/.test(piece[end]!)) end++;
-              out.push({ kind: 'plain', text: piece.slice(wIdx, end) });
-              wIdx = end;
-            } else if (isCjkChar(ch)) {
-              out.push({ kind: 'motion', text: ch, opacity: e, translateY: dy, blurPx });
-              wIdx += 1;
+        const blurP = isRise ? e : easeOutCubicBezier(Math.min(1, p / 0.6));
+        const blurPx = maxBlur * (1 - blurP);
+        const translateY = maxDy * (1 - e);
+        if (blurPx > 0.05 || translateY > 0.05) {
+          let w = 0;
+          while (w < piece.length) {
+            const c = String.fromCodePoint(piece.codePointAt(w)!);
+            if (/\s/.test(c)) {
+              let we = w + c.length;
+              while (we < piece.length && /\s/.test(piece[we]!)) we += 1;
+              out.push({ kind: 'plain', text: piece.slice(w, we) });
+              w = we;
+            } else if (isCjkChar(c)) {
+              out.push({ kind: 'motion', text: c, opacity: e, translateY, blurPx });
+              w += c.length;
             } else {
-              let end = wIdx + 1;
-              while (end < piece.length && !/\s/.test(piece[end]!) && !isCjkChar(piece[end]!))
-                end++;
+              let we = w;
+              while (we < piece.length) {
+                const wc = String.fromCodePoint(piece.codePointAt(we)!);
+                if (/\s/.test(wc) || isCjkChar(wc)) break;
+                we += wc.length;
+              }
               out.push({
                 kind: 'motion',
-                text: piece.slice(wIdx, end),
+                text: piece.slice(w, we),
                 opacity: e,
-                translateY: dy,
+                translateY,
                 blurPx,
               });
-              wIdx = end;
+              w = we;
             }
           }
         } else {
-          out.push({
-            kind: 'tinted',
-            text: piece,
-            color: hexWithAlpha(baseColor, e),
-          });
+          out.push({ kind: 'tinted', text: piece, color: hexWithAlpha(baseColor, e) });
         }
       }
       idx = unit.end;
@@ -436,104 +452,44 @@ export function StreamText(props: {
 
   return (
     <Text
-      accessibilityState={{ busy: Boolean(props.active?.()) }}
-      style={[
-        { color: props.color?.() ?? C.text, ...(props.style ?? {}) },
-        ...(props.textProps ? [props.textProps] : []),
-      ]}
+      accessibilityState={{ busy: Boolean(props.active?.()) || shownLen() < raw().length }}
+      {...(props.textProps ?? {})}
+      style={[props.style ?? {}, { color: props.color?.() ?? C.text }]}
     >
-      <If
-        when={animating()}
-        else={(() => {
-          shownLen();
-          return raw.slice(0, shownLen());
-        })()}
-      >
-        <Each of={segments()} key={(s, i) => `${s.kind}:${i}`}>
+      <If when={animating()} else={() => raw().slice(0, shownLen())}>
+        <Each of={segments()}>
           {(seg) => {
-            const kind = seg().kind;
-            if (kind === 'plain')
-              return (
-                <Text>
-                  {(() => {
-                    const s = seg();
-                    return s.kind === 'plain' ? s.text : '';
-                  })()}
-                </Text>
-              );
-            if (kind === 'tinted') {
-              return (
-                <Text
-                  style={{
-                    color: (() => {
-                      const s = seg();
-                      return s.kind === 'tinted' ? s.color : (props.color?.() ?? C.text);
-                    })(),
-                  }}
-                >
-                  {(() => {
-                    const s = seg();
-                    return s.kind === 'tinted' ? s.text : '';
-                  })()}
-                </Text>
-              );
+            const item = seg();
+            if (item.kind === 'plain') return item.text;
+            if (item.kind === 'tinted') {
+              return <Text style={{ color: item.color }}>{item.text}</Text>;
             }
-            if (kind === 'decode') {
+            if (item.kind === 'decode') {
               return (
                 <View
+                  copyText={item.real}
                   style={{ position: 'relative', alignItems: 'center', justifyContent: 'center' }}
                 >
-                  <Text style={{ color: 'transparent' }}>
-                    {(() => {
-                      const s = seg();
-                      return s.kind === 'decode' ? s.real : '';
-                    })()}
-                  </Text>
+                  <Text style={{ color: 'transparent' }}>{item.real}</Text>
                   <Text
                     accessibilityElementsHidden
-                    style={{
-                      position: 'absolute',
-                      color: (() => {
-                        const s = seg();
-                        return s.kind === 'decode' ? s.color : (props.color?.() ?? C.text);
-                      })(),
-                    }}
+                    style={{ position: 'absolute', color: item.color }}
                   >
-                    {(() => {
-                      const s = seg();
-                      return s.kind === 'decode' ? s.standin : '';
-                    })()}
+                    {item.standin}
                   </Text>
                 </View>
               );
             }
             return (
               <View
+                copyText={item.text}
                 style={{
-                  opacity: (() => {
-                    const s = seg();
-                    return s.kind === 'motion' ? s.opacity : 1;
-                  })(),
-                  transform: (() => {
-                    const s = seg();
-                    return s.kind === 'motion' && s.translateY > 0.05
-                      ? [{ translateY: s.translateY }]
-                      : undefined;
-                  })(),
-                  filter: (() => {
-                    const s = seg();
-                    return s.kind === 'motion' && s.blurPx > 0.05
-                      ? `blur(${s.blurPx.toFixed(2)}px)`
-                      : undefined;
-                  })(),
+                  opacity: item.opacity,
+                  transform: item.translateY > 0.05 ? [{ translateY: item.translateY }] : undefined,
+                  filter: item.blurPx > 0.05 ? `blur(${item.blurPx.toFixed(2)}px)` : undefined,
                 }}
               >
-                <Text style={{ color: props.color?.() ?? C.text }}>
-                  {(() => {
-                    const s = seg();
-                    return s.kind === 'motion' ? s.text : '';
-                  })()}
-                </Text>
+                <Text>{item.text}</Text>
               </View>
             );
           }}

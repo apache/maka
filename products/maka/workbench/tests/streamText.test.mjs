@@ -52,6 +52,9 @@ test('Phrase units hold back incomplete phrases while active and release once te
   const full = 'First clause, second clause! 中文短句，结束。';
   const p1 = nextStreamUnitEnd(full, 0, 'phrase', true);
   assert.equal(full.slice(0, p1.end), 'First clause, ');
+  const numeric = 'Pi is 3.14 and count is 1,000 today. Next.';
+  const pn = nextStreamUnitEnd(numeric, 0, 'phrase', true);
+  assert.equal(numeric.slice(0, pn.end), 'Pi is 3.14 and count is 1,000 today. ');
   const p2 = nextStreamUnitEnd(full, p1.end, 'phrase', true);
   assert.equal(full.slice(p1.end, p2.end), 'second clause! ');
   const p3 = nextStreamUnitEnd(full, p2.end, 'phrase', true);

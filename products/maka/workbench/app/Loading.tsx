@@ -35,7 +35,6 @@ import {
 import { appearance } from './appearance';
 import { delayed } from './delayed';
 import { tr } from './locale';
-import { thoughtTail } from './thinkingMark';
 import { drawWaitMark, STREAM_TOKENS, subscribeStreamFrame } from './streamPacing';
 import { StreamText } from './StreamText';
 import { durations, easeOut, C, captionTextStyle, radius } from './ui';
@@ -582,7 +581,22 @@ function WaitIndicatorBody(props: {
     void scale.timing(1, timing);
   }
   effect(() => {
-    if (!props.exiting()) return;
+    if (!props.exiting()) {
+      opacity.stop();
+      scale.stop();
+      if (reduceMotion()) {
+        opacity.set(1);
+        scale.set(1);
+      } else {
+        const timing = {
+          duration: STREAM_TOKENS.wait.enterMs,
+          easing: Easing.bezier(...easeOut),
+        };
+        void opacity.timing(1, timing);
+        void scale.timing(1, timing);
+      }
+      return;
+    }
     if (reduceMotion()) {
       props.onExited();
       return;
@@ -692,6 +706,22 @@ export function WaitIndicator(props: {
 
 const PEEK_LINE = 20;
 const PEEK_LINES = 3;
+const PEEK_TAIL = 480;
+
+function thoughtTail(thought: string) {
+  const text = thought
+    .trimEnd()
+    .replace(/`([^`\n]*)`?|\*\*|^#{1,6} +|\*(?![\s\S])/gm, (_, code) => code ?? '')
+    .replace(/\n\s*\n/g, '\n');
+  if (text.length <= PEEK_TAIL) return text;
+  const paragraph = text.lastIndexOf('\n', text.length - PEEK_TAIL);
+  if (paragraph >= 0 && text.length - paragraph <= PEEK_TAIL * 1.5)
+    return text.slice(paragraph + 1);
+  const step = PEEK_TAIL / 2;
+  const cut = text.slice(Math.floor((text.length - PEEK_TAIL) / step) * step);
+  const space = cut.search(/\s/);
+  return space >= 0 && space < 80 ? cut.slice(space + 1) : cut;
+}
 
 /**
  * The last lines of what a model is thinking, while it thinks: a window of
