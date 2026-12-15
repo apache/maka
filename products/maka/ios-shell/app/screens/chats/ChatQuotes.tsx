@@ -52,10 +52,13 @@ type ReplyImages = {
   onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
 };
 
+let nextReplyImage = 0;
+
 function ReplyImage(
   props: ReplyImages & { id: string; name: string; context: TextViewImageContext },
 ) {
   const loaded = props.inlineImage(() => props.id);
+  const instance = ++nextReplyImage;
   const size = () => loaded()?.size;
   const linked = () => props.context.link != null;
   // Inline attachments are measured without a paragraph width constraint.
@@ -69,6 +72,10 @@ function ReplyImage(
     maxWidth: '100%' as const,
   });
   const failed = signal<string | undefined>(undefined);
+  const zoomSource = () =>
+    loaded()?.url && loaded()?.url !== failed() && !linked()
+      ? 'reply-image-' + instance + ':' + props.id
+      : undefined;
   const content = () => (
     <If
       when={loaded()?.url !== failed() ? loaded()?.url : undefined}
@@ -86,6 +93,7 @@ function ReplyImage(
     >
       {(url) => (
         <Image
+          sharedElement={zoomSource()}
           src={url()}
           accessibilityLabel={props.name}
           onError={({ message }) => {
@@ -122,6 +130,7 @@ function ReplyImage(
           }}
           onPress={() =>
             props.onPreviewImage({
+              zoomSource: zoomSource(),
               location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
             })
           }
@@ -170,7 +179,7 @@ export function MessageBody(props: {
   onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
-  onAskSide?: (row: HistoryRow, text?: string) => boolean;
+  onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
   const selectedExcerpt = () => {
@@ -193,7 +202,8 @@ export function MessageBody(props: {
   };
 
   const askSide = () => {
-    if (props.onAskSide?.(props.row, trimHostWhitespace(selectedExcerpt()) || undefined)) {
+    const text = trimHostWhitespace(selectedExcerpt());
+    if (text && props.onAskSide?.(props.row, text)) {
       selection.set(null);
       area?.clearSelection();
     }
@@ -423,6 +433,15 @@ export function ReplyActions(props: {
           onSelect={select}
         />
       </View>
+      <If when={props.onAskSide}>
+        <Button
+          accessibilityLabel={tr('Ask Side Question')}
+          style={replyActionStyle}
+          onPress={() => props.onAskSide?.()}
+        >
+          <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
+        </Button>
+      </If>
       <If when={props.share}>
         {(share) => (
           <Button
@@ -538,6 +557,7 @@ export function DraftQuoteStrip(props: {
   onShowAll: () => void;
   onLocate?: (anchor: SideAnchor) => void;
   disabled?: boolean;
+  requireQuote?: boolean;
   onClearQuotes: () => void;
   onRemoveQuote: (id: number) => void;
   onRemoveLink: (id: string) => void;
@@ -634,7 +654,7 @@ export function DraftQuoteStrip(props: {
               ? tr('Remove quote: {text}', { text: text.slice(0, 80) })
               : tr('Remove conversation link: {title}', { title: text })
           }
-          disabled={props.disabled}
+          disabled={props.disabled || (props.requireQuote && !!quote && count() === 1)}
           onPress={() =>
             'reference' in item ? props.onRemoveQuote(item.id) : props.onRemoveLink(item.id)
           }
@@ -672,7 +692,7 @@ export function DraftQuoteStrip(props: {
               variant="glassQuiet"
               compact
               minHeight={44}
-              disabled={props.disabled}
+              disabled={props.disabled || props.requireQuote}
               onPress={props.onClearQuotes}
             />
           </View>
