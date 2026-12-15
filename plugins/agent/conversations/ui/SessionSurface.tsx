@@ -5426,8 +5426,6 @@ function projectComposerSession(
     setQuoteNote: owner.setQuoteNote,
     focusedQuote: owner.focusedQuote,
     focusQuote: owner.focusQuote,
-    askSideWithQuotes: owner.askSideWithQuotes,
-    canAskSideWithQuotes: owner.canAskSideWithQuotes,
     previewImage: owner.previewImage,
     openAttachment: owner.openAttachment,
     editable: owner.editable,

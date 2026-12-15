@@ -285,10 +285,6 @@ export interface ComposerSession<Element = unknown> {
   focusedQuote?(): number | null;
   /** Focus or clear inline comment editing for a draft quote. */
   focusQuote?(index: number | null): void;
-  /** Open a side question seeded with the current draft quotes, when supported. */
-  askSideWithQuotes?(): void;
-  /** Whether a side question can currently be anchored for the draft quotes. */
-  canAskSideWithQuotes?(): boolean;
   readonly sessionId: string;
   readonly prediction: ComposerPrediction;
   readonly queue: ComposerQueue;
