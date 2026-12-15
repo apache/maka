@@ -24,6 +24,7 @@ use super::*;
 use crate::owner::notifications::NotificationBackend;
 use maka_agent_facts::durable::{ExecutionIdentity, RunId, Terminal};
 use maka_agent_state::queue::RequestId;
+use std::collections::HashSet;
 
 const WATCH_PREFIX: &str = "watch/";
 const POLL: Duration = Duration::from_secs(2);
@@ -53,7 +54,7 @@ impl Bot {
             .and_then(|watch| watch.notified);
         Self::mutation(key, revision, &Watch { notified })
     }
-    /// Every stored watch with its revision. A record that does not decode is returned as
+    /// Every stored live watch with its revision. A record that does not decode is returned as
     /// its error, so the caller can still retire it when its worker is gone.
     async fn watches(
         &self,
@@ -63,7 +64,7 @@ impl Bot {
         loop {
             let page = self
                 .storage
-                .scan(Scan {
+                .live_scan(Scan {
                     prefix: WATCH_PREFIX.into(),
                     after: after.take(),
                 })
@@ -81,6 +82,14 @@ impl Bot {
                 None => return Ok(found),
             }
         }
+    }
+
+    pub(in crate::owner) async fn has_watch(&self, worker: &str) -> Result<bool, StoreError> {
+        Ok(self
+            .storage
+            .read(watch_key(worker))
+            .await?
+            .is_some_and(|record| record.data.value().is_some()))
     }
 
     pub(in crate::owner) async fn mark_completion(
@@ -134,30 +143,6 @@ impl Bot {
 }
 
 impl Owner {
-    pub(in crate::owner) async fn active_watched_workers(
-        &self,
-        bot: &str,
-    ) -> Result<Vec<(String, Option<String>)>, String> {
-        let watches = self.bot.watches().await.map_err(|e| e.to_string())?;
-        let mut workers = Vec::new();
-        for (worker, _, _) in watches {
-            let stored = self
-                .store
-                .get_session::<StoredSessionConfiguration>(&worker)
-                .await
-                .map_err(|_| "agent_store_unavailable")?;
-            let Some(stored) = stored.filter(|stored| {
-                !stored.archived && stored.configuration.parent_session_id.as_deref() == Some(bot)
-            }) else {
-                continue;
-            };
-            let title = (!stored.configuration.title.trim().is_empty())
-                .then(|| stored.configuration.title.clone());
-            workers.push((worker, title));
-        }
-        Ok(workers)
-    }
-
     pub(in crate::owner) async fn prepare_bot_watch(
         &self,
         scope: &maka_capabilities::call::Scope,
@@ -199,11 +184,13 @@ impl Owner {
 
             let mut commits = owner.store.subscribe_topic(CommitTopic::BotWatches);
             let mut runs = owner.store.subscribe_topic(CommitTopic::RunFinished);
+            let mut completions = owner.store.subscribe_topic(CommitTopic::MessageCompletions);
             let mut registration = owner.bot_changes();
             let mut previous_error = None;
             loop {
                 commits.borrow_and_update();
                 runs.borrow_and_update();
+                completions.borrow_and_update();
                 registration.borrow_and_update();
                 if stop.is_cancelled() {
                     return;
@@ -217,20 +204,25 @@ impl Owner {
                 }
                 .await;
                 drop(producer);
-                match result {
-                    Ok(()) => previous_error = None,
+                let needs_retry = match result {
+                    Ok(needs_retry) => {
+                        previous_error = None;
+                        needs_retry
+                    }
                     Err(error) => {
                         if previous_error.as_ref() != Some(&error) && !stop.is_cancelled() {
                             eprintln!("Bot worker wake: {error}");
                         }
                         previous_error = Some(error);
+                        true
                     }
-                }
+                };
                 tokio::select! {
                     () = stop.cancelled() => return,
-                    () = tokio::time::sleep(POLL), if owner.bot.session().is_some() || previous_error.is_some() => {},
+                    () = tokio::time::sleep(POLL), if needs_retry => {},
                     result = commits.changed() => if result.is_err() { return; },
                     result = runs.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
+                    result = completions.changed(), if needs_retry => if result.is_err() { return; },
                     result = registration.changed() => if result.is_err() { return; },
                 }
                 // Coalesce a burst of completed worker runs.
@@ -244,45 +236,84 @@ impl Owner {
 
     /// Report each finished worker run to the Bot once. A Bot that is busy keeps the
     /// report pending; it is retried on the next pass.
-    async fn wake_bot_pass(self: &Arc<Self>) -> Result<(), String> {
+    async fn wake_bot_pass(self: &Arc<Self>) -> Result<bool, String> {
         let Some(bot) = self.bot.session() else {
-            return Ok(());
+            return Ok(false);
         };
         let watches = self.bot.watches().await.map_err(|e| e.to_string())?;
-        let mut bot_session = None;
-        let mut bot_missing = false;
-        let mut unreadable = Vec::new();
+        if watches.is_empty() {
+            return Ok(false);
+        }
+        let worker_ids: Vec<String> = watches
+            .iter()
+            .map(|(worker, _, _)| worker.clone())
+            .collect();
+        let mut sessions = self
+            .store
+            .get_sessions::<StoredSessionConfiguration>(worker_ids)
+            .await
+            .map_err(|_| "agent_store_unavailable")?;
+        let mut eligible = Vec::with_capacity(watches.len());
         for (worker, revision, watch) in watches {
-            let stored = self
-                .store
-                .get_session::<StoredSessionConfiguration>(&worker)
-                .await
-                .map_err(|_| "agent_store_unavailable")?;
-            let Some(stored) = stored.filter(|stored| {
+            let stored = sessions.remove(&worker).filter(|stored| {
                 !stored.archived
                     && stored.configuration.parent_session_id.as_deref() == Some(bot.as_str())
-            }) else {
+            });
+            let Some(stored) = stored else {
                 self.bot
                     .forget(&worker, revision)
                     .await
                     .map_err(|e| e.to_string())?;
                 continue;
             };
-            if !bot_missing && bot_session.is_none() {
-                match self.session(&bot).await {
-                    Ok(session) => bot_session = Some(session),
-                    // A deleted Bot cannot report anything, but the pass still retires
-                    // watches whose worker is gone.
-                    Err(error) if error == "agent_session_unavailable" => bot_missing = true,
-                    Err(error) => return Err(error),
-                }
-            }
-            let Some(bot_session) = bot_session.as_ref() else {
-                continue;
-            };
-            if bot_session.archived {
-                continue;
-            }
+            eligible.push((worker, revision, watch, stored));
+        }
+        if eligible.is_empty() {
+            return Ok(false);
+        }
+        let bot_session = match self.session(&bot).await {
+            Ok(session) => session,
+            // A deleted Bot cannot report anything; stale worker watches were retired above.
+            Err(error) if error == "agent_session_unavailable" => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if bot_session.archived {
+            return Ok(false);
+        }
+        let eligible_ids: Vec<String> = eligible
+            .iter()
+            .map(|(worker, _, _, _)| worker.clone())
+            .collect();
+        let workers_with_completions = self
+            .store
+            .workers_with_message_completions(&self.prefix, eligible_ids, &bot)
+            .await
+            .map_err(|e| e.to_string())?;
+        let busy_workers: HashSet<String> = {
+            let runs = self.runs.lock().await;
+            eligible
+                .iter()
+                .filter(|(worker, _, _, _)| {
+                    !workers_with_completions.contains(worker) && runs.busy(worker)
+                })
+                .map(|(worker, _, _, _)| worker.clone())
+                .collect()
+        };
+        let check_ids: Vec<String> = eligible
+            .iter()
+            .filter(|(worker, _, _, _)| {
+                !workers_with_completions.contains(worker) && !busy_workers.contains(worker)
+            })
+            .map(|(worker, _, _, _)| worker.clone())
+            .collect();
+        let latest_runs = self
+            .durable
+            .latest_runs(check_ids)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut needs_retry = false;
+        let mut unreadable = Vec::new();
+        for (worker, revision, watch, stored) in eligible {
             let notified = match watch {
                 Ok(watch) => watch.notified,
                 Err(error) => {
@@ -290,34 +321,23 @@ impl Owner {
                     None
                 }
             };
-            if self
-                .store
-                .has_message_completions(&self.prefix, &worker, &bot)
-                .await
-                .map_err(|e| e.to_string())?
-            {
+            if workers_with_completions.contains(&worker) {
+                needs_retry = true;
                 continue;
             }
-            if self.runs.lock().await.busy(&worker) {
+            // In-memory busy release has no commit topic, so retry until the driver clears.
+            if busy_workers.contains(&worker) {
+                needs_retry = true;
                 continue;
             }
-            let Some(run) = self
-                .durable
-                .latest_run(worker.clone())
-                .await
-                .map_err(|e| e.to_string())?
-            else {
+            let Some(latest) = latest_runs.get(&worker) else {
                 continue;
             };
+            let run = latest.run;
             if notified == Some(run) {
                 continue;
             }
-            let view = self
-                .durable
-                .frontier(run)
-                .await
-                .map_err(|e| e.to_string())?;
-            let Some(terminal) = view.terminal else {
+            let Some(terminal) = latest.terminal.clone() else {
                 continue;
             };
             // The completion path may already have reported this Run.
@@ -332,7 +352,9 @@ impl Owner {
                 .map_err(|e| e.to_string())?
                 .is_some()
             {
-                self.remember(&worker, revision, run).await?;
+                if !self.remember(&worker, revision, run).await? {
+                    needs_retry = true;
+                }
                 continue;
             }
             let result = match terminal {
@@ -350,6 +372,7 @@ impl Owner {
                 .await
                 .map_err(|e| e.to_string())?
             else {
+                needs_retry = true;
                 continue;
             };
             let bot_view = self
@@ -410,15 +433,20 @@ impl Owner {
                 )
                 .await?
             else {
+                needs_retry = true;
                 continue;
             };
             if self.admit_notification(&admission).await? {
-                self.remember(&worker, revision, run).await?;
+                if !self.remember(&worker, revision, run).await? {
+                    needs_retry = true;
+                }
+            } else {
+                needs_retry = true;
             }
         }
         // The caller reports a repeated error once.
         if unreadable.is_empty() {
-            Ok(())
+            Ok(needs_retry)
         } else {
             Err(unreadable.join("\n"))
         }
@@ -429,11 +457,12 @@ impl Owner {
         worker: &str,
         revision: Option<u64>,
         run: RunId,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         match self.bot.mark_notified(worker, revision, run).await {
+            Ok(()) => Ok(true),
             // A concurrent refresh keeps the older report marker; the original message
             // identity makes a repeat admission a no-op.
-            Ok(()) | Err(StoreError::Conflict { .. }) => Ok(()),
+            Err(StoreError::Conflict { .. }) => Ok(false),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -459,4 +488,1015 @@ fn worker_message(
         WorkerResult::Cancelled => "cancelled",
     };
     maka_agent_facts::i18n::bot::worker_wake(language, invocation, outcome, title, worker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_agent_facts::provider::Credential;
+    use maka_agent_facts::{
+        configuration::{CatalogMutationResult, ModelSelection},
+        durable::{
+            BackendSpec, Budget, Fact, RunOrigin, RunSpec, SCHEMA_VERSION, Terminal, Trigger,
+            UnixMillis,
+        },
+        execution::{CollaborationMode, ModelBinding},
+        executor::BackendPreference,
+        input::RunInput,
+    };
+    use maka_agent_state::{
+        Admission, Change, ContentBlob, DriverDomain, Store as AgentStateStore,
+    };
+    use maka_capabilities::call::{Attachments, Identity};
+    use maka_config::{
+        ConfigurationStore,
+        oauth::enrollment::{LoginCompletion, LoginPreparation},
+    };
+    use maka_event_log::{
+        ROOT_MIGRATIONS, RootStore,
+        root::{RootNamespaces, RootOwner},
+    };
+    use maka_host_runtime::application::{
+        NativeActivation, NativeRegistry, NativeServices,
+        host::{Configuration as HostConfiguration, Host, LifecycleMode, Options},
+    };
+    use maka_packages::Package;
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+    use maka_plugin_core::{
+        contract::{Availability, Cardinality, Export, Import},
+        package::{Declaration, EntryDeclaration, Implementation},
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+    use uuid::Uuid;
+
+    const TEST_MODEL: &str = "gpt-5.2";
+
+    fn test_pkg(id: &str, declaration: Declaration) -> Package {
+        let manifest = json!({
+            "schemaVersion": 1,
+            "id": id,
+            "displayName": id,
+            "description": "test",
+            "application": declaration,
+        });
+        let files = BTreeMap::from([(
+            "maka.extension.json".into(),
+            serde_json::to_vec(&manifest).expect("manifest json"),
+        )]);
+        Package::new(files).expect("test package")
+    }
+
+    struct WakeFixture {
+        _dir: tempfile::TempDir,
+        host: Arc<Host>,
+        owner: Arc<Owner>,
+        services: NativeServices,
+        store: Arc<RootStore>,
+        connection_id: String,
+    }
+
+    impl WakeFixture {
+        async fn open() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root_owner = Arc::new(
+                RootOwner::create(
+                    &dir.path().join("root"),
+                    &RootNamespaces {
+                        ownership: dir.path().join("ownership"),
+                        control: dir.path().join("control"),
+                    },
+                )
+                .expect("create root"),
+            );
+            let config = Arc::new(
+                ConfigurationStore::for_root(root_owner.clone())
+                    .await
+                    .expect("open config store"),
+            );
+            let provider = json!({
+                "packageId": "maka.providers",
+                "entryId": "maka.providers",
+                "scope": "profile",
+                "name": "openai-compatible"
+            });
+            let CatalogMutationResult::Committed {
+                connection: Some(connection),
+                ..
+            } = config
+                .create_connection(
+                    serde_json::from_value(json!({
+                        "expectedCatalogRevision": 0,
+                        "connection": {
+                            "slug": "wake-fixture",
+                            "name": "Wake Fixture",
+                            "provider": provider,
+                            "configuration": { "baseUrl": "http://127.0.0.1:9/v1" },
+                            "enabled": true,
+                            "enabledModelIds": [TEST_MODEL],
+                            "modelOverrides": {
+                                TEST_MODEL: { "contextWindow": 128000, "codeMode": false }
+                            }
+                        }
+                    }))
+                    .expect("connection request"),
+                )
+                .await
+                .expect("create connection")
+            else {
+                panic!("expected committed connection");
+            };
+            let LoginPreparation::Ready(login) = config
+                .prepare_oauth_login(
+                    serde_json::from_value(json!({
+                        "expectedCredential": null,
+                        "attemptId": Uuid::new_v4(),
+                        "target": {
+                            "kind": "existing",
+                            "expected": {
+                                "connectionId": connection.connection_id,
+                                "revision": connection.revision,
+                                "provider": provider,
+                                "slug": "wake-fixture",
+                                "configuration": { "baseUrl": "http://127.0.0.1:9/v1" }
+                            },
+                            "configuration": { "baseUrl": "http://127.0.0.1:9/v1" }
+                        },
+                        "authentication": { "method": "api-key", "input": { "apiKey": "wake-test-key" } }
+                    }))
+                    .expect("login input"),
+                )
+                .await
+                .expect("prepare credential")
+            else {
+                panic!("expected ready login");
+            };
+            assert!(login.claim().await.expect("claim login"));
+            assert!(matches!(
+                login
+                    .complete(
+                        Credential {
+                            secret: "wake-test-key".into(),
+                            refresh_at: None,
+                        },
+                        1,
+                    )
+                    .await
+                    .expect("complete login"),
+                LoginCompletion::Committed(_)
+            ));
+            let connection_id = connection.connection_id;
+
+            let mut migrations = ROOT_MIGRATIONS.to_vec();
+            migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+            let store = Arc::new(
+                RootStore::open(root_owner, &migrations)
+                    .await
+                    .expect("open root store"),
+            );
+            let data = store.data_writer().expect("data writer");
+            let state = AgentStateStore::new(
+                data.clone(),
+                DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+
+            let (owner_tx, owner_rx) = oneshot::channel();
+            let owner_tx = Arc::new(StdMutex::new(Some(owner_tx)));
+            let (svc_tx, svc_rx) = oneshot::channel();
+            let svc_tx = Arc::new(StdMutex::new(Some(svc_tx)));
+            let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            ));
+            let helper = std::env::current_exe().expect("current exe");
+            let state_for_agent = state.clone();
+
+            let mut native = NativeRegistry::default();
+            native
+                .insert(
+                    crate::IMPLEMENTATION.into(),
+                    Arc::new(move |context, configuration| {
+                        let catalog = catalog.clone();
+                        let state = state_for_agent.clone();
+                        let helper = helper.clone();
+                        let owner_tx = owner_tx.clone();
+                        Box::pin(async move {
+                            match Owner::open(
+                                context,
+                                configuration,
+                                catalog,
+                                state,
+                                helper,
+                                crate::Resources::default(),
+                            )
+                            .await
+                            {
+                                Ok(owner) => {
+                                    if let Some(tx) = owner_tx.lock().expect("owner tx").take() {
+                                        let _ = tx.send(owner.clone());
+                                    }
+                                    let service = Arc::new(crate::service::Agent(owner));
+                                    NativeActivation {
+                                        exports: Ok(BTreeMap::from([(
+                                            crate::EXPORT.into(),
+                                            maka_plugin_core::runtime::Published {
+                                                contract: crate::contract(),
+                                                value: service.clone()
+                                                    as Arc<
+                                                        dyn maka_host_runtime::application::Handler,
+                                                    >,
+                                            },
+                                        )])),
+                                        owner: service,
+                                    }
+                                }
+                                Err(error) => error.activation(),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let svc_tx = svc_tx.clone();
+                        Box::pin(async move {
+                            if let Some(tx) = svc_tx.lock().expect("svc tx").take() {
+                                let _ = tx.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+
+            let agent_pkg = test_pkg(
+                "test.agent.wake",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: crate::IMPLEMENTATION.into(),
+                        },
+                        configuration: crate::configuration_schema().into(),
+                        imports: BTreeMap::new(),
+                        exports: BTreeMap::from([(
+                            crate::EXPORT.into(),
+                            Export {
+                                contract: crate::contract(),
+                                availability: Availability::Required,
+                            },
+                        )]),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+            let gateway_pkg = test_pkg(
+                "test.gateway",
+                Declaration {
+                    host: Some(EntryDeclaration {
+                        implementation: Implementation::Native {
+                            implementation: "test.gateway".into(),
+                        },
+                        configuration: json!({ "type": "object" }).into(),
+                        imports: BTreeMap::from([(
+                            "agent".into(),
+                            Import {
+                                contract: crate::contract(),
+                                cardinality: Cardinality::One,
+                            },
+                        )]),
+                        exports: BTreeMap::new(),
+                    }),
+                    hosts: BTreeMap::new(),
+                    ui: None,
+                    composition: None,
+                },
+            );
+
+            let deployment = Uuid::new_v4();
+            let agent_key = Uuid::from_u128(0xB071);
+            let gateway_key = Uuid::from_u128(0x6A71);
+            let source = store
+                .commit_application(
+                    deployment,
+                    0,
+                    serde_json::from_value(json!({
+                        "instances": {
+                            "bot": {
+                                "key": agent_key,
+                                "package": { "source": "pinned", "package": agent_pkg.application_ref() },
+                                "usePackage": "host",
+                                "configuration": {
+                                    "values": {
+                                        "bot": true,
+                                        "permissions": { "access": "read_only", "requestPermissions": false },
+                                        "tools": []
+                                    }
+                                }
+                            },
+                            "gateway": {
+                                "key": gateway_key,
+                                "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
+                                "usePackage": "host",
+                                "bindings": {
+                                    "agent": [{ "kind": "instance", "path": ["bot"], "export": crate::EXPORT }]
+                                }
+                            }
+                        }
+                    }))
+                    .expect("application spec"),
+                    vec![],
+                    vec![agent_pkg, gateway_pkg],
+                )
+                .await
+                .expect("commit application");
+            let host_config = HostConfiguration::PublicHost {
+                endpoints: serde_json::from_value(json!({
+                    "agent": {
+                        "consumer": [gateway_key],
+                        "import": "agent",
+                        "grant": { "methods": ["openBot"], "recovery": false }
+                    }
+                }))
+                .expect("endpoints"),
+                product_methods: Default::default(),
+            };
+            store
+                .select_committed_application_launch(
+                    source,
+                    serde_json::to_value(&host_config).expect("host config"),
+                )
+                .await
+                .expect("select launch");
+
+            let host = Host::open_with_options(
+                store.clone(),
+                deployment,
+                native,
+                None,
+                host_config,
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open host");
+            let owner = owner_rx.await.expect("agent owner");
+            let services = svc_rx.await.expect("gateway services");
+            Self {
+                _dir: dir,
+                host,
+                owner,
+                services,
+                store,
+                connection_id,
+            }
+        }
+
+        fn session_id(&self, _label: &str) -> String {
+            format!("{}{}", self.owner.prefix, Uuid::new_v4().simple())
+        }
+
+        async fn open_bot(&self) -> String {
+            let req = self
+                .services
+                .request(
+                    Identity::Remote {
+                        request_id: Uuid::new_v4(),
+                    },
+                    CancellationToken::new(),
+                )
+                .expect("request");
+            let reply = req
+                .mutate(
+                    "agent",
+                    0,
+                    "openBot".into(),
+                    json!({}),
+                    Uuid::new_v4(),
+                    json!({}),
+                    Attachments::new(),
+                )
+                .expect("mutate openBot")
+                .await
+                .expect("openBot reply");
+            let Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } = reply.receipt
+            else {
+                panic!("unexpected openBot reply: {reply:?}");
+            };
+            let bot_id = value["sessionId"]
+                .as_str()
+                .expect("bot sessionId")
+                .to_owned();
+            let stored = self
+                .store
+                .get_session::<StoredSessionConfiguration>(&bot_id)
+                .await
+                .expect("get bot")
+                .expect("bot exists");
+            let connection_id = self.connection_id.clone();
+            self.store
+                .update_session_metadata::<StoredSessionConfiguration, _>(
+                    &bot_id,
+                    stored.revision,
+                    move |cfg| {
+                        cfg.backend = Some(BackendPreference::model(
+                            ModelSelection {
+                                connection_id,
+                                model_id: TEST_MODEL.into(),
+                                service_tier: None,
+                            },
+                            None,
+                        ));
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("set bot backend");
+            bot_id
+        }
+
+        async fn create_worker_from(
+            &self,
+            template_session: &str,
+            id: &str,
+            title: &str,
+            parent: Option<&str>,
+        ) {
+            let base = self
+                .store
+                .get_session::<StoredSessionConfiguration>(template_session)
+                .await
+                .expect("get template")
+                .expect("template exists")
+                .configuration;
+            let mut config = base;
+            config.title = title.into();
+            config.parent_session_id = parent.map(ToOwned::to_owned);
+            self.store
+                .create_session(id, id, &config, 1_000)
+                .await
+                .expect("create worker");
+        }
+
+        async fn watch_worker(&self, worker: &str, notified: Option<RunId>) {
+            let key = watch_key(worker);
+            let existing = self
+                .owner
+                .bot
+                .storage
+                .read(key.clone())
+                .await
+                .expect("read");
+            let rev = existing.map(|r| r.revision);
+            self.owner
+                .bot
+                .storage
+                .batch(vec![
+                    Bot::mutation(key, rev, &Watch { notified }).expect("watch mutation"),
+                ])
+                .await
+                .expect("commit watch");
+        }
+
+        async fn admit_run(&self, session: &str, at: i64) -> RunId {
+            let resolved = self.owner.session(session).await.expect("resolve session");
+            let input = ContentBlob::json(&RunInput::Message {
+                content: "wake test".to_owned().into(),
+                request_fingerprint: None,
+                source_messages: vec![],
+            })
+            .expect("input blob");
+            let reference = input.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session.into(),
+                owner: self.owner.run_owner(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("m_{at}_{}", Uuid::new_v4().simple()),
+                },
+                workspace: resolved.configuration.workspace.path.clone(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: resolved.configuration.binding,
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        connection_id: self.connection_id.clone(),
+                        connection_slug: "wake-fixture".into(),
+                        model: TEST_MODEL.into(),
+                    },
+                    descriptor: reference.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: reference.clone(),
+                tool_selection: reference.clone(),
+                input: reference,
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+            let run = admission.run();
+            self.owner
+                .durable
+                .admit(admission)
+                .await
+                .expect("admit run");
+            run
+        }
+
+        async fn finish_run(&self, run: RunId, terminal: Terminal, at: i64) {
+            let claim = self.owner.durable.claim(run).await.expect("claim run");
+            let view = self.owner.durable.frontier(run).await.expect("frontier");
+            self.owner
+                .durable
+                .append(
+                    &claim,
+                    (&view).into(),
+                    vec![Change::new(
+                        Fact::RunTerminated {
+                            terminal,
+                            diagnostic: None,
+                        },
+                        UnixMillis(at),
+                    )],
+                    vec![],
+                )
+                .await
+                .expect("terminate run");
+        }
+
+        async fn close(self) {
+            self.owner.stop.cancel();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !self
+                    .host
+                    .retire(false, true, false)
+                    .await
+                    .expect("retire host")
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("retire host timeout");
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_watches_live_scan_skips_forgotten_tombstones_and_preserves_terminal_notified_watch()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_owner = Arc::new(
+            RootOwner::create(
+                &dir.path().join("root"),
+                &RootNamespaces {
+                    ownership: dir.path().join("ownership"),
+                    control: dir.path().join("control"),
+                },
+            )
+            .expect("create root"),
+        );
+        let root_store = Arc::new(
+            RootStore::open(root_owner, ROOT_MIGRATIONS)
+                .await
+                .expect("open root store"),
+        );
+        let bot = Bot::new(root_store.clone(), "s_watch_".into());
+
+        // Create >64 watches (exceeding one scan page) and forget 68 of them to leave tombstones.
+        let mut mutations = Vec::new();
+        for index in 0..70u32 {
+            mutations.push(
+                Bot::mutation(
+                    watch_key(&format!("s_watch_{index:03}")),
+                    None,
+                    &Watch { notified: None },
+                )
+                .expect("watch mutation"),
+            );
+        }
+        let records = bot.storage.batch(mutations).await.expect("seed watches");
+        for (index, record) in records.iter().enumerate().take(68) {
+            bot.forget(&format!("s_watch_{index:03}"), Some(record.revision))
+                .await
+                .expect("forget watch");
+        }
+        let notified_run = RunId::new();
+        bot.mark_notified("s_watch_069", Some(records[69].revision), notified_run)
+            .await
+            .expect("mark notified");
+
+        // Raw scan still observes tombstones; Bot::watches() uses live_scan and skips all 68 tombstones.
+        let raw = bot
+            .storage
+            .scan(Scan {
+                prefix: WATCH_PREFIX.into(),
+                after: None,
+            })
+            .await
+            .expect("raw scan");
+        assert!(
+            raw.entries
+                .iter()
+                .any(|entry| entry.record.data.value().is_none()),
+            "forget() must leave tombstone rows in plugin_data"
+        );
+
+        let live = bot.watches().await.expect("live watches");
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].0, "s_watch_068");
+        assert_eq!(live[0].2.as_ref().expect("watch 068").notified, None);
+        assert_eq!(live[1].0, "s_watch_069");
+        assert_eq!(
+            live[1].2.as_ref().expect("watch 069").notified,
+            Some(notified_run)
+        );
+        assert!(!bot.has_watch("s_watch_000").await.expect("has_watch 000"));
+        assert!(bot.has_watch("s_watch_069").await.expect("has_watch 069"));
+
+        drop(bot);
+        Arc::try_unwrap(root_store)
+            .ok()
+            .expect("unique root_store")
+            .close()
+            .await
+            .expect("close store");
+    }
+
+    #[tokio::test]
+    async fn wake_bot_pass_batch_parity_across_all_worker_states_and_preserves_notified_idempotency()
+     {
+        let fx = WakeFixture::open().await;
+        let _gate = fx.owner.producer_gate.lock().await;
+        let bot_id = fx.open_bot().await;
+        let w_archived = fx.session_id("w_archived");
+        let w_reparented = fx.session_id("w_reparented");
+        let w_missing = fx.session_id("w_missing");
+        let w_active = fx.session_id("w_active");
+        let w_completed = fx.session_id("w_completed");
+        let w_notified = fx.session_id("w_notified");
+        let w_completion = fx.session_id("w_completion");
+        let other_parent = fx.session_id("other_parent");
+
+        fx.create_worker_from(&bot_id, &other_parent, "Other", None)
+            .await;
+        let bot_run = fx.admit_run(&bot_id, 100).await;
+        fx.finish_run(bot_run, Terminal::Completed, 101).await;
+
+        fx.create_worker_from(&bot_id, &w_archived, "Archived", Some(&bot_id))
+            .await;
+        fx.store
+            .set_session_archived::<StoredSessionConfiguration>(&w_archived, true, 102)
+            .await
+            .expect("archive worker");
+        fx.create_worker_from(&bot_id, &w_reparented, "Reparented", Some(&other_parent))
+            .await;
+        fx.create_worker_from(&bot_id, &w_active, "Active", Some(&bot_id))
+            .await;
+        fx.create_worker_from(&bot_id, &w_completed, "Completed", Some(&bot_id))
+            .await;
+        fx.create_worker_from(&bot_id, &w_notified, "AlreadyNotified", Some(&bot_id))
+            .await;
+        fx.create_worker_from(&bot_id, &w_completion, "WithCompletion", Some(&bot_id))
+            .await;
+
+        let _active_run = fx.admit_run(&w_active, 200).await;
+        let completed_run = fx.admit_run(&w_completed, 201).await;
+        fx.finish_run(completed_run, Terminal::Completed, 202).await;
+        let notified_run = fx.admit_run(&w_notified, 203).await;
+        fx.finish_run(notified_run, Terminal::Completed, 204).await;
+        let completion_run = fx.admit_run(&w_completion, 205).await;
+        fx.finish_run(completion_run, Terminal::Completed, 206)
+            .await;
+
+        fx.store
+            .register_message_completion(
+                &fx.owner.prefix,
+                &w_completion,
+                "m_comp",
+                &bot_id,
+                json!({}),
+            )
+            .await
+            .expect("register completion");
+
+        fx.watch_worker(&w_archived, None).await;
+        fx.watch_worker(&w_reparented, None).await;
+        fx.watch_worker(&w_missing, None).await;
+        fx.watch_worker(&w_active, None).await;
+        fx.watch_worker(&w_completed, None).await;
+        fx.watch_worker(&w_notified, Some(notified_run)).await;
+        fx.watch_worker(&w_completion, None).await;
+
+        // First pass: retires archived/reparented/missing, notifies w_completed once, skips
+        // w_active and w_notified, and marks needs_retry=true because w_completion has a
+        // pending message completion.
+        let needs_retry = fx.owner.wake_bot_pass().await.expect("wake_bot_pass 1");
+        assert!(
+            needs_retry,
+            "pending message completion must keep retry armed"
+        );
+
+        assert!(!fx.owner.bot.has_watch(&w_archived).await.unwrap());
+        assert!(!fx.owner.bot.has_watch(&w_reparented).await.unwrap());
+        assert!(!fx.owner.bot.has_watch(&w_missing).await.unwrap());
+        assert!(fx.owner.bot.has_watch(&w_active).await.unwrap());
+        assert!(fx.owner.bot.has_watch(&w_completed).await.unwrap());
+        assert!(fx.owner.bot.has_watch(&w_notified).await.unwrap());
+        assert!(fx.owner.bot.has_watch(&w_completion).await.unwrap());
+
+        // Terminal watch for w_completed MUST remain persisted with notified=Some(completed_run).
+        let watches: BTreeMap<String, Option<RunId>> = fx
+            .owner
+            .bot
+            .watches()
+            .await
+            .expect("watches")
+            .into_iter()
+            .map(|(worker, _, watch)| (worker, watch.expect("decode watch").notified))
+            .collect();
+        assert_eq!(watches.get(&w_completed), Some(&Some(completed_run)));
+        assert_eq!(watches.get(&w_notified), Some(&Some(notified_run)));
+        assert_eq!(watches.get(&w_active), Some(&None));
+        assert_eq!(watches.get(&w_completion), Some(&None));
+
+        let wake_request_id = |worker: &str, run: RunId| {
+            RequestId(
+                hex::encode(Sha256::digest(
+                    format!("bot-worker/{worker}/{run}").as_bytes(),
+                ))[..32]
+                    .to_owned(),
+            )
+        };
+        let completed_identity = wake_request_id(&w_completed, completed_run);
+        let notified_identity = wake_request_id(&w_notified, notified_run);
+        let completion_identity = wake_request_id(&w_completion, completion_run);
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), completed_identity.clone())
+                .await
+                .expect("queue entry completed")
+                .is_some()
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), notified_identity.clone())
+                .await
+                .expect("queue entry notified")
+                .is_none()
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), completion_identity.clone())
+                .await
+                .expect("queue entry completion")
+                .is_none()
+        );
+
+        // Settle message completion on w_completion, then re-run wake_bot_pass().
+        let comp_entries = fx
+            .store
+            .message_completions_for_recipient(&fx.owner.prefix, &w_completion, &bot_id, None)
+            .await
+            .expect("scan completions")
+            .entries;
+        for entry in comp_entries {
+            fx.store
+                .settle_message_completion(&fx.owner.prefix, &entry.key, None)
+                .await
+                .expect("settle completion");
+        }
+
+        let needs_retry_2 = fx.owner.wake_bot_pass().await.expect("wake_bot_pass 2");
+        assert!(
+            !needs_retry_2,
+            "once all workers are settled or waiting on RunFinished, needs_retry must be false"
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), completion_identity)
+                .await
+                .expect("queue entry completion after settle")
+                .is_some()
+        );
+        let watches_after_2: BTreeMap<String, Option<RunId>> = fx
+            .owner
+            .bot
+            .watches()
+            .await
+            .expect("watches 2")
+            .into_iter()
+            .map(|(worker, _, watch)| (worker, watch.expect("decode watch").notified))
+            .collect();
+        assert_eq!(
+            watches_after_2.get(&w_completion),
+            Some(&Some(completion_run))
+        );
+
+        // Repeated re-scan must NEVER duplicate already-notified terminal runs or advance queue revision.
+        let rev_before_rescan = fx
+            .owner
+            .durable
+            .queue()
+            .revision(bot_id.clone())
+            .await
+            .expect("rev before rescan");
+        let needs_retry_3 = fx.owner.wake_bot_pass().await.expect("wake_bot_pass 3");
+        assert!(!needs_retry_3);
+        let rev_after_rescan = fx
+            .owner
+            .durable
+            .queue()
+            .revision(bot_id.clone())
+            .await
+            .expect("rev after rescan");
+        assert_eq!(rev_before_rescan, rev_after_rescan);
+
+        drop(_gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_bot_wake_idle_zero_poll_event_driven_wake_and_busy_retry() {
+        let fx = WakeFixture::open().await;
+        let bot_id = fx.open_bot().await;
+        let w_idle = fx.session_id("w_idle");
+        let w_event = fx.session_id("w_event");
+        let w_busy = fx.session_id("w_busy");
+
+        let bot_run = fx.admit_run(&bot_id, 100).await;
+        fx.finish_run(bot_run, Terminal::Completed, 101).await;
+
+        fx.create_worker_from(&bot_id, &w_idle, "Idle", Some(&bot_id))
+            .await;
+        fx.create_worker_from(&bot_id, &w_event, "Event", Some(&bot_id))
+            .await;
+        fx.create_worker_from(&bot_id, &w_busy, "Busy", Some(&bot_id))
+            .await;
+
+        let idle_run = fx.admit_run(&w_idle, 110).await;
+        fx.finish_run(idle_run, Terminal::Completed, 111).await;
+        fx.watch_worker(&w_idle, Some(idle_run)).await;
+        fx.watch_worker(&w_event, None).await;
+
+        let event_run = fx.admit_run(&w_event, 112).await;
+
+        // Wait for the real background start_bot_wake task started by Owner::activated() to settle.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        // Archive w_idle (emits CommitTopic::Queue only, not BotWatches/RunFinished/bot_changes).
+        // Under idle 0-polling, start_bot_wake must NOT sweep w_idle over POLL + 600ms.
+        fx.store
+            .set_session_archived::<StoredSessionConfiguration>(&w_idle, true, 120)
+            .await
+            .expect("archive idle worker");
+        tokio::time::sleep(POLL + Duration::from_millis(600)).await;
+        assert!(
+            fx.owner.bot.has_watch(&w_idle).await.expect("has_watch"),
+            "idle start_bot_wake must not poll when no retryable work exists"
+        );
+
+        // Terminating w_event emits CommitTopic::RunFinished and must wake immediately (< POLL).
+        let wake_start = std::time::Instant::now();
+        fx.finish_run(event_run, Terminal::Completed, 130).await;
+        let event_identity = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{w_event}/{event_run}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        tokio::time::timeout(Duration::from_millis(1200), async {
+            loop {
+                if fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(bot_id.clone(), event_identity.clone())
+                    .await
+                    .expect("queue entry")
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("RunFinished must wake start_bot_wake immediately without waiting for POLL");
+        assert!(
+            wake_start.elapsed() < POLL,
+            "event-driven wake took {:?}, expected < {POLL:?}",
+            wake_start.elapsed()
+        );
+        assert!(
+            !fx.owner.bot.has_watch(&w_idle).await.expect("has_watch"),
+            "event-triggered pass must retire archived w_idle watch"
+        );
+
+        // Simulate in-memory busy race: worker commits RunFinished while still busy in owner.runs.
+        let completion = futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
+            maka_plugin_core::operation::OperationCleanup,
+        >())
+            as futures_util::future::BoxFuture<
+                'static,
+                maka_plugin_core::operation::OperationCleanup,
+            >);
+        fx.owner.runs.lock().await.preparing.insert(
+            w_busy.clone(),
+            crate::owner::PreparingRun {
+                run: RunId::new(),
+                cancellation: CancellationToken::new(),
+                completion,
+            },
+        );
+        fx.watch_worker(&w_busy, None).await;
+        let busy_run = fx.admit_run(&w_busy, 140).await;
+        fx.finish_run(busy_run, Terminal::Completed, 141).await;
+        // Let the RunFinished-triggered pass observe busy(&w_busy) == true and arm POLL retry.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let busy_identity = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{w_busy}/{busy_run}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), busy_identity.clone())
+                .await
+                .expect("queue entry")
+                .is_none(),
+            "busy worker must defer notification until busy clears"
+        );
+
+        // Release in-memory busy marker with NO further DB commits; POLL retry must deliver.
+        fx.owner.runs.lock().await.preparing.remove(&w_busy);
+        tokio::time::timeout(POLL + Duration::from_secs(2), async {
+            loop {
+                if fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(bot_id.clone(), busy_identity.clone())
+                    .await
+                    .expect("queue entry")
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("armed POLL retry must deliver notification after busy clears");
+
+        fx.close().await;
+    }
 }

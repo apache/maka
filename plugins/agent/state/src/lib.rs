@@ -50,7 +50,7 @@ pub use sql::RunSteeringRefs;
 pub use store::{
     Admission, AdmissionGuard, AnswerPage, CallerFence, CallerStatus, CellChildAdmission,
     CellChildAdmissionOutcome, Change, CleanupFrontier, Commit, ContentBlob, DriverClaim,
-    DriverDomain, DriverPurpose, Head, ImmutableContentBody, LiveAuthority, LocalResult,
+    DriverDomain, DriverPurpose, Head, ImmutableContentBody, LatestRun, LiveAuthority, LocalResult,
     ModelCleanupItem, NotificationAttention, NotificationState, ProviderToolLookup,
     PublicationRead, ReadyCause, ReadyRun, RunObservation, SessionObligation, SessionQuiescence,
     SessionQuiescenceGuard, StopOutcome, StopRun, Store, unarchived_descendants_in_tx,

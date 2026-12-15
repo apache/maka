@@ -22,7 +22,7 @@ mod interactive;
 pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
 
 use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
-use super::{BotOutboxRead, Owner};
+use super::{BotOutboxRead, Owner, StoredSessionConfiguration};
 use maka_agent_api::contract::{
     AttachmentRejection, AttachmentUploadResult, BotMessage, BotOpened, BotRejection,
     InteractionRejection, InteractionResult, SendRejection, SendResult,
@@ -30,7 +30,7 @@ use maka_agent_api::contract::{
 use maka_agent_facts::{
     configuration::ModelSelection,
     executor::BackendPreference,
-    interaction::{InteractionAnswer, InteractionRecord, InteractionRequest},
+    interaction::{InteractionAnswer, InteractionRequest},
     language::Language,
 };
 use maka_agent_state::{artifacts::SessionScope, queue::MessageResolution};
@@ -256,8 +256,16 @@ impl Owner {
     }
 
     async fn channel_supervisor(self: Arc<Self>) {
+        struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
         let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
+        let worker_exited = Arc::new(tokio::sync::Notify::new());
         let mut configuration_unavailable = false;
         loop {
             if let Some(rx) = config_changes.as_mut() {
@@ -305,10 +313,12 @@ impl Owner {
                         let stop = self.stop.child_token();
                         let owner = self.clone();
                         let worker_stop = stop.clone();
+                        let exited = worker_exited.clone();
                         entry.insert(RunningWorker {
                             generation: account.generation,
                             stop,
                             task: tokio::spawn(async move {
+                                let _notify = NotifyOnDrop(exited);
                                 owner.run_channel_bridge(account, worker_stop).await;
                             }),
                         });
@@ -329,6 +339,7 @@ impl Owner {
                     }
                 }
             }
+            let needs_poll = configuration_unavailable || config_changes.is_none();
             tokio::select! {
                 _ = self.stop.cancelled() => break,
                 alive = wait_watch(config_changes.as_mut()) => {
@@ -336,7 +347,8 @@ impl Owner {
                         config_changes = None;
                     }
                 }
-                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL) => {},
+                _ = worker_exited.notified(), if !running.is_empty() => {},
+                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL), if needs_poll => {},
             }
         }
         for (_, worker) in running {
@@ -407,6 +419,7 @@ impl Owner {
             let proactive = self.dispatch_proactive_once(&account).await;
             drop(producer);
             let mut progressed = false;
+            let mut needs_retry = false;
             for (phase, result) in [
                 ("interactive_push", interactive_push),
                 ("interactive_reply", interactive_reply_outcome),
@@ -415,8 +428,10 @@ impl Owner {
             ] {
                 match result {
                     Ok(DispatchOutcome::Progressed) => progressed = true,
-                    Ok(DispatchOutcome::Waiting | DispatchOutcome::Idle) => {}
+                    Ok(DispatchOutcome::Waiting) => needs_retry = true,
+                    Ok(DispatchOutcome::Idle) => {}
                     Err(error) => {
+                        needs_retry = true;
                         if !stop.is_cancelled() {
                             tracing::warn!(
                                 account_id = %account.id,
@@ -432,6 +447,13 @@ impl Owner {
             if progressed {
                 continue;
             }
+            let needs_fallback_poll = needs_retry
+                || config_changes.is_none()
+                || queue_changes.is_none()
+                || run_changes.is_none()
+                || bot_watch_changes.is_none()
+                || bot_changes.is_none()
+                || interaction_changes.is_none();
             tokio::select! {
                 _ = stop.cancelled() => break,
                 alive = wait_watch(config_changes.as_mut()) => {
@@ -464,7 +486,7 @@ impl Owner {
                         interaction_changes = None;
                     }
                 }
-                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL) => {},
+                _ = tokio::time::sleep(BRIDGE_FALLBACK_POLL), if needs_fallback_poll => {},
             }
         }
     }
@@ -1417,37 +1439,23 @@ impl Owner {
         }
     }
 
-    async fn load_pending_interaction_records(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<InteractionRecord>, String> {
-        let mut observed = self
-            .durable
-            .interactions()
-            .pending(session_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut cursor = observed.next.take();
-        while let Some(after) = cursor {
-            let page = self
-                .durable
-                .interactions()
-                .pending_page(session_id, Some(after), 256)
-                .await
-                .map_err(|error| error.to_string())?;
-            if page.revision != observed.revision {
-                return Err("agent_interactions_changed".into());
-            }
-            cursor = page.next;
-            observed.records.extend(page.records);
-        }
-        Ok(observed.records)
-    }
-
     async fn collect_channel_prompts(
         &self,
         account: &WorkerAccount,
     ) -> Result<ChannelPrompts, String> {
+        let pending_records = self
+            .durable
+            .interactions()
+            .pending_all(self.run_owner())
+            .await
+            .map_err(|error| error.to_string())?;
+        if pending_records.is_empty() {
+            return Ok(ChannelPrompts {
+                assigned: Vec::new(),
+                targets_by_dedup_key: BTreeMap::new(),
+                active_turn_keys: HashSet::new(),
+            });
+        }
         self.bot.load().await.map_err(|error| error.to_string())?;
         let deployment = self.data_source.deployment;
         let active_turn = match self
@@ -1477,77 +1485,110 @@ impl Owner {
         };
 
         let bot_session = self.bot.session();
-        let mut sessions: Vec<(String, Option<String>, bool)> = Vec::new();
-        let mut seen_sessions = HashSet::new();
+        let active_session = active_turn
+            .as_ref()
+            .map(|active| active.session_id.as_str());
+        let mut candidate_workers = BTreeSet::new();
+        if bot_session.is_some() {
+            for record in &pending_records {
+                let session_id = record.execution.session_id.as_str();
+                if bot_session.as_deref() != Some(session_id) && active_session != Some(session_id)
+                {
+                    candidate_workers.insert(record.execution.session_id.clone());
+                }
+            }
+        }
+        let mut worker_titles: HashMap<String, Option<String>> = HashMap::new();
         if let Some(bot) = &bot_session
-            && seen_sessions.insert(bot.clone())
+            && !candidate_workers.is_empty()
         {
-            sessions.push((bot.clone(), None, false));
-        }
-        if let Some(active) = &active_turn
-            && seen_sessions.insert(active.session_id.clone())
-        {
-            sessions.push((active.session_id.clone(), None, false));
-        }
-        if let Some(bot) = &bot_session {
-            for (worker, title) in self.active_watched_workers(bot).await? {
-                if seen_sessions.insert(worker.clone()) {
-                    sessions.push((worker, title, true));
+            let mut watched_candidates = Vec::new();
+            for worker in candidate_workers {
+                if self
+                    .bot
+                    .has_watch(&worker)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    watched_candidates.push(worker);
+                }
+            }
+            if !watched_candidates.is_empty() {
+                let stored_sessions = self
+                    .store
+                    .get_sessions::<StoredSessionConfiguration>(watched_candidates)
+                    .await
+                    .map_err(|_| "agent_store_unavailable")?;
+                for (worker, stored) in stored_sessions {
+                    if !stored.archived
+                        && stored.configuration.parent_session_id.as_deref() == Some(bot.as_str())
+                    {
+                        let title = (!stored.configuration.title.trim().is_empty())
+                            .then(|| stored.configuration.title);
+                        worker_titles.insert(worker, title);
+                    }
                 }
             }
         }
 
         let mut raw_prompts = Vec::new();
         let mut covered_child_requests: HashSet<(String, String)> = HashSet::new();
-        for (session_id, worker_title, is_worker) in &sessions {
-            let records = self.load_pending_interaction_records(session_id).await?;
-            for record in records {
-                if record.outcome.is_some()
-                    || interactive::is_desktop_only_settings_approval(&record.request)
-                {
+        for record in pending_records {
+            if record.outcome.is_some()
+                || interactive::is_desktop_only_settings_approval(&record.request)
+            {
+                continue;
+            }
+            let session_id = record.execution.session_id.as_str();
+            let (is_worker, worker_title) = if bot_session.as_deref() == Some(session_id)
+                || active_session == Some(session_id)
+            {
+                (false, None)
+            } else if let Some(title) = worker_titles.get(session_id) {
+                (true, title.clone())
+            } else {
+                continue;
+            };
+            let mut child_summary = None;
+            if !is_worker
+                && let InteractionRequest::SessionApproval {
+                    session_id: child_session,
+                    request_id: child_request,
+                    answer,
+                    ..
+                } = &record.request
+            {
+                covered_child_requests.insert((child_session.clone(), child_request.clone()));
+                let child_record = self
+                    .durable
+                    .interactions()
+                    .read(child_session, child_request)
+                    .await
+                    .ok()
+                    .flatten();
+                if child_record.as_ref().is_some_and(|child| {
+                    interactive::is_desktop_only_settings_approval(&child.request)
+                }) {
                     continue;
                 }
-                let mut child_summary = None;
-                if !*is_worker
-                    && let InteractionRequest::SessionApproval {
-                        session_id: child_session,
-                        request_id: child_request,
-                        answer,
-                        ..
-                    } = &record.request
-                {
-                    covered_child_requests.insert((child_session.clone(), child_request.clone()));
-                    let child_record = self
-                        .durable
-                        .interactions()
-                        .read(child_session, child_request)
-                        .await
-                        .ok()
-                        .flatten();
-                    if child_record.as_ref().is_some_and(|child| {
-                        interactive::is_desktop_only_settings_approval(&child.request)
-                    }) {
-                        continue;
-                    }
-                    child_summary = Some(interactive::summarize_child_approval(
-                        child_record.as_ref(),
-                        answer,
-                    ));
-                }
-                let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
-                    active.session_id == record.execution.session_id
-                        && active.turn_id == record.execution.turn_id
-                });
-                raw_prompts.push((
-                    *is_worker,
-                    interactive::build_pending_prompt(
-                        record,
-                        worker_title.clone(),
-                        child_summary,
-                        matches_active_turn,
-                    ),
+                child_summary = Some(interactive::summarize_child_approval(
+                    child_record.as_ref(),
+                    answer,
                 ));
             }
+            let matches_active_turn = active_turn.as_ref().is_some_and(|active| {
+                active.session_id == record.execution.session_id
+                    && active.turn_id == record.execution.turn_id
+            });
+            raw_prompts.push((
+                is_worker,
+                interactive::build_pending_prompt(
+                    record,
+                    worker_title,
+                    child_summary,
+                    matches_active_turn,
+                ),
+            ));
         }
 
         let mut filtered: Vec<interactive::PendingPrompt> = raw_prompts
@@ -1561,6 +1602,13 @@ impl Owner {
             })
             .map(|(_, prompt)| prompt)
             .collect();
+        if filtered.is_empty() {
+            return Ok(ChannelPrompts {
+                assigned: Vec::new(),
+                targets_by_dedup_key: BTreeMap::new(),
+                active_turn_keys: HashSet::new(),
+            });
+        }
         filtered.sort_by(|a, b| {
             (
                 a.record.created_at,
@@ -2285,7 +2333,9 @@ mod tests {
     use futures_util::future::BoxFuture;
     use maka_agent_authority::computer::NativeCallContext;
     use maka_agent_facts::configuration::CatalogMutationResult;
-    use maka_agent_facts::interaction::{InteractionOutcome, InteractionQuestion};
+    use maka_agent_facts::interaction::{
+        InteractionOutcome, InteractionQuestion, InteractionRecord,
+    };
     use maka_agent_facts::provider::Credential;
     use maka_config::{
         ConfigurationStore,
@@ -3426,6 +3476,101 @@ mod tests {
             .await
             .expect("open real host");
             (host, rx.await.expect("gateway services"))
+        }
+
+        async fn open_host_with_owner(&self) -> (Arc<Host>, NativeServices, Arc<Owner>) {
+            let data = self.store.data_writer().expect("data writer");
+            let state = maka_agent_state::Store::new(
+                data.clone(),
+                maka_agent_state::DriverDomain::new(data).expect("driver domain"),
+            )
+            .expect("agent state");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+            let (owner_tx, owner_rx) = tokio::sync::oneshot::channel();
+            let owner_tx = Arc::new(std::sync::Mutex::new(Some(owner_tx)));
+            let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+            ));
+            let helper = std::env::current_exe().expect("current exe");
+            let mut native = NativeRegistry::default();
+            native
+                .insert(
+                    crate::IMPLEMENTATION.into(),
+                    Arc::new(move |context, configuration| {
+                        let catalog = catalog.clone();
+                        let state = state.clone();
+                        let helper = helper.clone();
+                        let owner_tx = owner_tx.clone();
+                        Box::pin(async move {
+                            match Owner::open(
+                                context,
+                                configuration,
+                                catalog,
+                                state,
+                                helper,
+                                crate::Resources::default(),
+                            )
+                            .await
+                            {
+                                Ok(owner) => {
+                                    if let Some(sender) = owner_tx.lock().expect("owner tx").take()
+                                    {
+                                        let _ = sender.send(owner.clone());
+                                    }
+                                    let service = Arc::new(crate::service::Agent(owner));
+                                    NativeActivation {
+                                        exports: Ok(BTreeMap::from([(
+                                            crate::EXPORT.into(),
+                                            maka_plugin_core::runtime::Published {
+                                                contract: crate::contract(),
+                                                value: service.clone() as Arc<dyn Handler>,
+                                            },
+                                        )])),
+                                        owner: service,
+                                    }
+                                }
+                                Err(error) => error.activation(),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert agent");
+            native
+                .insert(
+                    "test.gateway".into(),
+                    Arc::new(move |ctx, _| {
+                        let tx = tx.clone();
+                        Box::pin(async move {
+                            if let Some(sender) = tx.lock().await.take() {
+                                let _ = sender.send(ctx.services());
+                            }
+                            NativeActivation {
+                                exports: Ok(BTreeMap::new()),
+                                owner: Arc::new(()),
+                            }
+                        })
+                    }),
+                )
+                .expect("insert gateway");
+            let host = Host::open_with_options(
+                self.store.clone(),
+                self.deployment,
+                native,
+                None,
+                self.host_config.clone(),
+                Options {
+                    lifecycle_mode: LifecycleMode::Ephemeral,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open real host with owner");
+            (
+                host,
+                rx.await.expect("gateway services"),
+                owner_rx.await.expect("agent owner"),
+            )
         }
 
         async fn send(&self, services: &NativeServices, bot: &str, message: &str) {
@@ -6687,6 +6832,368 @@ mod tests {
             "Y (bot_outbox_sequence=3) must be delivered strictly ONCE after Steer-now promotion: {delivered:?}"
         );
 
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn collect_channel_prompts_direct_pending_query_filters_workers_archives_and_cross_channel_targets()
+     {
+        use maka_agent_facts::{
+            durable::{
+                BackendSpec, Budget, ExecutionIdentity, RunOrigin, RunSpec, SCHEMA_VERSION,
+                Trigger, UnixMillis,
+            },
+            execution::{CollaborationMode, ModelBinding},
+            input::RunInput,
+            interaction::QuestionOption,
+        };
+        use maka_agent_state::{Admission, ContentBlob};
+        use maka_plugin_core::storage::{Data, Mutation, Store as _};
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+
+        let (ch_a, gen_a) = h.add_account().await;
+        let (ch_b, gen_b) = h.add_account().await;
+        h.pair(ch_a, "alice", PairingDecision::Approved, Some(true))
+            .await;
+        h.pair(ch_b, "bob", PairingDecision::Approved, Some(true))
+            .await;
+        let seq_a = h.accepted(ch_a, gen_a, "alice", "hello", "tok-a").await;
+        let seq_b = h.accepted(ch_b, gen_b, "bob", "hello", "tok-b").await;
+        h.wait_completed(ch_a, gen_a, &[seq_a]).await;
+        h.wait_completed(ch_b, gen_b, &[seq_b]).await;
+
+        let accounts = h
+            .config
+            .channel_worker_accounts(
+                h.deployment,
+                None,
+                None,
+                Some(owner.data_source.namespace.clone()),
+            )
+            .await
+            .expect("worker accounts");
+        let account_a = accounts
+            .iter()
+            .find(|a| a.id == ch_a && a.generation == gen_a)
+            .expect("account A")
+            .clone();
+        let account_b = accounts
+            .iter()
+            .find(|a| a.id == ch_b && a.generation == gen_b)
+            .expect("account B")
+            .clone();
+
+        let bot_stored = h
+            .store
+            .get_session::<StoredSessionConfiguration>(&bot)
+            .await
+            .expect("get bot")
+            .expect("bot exists")
+            .configuration;
+
+        let make_session = |title: &str, parent: Option<&str>, watch: bool| {
+            let h_store = h.store.clone();
+            let owner = owner.clone();
+            let base = bot_stored.clone();
+            let title = title.to_owned();
+            let parent = parent.map(ToOwned::to_owned);
+            async move {
+                let id = format!("{}{}", owner.prefix, Uuid::new_v4().simple());
+                let mut cfg = base;
+                cfg.title = title;
+                cfg.parent_session_id = parent;
+                h_store
+                    .create_session(&id, &id, &cfg, 1_000)
+                    .await
+                    .expect("create session");
+                if watch {
+                    owner
+                        .bot
+                        .storage
+                        .batch(vec![Mutation {
+                            key: format!("watch/{id}"),
+                            expected_revision: None,
+                            data: Data::Present(json!({})),
+                        }])
+                        .await
+                        .expect("seed watch");
+                }
+                id
+            }
+        };
+
+        // Seed 12 watched Bot workers (plus archived and unrelated sessions) with 0 pending interactions.
+        let mut idle_workers = Vec::new();
+        for idx in 0..12 {
+            idle_workers.push(make_session(&format!("Idle Worker {idx}"), Some(&bot), true).await);
+        }
+        let w_child = make_session("Worker Alpha", Some(&bot), true).await;
+        let w_child_2 = make_session("Worker Beta", Some(&bot), true).await;
+        let w_unwatched = make_session("Worker Unwatched", Some(&bot), false).await;
+        let w_archived = make_session("Worker Archived", Some(&bot), true).await;
+        h.store
+            .set_session_archived::<StoredSessionConfiguration>(&w_archived, true, 1_010)
+            .await
+            .expect("archive worker");
+        let s_unrelated = make_session("Desktop Unrelated", None, false).await;
+
+        // 1. With 0 pending interactions, collect_channel_prompts returns empty immediately without fan-out.
+        let empty = owner
+            .collect_channel_prompts(&account_a)
+            .await
+            .expect("collect empty prompts");
+        assert!(empty.assigned.is_empty());
+        assert!(empty.targets_by_dedup_key.is_empty());
+        assert!(empty.active_turn_keys.is_empty());
+
+        // Prevent background scheduler from driving synthetic runs in this test.
+        let admit_and_hold = |session: &str, at: i64| {
+            let owner = owner.clone();
+            let session = session.to_owned();
+            let connection_id = h.backend["connectionId"]
+                .as_str()
+                .expect("connectionId")
+                .to_owned();
+            async move {
+                let completion =
+                    futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
+                        OperationCleanup,
+                    >())
+                        as futures_util::future::BoxFuture<'static, OperationCleanup>);
+                owner.runs.lock().await.preparing.insert(
+                    session.clone(),
+                    crate::owner::PreparingRun {
+                        run: maka_agent_facts::durable::RunId::new(),
+                        cancellation: CancellationToken::new(),
+                        completion,
+                    },
+                );
+                let resolved = owner.session(&session).await.expect("resolve session");
+                let input = ContentBlob::json(&RunInput::Message {
+                    content: "prompt fixture".to_owned().into(),
+                    request_fingerprint: None,
+                    source_messages: vec![],
+                })
+                .expect("blob");
+                let reference = input.reference().clone();
+                let spec = RunSpec {
+                    schema_version: SCHEMA_VERSION,
+                    session_id: session,
+                    owner: owner.run_owner(),
+                    turn_id: Uuid::new_v4().to_string(),
+                    origin: RunOrigin::Local,
+                    trigger: Trigger::Message {
+                        message_id: format!("m_{at}_{}", Uuid::new_v4().simple()),
+                    },
+                    workspace: resolved.configuration.workspace.path.clone(),
+                    permission_basis: maka_sandbox::workspace::PermissionBasis {
+                        boundary_revision: resolved.configuration.boundary_revision,
+                        binding: resolved.configuration.binding,
+                    },
+                    permission_ceiling: maka_sandbox::Permissions {
+                        sandbox: maka_sandbox::Sandbox::Disabled,
+                        approval: maka_sandbox::Approval::Never,
+                    },
+                    network_approval_ceiling: None,
+                    filesystem_approval_ceiling: None,
+                    backend: BackendSpec::Model {
+                        binding: ModelBinding {
+                            connection_id,
+                            connection_slug: "channel-fixture".into(),
+                            model: TEST_MODEL.into(),
+                        },
+                        descriptor: reference.clone(),
+                    },
+                    collaboration: CollaborationMode::Agent,
+                    language: Language::EN,
+                    tool_discovery: false,
+                    allowed_tools: None,
+                    mcp_revision: None,
+                    compaction_prompt: None,
+                    memory_projection: None,
+                    memory_admission: Default::default(),
+                    automatic_memory_epoch: None,
+                    system_prompt: reference.clone(),
+                    tool_selection: reference.clone(),
+                    input: reference,
+                    budget: Budget {
+                        tokens: None,
+                        retries: 0,
+                        deadline: None,
+                    },
+                    budget_basis: None,
+                };
+                let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+                let run = admission.run();
+                owner.durable.admit(admission).await.expect("admit run");
+                run
+            }
+        };
+
+        let establish =
+            |run, session: &str, request_id: &str, created_at: u64, request: InteractionRequest| {
+                let owner = owner.clone();
+                let session = session.to_owned();
+                let request_id = request_id.to_owned();
+                async move {
+                    let claim = owner.durable.claim(run).await.expect("claim run");
+                    let view = owner.durable.frontier(run).await.expect("frontier");
+                    let record = InteractionRecord {
+                        execution: ExecutionIdentity {
+                            session_id: session,
+                            turn_id: view.spec.turn_id.clone(),
+                            run_id: run,
+                        },
+                        request_id,
+                        created_at,
+                        request,
+                        outcome: None,
+                    };
+                    owner
+                        .durable
+                        .interactions()
+                        .establish(&claim, (&view).into(), record, None, vec![])
+                        .await
+                        .expect("establish interaction");
+                }
+            };
+
+        let question = |id: &str, text: &str| InteractionRequest::Question {
+            tool_use_id: format!("tool_{id}"),
+            questions: vec![InteractionQuestion {
+                question: text.into(),
+                options: vec![
+                    QuestionOption {
+                        label: "Yes".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "No".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+
+        let bot_run = admit_and_hold(&bot, 200).await;
+        let child_run = admit_and_hold(&w_child, 201).await;
+        let child_2_run = admit_and_hold(&w_child_2, 202).await;
+        let unwatched_run = admit_and_hold(&w_unwatched, 203).await;
+        let archived_run = admit_and_hold(&w_archived, 204).await;
+        let unrelated_run = admit_and_hold(&s_unrelated, 205).await;
+
+        establish(
+            bot_run,
+            &bot,
+            "req_bot",
+            300,
+            question("bot", "Bot question?"),
+        )
+        .await;
+        establish(
+            child_run,
+            &w_child,
+            "req_child_1",
+            301,
+            question("child1", "Worker Alpha question?"),
+        )
+        .await;
+        establish(
+            child_2_run,
+            &w_child_2,
+            "req_child_2",
+            302,
+            question("child2", "Worker Beta question?"),
+        )
+        .await;
+        establish(
+            unwatched_run,
+            &w_unwatched,
+            "req_unwatched",
+            303,
+            question("unwatched", "Unwatched worker question?"),
+        )
+        .await;
+        establish(
+            archived_run,
+            &w_archived,
+            "req_archived",
+            304,
+            question("arch", "Archived worker question?"),
+        )
+        .await;
+        establish(
+            unrelated_run,
+            &s_unrelated,
+            "req_unrelated",
+            305,
+            question("unrel", "Unrelated desktop question?"),
+        )
+        .await;
+
+        // 2. Multi-pending collection includes Bot + watched child workers with titles,
+        //    and excludes archived, unwatched, and unrelated sessions.
+        let prompts_a = owner
+            .collect_channel_prompts(&account_a)
+            .await
+            .expect("collect prompts A");
+        let ids_a: Vec<(&str, &str, Option<&str>)> = prompts_a
+            .assigned
+            .iter()
+            .map(|item| {
+                (
+                    item.prompt.record.execution.session_id.as_str(),
+                    item.prompt.record.request_id.as_str(),
+                    item.prompt.worker_title.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids_a,
+            vec![
+                (bot.as_str(), "req_bot", None),
+                (w_child.as_str(), "req_child_1", Some("Worker Alpha")),
+                (w_child_2.as_str(), "req_child_2", Some("Worker Beta")),
+            ]
+        );
+
+        // 3. Cross-channel target filtering routes Account A strictly to Alice and Account B strictly to Bob.
+        let prompts_b = owner
+            .collect_channel_prompts(&account_b)
+            .await
+            .expect("collect prompts B");
+        assert_eq!(prompts_b.assigned.len(), 3);
+        for item in &prompts_a.assigned {
+            let targets = &prompts_a.targets_by_dedup_key[&item.prompt.dedup_key];
+            assert_eq!(
+                targets,
+                &BTreeSet::from([("conv-alice".to_owned(), "user-alice".to_owned())])
+            );
+        }
+        for item in &prompts_b.assigned {
+            let targets = &prompts_b.targets_by_dedup_key[&item.prompt.dedup_key];
+            assert_eq!(
+                targets,
+                &BTreeSet::from([("conv-bob".to_owned(), "user-bob".to_owned())])
+            );
+        }
+
+        for session in [
+            &bot,
+            &w_child,
+            &w_child_2,
+            &w_unwatched,
+            &w_archived,
+            &s_unrelated,
+        ] {
+            owner.runs.lock().await.preparing.remove(session);
+        }
         retire(&host).await;
         h.finish(mock).await;
     }
