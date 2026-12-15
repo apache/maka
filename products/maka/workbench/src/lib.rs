@@ -1500,4 +1500,79 @@ mod tests {
             .unwrap();
         app.wait_for("text:/^Dec 12[^0-9]*00:30$/").unwrap();
     }
+
+    #[test]
+    fn reply_footer_timestamps_render_for_assistant_and_bot_without_duplicates() {
+        use nsh_core::platform::{Environment, HourCycle, Idiom, LocaleSettings, Os, TimeZone};
+        use std::time::{Duration, SystemTime};
+
+        let dec_12_2000z = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_105_600);
+        let mut locale_settings = LocaleSettings::default();
+        locale_settings.time_zone = TimeZone::UTC;
+        locale_settings.hour_cycle = HourCycle::H23;
+        let mut app = start_export_fixture(
+            "reply-footer-timestamp.tsx",
+            (800.0, 1200.0),
+            Some(nsh_engine::Clock::manual(dec_12_2000z)),
+            Environment {
+                os: Os::MacOs,
+                idiom: Idiom::Desktop,
+                locale_settings,
+                ..Environment::default()
+            },
+        );
+
+        // Regular desktop assistant reply shows its timestamp after footer actions.
+        app.wait_for("text:Desktop assistant answer").unwrap();
+        app.wait_for("text:19:30").unwrap();
+        assert!(
+            !app.screen().matches("text:19:30 >> nth=1").unwrap(),
+            "desktop assistant timestamp should appear once"
+        );
+
+        // quickDetails joins timestamp and reply details cleanly without extra separators.
+        app.wait_for("text:19:31 · quick-model · 1.2s").unwrap();
+
+        // Compact assistant reply keeps CompactReplyFooter as the single timestamp source.
+        app.wait_for("text:19:32").unwrap();
+        assert!(
+            !app.screen().matches("text:19:32 >> nth=1").unwrap(),
+            "compact assistant reply must not render duplicate timestamps"
+        );
+
+        // Streaming live assistant row does not prematurely display a timestamp even when actionRow is open.
+        app.wait_for("text:Streaming assistant answer").unwrap();
+        assert!(
+            !app.screen().matches("text:19:33").unwrap(),
+            "streaming assistant row must not display a footer timestamp before completion"
+        );
+
+        // Invalid timestamp with quickDetails renders details cleanly with no leading separator.
+        app.wait_for("text:only-model").unwrap();
+
+        // Regular desktop BotReply: text, attachment-only, choices-only show timestamps; empty message hides it.
+        app.wait_for("text:19:34").unwrap();
+        app.wait_for("text:19:35").unwrap();
+        app.wait_for("text:19:36").unwrap();
+        assert!(
+            !app.screen().matches("text:19:37").unwrap(),
+            "empty BotReply must not render a footer timestamp"
+        );
+        // Copy buttons exist for desktop assistant (1), compact assistant (1), bot text (1), bot choice (1),
+        // bot invalid-ts text (1), and compact bot (1) = 6 total; attachment-only BotReply must NOT add one.
+        app.wait_for("role:button[Copy message] >> nth=5").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Copy message] >> nth=6")
+                .unwrap(),
+            "attachment-only BotReply must not expose Copy message action"
+        );
+
+        // Compact BotReply keeps CompactReplyFooter as the single timestamp source.
+        app.wait_for("text:19:38 · 0.5s · bot-model").unwrap();
+        assert!(
+            !app.screen().matches("text:/19:38/ >> nth=1").unwrap(),
+            "compact BotReply must not render duplicate timestamps"
+        );
+    }
 }

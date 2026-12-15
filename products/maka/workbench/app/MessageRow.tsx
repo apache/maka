@@ -18,6 +18,7 @@
  */
 
 import { messageDateTime, messageTime } from './localDayClock';
+import { isValidMessageTimestamp } from './messageTimeCore';
 import { tr } from './locale';
 import { CompactionDivider, NoteDivider } from './CompactionDivider';
 import { cleanup, computed, effect, inputAction, signal, Text, View } from 'nsh';
@@ -46,6 +47,7 @@ import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
 import { replyDetails, replyMetrics } from './replyDetails';
+import { formatReplyFooterMeta, shouldShowReplyFooterTimestamp } from './replyFooterCore';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { UserMessageBody } from './UserMessageBody';
 import {
@@ -613,8 +615,23 @@ export function MessageRow({
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
         const timestamp = () => {
           const value = row().timestamp;
-          return typeof value === 'number' ? messageTime(value) : '';
+          return isValidMessageTimestamp(value) ? messageTime(value) : '';
         };
+        const timestampTooltip = () => {
+          const value = row().timestamp;
+          return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
+        };
+        const showReplyTimestamp = () =>
+          shouldShowReplyFooterTimestamp({
+            replyActions: replyActions(),
+            quickDetails: quickDetails(),
+            compactFinalFooter: Boolean(compactChat && replyActions() && finalActions),
+          }) && Boolean(timestamp());
+        const replyFooterText = () =>
+          formatReplyFooterMeta([
+            showReplyTimestamp() ? timestamp() : '',
+            quickDetails() ? replyDetails(row()) : '',
+          ]);
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
@@ -897,9 +914,14 @@ export function MessageRow({
                                   onPress={toggleSource()}
                                 />
                               </If>
-                              <If when={quickDetails()}>
-                                <Text style={{ color: C.muted, ...captionTextStyle }}>
-                                  {replyDetails(row())}
+                              <If when={replyFooterText()}>
+                                <Text
+                                  tooltip={textTooltip(() =>
+                                    showReplyTimestamp() ? timestampTooltip() : undefined,
+                                  )}
+                                  style={{ color: C.muted, ...menuDetailTextStyle }}
+                                >
+                                  {replyFooterText()}
                                 </Text>
                               </If>
                             </View>
@@ -1144,12 +1166,7 @@ export function MessageRow({
                     >
                       <If when={timestamp()}>
                         <Text
-                          tooltip={textTooltip(() => {
-                            const value = row().timestamp;
-                            return typeof value === 'number' && Number.isFinite(value)
-                              ? messageDateTime(value)
-                              : undefined;
-                          })}
+                          tooltip={textTooltip(timestampTooltip)}
                           style={{ color: C.muted, ...menuDetailTextStyle }}
                         >
                           {timestamp()}

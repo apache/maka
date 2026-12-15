@@ -31,8 +31,11 @@ import { ThemeCard } from './ThemeCard';
 import { botPartPrefix } from './botTranscriptCore';
 import type { BotTranscriptMessage } from './botTranscript';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
+import { messageDateTime, messageTime } from './localDayClock';
 import { tr } from './locale';
+import { isValidMessageTimestamp } from './messageTimeCore';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
+import { botReplyFooterVisibility } from './replyFooterCore';
 import type { replyMetrics } from './replyDetails';
 import { Icon } from './Icon';
 export { BotWorking } from './BotWorking';
@@ -61,9 +64,11 @@ import {
   chatBodyTextStyle,
   floatingStyle,
   isTouchIdiom,
+  menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
+  textTooltip,
 } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
@@ -117,6 +122,23 @@ export function BotReply(props: {
           const segments = computed(() => splitSpecMarkdown(message().text));
           const plainText = () => formatBotMessagePlainText(message());
           const hasText = () => isBotMessageExportable(message());
+          const hasAttachments = () =>
+            Boolean(props.sessionId && (message().attachments?.length ?? 0) > 0);
+          const timestamp = () => {
+            const value = message().at;
+            return isValidMessageTimestamp(value) ? messageTime(value) : '';
+          };
+          const timestampTooltip = () => {
+            const value = message().at;
+            return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
+          };
+          const footer = () =>
+            botReplyFooterVisibility({
+              hasText: hasText(),
+              hasAttachments: hasAttachments(),
+              hasDiscoveryAction: Boolean(message().discovery && props.openInvestigation),
+              hasTimestamp: Boolean(timestamp()),
+            });
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
           const selectionId = () => botSelectionId(message().sequence);
@@ -520,7 +542,7 @@ export function BotReply(props: {
               <If
                 when={props.metrics}
                 else={
-                  <If when={hasText()}>
+                  <If when={footer().showFooter}>
                     <View
                       class={
                         platform.idiom === 'terminal' || isTouchIdiom()
@@ -529,16 +551,24 @@ export function BotReply(props: {
                       }
                       style={{
                         flexDirection: 'row',
+                        flexWrap: 'wrap',
+                        width: '100%',
                         alignItems: 'center',
                         gap: 4,
-                        marginLeft: compactCopyInset,
+                        minWidth: 0,
+                        marginLeft:
+                          platform.idiom === 'terminal' || !footer().usesCompactActionInset
+                            ? 0
+                            : compactCopyInset,
                       }}
                     >
-                      <LocalMessageCopy text={plainText} />
-                      <If when={showExportButton()}>
+                      <If when={footer().showActions}>
+                        <LocalMessageCopy text={plainText} />
+                      </If>
+                      <If when={footer().showActions && showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
-                      <If when={!!props.quote}>
+                      <If when={footer().showActions && !!props.quote}>
                         <IconButton
                           compact
                           label={quoteLabel()}
@@ -547,7 +577,7 @@ export function BotReply(props: {
                           {...quotePress}
                         />
                       </If>
-                      <If when={!!props.askBeside}>
+                      <If when={footer().showActions && !!props.askBeside}>
                         <IconButton
                           compact
                           label={askLabel()}
@@ -555,6 +585,14 @@ export function BotReply(props: {
                           focusable={selection.current()?.trim() ? false : undefined}
                           {...askPress}
                         />
+                      </If>
+                      <If when={footer().showTimestamp}>
+                        <Text
+                          tooltip={textTooltip(timestampTooltip)}
+                          style={{ color: C.muted, ...menuDetailTextStyle }}
+                        >
+                          {timestamp()}
+                        </Text>
                       </If>
                     </View>
                   </If>

@@ -73,8 +73,12 @@ let cachedRefAt = Number.NaN;
 let cachedRefZone = '';
 let cachedRefKey = '';
 
+export function isValidMessageTimestamp(at: unknown): at is number {
+  return typeof at === 'number' && Number.isFinite(at) && Math.abs(at) <= MAX_DATE_MS;
+}
+
 function isValidTimestamp(at: number): boolean {
-  return Number.isFinite(at) && Math.abs(at) <= MAX_DATE_MS;
+  return isValidMessageTimestamp(at);
 }
 
 function zoneCacheKey(timeZone?: string): string {
