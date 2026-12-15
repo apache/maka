@@ -54,6 +54,7 @@ pub(crate) use sql::{
 };
 pub(crate) use sql::{
     capture_at, captured_tool_call, check_bytes, source_content_at, sources_at, validate_cut,
+    validate_cut_resolved,
 };
 
 pub use maka_agent_facts::history_snapshot::HistoryCut;
