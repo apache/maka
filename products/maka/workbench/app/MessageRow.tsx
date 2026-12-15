@@ -612,10 +612,10 @@ export function MessageRow({
         const compact = () => thinking() || isTool();
         const user = () => row().role === 'user';
         const summary = () => `${tr('Thinking')}${preview() ? ` · ${preview()}` : ''}`;
-        const timestamp = () => {
+        const timestamp = computed(() => {
           const value = row().timestamp;
           return isValidMessageTimestamp(value) ? messageTime(value) : '';
-        };
+        });
         const timestampTooltip = () => {
           const value = row().timestamp;
           return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
@@ -623,11 +623,12 @@ export function MessageRow({
         const showReplyTimestamp = () =>
           !(compactChat && replyActions() && finalActions) &&
           (replyActions() || quickDetails()) &&
-          Boolean(timestamp());
-        const replyFooterText = () =>
+          isValidMessageTimestamp(row().timestamp);
+        const replyFooterText = computed(() =>
           [showReplyTimestamp() ? timestamp() : '', quickDetails() ? replyDetails(row()) : '']
             .filter(Boolean)
-            .join(' · ');
+            .join(' · '),
+        );
         // On the desktop a message's actions show while the pointer is on it or
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();

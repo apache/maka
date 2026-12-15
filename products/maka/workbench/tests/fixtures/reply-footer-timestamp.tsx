@@ -58,6 +58,7 @@ mount(() => {
     replyInfo: {
       modelId: 'quick-model',
       durationMs: 1200,
+      usage: {},
     },
     attachments: [],
   });
@@ -95,6 +96,8 @@ mount(() => {
     timestamp: Number.NaN,
     replyInfo: {
       modelId: 'only-model',
+      durationMs: 800,
+      usage: {},
     },
     attachments: [],
   });
@@ -109,11 +112,12 @@ mount(() => {
     replyInfo: {
       modelId: 'local-model',
       durationMs: 400,
+      usage: {},
     },
     attachments: [],
   });
 
-  const desktopBotMessages: BotTranscriptMessage[] = [
+  const botText: BotTranscriptMessage[] = [
     {
       sequence: 1,
       messageId: 'b-text',
@@ -122,6 +126,9 @@ mount(() => {
       turnId: 't1',
       text: 'Bot text reply',
     },
+  ];
+
+  const botAttachmentOnly: BotTranscriptMessage[] = [
     {
       sequence: 2,
       messageId: 'b-attachment',
@@ -132,13 +139,16 @@ mount(() => {
       attachments: [
         {
           id: 'att-1',
-          kind: 'file',
+          kind: 'pdf',
           name: 'report.pdf',
           mimeType: 'application/pdf',
-          sizeBytes: 128,
+          bytes: 128,
         },
       ],
     },
+  ];
+
+  const botChoicesOnly: BotTranscriptMessage[] = [
     {
       sequence: 3,
       messageId: 'b-choice',
@@ -147,146 +157,237 @@ mount(() => {
       turnId: 't3',
       text: '',
       choices: {
-        promptId: 'p1',
-        title: 'Pick one',
+        id: 'p1',
+        prompt: 'Pick one',
         mode: 'single',
-        options: [{ id: 'o1', label: 'Option A' }],
+        options: [
+          { id: 'o1', label: 'Option A' },
+          { id: 'o2', label: 'Option B' },
+        ],
       },
     },
+  ];
+
+  const botDiscoveryOnly: BotTranscriptMessage[] = [
     {
       sequence: 4,
+      messageId: 'b-discovery',
+      index: 0,
+      at: ts(19, 40),
+      turnId: 't4',
+      text: '',
+      discovery: {
+        recordId: 'rec-1',
+        workerSessionId: 'worker-1',
+        workerTurnId: 'wt-1',
+      },
+    },
+  ];
+
+  const botEmpty: BotTranscriptMessage[] = [
+    {
+      sequence: 5,
       messageId: 'b-empty',
       index: 0,
       at: ts(19, 37),
-      turnId: 't4',
+      turnId: 't5',
       text: '   ',
     },
+  ];
+
+  const botInvalidTs: BotTranscriptMessage[] = [
     {
-      sequence: 5,
+      sequence: 6,
       messageId: 'b-invalid-ts',
       index: 0,
       at: Number.NaN,
-      turnId: 't5',
+      turnId: 't6',
       text: 'Bot invalid timestamp reply',
     },
   ];
 
   const compactBotMessages: BotTranscriptMessage[] = [
     {
-      sequence: 6,
+      sequence: 7,
       messageId: 'b-compact',
       index: 0,
       at: ts(19, 38),
-      turnId: 't6',
+      turnId: 't7',
       text: 'Compact bot reply',
     },
   ];
 
   return (
     <HostProvider value={host}>
-      <View style={{ padding: 12, gap: 8, width: 720 }}>
-        <MessageRow
-          item={desktopAssistant}
-          ownerKey={() => 'a-desktop'}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-          finalActions={(row, ownerKey, menu, selection, exporter) => (
-            <FinalActions
-              row={row}
-              ownerKey={ownerKey}
-              sessionId="s1"
-              through={() => 10}
-              menu={menu}
-              selection={selection}
-              exporter={exporter}
-            />
-          )}
-        />
-        <MessageRow
-          item={quickDetailsAssistant}
-          ownerKey={() => 'a-quick'}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-        />
-        <MessageRow
-          item={compactAssistant}
-          ownerKey={() => 'a-compact'}
-          compactChat
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-          finalActions={(row, ownerKey, menu, selection, exporter) => (
-            <FinalActions
-              compact
-              row={row}
-              ownerKey={ownerKey}
-              sessionId="s1"
-              through={() => 10}
-              menu={menu}
-              selection={selection}
-              exporter={exporter}
-            />
-          )}
-        />
-        <MessageRow
-          item={streamingAssistant}
-          ownerKey={() => 'a-streaming'}
-          hasSources={() => true}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-        />
-        <MessageRow
-          item={invalidTsQuickDetails}
-          ownerKey={() => 'a-invalid-ts'}
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-        />
-        <MessageRow
-          item={localQuickAssistant}
-          ownerKey={() => 'a-local-quick'}
-          compactChat
-          localQuickReply
-          sessionId="s1"
-          through={() => 10}
-          previewImage={() => {}}
-          openLink={async () => {}}
-          userScroll={() => {}}
-          toolMaxHeight={() => 400}
-        />
-        <BotReply
-          messages={() => desktopBotMessages}
-          sessionId="s1"
-          quote={() => true}
-          askBeside={() => true}
-          openLink={async () => {}}
-          userScroll={() => {}}
-        />
-        <BotReply
-          messages={() => compactBotMessages}
-          sessionId="s1"
-          metrics={() => ({ name: 'bot-model', elapsed: 500 })}
-          openLink={async () => {}}
-          userScroll={() => {}}
-        />
+      <View style={{ padding: 12, gap: 6, width: 720 }}>
+        <View testID="msg-desktop">
+          <MessageRow
+            item={desktopAssistant}
+            ownerKey={() => 'a-desktop'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+            finalActions={(row, ownerKey, menu, selection, exporter) => (
+              <FinalActions
+                row={row}
+                ownerKey={ownerKey}
+                sessionId="s1"
+                through={() => 10}
+                menu={menu}
+                selection={selection}
+                exporter={exporter}
+              />
+            )}
+          />
+        </View>
+        <View testID="msg-quick">
+          <MessageRow
+            item={quickDetailsAssistant}
+            ownerKey={() => 'a-quick'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+          />
+        </View>
+        <View testID="msg-compact">
+          <MessageRow
+            item={compactAssistant}
+            ownerKey={() => 'a-compact'}
+            compactChat
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+            finalActions={(row, ownerKey, menu, selection, exporter) => (
+              <FinalActions
+                compact
+                row={row}
+                ownerKey={ownerKey}
+                sessionId="s1"
+                through={() => 10}
+                menu={menu}
+                selection={selection}
+                exporter={exporter}
+              />
+            )}
+          />
+        </View>
+        <View testID="msg-streaming">
+          <MessageRow
+            item={streamingAssistant}
+            ownerKey={() => 'a-streaming'}
+            hasSources={() => true}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+          />
+        </View>
+        <View testID="msg-invalid-ts">
+          <MessageRow
+            item={invalidTsQuickDetails}
+            ownerKey={() => 'a-invalid-ts'}
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+          />
+        </View>
+        <View testID="msg-local-quick">
+          <MessageRow
+            item={localQuickAssistant}
+            ownerKey={() => 'a-local-quick'}
+            compactChat
+            localQuickReply
+            sessionId="s1"
+            through={() => 10}
+            previewImage={() => {}}
+            openLink={async () => {}}
+            userScroll={() => {}}
+            toolMaxHeight={() => 400}
+          />
+        </View>
+        <View testID="bot-text">
+          <BotReply
+            messages={() => botText}
+            sessionId="s1"
+            quote={() => true}
+            askBeside={() => true}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
+        <View testID="bot-attachment">
+          <BotReply
+            messages={() => botAttachmentOnly}
+            sessionId="s1"
+            quote={() => true}
+            askBeside={() => true}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
+        <View testID="bot-choice">
+          <BotReply
+            messages={() => botChoicesOnly}
+            sessionId="s1"
+            quote={() => true}
+            askBeside={() => true}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
+        <View testID="bot-discovery">
+          <BotReply
+            messages={() => botDiscoveryOnly}
+            sessionId="s1"
+            quote={() => true}
+            askBeside={() => true}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
+        <View testID="bot-empty">
+          <BotReply
+            messages={() => botEmpty}
+            sessionId="s1"
+            quote={() => true}
+            askBeside={() => true}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
+        <View testID="bot-invalid-ts">
+          <BotReply
+            messages={() => botInvalidTs}
+            sessionId="s1"
+            quote={() => true}
+            askBeside={() => true}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
+        <View testID="bot-compact">
+          <BotReply
+            messages={() => compactBotMessages}
+            sessionId="s1"
+            metrics={() => ({ name: 'bot-model', elapsed: 500 })}
+            openLink={async () => {}}
+            userScroll={() => {}}
+          />
+        </View>
       </View>
     </HostProvider>
   );

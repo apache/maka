@@ -124,15 +124,15 @@ export function BotReply(props: {
           const hasAttachments = () =>
             Boolean(props.sessionId && (message().attachments?.length ?? 0) > 0);
           const hasContent = () => hasText() || hasAttachments() || Boolean(message().discovery);
-          const timestamp = () => {
+          const timestamp = computed(() => {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageTime(value) : '';
-          };
+          });
           const timestampTooltip = () => {
             const value = message().at;
             return isValidMessageTimestamp(value) ? messageDateTime(value) : undefined;
           };
-          const showTimestamp = () => hasContent() && Boolean(timestamp());
+          const showTimestamp = () => hasContent() && isValidMessageTimestamp(message().at);
           const showFooter = () => hasText() || showTimestamp();
           const canExport = () => isMessageExportSupported() && hasText();
           const showExportButton = () => canExport() && !props.multiSelect?.active();
@@ -558,7 +558,7 @@ export function BotReply(props: {
                       <If when={hasText()}>
                         <LocalMessageCopy text={plainText} />
                       </If>
-                      <If when={hasText() && showExportButton()}>
+                      <If when={showExportButton()}>
                         <MessageExportButton compact exporter={exporter} />
                       </If>
                       <If when={hasText() && !!props.quote}>
