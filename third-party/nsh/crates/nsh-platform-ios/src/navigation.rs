@@ -3615,10 +3615,11 @@ fn dismiss_settled(
     if let Some(moving) = transition_at(&controller)
         && let Some(coordinator) = moving.transitionCoordinator()
     {
-        let pending = Cell::new(Some((controller.clone(), done.clone())));
+        let pending = Rc::new(Cell::new(Some((controller.clone(), done.clone()))));
+        let on_completion = pending.clone();
         let wait = RcBlock::new(
             move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-                let Some((controller, done)) = pending.take() else {
+                let Some((controller, done)) = on_completion.take() else {
                     return;
                 };
                 let mtm = controller.mtm();
@@ -3633,8 +3634,10 @@ fn dismiss_settled(
                 });
             },
         );
-        // Refused when the transition is already ending.
-        if coordinator.animateAlongsideTransition_completion(None, Some(&wait)) {
+        // UIKit can call the completion even when it returns false.
+        if coordinator.animateAlongsideTransition_completion(None, Some(&wait))
+            || pending.take().is_none()
+        {
             controller.ivars().deferred.set(true);
             return;
         }
