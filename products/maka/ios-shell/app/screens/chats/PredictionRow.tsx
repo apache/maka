@@ -17,7 +17,20 @@
  * under the License.
  */
 
-import { cleanup, effect, lifecycle, signal, Text, token, untracked, View } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  lifecycle,
+  reduceMotion,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+} from 'nsh';
+import { STREAM_TOKENS } from '../../../../workbench/app/streamPacing';
 import {
   createPredictionController,
   predictionTrigger,
@@ -109,6 +122,14 @@ export function PredictionRow(props: {
           prediction.presentation.dismiss(value.sourceTurnId);
           if (insert) props.insert(value.text);
         };
+        const riseProgress = createAnimatedValue(reduceMotion() ? 1 : 0);
+        if (!reduceMotion()) {
+          void riseProgress.timing(1, {
+            duration: STREAM_TOKENS.rise.durationMs,
+            easing: Easing.bezier(0, 0, 0.2, 1),
+          });
+        }
+        cleanup(() => riseProgress.stop());
         return (
           <View
             style={{
@@ -116,6 +137,15 @@ export function PredictionRow(props: {
               flexDirection: 'row',
               alignItems: 'center',
               marginBottom: 6,
+              opacity: riseProgress,
+              transform: [
+                {
+                  translateY: riseProgress.interpolate({
+                    inputRange: [0, 1],
+                    outputRange: [2, 0],
+                  }),
+                },
+              ],
             }}
           >
             <Button

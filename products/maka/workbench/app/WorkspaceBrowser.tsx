@@ -18,7 +18,7 @@
  */
 
 import { delayed } from './delayed';
-import { LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
+import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } from './Loading';
 import {
   Button,
   radius,
@@ -92,11 +92,14 @@ import { scopeRoot } from './rootClient';
 import {
   buildSessionSubtitle,
   collectMultiComputerBotWorkers,
+  collectMultiComputerUnreadTargets,
+  collectRemoteProjectUnreadTargets,
   hasAnyBotUnread,
   isAnyBotSelected,
   isRemoteRowKey,
   mergeMultiComputerSidebar,
   remoteRowKey,
+  type FleetMarkReadTarget,
   type MultiComputerBotWorker,
   type UnifiedSessionEntry,
   type UnifiedSidebarGroup,
@@ -399,13 +402,54 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
     return { sessions, bot: null, count: sessions.length };
   });
+  const multiComputerUnread = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) return null;
+    return collectMultiComputerUnreadTargets({
+      localRootId: fleet.localRootId,
+      localUnread: unreadSummary(),
+      roots: fleet.roots(),
+      remoteUnreadRows: fleet.catalog.unreadSessions?.() ?? [],
+      botStates: fleet.catalog.botStates(),
+      computerFilter: fleet.computerFilter(),
+    });
+  });
+  const hasLocalSurface = () => !props.fleet || props.fleet.localRootId !== null;
+  const isMarkingRead = () =>
+    Boolean(props.markingRead?.()) || Boolean(props.fleet?.markingRead?.());
   const canMarkAllRead = () => {
+    const plan = multiComputerUnread();
+    if (plan && props.fleet?.markReadTargets) {
+      if (plan.includeLocal) {
+        if (props.markAllRead && props.unreadReady && !props.unreadReady()) return false;
+        if (!props.markAllRead) {
+          return (props.fleet.catalog.unreadReady?.() ?? true) && plan.remoteTargets.length > 0;
+        }
+      }
+      if (!(props.fleet.catalog.unreadReady?.() ?? true)) return false;
+      return plan.hasAny;
+    }
     if (!props.markAllRead) return false;
     if (props.unreadReady && !props.unreadReady()) return false;
     const summary = unreadSummary();
     return (
       summary.bot !== null || summary.sessions.some((session) => Boolean(session.tailMessageId))
     );
+  };
+  const handleMarkAllRead = () => {
+    const plan = multiComputerUnread();
+    if (plan && props.fleet?.markReadTargets) {
+      if (plan.includeLocal && (plan.localSessions.length > 0 || plan.localBot !== null)) {
+        props.markAllRead?.();
+      }
+      if (plan.remoteTargets.length > 0 || plan.remoteRootIds.length > 0) {
+        void props.fleet.markReadTargets(plan.remoteTargets, {
+          expandUnreadRoots: plan.remoteRootIds,
+        });
+      }
+      return;
+    }
+    props.markAllRead?.();
   };
   const sortMode = (): SidebarSortMode =>
     platform.idiom !== 'terminal' && browser.filter() === 'all'
@@ -437,6 +481,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     for (const session of unreadSummary().sessions) {
       if (!session.archived && session.hasUnread) ids.add(session.id);
+    }
+    const fleet = props.fleet;
+    if (fleet) {
+      for (const row of fleet.catalog.merged().rows) {
+        if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
+      }
     }
     return ids;
   });
@@ -782,6 +832,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   });
   const groups = computed(() => unifiedSidebar().groups);
   const entriesByKey = computed(() => unifiedSidebar().entriesByKey);
+  const remoteUnreadInGroup = (group: UnifiedSidebarGroup): FleetMarkReadTarget[] => {
+    const targets: FleetMarkReadTarget[] = [];
+    const entries = entriesByKey();
+    for (const id of group.sessions) {
+      if (!isRemoteRowKey(id)) continue;
+      const entry = entries.get(id);
+      if (
+        !entry ||
+        entry.isLocal ||
+        entry.mirrored ||
+        !entry.root?.connected ||
+        entry.session.archived ||
+        !entry.session.hasUnread ||
+        !entry.session.tailMessageId
+      ) {
+        continue;
+      }
+      targets.push({
+        kind: 'session',
+        rootId: entry.ref.rootId,
+        sessionId: entry.ref.sessionId,
+      });
+    }
+    return targets;
+  };
   const nestedRows = computed(() => new Set(groups().flatMap((group) => [...group.nested])));
   const pinnedRows = computed(
     () => new Set(groups().find((group) => group.pinned)?.sessions ?? []),
@@ -1779,8 +1854,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <Button
               accessibilityLabel={tr('Mark all as read')}
               tooltip={textTooltip(() => tr('Mark all as read'))}
-              disabled={props.connectionLost() || Boolean(props.markingRead?.())}
-              onPress={() => props.markAllRead?.()}
+              disabled={
+                isMarkingRead() ||
+                ((multiComputerUnread()?.includeLocal ?? true) && props.connectionLost())
+              }
+              onPress={handleMarkAllRead}
               style={{
                 width: 28,
                 height: 28,
@@ -1793,10 +1871,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <If
-                when={Boolean(props.markingRead?.())}
-                else={<Icon name="doneAll" size={15} color={C.muted} />}
-              >
+              <If when={isMarkingRead()} else={<Icon name="doneAll" size={15} color={C.muted} />}>
                 <LoadingIndicator size={12} label={tr('Mark all as read')} />
               </If>
             </Button>
@@ -2410,13 +2485,39 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     const afterGroupsSection = () =>
                       rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
                     const groupUnread = () =>
-                      projectUnreadSessions(group(), [
+                      hasLocalSurface()
+                        ? projectUnreadSessions(group(), [
+                            ...unreadSummary().sessions,
+                            ...sessionsById().values(),
+                          ])
+                        : [];
+                    const groupRemoteUnread = (): FleetMarkReadTarget[] => {
+                      if (hasLocalSurface()) return [];
+                      const targets = remoteUnreadInGroup(group());
+                      const activeRootId = props.fleet?.activeRootId() ?? null;
+                      if (!activeRootId || !isFleetRootConnected(activeRootId)) return targets;
+                      const seen = new Set(
+                        targets.map((target) => `${target.rootId}\0${target.sessionId}`),
+                      );
+                      for (const session of projectUnreadSessions(group(), [
                         ...unreadSummary().sessions,
                         ...sessionsById().values(),
-                      ]);
+                      ])) {
+                        const key = `${activeRootId}\0${session.id}`;
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        targets.push({
+                          kind: 'session',
+                          rootId: activeRootId,
+                          sessionId: session.id,
+                        });
+                      }
+                      return targets;
+                    };
                     const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                     const canMarkRead = () =>
-                      Boolean(props.markSessionsRead) && groupUnread().length > 0;
+                      (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
+                      (Boolean(props.fleet?.markReadTargets) && groupRemoteUnread().length > 0);
                     const customDropHovered = () => hoveredCustomGroupId() === customId;
                     const currentGroupObj = () =>
                       browser.sessionGroups().find((item) => item.id === customId) ?? null;
@@ -2497,11 +2598,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           name={group().name}
                           canMarkRead={canMarkRead()}
                           markReadDisabled={
-                            props.connectionLost() || Boolean(props.markingRead?.())
+                            isMarkingRead() || (groupUnread().length > 0 && props.connectionLost())
                           }
                           onMarkRead={() => {
-                            const targets = groupUnread();
-                            if (targets.length > 0) props.markSessionsRead?.(targets);
+                            const localTargets = groupUnread();
+                            const remoteTargets = groupRemoteUnread();
+                            if (localTargets.length > 0) props.markSessionsRead?.(localTargets);
+                            if (remoteTargets.length > 0) {
+                              void props.fleet?.markReadTargets?.(remoteTargets);
+                            }
                           }}
                           onRename={() => {
                             const target = currentGroupObj();
@@ -2578,16 +2683,29 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   const canRemove = () =>
                     projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
                   const groupUnread = () =>
-                    projectUnreadSessions(group(), [
-                      ...unreadSummary().sessions,
-                      ...sessionsById().values(),
-                    ]);
+                    hasLocalSurface()
+                      ? projectUnreadSessions(group(), [
+                          ...unreadSummary().sessions,
+                          ...sessionsById().values(),
+                        ])
+                      : [];
+                  const groupRemoteUnread = () => {
+                    const fleet = props.fleet;
+                    if (!fleet) return [];
+                    return collectRemoteProjectUnreadTargets({
+                      group: group(),
+                      localRootId: fleet.localRootId,
+                      roots: fleet.roots(),
+                      remoteRows: fleet.catalog.merged().rows,
+                      botStates: fleet.catalog.botStates(),
+                    });
+                  };
                   const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                   const canMarkRead = () =>
                     projectRow() &&
                     browser.filter() === 'all' &&
-                    Boolean(props.markSessionsRead) &&
-                    groupUnread().length > 0;
+                    ((Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
+                      (Boolean(props.fleet?.markReadTargets) && groupRemoteUnread().length > 0));
                   const hasMenu = () =>
                     projectRow() && (canCreate() || canMarkRead() || canRename() || canRemove());
                   const dropId = `drop:group:${group().key}`;
@@ -2874,7 +2992,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       disabled={
                         !hasMenu() ||
                         props.switching() ||
-                        props.connectionLost() ||
+                        (!group().remoteOnly && props.connectionLost()) ||
                         Boolean(props.projectActionBusy?.())
                       }
                       offset={4}
@@ -2886,7 +3004,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         name={group().name}
                         canCreate={canCreate()}
                         canMarkRead={canMarkRead()}
-                        markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
+                        markReadDisabled={
+                          isMarkingRead() || (groupUnread().length > 0 && props.connectionLost())
+                        }
                         canRename={canRename()}
                         canRemove={canRemove()}
                         removeConfirms={
@@ -2910,8 +3030,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           }
                         }}
                         onMarkRead={() => {
-                          const targets = groupUnread();
-                          if (targets.length > 0) props.markSessionsRead?.(targets);
+                          const localTargets = groupUnread();
+                          const remoteTargets = groupRemoteUnread();
+                          if (localTargets.length > 0) props.markSessionsRead?.(localTargets);
+                          if (remoteTargets.length > 0) {
+                            void props.fleet?.markReadTargets?.(remoteTargets);
+                          }
                         }}
                         onRename={() => {
                           const project = group().project;
@@ -2957,6 +3081,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       <SessionMenuItems
                         session={sessionActionTarget(remoteEntry.session)}
                         select={(action) => openRemoteSessionAction(remoteEntry, action)}
+                        onMarkRead={
+                          props.fleet?.markReadTargets &&
+                          canActRemote() &&
+                          remoteEntry.session.hasUnread &&
+                          !remoteEntry.session.archived &&
+                          remoteEntry.session.tailMessageId
+                            ? () =>
+                                void props.fleet?.markReadTargets?.([
+                                  {
+                                    kind: 'session',
+                                    rootId: remoteEntry.ref.rootId,
+                                    sessionId: remoteEntry.ref.sessionId,
+                                  },
+                                ])
+                            : undefined
+                        }
+                        markReadDisabled={isMarkingRead()}
                         onMoveToGroup={
                           canMoveWebActive && platform.idiom !== 'terminal'
                             ? () =>
@@ -2994,7 +3135,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           ? () => props.markSessionsRead?.([current])
                           : undefined
                       }
-                      markReadDisabled={props.connectionLost() || Boolean(props.markingRead?.())}
+                      markReadDisabled={props.connectionLost() || isMarkingRead()}
                       onMoveToGroup={
                         platform.idiom !== 'terminal' &&
                         !current.archived &&
@@ -3099,14 +3240,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const current = () => highlightedId() === key();
                 const updatedAt = () => session()?.updatedAt;
                 const lane = () =>
-                  activityKnown() &&
-                  (session()?.activity === 'working' || session()?.hasActiveChildren)
-                    ? 'working'
-                    : session()?.hasUnread
-                      ? 'unread'
-                      : !isBubble() && isValidRelativeTimestamp(updatedAt())
-                        ? 'time'
-                        : null;
+                  activityKnown() && session()?.activity === 'waiting'
+                    ? 'waiting'
+                    : activityKnown() &&
+                        (session()?.activity === 'working' || session()?.hasActiveChildren)
+                      ? 'working'
+                      : session()?.hasUnread
+                        ? 'unread'
+                        : !isBubble() && isValidRelativeTimestamp(updatedAt())
+                          ? 'time'
+                          : null;
                 const nestedOffset = () => (inProject() ? projectIndent : 0);
                 const row = (
                   <View
@@ -3176,16 +3319,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
                       >
                         <Button
-                          accessibilityLabel={
-                            isRemote() && entry()?.root
-                              ? tr('{title} on {computer}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                  computer: entry()!.root!.name,
-                                })
-                              : tr('Open conversation {title}', {
-                                  title: session()?.title || tr('Untitled conversation'),
-                                })
-                          }
+                          accessibilityLabel={(() => {
+                            const base =
+                              isRemote() && entry()?.root
+                                ? tr('{title} on {computer}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                    computer: entry()!.root!.name,
+                                  })
+                                : tr('Open conversation {title}', {
+                                    title: session()?.title || tr('Untitled conversation'),
+                                  });
+                            const activeLane = lane();
+                            if (activeLane === 'waiting')
+                              return `${base} · ${sessionStatusCaption.waiting}`;
+                            if (activeLane === 'working')
+                              return `${base} · ${sessionStatusCaption.working}`;
+                            return base;
+                          })()}
                           disabled={!session()}
                           selected={highlightedId() === key()}
                           tooltip={
@@ -3412,7 +3562,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               ]}
                             >
                               <If
-                                when={lane() === 'working'}
+                                when={lane() === 'working' || lane() === 'waiting'}
                                 else={
                                   <View
                                     style={{
@@ -3424,7 +3574,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                   />
                                 }
                               >
-                                <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                                <AgentLoader
+                                  state={() => (lane() === 'waiting' ? 'waiting' : 'working')}
+                                  size={14}
+                                  surface={() => C.chrome}
+                                  nudgeY={0}
+                                />
                               </If>
                             </View>
                           }
