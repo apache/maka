@@ -30,6 +30,48 @@ const { code } = transformSync(readFileSync(file, 'utf8'), { loader: 'ts', forma
 const run = compileFunction(code, ['module', 'require', 'crypto']);
 const request = (id) => ({ location: { kind: 'remote', source: { kind: 'artifact', id } } });
 
+function signal(value) {
+  const read = () => value;
+  read.set = (next) => {
+    value = next;
+  };
+  read.update = (fn) => read.set(fn(value));
+  return read;
+}
+
+test('Quick Look ignores a rejection after unmount', async (t) => {
+  const modal = new URL('../screens/chats/AttachmentPreviewModal.tsx', file);
+  const { code } = transformSync(readFileSync(modal, 'utf8'), { loader: 'tsx', format: 'cjs' });
+  const pending = Promise.withResolvers();
+  const dispose = t.mock.fn();
+  const warn = t.mock.fn();
+  let unmount;
+  const modules = {
+    nsh: {
+      signal,
+      effect: (fn) => fn(),
+      cleanup: (fn) => {
+        unmount = fn;
+      },
+    },
+  };
+  const mod = { exports: {} };
+  compileFunction(code, ['module', 'require', 'console'])(mod, (name) => modules[name], { warn });
+  const { action, quickLook } = mod.exports.createPreviewActions(
+    () => 'blob:report',
+    () => ({ present: () => pending.promise, dispose }),
+  );
+  const presenting = quickLook('blob:report');
+  assert.equal(action(), 'preview');
+  unmount();
+  assert.equal(dispose.mock.callCount(), 1);
+  const changes = t.mock.method(action, 'set');
+  pending.reject(new Error('Could not present Quick Look'));
+  await presenting;
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(changes.mock.callCount(), 0);
+});
+
 function chat(t, bytes, intercept) {
   const cleanups = [];
   const effects = [];
@@ -40,12 +82,7 @@ function chat(t, bytes, intercept) {
   const reads = [];
   const modules = {
     nsh: {
-      signal: (value) =>
-        Object.assign(() => value, {
-          set: (next) => {
-            value = next;
-          },
-        }),
+      signal,
       effect: (fn) => {
         effects.push(fn);
         fn();

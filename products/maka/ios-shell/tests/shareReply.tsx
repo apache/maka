@@ -99,6 +99,11 @@ mount(() => {
   const share = replyShare(complete, () => () => true, previewImage);
   const batch = createMessageSelection({
     previewImage,
+    canQuote: () => true,
+    quote: async (selected) => {
+      status.set('quoted: ' + selected.map((turn) => turn.key).join(','));
+      return true;
+    },
     generation: () => 1,
     turns: () => [question, skipped, reply],
     hasMoreBefore: () => false,
