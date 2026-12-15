@@ -118,6 +118,9 @@ pub struct ServerHostEntry {
     pub relay_urls: Vec<RelayEndpoint>,
     pub capabilities: Vec<String>,
     pub last_heartbeat_at_ms: Option<u64>,
+    /// Opaque identity of the current Host authorization, absent on older servers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_id: Option<String>,
     pub joined_at_ms: u64,
     pub revoked_at_ms: Option<u64>,
     pub revision: u64,

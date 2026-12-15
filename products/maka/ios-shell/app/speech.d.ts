@@ -27,3 +27,18 @@ declare module 'nsh-extra' {
   }
   export const Speech: { start(): SpeechSession };
 }
+
+declare module 'maka/ios' {
+  export const iosDictation: {
+    open(
+      rootId: string,
+      generation: number,
+      connectionId: string,
+      revision: number,
+    ): {
+      run(started: () => void): Promise<string>;
+      stop(): void;
+      abort(): void;
+    };
+  };
+}
