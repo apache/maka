@@ -1011,6 +1011,30 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&100) {
+                let (rev, msg_rev): (i64, i64) = conn
+                    .query_row(
+                        "SELECT revision, message_revision FROM agent_catalog_revision WHERE singleton=1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert!(
+                    rev >= 0 && msg_rev >= 0,
+                    "invalid catalog revision in {rel}"
+                );
+                let bad_activity: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM agent_catalog_sessions WHERE activity_at < 0",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    bad_activity, 0,
+                    "negative activity_at after v100 upgrade in {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&98) {
                 let retired: bool = conn
                     .query_row(
@@ -5851,6 +5875,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             std::panic::resume_unwind(panic);
         }
     }
+
+    verify_bot_inline_choices_after_upgrade(bin, &dirs, &manifest.connection_id).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5891,4 +5917,338 @@ async fn activation_capsule_roundtrip() {
     let bin = maka_binary();
     let capsule = activation_compat::produce(&bin, &base, &dirs).await;
     activation_compat::verify(&bin, &base, &dirs, &capsule).await;
+}
+
+async fn start_bot_choices_compat_mock() -> MockAiServer {
+    let turn_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let n = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let latest = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == maka_mock_ai::NormalizedRole::User)
+                .map(|m| m.text.as_str())
+                .unwrap_or("");
+            let has_tool_result = request
+                .messages
+                .last()
+                .is_some_and(|m| m.role == maka_mock_ai::NormalizedRole::Tool);
+            if has_tool_result {
+                return TurnPlan::new()
+                    .push_tool_call(format!("compat-sleep-{n}"), "sleep", json!({}))
+                    .with_usage(Usage::new(16, 8))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if latest.contains("[Decision D") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        format!("compat-ack-{n}"),
+                        "SendUser",
+                        json!({
+                            "messageId": format!("compat-choice-ack-{n}"),
+                            "messages": [{ "text": format!("ack: {latest}") }]
+                        }),
+                    )
+                    .with_usage(Usage::new(24, 12))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if latest.contains("compat choice card") {
+                return TurnPlan::new()
+                    .push_tool_call(
+                        format!("compat-choice-{n}"),
+                        "SendUser",
+                        json!({
+                            "messageId": format!("compat-choice-card-{n}"),
+                            "messages": [{
+                                "text": "Upgrade compatibility decision ready.",
+                                "choices": {
+                                    "id": "compat_deploy",
+                                    "prompt": "Promote upgraded build?",
+                                    "mode": "single",
+                                    "allowOther": true,
+                                    "options": [
+                                        { "id": "staging", "label": "Staging first" },
+                                        { "id": "prod", "label": "Production" }
+                                    ]
+                                }
+                            }]
+                        }),
+                    )
+                    .with_usage(Usage::new(24, 12))
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::text("ok")
+                .with_usage(Usage::new(12, 6))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .expect("start bot choices compat mock server")
+}
+
+async fn verify_bot_inline_choices_after_upgrade(bin: &Path, dirs: &EnvDirs, connection_id: &str) {
+    let server = start_bot_choices_compat_mock().await;
+    let mock_url = server.base_url();
+
+    // 1. Cold-start upgraded Host from the verified capsule root, send an inline choice card,
+    //    and settle it atomically via `agent.respondBotChoice`.
+    let mut host1 = Host::spawn_command(build_command(bin, dirs), &dirs.root)
+        .unwrap_or_else(|e| panic!("spawn upgraded Host {}: {e}", bin.display()));
+    let settled_state = AssertUnwindSafe(async {
+        let (client, _) = host1.ready().await.expect("Host 1 ready");
+
+        let detail = call(
+            &client,
+            "settings",
+            "connection",
+            json!({ "connectionId": connection_id }),
+            Attachments::new(),
+        )
+        .await;
+        let updated = call(
+            &client,
+            "settings",
+            "update",
+            json!({
+                "expected": {
+                    "connectionId": detail["target"]["connectionId"],
+                    "revision": detail["target"]["revision"]
+                },
+                "changes": {
+                    "configuration": { "baseUrl": mock_url },
+                    "modelOverrides": {
+                        "gpt-4.1": {
+                            "contextWindow": 128000,
+                            "codeMode": false,
+                            "apiProtocol": "openai-chat-completions"
+                        }
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(updated["kind"], "committed", "{updated}");
+
+        let prefs = call(
+            &client,
+            "settings",
+            "assistantPreferences",
+            json!({}),
+            Attachments::new(),
+        )
+        .await;
+        let mem_off = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation": {
+                    "kind": "memory",
+                    "value": { "enabled": false, "agentReadEnabled": false }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(mem_off["revision"].is_u64(), "{mem_off}");
+
+        let opened = call(&client, "agent", "openBot", json!({}), Attachments::new()).await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        let bot_session = opened["sessionId"]
+            .as_str()
+            .expect("bot sessionId")
+            .to_owned();
+
+        // Reading pre-existing outbox after upgrade must succeed cleanly.
+        let initial_outbox = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 100 }),
+            Attachments::new(),
+        )
+        .await;
+        let before_through = initial_outbox["through"].as_u64().expect("through");
+
+        let sent = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": bot_session,
+                "message": "compat choice card",
+                "backend": {
+                    "kind": "model",
+                    "connectionId": connection_id,
+                    "modelId": "gpt-4.1",
+                    "thinkingLevel": null
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        let sent_msg_id = sent["messageId"].as_str().expect("send messageId");
+        wait_run_completed(&client, &bot_session, sent_msg_id).await;
+
+        let after_card = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": before_through, "limit": 20 }),
+            Attachments::new(),
+        )
+        .await;
+        let card_msg = after_card["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["choices"]["id"] == "compat_deploy")
+            .unwrap_or_else(|| panic!("choice card missing in outbox: {after_card}"));
+        let card_seq = card_msg["sequence"].as_u64().expect("card sequence");
+
+        let responded = call(
+            &client,
+            "agent",
+            "respondBotChoice",
+            json!({
+                "sessionId": bot_session,
+                "sequence": card_seq,
+                "choiceId": "compat_deploy",
+                "selectedOptionIds": ["staging"],
+                "note": "verify after restart"
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(responded["kind"], "resolved", "{responded}");
+        let resolution = responded["resolution"].clone();
+        assert_eq!(resolution["selectedOptionIds"], json!(["staging"]));
+        assert_eq!(resolution["selectedLabels"], json!(["Staging first"]));
+        assert_eq!(resolution["note"], "verify after restart");
+        assert!(resolution["messageId"].as_str().is_some(), "{responded}");
+        let res_rev = responded["choiceResolutionRevision"]
+            .as_u64()
+            .expect("choiceResolutionRevision");
+        assert!(res_rev >= 1);
+
+        wait_run_completed(
+            &client,
+            &bot_session,
+            responded["messageId"].as_str().expect("decision messageId"),
+        )
+        .await;
+
+        (bot_session, card_seq, resolution, res_rev)
+    })
+    .catch_unwind()
+    .await;
+
+    let cleanup1 = host1.cleanup().await;
+    if cleanup1.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
+    let (bot_session, card_seq, expected_resolution, expected_rev) = match settled_state {
+        Ok(state) => {
+            cleanup1.expect("Host 1 cleanup");
+            state
+        }
+        Err(panic) => {
+            let _ = server.shutdown_taking_panics().await;
+            std::panic::resume_unwind(panic);
+        }
+    };
+
+    // 2. Cold-restart Host on the same upgraded state root: verify durable recovery of
+    //    choices + resolution + ring buffer and idempotent replay rejection.
+    let mut host2 = Host::spawn_command(build_command(bin, dirs), &dirs.root)
+        .unwrap_or_else(|e| panic!("spawn restarted Host {}: {e}", bin.display()));
+    let restart_outcome = AssertUnwindSafe(async {
+        let (client, _) = host2.ready().await.expect("Host 2 ready");
+
+        let recovered = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 100 }),
+            Attachments::new(),
+        )
+        .await;
+        let recovered_card = recovered["messages"]
+            .as_array()
+            .expect("recovered messages")
+            .iter()
+            .find(|m| m["sequence"].as_u64() == Some(card_seq))
+            .unwrap_or_else(|| panic!("card seq {card_seq} missing after restart: {recovered}"));
+        assert_eq!(recovered_card["choices"]["id"], "compat_deploy");
+        assert_eq!(recovered_card["choices"]["resolution"], expected_resolution);
+        assert_eq!(recovered["choiceResolution"]["revision"], expected_rev);
+        assert_eq!(recovered["choiceResolution"]["sequence"], card_seq);
+        let ring = recovered["choiceResolutions"]
+            .as_array()
+            .expect("recovered choiceResolutions");
+        assert!(
+            ring.iter()
+                .any(|entry| entry["revision"] == expected_rev && entry["sequence"] == card_seq),
+            "ring buffer must survive restart: {recovered}"
+        );
+        let through_before_replay = recovered["through"].as_u64().expect("through");
+
+        // Replaying respondBotChoice after restart must return already_resolved idempotently
+        // without dispatching a duplicate message.
+        let replay = call(
+            &client,
+            "agent",
+            "respondBotChoice",
+            json!({
+                "sessionId": bot_session,
+                "sequence": card_seq,
+                "choiceId": "compat_deploy",
+                "selectedOptionIds": ["prod"]
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(replay["kind"], "already_resolved", "{replay}");
+        assert_eq!(replay["resolution"], expected_resolution);
+        assert_eq!(replay["choiceResolutionRevision"], expected_rev);
+
+        let after_replay = call(
+            &client,
+            "agent",
+            "botOutbox",
+            json!({ "sessionId": bot_session, "after": 0, "limit": 0 }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            after_replay["through"].as_u64().expect("through"),
+            through_before_replay,
+            "idempotent replay must not produce new Bot outbox entries"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let cleanup2 = host2.cleanup().await;
+    if cleanup2.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
+    match restart_outcome {
+        Ok(()) => {
+            server.shutdown().await;
+            cleanup2.expect("Host 2 cleanup");
+        }
+        Err(panic) => {
+            let _ = server.shutdown_taking_panics().await;
+            std::panic::resume_unwind(panic);
+        }
+    }
 }

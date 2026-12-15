@@ -23,8 +23,6 @@ test("shows its samples", () => {
     "Made with \u{fffc} nsh. Status \u{fffc} and a button inside the sentence \u{fffc} that takes presses of its own.",
     "LIVE",
     "♥ 3",
-    "Custom fonts",
-    "Pacifico-Regular.ttf",
     "Light Bold Italic Both Spaced",
     "Underline Strikethrough Both",
     "UPPERCASE Capitalized Words Here",

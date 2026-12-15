@@ -66,7 +66,6 @@ project:
       - "apache-maka-*-incubating/platform/computer-use/THIRD_PARTY_NOTICES"
       - "apache-maka-*-incubating/products/maka/cli/DEPENDENCIES.rust.tsv"
       - "apache-maka-*-incubating/products/maka/cli/THIRD_PARTY_NOTICES.txt"
-      - "apache-maka-*-incubating/products/maka/workbench/tests/fonts/OFL.txt"
       - "apache-maka-*-incubating/scripts/rust/licenses/**"
       - "apache-maka-*-incubating/Cargo.lock"
       - "**/*.json"

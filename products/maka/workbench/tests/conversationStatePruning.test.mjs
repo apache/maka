@@ -76,10 +76,16 @@ test('pruneConversationWindowStates drops evicted default state and preserves ac
     ['pending-1', { expanded: cell(false), sourceMode: cell(false) }],
     ['sources:m-in', { expanded: cell(false), sourceMode: cell(false) }],
     ['m-evicted-default:body', { expanded: cell(false), sourceMode: cell(false) }],
-    ['m-evicted-default-edit-null:body', { expanded: cell(false), sourceMode: cell(false), edit: cell(null) }],
+    [
+      'm-evicted-default-edit-null:body',
+      { expanded: cell(false), sourceMode: cell(false), edit: cell(null) },
+    ],
     ['m-evicted-expanded:body', { expanded: cell(true), sourceMode: cell(false) }],
     ['m-evicted-source:body', { expanded: cell(false), sourceMode: cell(true) }],
-    ['m-evicted-editing:body', { expanded: cell(false), sourceMode: cell(false), edit: cell({ draft: 'hi' }) }],
+    [
+      'm-evicted-editing:body',
+      { expanded: cell(false), sourceMode: cell(false), edit: cell({ draft: 'hi' }) },
+    ],
   ]);
 
   const turnStates = new Map([
