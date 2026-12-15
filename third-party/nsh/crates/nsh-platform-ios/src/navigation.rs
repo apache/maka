@@ -893,32 +893,37 @@ impl ModalController {
     /// `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
-        // Not presented, or under another modal (the top one handles it).
+        // Only the top modal handles Escape. UIKit reports an ongoing swipe
+        // through the presentation delegate if it completes.
         if ivars.closed.get()
+            || ivars.dismissing.get()
+            || self.isBeingDismissed()
             || self.presentingViewController().is_none()
             || self.presentedViewController().is_some()
         {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
-        let closing_view = if ivars.close_on_escape.get() && ivars.animated.get() {
+        let close = ivars.close_on_escape.get();
+        let animated = ivars.animated.get();
+        ivars.closed.set(close);
+        let closing_view = if close && animated {
             self.freeze_zoom_alignment();
             self.hold_zoom_content()
         } else {
             None
         };
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
-        if !ivars.close_on_escape.get() {
+        if !close {
             return;
         }
-        ivars.closed.set(true);
         let block = block2::RcBlock::new(move || {
             if let Some(view) = &closing_view {
                 view.removeFromSuperview();
             }
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
         });
-        self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
+        dismiss_settled(self.retain(), animated, block, false);
     }
 
     /// Lays the modal's content out at the size it is presented at.
@@ -3543,11 +3548,12 @@ impl ModalHost {
             return;
         }
         self.presented = false;
-        // Closed by the user already (and reported).
+        // UIKit can deliver viewDidDisappear: after the app has already
+        // hidden a modal in response to Escape, especially if it waited.
+        self.controller.ivars().dismissing.set(true);
         if self.controller.ivars().closed.replace(false) {
             return;
         }
-        self.controller.ivars().dismissing.set(true);
         // Its keyboard hides with it.
         if let Some(view) = self.controller.view() {
             view.endEditing(true);

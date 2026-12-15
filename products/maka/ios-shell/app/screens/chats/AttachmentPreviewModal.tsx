@@ -106,6 +106,7 @@ function PreviewBody(
   const sharing = signal(false);
   const shareFailed = signal(false);
   const drag = createAnimatedValue(0);
+  const titlePanEnabled = () => props.nativeZoom() === false || reduceMotion();
   const url = () => {
     const state = props.preview.state();
     return state?.kind === 'ready' ? state.url : null;
@@ -264,10 +265,10 @@ function PreviewBody(
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, gap: 8 }}>
         <View
-          pan={props.nativeZoom() === false ? { y: drag } : undefined}
+          pan={titlePanEnabled() ? { y: drag } : undefined}
           panActivation={{ direction: 'down' }}
           onPanEnd={
-            props.nativeZoom() === false
+            titlePanEnabled()
               ? (event) => {
                   if (!event.cancelled && (event.value?.y ?? 0) + event.velocity.y * 0.15 > 100)
                     props.preview.close();
