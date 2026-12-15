@@ -4682,5 +4682,6 @@
   "Model is unavailable right now. Try again.": "O modelo não está disponível no momento. Tente novamente.",
   "That option is no longer valid.": "Esta opção não é mais válida.",
   "Your note is too long. Shorten it and try again.": "Sua nota é muito longa. Encurte-a e tente novamente.",
-  "Could not submit your decision. Try again.": "Não foi possível enviar sua decisão. Tente novamente."
+  "Could not submit your decision. Try again.": "Não foi possível enviar sua decisão. Tente novamente.",
+  "Highlights in {version}": "Destaques da versão {version}"
 }

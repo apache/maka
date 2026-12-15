@@ -28,15 +28,19 @@ import {
   actionFocusStyle,
   C,
   captionTextStyle,
-  controlHoverStyle,
   floatingStyle,
+  interactiveTransition,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
   textTooltip,
   fontSizes,
   fontWeights,
 } from './ui';
+import { extractPreUpdateHighlights, extractPreUpdateReleaseUrl } from './whatsNewCore';
+import { openReleaseNotesUrl } from './whatsNewState';
 export function SidebarUpdateButton() {
   appUpdater.init();
   const open = signal(false);
@@ -56,6 +60,19 @@ export function SidebarUpdateButton() {
 
   const version = () => appUpdater.snapshot()?.available?.version ?? '';
   const installing = () => appUpdater.snapshot()?.status === 'installing';
+  const highlights = () =>
+    extractPreUpdateHighlights(appUpdater.snapshot()?.available, 2).map((text, index) => ({
+      id: `${index}:${text}`,
+      text,
+    }));
+  const releaseUrl = () => extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available);
+  const openReleaseNotes = () => {
+    const url = releaseUrl();
+    if (!url) return;
+    void openReleaseNotesUrl(url).then((opened) => {
+      if (opened) setOpen(false);
+    });
+  };
   const tooltip = () => {
     if (open()) return undefined;
     if (installing()) return tr('Stopping Maka Host and applying update…');
@@ -94,7 +111,7 @@ export function SidebarUpdateButton() {
         margin={8}
         popupStyle={{
           ...floatingStyle(),
-          width: 272,
+          width: 296,
           padding: 12,
           gap: 10,
         }}
@@ -162,6 +179,50 @@ export function SidebarUpdateButton() {
             { version: version() },
           )}
         </Text>
+        <If when={highlights().length > 0}>
+          <View style={{ gap: 4 }}>
+            <Each of={highlights()} key={(item) => item.id}>
+              {(item) => (
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>·</Text>
+                  <Text
+                    style={[
+                      { ...captionTextStyle, color: C.secondary, flex: 1, minWidth: 0 },
+                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {item().text}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+        <If when={releaseUrl() !== null}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Button
+              accessibilityLabel={tr('Full release notes')}
+              onPress={openReleaseNotes}
+              style={{
+                ...interactiveTransition(),
+                height: 22,
+                paddingHorizontal: 6,
+                borderRadius: radius(PILL),
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 3,
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                {tr('Full release notes')}
+              </Text>
+              <Icon name="arrow" size={11} color={C.accentText} />
+            </Button>
+          </View>
+        </If>
         <If when={!!appUpdater.snapshot()?.error}>
           <Text style={{ ...captionTextStyle, lineHeight: 18, color: C.danger }}>
             {appUpdater.snapshot()?.error ?? ''}

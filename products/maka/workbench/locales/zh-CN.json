@@ -4682,5 +4682,6 @@
   "Model is unavailable right now. Try again.": "模型当前不可用，请重试。",
   "That option is no longer valid.": "该选项已失效。",
   "Your note is too long. Shorten it and try again.": "补充说明过长，请精简后重试。",
-  "Could not submit your decision. Try again.": "无法提交你的决策，请重试。"
+  "Could not submit your decision. Try again.": "无法提交你的决策，请重试。",
+  "Highlights in {version}": "{version} 更新亮点"
 }
