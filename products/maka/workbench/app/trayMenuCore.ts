@@ -20,7 +20,7 @@
 export const TRAY_MENU_CONFIG_VERSION = 1 as const;
 export const TRAY_MENU_STORAGE_KEY = 'tray-menu-preferences';
 
-export type TrayClickMode = 'menu' | 'focus';
+export type TrayClickMode = 'menu' | 'focus' | 'quick-launcher';
 
 export const ALL_TRAY_SYSTEM_ACTIONS = [
   'open-maka',
@@ -86,7 +86,7 @@ interface TrayMenuBuildContext {
 }
 
 const VALID_SYSTEM_ACTIONS = new Set<string>(ALL_TRAY_SYSTEM_ACTIONS);
-const VALID_CLICK_MODES = new Set<string>(['menu', 'focus']);
+const VALID_CLICK_MODES = new Set<string>(['menu', 'focus', 'quick-launcher']);
 
 // Mirrors nsh-core::desktop::Shortcut::parse so Tray.set never throws on damaged shortcuts.
 const NAMED_SHORTCUT_KEYS = new Set([
@@ -162,6 +162,62 @@ export function sanitizeTrayMenuShortcut(
 
 export function defaultTrayClickMode(os: string): TrayClickMode {
   return os === 'macos' ? 'menu' : 'focus';
+}
+
+export interface TrayWindowTarget {
+  state(): {
+    readonly visible: boolean;
+    readonly minimized: boolean;
+    readonly focused: boolean;
+  } | null;
+  focus(): void;
+  hide(): void;
+}
+
+export function resolveEffectiveTrayClickMode(
+  mode: TrayClickMode,
+  context: { readonly appReady: boolean; readonly quickToolsEnabled: boolean },
+): TrayClickMode {
+  if (mode === 'quick-launcher' && (!context.appReady || !context.quickToolsEnabled)) {
+    return 'menu';
+  }
+  return mode;
+}
+
+const TRAY_LAUNCHER_BLUR_SUPPRESS_MS = 300;
+
+export function activateTrayMainWindow(win: TrayWindowTarget, os: string): void {
+  if (os === 'macos') {
+    const state = win.state();
+    if (state && state.visible && !state.minimized && state.focused) {
+      win.hide();
+      return;
+    }
+  }
+  win.focus();
+}
+
+export function shouldSuppressTrayLauncherReopen(
+  lastBlurCloseAt: number | null,
+  now: number,
+  windowMs = TRAY_LAUNCHER_BLUR_SUPPRESS_MS,
+): boolean {
+  return lastBlurCloseAt !== null && now >= lastBlurCloseAt && now - lastBlurCloseAt <= windowMs;
+}
+
+export function resolveTrayOnClick(
+  mode: TrayClickMode,
+  context: {
+    readonly appReady: boolean;
+    readonly quickToolsEnabled: boolean;
+    readonly toggleWindow: () => void;
+    readonly toggleLauncher: () => void;
+  },
+): (() => void) | undefined {
+  const effective = resolveEffectiveTrayClickMode(mode, context);
+  if (effective === 'menu') return undefined;
+  if (effective === 'focus') return context.toggleWindow;
+  return context.toggleLauncher;
 }
 
 function defaultTrayMenuItems(): TrayMenuEntry[] {

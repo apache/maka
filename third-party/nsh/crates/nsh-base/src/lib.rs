@@ -94,7 +94,7 @@ pub use crate::emoji_picker::EMOJI_DATA;
 /// them next to a web runtime, which fetches them for its first formula.
 #[cfg(all(feature = "math", not(target_arch = "wasm32")))]
 #[doc(hidden)]
-pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
+pub const MATH_FONTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/katex.pack.zst"));
 mod menu_bar;
 mod theme;
 mod time_field;
@@ -254,11 +254,11 @@ pub use crate::{
     tabs::{Tab, TabElement, TabEvent, TabProps, Tabs, TabsElement, TabsProps, tab, tabs},
     text_view::{
         CodeHighlighter, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
-        TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewClasses,
-        TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
-        TextViewElement, TextViewEvent, TextViewHeading, TextViewHeadingsEvent,
-        TextViewImageContext, TextViewImageFlow, TextViewImageLink, TextViewLabels,
-        TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMark,
+        StreamEffect, StreamReveal, StreamUnit, TextSelectionFormat, TextSelectionOptions,
+        TextView, TextViewApi, TextViewClasses, TextViewCodeAction, TextViewCodeActionEvent,
+        TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewHeading,
+        TextViewHeadingsEvent, TextViewImageContext, TextViewImageFlow, TextViewImageLink,
+        TextViewLabels, TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMark,
         TextViewMarkPressEvent, TextViewMarksMatchEvent, TextViewMath, TextViewMenuItem,
         TextViewPart, TextViewParts, TextViewProps, TextViewRange, TextViewScrollToBlockOptions,
         TextViewSelectionEvent, TextViewStyles, TextViewTaskPressEvent, TextViewVisibleBlocksEvent,

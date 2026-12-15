@@ -304,6 +304,8 @@ pub enum SessionFilter {
     All,
     Archived,
     NeedsYou,
+    Active,
+    ActiveOrUnread,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -315,15 +317,41 @@ pub enum SessionPosition {
         cursor: String,
     },
     After {
-        revision: String,
+        #[serde(default)]
+        revision: Option<String>,
         #[schemars(length(min = 1))]
         cursor: String,
     },
     Before {
-        revision: String,
+        #[serde(default)]
+        revision: Option<String>,
         #[schemars(length(min = 1))]
         cursor: String,
     },
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionMetadataRead")]
+pub struct SessionMetadataRead {
+    pub session_ids: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentSessionMetadataItem")]
+pub struct SessionMetadataItem {
+    pub id: String,
+    pub kind: SessionKind,
+    pub title: String,
+    pub workspace_path: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub ancestor_ids: Vec<String>,
+    pub archived: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "AgentSessionMetadataPage")]
+pub struct SessionMetadataPage {
+    pub sessions: Vec<SessionMetadataItem>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -880,8 +908,9 @@ pub struct Attachment {
 pub struct MarkRead {
     #[schemars(length(min = 1))]
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
-    pub message_id: String,
+    pub message_id: Option<String>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1033,6 +1062,8 @@ pub enum SessionActivity {
 pub struct SessionPage {
     pub revision: String,
     pub needs_you_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
     #[schemars(length(max = 32))]
     pub sessions: Vec<Session>,
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
@@ -1081,7 +1112,7 @@ pub enum CompletionRegistration {
     /// The notification watch was persisted; delivery remains best effort.
     Registered,
 }
-#[derive(Serialize, JsonSchema, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentSendRejection")]
 pub enum SendRejection {
@@ -2528,6 +2559,10 @@ pub fn contract() -> Contract {
                     method::<BotMarkRead, BotOutbox>(MethodMode::Mutation),
                 ),
                 (
+                    "respondBotChoice".into(),
+                    method::<BotChoiceRespond, BotChoiceRespondResult>(MethodMode::Mutation),
+                ),
+                (
                     "botOutbox".into(),
                     method::<BotOutboxRead, BotOutbox>(MethodMode::Query),
                 ),
@@ -2558,6 +2593,14 @@ pub fn contract() -> Contract {
                 (
                     "catalog".into(),
                     method::<List, SessionPage>(MethodMode::Subscription),
+                ),
+                (
+                    "sessionMetadata".into(),
+                    method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Query),
+                ),
+                (
+                    "watchSessionMetadata".into(),
+                    method::<SessionMetadataRead, SessionMetadataPage>(MethodMode::Subscription),
                 ),
                 (
                     "recall".into(),

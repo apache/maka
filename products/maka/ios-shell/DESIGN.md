@@ -1,0 +1,52 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one
+  or more contributor license agreements.  See the NOTICE file
+  distributed with this work for additional information
+  regarding copyright ownership.  The ASF licenses this file
+  to you under the Apache License, Version 2.0 (the
+  "License"); you may not use this file except in compliance
+  with the License.  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing,
+  software distributed under the License is distributed on an
+  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  KIND, either express or implied.  See the License for the
+  specific language governing permissions and limitations
+  under the License.
+-->
+
+# iOS conversations
+
+Follow the iOS section of the repository design specification. Keep the transcript
+readable while addressing people, revisiting a turn or changing a Room. Keep the
+floating context switcher above the transcript and reserve its measured height for
+jumps. Room pins take a separate lane below it, never an overlay. Use the
+shell's SF type scale, 16 pt page inset, inset groups, opaque message actions and
+44 pt minimum touch targets. Pair sender colors with names and role labels.
+
+The conversation controller owns Host state and the per-conversation draft. The page
+owns list navigation and sheet presentation. A held press and a visible menu offer
+the same message commands. Keep the system back gesture free; picking a mention
+replaces the range at the caret without submitting. Use system keyboard activation
+and dismissal, and return to the composer for replies.
+
+Keep the Room’s New messages line with the first incoming row of the visit, not
+with the live read cursor. Opening uses native list positioning with context above
+the row, without animation. A drag, a specific jump or a return to latest wins.
+Read position is shared with other clients of the same Host identity. This visit is
+read-only: native visibility alone cannot prove a row behind a system menu was read.
+A watch replay, app activation or list layout must not clear desktop unread state.
+
+## Motion inventory
+
+| Change | Motion and Reduce Motion |
+| --- | --- |
+| New Chat mode, menus, details and turn sheets, dismissal and keyboard | Native selection and presentation; respect system settings. No custom drag or hover. |
+| Row, reaction and banner presses | Immediate pressed fill; selected checkmarks and counts update in place in both modes. |
+| Pin collapse, reply preview and mention suggestions | Reflow in place without moving focus; no entrance replay as the query changes. |
+| Pin, reply and turn jumps | Native list scroll; instant under Reduce Motion or on window replacement. |
+| Roster activity, pending writes, errors and arriving history | Keep text and status in place; never animate recycled cells or replay live changes. |
+| Chat suggestions and history | Fade in once; immediate under Reduce Motion. Keep the selection visible without animated scrolling. |
+| Attachment preview and image reply | Fade the preview; remove the fade and drag reset animation under Reduce Motion. Update the draft strip in place. |

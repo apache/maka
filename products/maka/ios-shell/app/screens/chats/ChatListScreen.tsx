@@ -18,7 +18,9 @@
  */
 
 import {
+  type AnimatedValue,
   cleanup,
+  createAnimatedValue,
   fontScale,
   computed,
   effect,
@@ -47,7 +49,6 @@ import {
   hostRecoveryNotice,
   hostStatusKind,
   hostStatusText,
-  isHostConnected,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -80,7 +81,7 @@ import {
   scopedCatalogPartial,
   scopedSessionLoad,
   openHostBot,
-  roomMembers,
+  readRoom,
   type ScopedSession,
 } from '../../state/sessions';
 import { spacing, type } from '../../theme/tokens';
@@ -89,6 +90,7 @@ import {
   BannerNotice,
   Button,
   EmptyState,
+  glassSurfaceStyle,
   GroupDivider,
   GroupRow,
   Icon,
@@ -102,8 +104,8 @@ import {
 import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
-import { createChatProjects } from '../../state/chatProjects';
-import { ProjectFilter } from './ProjectFilter';
+import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
+import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { NewChatSheet } from './NewChatSheet';
 
 const catalogEdge = 160;
@@ -120,11 +122,22 @@ const categories = [
 type Category = (typeof categories)[number]['id'];
 
 function ChatTabs(props: {
+  scroll: AnimatedValue;
   selected: Category;
   counts: Partial<Record<Category, number>>;
   onSelect: (category: Category) => void;
 }) {
   const insets = safeAreaInsets();
+  const origin = signal<number | null>(null);
+  const glassOpacity = computed(() => {
+    const y = origin();
+    if (y === null) return 0;
+    const edge = y - insets().top;
+    return props.scroll.interpolate({
+      inputRange: [edge, edge + (reduceMotion() ? 1 : 12)],
+      outputRange: [0, 1],
+    });
+  });
   const width = signal(0);
   let strip: ScrollRef | undefined;
   const frames = new Map<Category, Bounds>();
@@ -139,14 +152,29 @@ function ChatTabs(props: {
   };
   return (
     <View
+      onLayout={({ bounds }) => origin.set(bounds.origin.y)}
       style={{
         position: 'sticky',
         top: insets().top,
         backgroundColor: token('grouped-bg'),
-        marginBottom: 12,
+        paddingBottom: 4,
+        marginBottom: 8,
       }}
     >
+      <View
+        style={{
+          ...glassSurfaceStyle(spacing.controlRadius),
+          position: 'absolute',
+          top: 0,
+          bottom: 4,
+          left: 8,
+          right: 8,
+          pointerEvents: 'none',
+          opacity: glassOpacity(),
+        }}
+      />
       <Scroll
+        style={{ marginHorizontal: 8, borderRadius: spacing.controlRadius, overflow: 'hidden' }}
         horizontal
         scrollsToTop={false}
         ref={(ref) => (strip = ref)}
@@ -160,7 +188,7 @@ function ChatTabs(props: {
         <Tabs
           orientation="horizontal"
           accessibilityLabel={tr('Chats')}
-          style={{ flexDirection: 'row', paddingHorizontal: 8 }}
+          style={{ flexDirection: 'row' }}
           indicatorStyle={{
             bottom: 0,
             marginHorizontal: 8,
@@ -282,15 +310,19 @@ function SessionRow(props: {
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
 
   const memberSummary = signal('');
-  const { rootId, session } = props.item;
+  const roomId = computed(() => (s().kind === 'room' ? s().id : null));
+  const rootId = computed(() => props.item.rootId);
+  const generation = computed(() => activeHostInfo(rootId())?.generation);
   effect(() => {
-    if (session.kind !== 'room' || !isHostConnected(rootId)) return;
+    const id = roomId();
+    memberSummary.set('');
+    if (!id || generation() === undefined) return;
     let cancelled = false;
     cleanup(() => {
       cancelled = true;
     });
-    void roomMembers(rootId, session.id)
-      .then((members) => {
+    void readRoom(rootId(), id)
+      .then(({ members }) => {
         if (!cancelled) memberSummary.set(members.map((member) => member.title).join(', '));
       })
       .catch((cause) => {
@@ -298,7 +330,6 @@ function SessionRow(props: {
       });
   });
 
-  const generation = computed(() => activeHostInfo(rootId)?.generation);
   // UIKit can deliver a selection after dismissal, when the mounted row has already changed.
   const actionId = (action: 'archive' | 'restore' | 'delete') =>
     `${action}:${s().revision}:${generation()}`;
@@ -360,8 +391,12 @@ function SessionRow(props: {
           <If when={s().kind === 'room'}>
             <Icon name="users" color={token('muted-foreground')} size={14} />
           </If>
-          <If when={s().activity === 'working' || workerRunning()}>
-            <ThinkingMark size={14} />
+          <If when={s().activity === 'working' || s().activity === 'waiting' || workerRunning()}>
+            <ThinkingMark
+              size={14}
+              surface="surface"
+              state={() => (s().activity === 'waiting' ? 'waiting' : 'working')}
+            />
           </If>
           <If when={!s().archived && s().pinned && s().activity === 'idle'}>
             <Icon name="pin" color={token('primary')} size={13} />
@@ -443,62 +478,116 @@ function SessionRow(props: {
   );
 }
 
+function unread(item: ScopedSession) {
+  return !item.session.archived && item.session.hasUnread;
+}
+
 function SessionSection(props: {
   title: string;
   items: readonly ScopedSession[];
-  expanded?: boolean;
-  onToggle?: () => void;
+  project?: ProjectDisclosure;
   onOpen: (item: ScopedSession) => void;
   onRequestRename: (item: ScopedSession) => void;
 }) {
-  const preview = computed(() =>
-    props.onToggle && !sessionSearchQuery().trim() && props.items.length > projectPreviewLimit
-      ? props.items.filter((item, index) => index < projectPreviewLimit || item.session.hasUnread)
-      : props.items,
-  );
-  const canExpand = computed(() => preview().length < props.items.length);
-  const visible = () => (props.expanded ? props.items : preview());
-  const action = () => (props.expanded ? tr('Show less') : tr('Show more'));
+  const closed = computed(() => props.project?.collapsed() ?? false);
+  const expanded = computed(() => props.project?.expanded() ?? false);
+  const hiddenUnread = computed(() => closed() && props.items.some(unread));
+  const preview = computed(() => {
+    const items = props.items;
+    if (!props.project?.limited || items.length <= projectPreviewLimit) return items;
+    return items.filter((item, index) => index < projectPreviewLimit || unread(item));
+  });
+  const visible = () => (expanded() ? props.items : preview());
+  const hidden = () => props.items.length - preview().length;
+  const action = () =>
+    expanded() ? tr('Back to preview') : tr('Show {count} more', { count: formatCount(hidden()) });
   return (
     <If when={props.items.length > 0}>
-      <InsetGroup
-        header={props.title}
-        headerTrailing={
-          canExpand() ? (
-            <Button
-              accessibilityLabel={`${action()} · ${props.title}`}
-              accessibilityState={{ expanded: props.expanded }}
-              onPress={props.onToggle}
+      <If when={props.project}>
+        {(state) => (
+          <Button
+            accessibilityLabel={
+              hiddenUnread() ? `${props.title} · ${tr('Has unread chats')}` : props.title
+            }
+            accessibilityState={{ expanded: !closed() }}
+            onPress={() => state().toggleGroup()}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              minHeight: spacing.rowMinHeight,
+              marginHorizontal: spacing.pageX,
+              paddingHorizontal: 16,
+              paddingVertical: 8,
+              marginBottom: closed() ? spacing.sectionGap : 6,
+              borderRadius: spacing.controlRadius,
+            }}
+          >
+            <Text
               style={{
-                minHeight: spacing.rowMinHeight,
-                minWidth: spacing.rowMinHeight,
-                paddingHorizontal: 8,
-                justifyContent: 'center',
-                alignItems: 'center',
-                borderRadius: spacing.controlRadius,
+                ...type.footnote,
+                fontWeight: '500',
+                color: token('muted-foreground'),
+                flex: 1,
+                minWidth: 0,
               }}
             >
-              <Text style={{ ...type.footnote, color: token('primary') }}>{action()}</Text>
-            </Button>
-          ) : undefined
-        }
-      >
-        <Each of={visible()} key={(item) => item.key}>
-          {(item, index) => (
-            <SessionRow
-              item={item()}
-              divider={index() < visible().length - 1}
-              onOpen={props.onOpen}
-              onRequestRename={props.onRequestRename}
+              {props.title}
+            </Text>
+            <If when={hiddenUnread()}>
+              <StatusDot kind="working" size={7} />
+            </If>
+            <Icon
+              name={closed() ? 'chevronRight' : 'chevronDown'}
+              color={token('muted-foreground')}
+              size={16}
             />
-          )}
-        </Each>
-      </InsetGroup>
+          </Button>
+        )}
+      </If>
+      <If when={!closed()}>
+        <InsetGroup header={props.project ? undefined : props.title}>
+          <Each of={visible()} key={(item) => item.key}>
+            {(item, index) => (
+              <SessionRow
+                item={item()}
+                divider={index() < visible().length - 1}
+                onOpen={props.onOpen}
+                onRequestRename={props.onRequestRename}
+              />
+            )}
+          </Each>
+          <If when={hidden() > 0 ? props.project : undefined}>
+            {(state) => (
+              <>
+                <GroupDivider />
+                <Button
+                  accessibilityLabel={`${action()} · ${props.title}`}
+                  accessibilityState={{ expanded: expanded() }}
+                  onPress={() => state().togglePreview()}
+                  style={{
+                    minHeight: spacing.rowMinHeight,
+                    paddingHorizontal: 16,
+                    paddingVertical: 8,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Text style={{ ...type.footnote, color: token('primary'), textAlign: 'center' }}>
+                    {action()}
+                  </Text>
+                </Button>
+              </>
+            )}
+          </If>
+        </InsetGroup>
+      </If>
     </If>
   );
 }
 
 export function ChatListScreen(props: {
+  bottomPadding: number;
   onOpenMirror(rootId?: string): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
@@ -510,6 +599,9 @@ export function ChatListScreen(props: {
   const renamingBusy = signal(false);
 
   const category = signal<Category>('all');
+  // NavPage can report its header inset before UIKit sends the first offset.
+  // Start below every sticky threshold with a value that stays finite in f32.
+  const catalogOffset = createAnimatedValue(-Number.MAX_SAFE_INTEGER);
   let catalog: ScrollRef | undefined;
   const positions = new Map<Category, number>();
   const projects = createChatProjects();
@@ -546,7 +638,7 @@ export function ChatListScreen(props: {
   // native shrink clamp and scrollTo can both subtract the old offset.
   const restorePosition = () => {
     const top = -insets().top;
-    const end = catalogEnd() + bottomPadding() - viewportHeight();
+    const end = catalogEnd() + props.bottomPadding - viewportHeight();
     const y = Math.max(top, Math.min(positions.get(category()) ?? top, end));
     positions.set(category(), y);
     catalog?.scrollTo({ y, animated: false });
@@ -563,7 +655,6 @@ export function ChatListScreen(props: {
   let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
-  const bottomPadding = () => insets().bottom + spacing.tabBarClearance;
   const filtered = computed(() =>
     filteredSessions((item) => {
       const group = projects.projectFor(item.session);
@@ -718,6 +809,46 @@ export function ChatListScreen(props: {
     }
   };
 
+  const headerLeftItems = computed(() => [
+    {
+      key: 'chat-projects',
+      symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
+      label: tr('Projects'),
+      title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
+      menu: projectMenu(projects),
+    },
+  ]);
+  const headerRightItems = computed(() => {
+    const archived = showingArchivedSessions();
+    return [
+      {
+        key: 'compose',
+        symbol: 'square.and.pencil',
+        label: tr('New Chat'),
+        onPress: () => {
+          if (canCompose()) newChatOpen.set(true);
+          else openAddComputerFlow();
+        },
+      },
+      {
+        key: 'filter-menu',
+        transitionId: 'chats-overflow',
+        symbol: 'ellipsis.circle',
+        label: tr('More'),
+        menu: [
+          {
+            label: archived ? tr('Show active chats') : tr('Show archived chats'),
+            onSelect: () => setShowingArchivedSessions(!archived),
+          },
+          {
+            label: tr('Add Computer…'),
+            onSelect: openAddComputerFlow,
+          },
+        ],
+      },
+    ];
+  });
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -727,43 +858,8 @@ export function ChatListScreen(props: {
       headerBackgroundOnScroll
       headerShadowVisible={false}
       ios={{
-        headerLeftItems: [
-          {
-            key: 'chat-projects',
-            symbol: projects.selectionKey() ? 'folder.fill' : 'folder',
-            label: tr('Projects'),
-            title: windowSize().width < 320 * fontScale() ? undefined : tr('Projects'),
-            onPress: () => projects.open.set(true),
-          },
-        ],
-        headerRightItems: [
-          {
-            key: 'compose',
-            symbol: 'square.and.pencil',
-            label: tr('New Chat'),
-            onPress: () => {
-              if (canCompose()) newChatOpen.set(true);
-              else openAddComputerFlow();
-            },
-          },
-          {
-            key: 'filter-menu',
-            symbol: 'ellipsis.circle',
-            label: tr('More'),
-            menu: [
-              {
-                label: showingArchivedSessions()
-                  ? tr('Show active chats')
-                  : tr('Show archived chats'),
-                onSelect: () => setShowingArchivedSessions(!showingArchivedSessions()),
-              },
-              {
-                label: tr('Add Computer…'),
-                onSelect: openAddComputerFlow,
-              },
-            ],
-          },
-        ],
+        headerLeftItems: headerLeftItems(),
+        headerRightItems: headerRightItems(),
       }}
       header={
         <ScreenHeader
@@ -793,6 +889,7 @@ export function ChatListScreen(props: {
         <Scroll
           ref={(ref) => (catalog = ref)}
           testID="chat-catalog"
+          scrollValue={catalogOffset}
           refreshing={pullRefreshing()}
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
@@ -835,7 +932,7 @@ export function ChatListScreen(props: {
           contentStyle={{
             flexGrow: 1,
             paddingTop: 8,
-            paddingBottom: bottomPadding(),
+            paddingBottom: props.bottomPadding,
           }}
         >
           <SearchField
@@ -844,7 +941,12 @@ export function ChatListScreen(props: {
             onChange={setSessionSearchQuery}
           />
 
-          <ChatTabs selected={category()} counts={sections().counts} onSelect={category.set} />
+          <ChatTabs
+            scroll={catalogOffset}
+            selected={category()}
+            counts={sections().counts}
+            onSelect={category.set}
+          />
           <ProjectFilter projects={projects} />
 
           <If when={savedHosts().length > 1}>
@@ -883,8 +985,17 @@ export function ChatListScreen(props: {
                         subtitle={bot().outbox?.preview || undefined}
                         chevron
                         leading={
-                          bot().session?.session.activity === 'working' ? (
-                            <ThinkingMark />
+                          bot().session?.session.activity === 'working' ||
+                          bot().session?.session.activity === 'waiting' ? (
+                            <ThinkingMark
+                              size={18}
+                              surface="surface"
+                              state={() =>
+                                bot().session?.session.activity === 'waiting'
+                                  ? 'waiting'
+                                  : 'working'
+                              }
+                            />
                           ) : (
                             <Icon name="sparkles" color={token('primary')} size={16} />
                           )
@@ -935,7 +1046,10 @@ export function ChatListScreen(props: {
                         }}
                       >
                         <If
-                          when={bot().session?.session.activity === 'working'}
+                          when={
+                            bot().session?.session.activity === 'working' ||
+                            bot().session?.session.activity === 'waiting'
+                          }
                           else={
                             (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                             bot().session?.session.hasUnread ? (
@@ -945,7 +1059,13 @@ export function ChatListScreen(props: {
                             )
                           }
                         >
-                          <ThinkingMark size={14} />
+                          <ThinkingMark
+                            size={14}
+                            surface="surface"
+                            state={() =>
+                              bot().session?.session.activity === 'waiting' ? 'waiting' : 'working'
+                            }
+                          />
                         </If>
                         <Text
                           style={{
@@ -1062,8 +1182,11 @@ export function ChatListScreen(props: {
               <SessionSection
                 title={projects.title(section().group)}
                 items={section().items}
-                expanded={projects.expanded(section().group.key)}
-                onToggle={() => projects.toggle(section().group)}
+                project={
+                  category() === 'unread' || sessionSearchQuery().trim()
+                    ? undefined
+                    : projects.disclosure(section().group)
+                }
                 onOpen={openRow}
                 onRequestRename={openRename}
               />
@@ -1204,7 +1327,8 @@ export function ChatListScreen(props: {
               canLoadMoreSessions() &&
               (projects.selectionKey() !== undefined ||
                 !hasAnySessions() ||
-                (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
+                (viewportHeight() > 0 &&
+                  catalogEnd() + props.bottomPadding <= viewportHeight() + 1))
             }
           >
             <View style={{ alignItems: 'center', paddingHorizontal: spacing.pageX }}>

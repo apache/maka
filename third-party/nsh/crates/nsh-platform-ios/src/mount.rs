@@ -15,6 +15,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PayloadValue, Points, ResizeMode, StickyCell, SubmitBehavior,
     ViewKind, ViewProps, ViewStyle,
     animation::{AnimationProp, AnimationValue},
+    element::header::MenuLifetime,
     geometry::{DevicePixels, Size, point, size},
     id_table::IdTable,
     shader::ShaderRole,
@@ -3654,29 +3655,73 @@ impl Mounter {
             .dispatch_event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
     }
 
-    /// A drag of files entered (`entered`) or left listener `id`
+    /// A drag of files entered (with its bounded item count, zero for URL
+    /// drops) or left listener `id`
     /// ([`crate::file_drop`]): its URLs are not known before the drop.
-    pub(crate) fn file_drag(&mut self, id: NodeId, entered: bool) {
-        let kind = if entered {
+    pub(crate) fn file_drag(&mut self, id: NodeId, count: Option<usize>) {
+        let kind = if count.is_some() {
             EventKind::FileDragEnter
         } else {
             EventKind::FileDragLeave
         };
         if self.slot(id).is_some_and(|s| s.events.contains(kind)) {
-            let payload = if entered {
-                EventPayload::FileDrop(Vec::new())
-            } else {
-                EventPayload::None
+            let payload = match count {
+                Some(0) => EventPayload::FileDrop(Vec::new()),
+                Some(n) => EventPayload::FileContents(Box::new(nsh_core::FileContents::new(
+                    Vec::new(),
+                    vec![String::new(); n],
+                    None,
+                ))),
+                None => EventPayload::None,
             };
             self.control.dispatch_event(id, kind, payload);
         }
     }
 
-    /// Files `uris` were dropped on listener `id` at `in_window` (the
-    /// window's coordinates), then the drag is over: `onFileDrop`, then
-    /// `onFileDragLeave`, as the desktop backends report them.
-    pub(crate) fn files_dropped(&mut self, id: NodeId, in_window: CGPoint, uris: Vec<String>) {
+    pub(crate) fn contents_dropped(
+        &mut self,
+        id: NodeId,
+        in_window: CGPoint,
+        token: std::sync::Weak<crate::file_drop::Pending>,
+        files: Vec<nsh_core::picker::PickedFile>,
+    ) {
+        let Some(view) = self.slot(id).and_then(|s| s.native.nsh()) else {
+            return;
+        };
+        if !view.finish_drop(&token) {
+            return;
+        }
+        let (_, at) = self.pointer_positions(view, in_window);
+        let types = files.iter().map(|file| file.mime.clone()).collect();
+        self.control.dispatch_event(
+            id,
+            EventKind::FileDrop,
+            EventPayload::FileContents(Box::new(nsh_core::FileContents::new(
+                files,
+                types,
+                Some(at),
+            ))),
+        );
+    }
+
+    /// Deliver the files copied for a drop on the original listener binding.
+    pub(crate) fn files_dropped(
+        &mut self,
+        id: NodeId,
+        origin: &crate::native_view::NshView,
+        token: &std::sync::Weak<()>,
+        in_window: CGPoint,
+        uris: Vec<String>,
+    ) {
         let Some(slot) = self.slot(id) else { return };
+        if !slot
+            .native
+            .nsh()
+            .is_some_and(|view| std::ptr::eq(view, origin))
+            || !origin.valid_url_drop(token)
+        {
+            return;
+        }
         let events = slot.events;
         let view = slot.native.view().retain();
         if !uris.is_empty() && events.contains(EventKind::FileDrop) {
@@ -3690,7 +3735,6 @@ impl Mounter {
                 },
             );
         }
-        self.file_drag(id, false);
     }
 
     /// Text (`text`, and `html` when the drag had some) was dropped on view
@@ -5911,6 +5955,9 @@ impl Mounter {
     fn set_view_props(&mut self, id: NodeId, props: ViewProps) {
         let (control, mtm, target) = (self.control.clone(), self.mtm, self.target.clone());
         let native_id = props.native_id.clone();
+        let request = native_id
+            .as_deref()
+            .and_then(|name| self.components.file_drop_limits(name));
         let edge_element = props.scroll_edge_element;
         let Some(s) = self.slot_mut(id) else { return };
         s.key_capture = props.key_capture.clone();
@@ -5950,6 +5997,7 @@ impl Mounter {
         let Some(s) = self.slot_mut(id) else { return };
         match s.native.nsh() {
             Some(view) => {
+                view.set_drop_request(request);
                 view.set_props(props, &control);
                 view.set_target(&target);
                 view.update_focus_tap(&target);
@@ -6240,12 +6288,8 @@ impl Mounter {
     /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
     /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
-    pub(crate) fn menu_id_event(&self, id: u32) {
-        self.control.dispatch_event(
-            nsh_core::ROOT_ID,
-            EventKind::Menu,
-            EventPayload::Map(vec![("id", nsh_core::PayloadValue::Number(id as f64))]),
-        );
+    pub(crate) fn menu_id_event(&self, id: u32, lifetime: Option<Arc<MenuLifetime>>) {
+        self.control.dispatch_header_action(id, lifetime);
     }
 
     /// The finger lifted on a pressable view.

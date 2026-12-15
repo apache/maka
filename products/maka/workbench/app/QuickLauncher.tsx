@@ -138,6 +138,8 @@ import {
   type UsageContext,
 } from './quick-results';
 import { errorText, renderText } from './text';
+import { shouldSuppressTrayLauncherReopen } from './trayMenuCore';
+import type { TrayLauncherToggleOptions } from './trayMenuPreferences';
 import {
   Button,
   bodyTextStyle,
@@ -1702,7 +1704,10 @@ export function QuickLauncher(
     close(): Promise<boolean>;
     closed(): void;
     quick: QuickTools;
-    registerTrayLauncher?: (controls: { toggle(): void; launch(key: string): void }) => () => void;
+    registerTrayLauncher?: (controls: {
+      toggle(options?: TrayLauncherToggleOptions): void;
+      launch(key: string): void;
+    }) => () => void;
   },
 ) {
   const { quick } = props;
@@ -2097,7 +2102,9 @@ export function QuickLauncher(
       { loading: false },
     );
   };
+  let lastBlurCloseAt: number | null = null;
   const show = (entered: ToolEntry | null, listen: VoiceRequest = null) => {
+    lastBlurCloseAt = null;
     navigation.bump();
     if (!untracked(props.opened)) void frontmost.refresh();
     batch(() => {
@@ -2113,9 +2120,18 @@ export function QuickLauncher(
       props.opened.set(true);
     });
   };
-  const toggle = () => {
-    if (props.opened()) void props.close();
-    else show(null, 'automatic');
+  const toggle = (options?: TrayLauncherToggleOptions) => {
+    if (!untracked(quick.enabled)) return;
+    if (untracked(props.opened)) {
+      lastBlurCloseAt = null;
+      void props.close();
+      return;
+    }
+    if (options?.fromTrayClick && shouldSuppressTrayLauncherReopen(lastBlurCloseAt, Date.now())) {
+      lastBlurCloseAt = null;
+      return;
+    }
+    show(null, 'automatic');
   };
   let wasVisible = false;
   effect(() => {
@@ -2126,6 +2142,7 @@ export function QuickLauncher(
   });
   /** A command's shortcut: runs it, or opens the launcher inside its tool. */
   const launch = (key: string) => {
+    if (!untracked(quick.enabled)) return;
     const found = untracked(quick.entries).find((item) => item.key === key);
     if (!found) return;
     if (found.entry.run) {
@@ -2152,7 +2169,7 @@ export function QuickLauncher(
         shortcut: launcherShortcut,
         field: 'launcherShortcut',
         ownerId: 'launcher',
-        onPress: toggle,
+        onPress: () => toggle(),
       },
     ];
     for (const item of commandList) {
@@ -2259,13 +2276,17 @@ export function QuickLauncher(
           panelBlurred.set(!focused);
           if (!focused) frontmost.clear();
           // Keep the conversation mounted until its pending draft has been saved.
-          if (!focused && props.opened() && props.conversing()) void props.close();
+          if (!focused && props.opened() && props.conversing()) {
+            lastBlurCloseAt = Date.now();
+            void props.close();
+          }
         }}
         closeOnPress={!props.conversing()}
         onClosePress={() => void props.close()}
         open={props.opened() && quick.enabled()}
-        onOpenChange={({ open }) => {
+        onOpenChange={({ open, reason }) => {
           if (open) return;
+          if (reason === 'blur') lastBlurCloseAt = Date.now();
           navigation.bump();
           frontmost.clear();
           listenOnOpen.set(null);

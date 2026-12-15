@@ -254,70 +254,55 @@ export async function listActiveGroupSessions(
       : { kind: 'workspace', sessionId: target.seedSessionId };
 
   type SessionPage = ServiceMethods['agent']['list']['output'];
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let position: AgentSessionPosition = { kind: 'start' };
-    let revision: string | null = null;
-    const byId = new Map<string, AgentSession>();
-    let restart = false;
+  let position: AgentSessionPosition = { kind: 'start' };
+  let revision: string | null = null;
+  const byId = new Map<string, AgentSession>();
 
-    for (;;) {
-      let page: SessionPage;
-      try {
-        page = await host.query('agent', 'list', {
-          kind: 'agent',
-          filter: 'all',
-          rootsOnly: false,
-          scope,
-          position,
-        });
-      } catch (reason) {
-        if (errorMessage(reason).includes('agent_catalog_changed')) {
-          if (attempt === 0) {
-            restart = true;
-            break;
-          }
-          throw new UiError('Conversations changed while reading. Refresh to try again.');
-        }
-        throw reason;
-      }
-      if (revision !== null && page.revision !== revision) {
-        if (attempt === 0) {
-          restart = true;
-          break;
-        }
+  for (;;) {
+    let page: SessionPage;
+    try {
+      page = await host.query('agent', 'list', {
+        kind: 'agent',
+        filter: 'all',
+        rootsOnly: false,
+        scope,
+        position,
+      });
+    } catch (reason) {
+      if (errorMessage(reason).includes('agent_catalog_changed')) {
         throw new UiError('Conversations changed while reading. Refresh to try again.');
       }
-      revision = page.revision;
-      for (const session of page.sessions) {
-        byId.set(session.id, session);
-      }
-      if (!page.after) break;
-      if (position.kind === 'after' && position.cursor === page.after)
-        throw new UiError('Conversation paging did not advance. Refresh to continue.');
-      position = { kind: 'after', revision, cursor: page.after };
+      throw reason;
     }
-    if (!restart) {
-      if (byId.size === 0) return [];
-      const resolvedBotId =
-        (await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null;
-      // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
-      // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
-      const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);
-      return nonBot.filter((session) => {
-        if (session.archived || session.pinned) return false;
-        // Workspace scope matches every conversation at the same path; keep unregistered path
-        // removal scoped strictly to conversations outside any registered project.
-        if (
-          target.kind === 'path' &&
-          (session.workspace.projectId || session.workspace.path !== target.path)
-        ) {
-          return false;
-        }
-        return true;
-      });
+    if (revision !== null && page.revision !== revision) {
+      throw new UiError('Conversations changed while reading. Refresh to try again.');
     }
+    revision = page.revision;
+    for (const session of page.sessions) {
+      byId.set(session.id, session);
+    }
+    if (!page.after) break;
+    if (position.kind === 'after' && position.cursor === page.after)
+      throw new UiError('Conversation paging did not advance. Refresh to continue.');
+    position = { kind: 'after', revision, cursor: page.after };
   }
-  throw new UiError('Conversations changed while reading. Refresh to try again.');
+  if (byId.size === 0) return [];
+  const resolvedBotId = (await host.query('agent', 'botOutbox', { limit: 0 })).sessionId ?? null;
+  // Reuse the sidebar's Bot-descendant exclusion over the full group before dropping
+  // archived/pinned rows so multi-hop Bot chains still resolve when parents are filtered.
+  const nonBot = workspaceSessions([...byId.values()], resolvedBotId, 'all', true);
+  return nonBot.filter((session) => {
+    if (session.archived || session.pinned) return false;
+    // Workspace scope matches every conversation at the same path; keep unregistered path
+    // removal scoped strictly to conversations outside any registered project.
+    if (
+      target.kind === 'path' &&
+      (session.workspace.projectId || session.workspace.path !== target.path)
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 /**

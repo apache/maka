@@ -28,8 +28,14 @@ The original import came from `M4n5ter/nsh`, branch
 `files` holds SHA-256 hashes of the original source bytes; `file_sources`
 identifies each file's upstream repository and revision. Local modifications
 never replace those provenance hashes. The inventory includes upstream files
-excluded from the maintained tree. Original licenses, source, resources, tests
-and independent workspaces retain their attribution.
+excluded from the maintained tree. Category B SIL OFL-1.1 font binaries
+(including `katex.pack.zst`, example/test fonts, and `VariableWeightTest.java`
+with an embedded base64 font) are excluded from the ASF source tree; when the
+`math` feature is enabled on non-wasm targets, `crates/nsh-base/build.rs` packs
+the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
+`katex` npm package (`node_modules/katex/dist/fonts`, or `KATEX_FONTS`).
+Original licenses, source, resources, tests and independent workspaces retain
+their attribution.
 
 ## Upstream integration
 
@@ -98,6 +104,17 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
+- **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
+  `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
+  NSH's picker limits and existing `FileContents` event instead of making
+  another temporary copy or granting a path. Only external files qualify.
+  Entry reports unknown MIME slots up to the limit plus one (forbidden);
+  leave fires at release. Failed or timed-out batches deliver empty files.
+  A later drop supersedes a stalled contents batch; mixed file/non-file drags
+  are consistently rejected. Legacy URL callbacks are fenced by view and
+  binding identity; hover ends on release and is scoped to the originating
+  UIKit session.
+  Other views still receive URLs.
 - **Terminal transport:** `crates/nsh-terminal` and `third-party/icy_sixel`
   provide Kitty, Sixel and iTerm2 pixel transport, shared with the AppKit and
   Direct2D offscreen terminal surfaces and the TUI image store. GPUI and its
@@ -107,6 +124,9 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   `ROOT_ID` and already mounts plain JS roots inline (#3528). Configured host loading, lazy plugin chunks,
   `import.meta.assetBase` resource namespaces, main-thread lifecycle hooks and
   terminal inspection are required by Maka's shells and plugin composition.
+- **Scroll ordering:** Before a subscribed drag, momentum or scroll-end
+  event, the engine flushes only that view's pending scroll, even inside
+  its throttle interval. Other views keep their normal coalescing.
 - **Source-aware reading:** TextView preserves canonical source identity,
   byte offsets and reading anchors through Markdown rendering and repair.
   Custom Markdown image renderers expose their own accessible
@@ -182,6 +202,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   transitions off the frame clock, and platform layout hooks clear displayed
   surfaces and child masks immediately (including UIKit and desktop root
   resizes for screen shaders).
+- **iOS header transitions:** Header items can opt into UIKit 26 transition matching with `transitionId`, independent of the page-local key, menu and handler.
+- **iOS header menus:** UIKit actions and queued selections keep their original
+  JS menu binding alive across header updates and prop removal. The last native
+  reference wakes the VM to release callbacks; disposing the page cancels them.
 - **iOS navigation:** the persistent system tab bar reconciles directly with
   the visible stack at `didShow`, even when UIKit still exposes the finished
   transition coordinator. A coordinator that refuses an animation does not

@@ -41,7 +41,7 @@ import {
 } from './botWorkerStatus';
 import { createDropSession, DragGhostOverlay, dragSupported } from './dragDrop';
 import { Icon } from './Icon';
-import { LoadingIndicator } from './Loading';
+import { AgentLoader } from './Loading';
 import { tr } from './locale';
 import {
   pinnedPromptPillState,
@@ -584,7 +584,13 @@ export function BotWorkerPills(props: {
                       </View>
                     }
                   >
-                    <LoadingIndicator size={13} color={C.accentText} label={status()} />
+                    <AgentLoader
+                      state={() => 'working'}
+                      size={14}
+                      color={() => C.accentText}
+                      surface={() => C.card}
+                      nudgeY={0}
+                    />
                   </If>
                 </View>
                 <If when={hasTitle()}>

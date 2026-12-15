@@ -24,6 +24,7 @@ import {
   formatDayDividerLabel,
   formatMessageDateTime,
   formatMessageTime,
+  isValidMessageTimestamp,
   nextDayTickDelay,
 } from '../app/messageTimeCore.ts';
 
@@ -59,6 +60,13 @@ test('messageTimeCore formats same-day, cross-day, cross-year, divider, and full
   assert.equal(crossYearDiv.short, null);
   assert.match(crossYearDiv.long, /Dec 10, 2026.*Thursday.*23:20/);
 
+  assert.equal(isValidMessageTimestamp(msg), true);
+  assert.equal(isValidMessageTimestamp(0), true);
+  assert.equal(isValidMessageTimestamp(Number.NaN), false);
+  assert.equal(isValidMessageTimestamp(Number.POSITIVE_INFINITY), false);
+  assert.equal(isValidMessageTimestamp(1e16), false);
+  assert.equal(isValidMessageTimestamp(undefined), false);
+  assert.equal(isValidMessageTimestamp(null), false);
   assert.equal(calendarDayKey(Number.NaN, 'UTC'), '');
   assert.equal(calendarDayKey(1e16, 'UTC'), '');
   assert.equal(formatMessageTime(Number.NaN, msg, en24), '');

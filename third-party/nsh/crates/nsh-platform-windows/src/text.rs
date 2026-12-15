@@ -5659,9 +5659,15 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires excluded OFL-1.1 font fixture"]
     fn registered_fonts_lay_out() {
         let engine = engine();
-        let data = include_bytes!("../../../examples/gallery/fonts/Pacifico-Regular.ttf");
+        let data = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/fonts/Pacifico-Regular.ttf"),
+        )
+        .expect("OFL font fixture");
+        let data = data.as_slice();
         let style = ResolvedTextStyle {
             font_family: Some(nsh_core::FontFamily::new("Pacifico")),
             font_size: px(20.0),

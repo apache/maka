@@ -78,7 +78,6 @@ const browsing: Browsing = {
   projects: () => projects,
   hasMore: () => false,
   loading: () => false,
-  waitingForRevision: () => false,
   error: () => '',
   groupedSessions: () => [],
   sessionGroups: () => [],
