@@ -110,7 +110,7 @@ function workerStatusColor(activity: ActiveWorker['activity']): string {
 }
 
 function isWaitingActivity(activity: ActiveWorker['activity']): boolean {
-  return activity === 'waiting' || activity === 'awaitingAccess';
+  return activity === 'waiting' || activity === 'retrying' || activity === 'awaitingAccess';
 }
 
 export function BotWorkerPills(props: {
@@ -563,22 +563,31 @@ export function BotWorkerPills(props: {
               >
                 <View style={{ flexShrink: 0 }}>
                   <If
-                    when={
-                      worker().activity === 'working' ||
-                      worker().activity === 'retrying' ||
-                      isWaitingActivity(worker().activity)
+                    when={worker().activity === 'working'}
+                    else={
+                      <View
+                        style={
+                          isWaitingActivity(worker().activity) &&
+                          platform.idiom !== 'terminal' &&
+                          !reduceMotion()
+                            ? {
+                                animationName: 'pulse',
+                                animationDuration: 2000,
+                                animationTimingFunction: 'ease-in-out',
+                                animationIterationCount: 'infinite',
+                                animationFrameRate: 24,
+                              }
+                            : undefined
+                        }
+                      >
+                        <Icon name={marker().name} size={13} color={marker().color} />
+                      </View>
                     }
-                    else={<Icon name={marker().name} size={13} color={marker().color} />}
                   >
                     <AgentLoader
-                      state={() =>
-                        isWaitingActivity(worker().activity)
-                          ? 'waiting'
-                          : worker().activity === 'retrying'
-                            ? 'thinking'
-                            : 'working'
-                      }
+                      state={() => 'working'}
                       size={14}
+                      color={() => C.accentText}
                       surface={() => C.card}
                       nudgeY={0}
                     />
