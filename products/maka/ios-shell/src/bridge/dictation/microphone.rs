@@ -19,21 +19,23 @@
 
 use crate::bridge::wav::{Pcm, RATE, SECONDS};
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_extra::speech::{AudioSession, Observers};
 use objc2::{
-    msg_send,
+    MainThreadMarker, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool},
+    runtime::{AnyClass, AnyObject, Bool, ProtocolObject},
 };
-use objc2_av_foundation::{AVCaptureDevice, AVMediaTypeAudio};
+use objc2_av_foundation::{AVAuthorizationStatus, AVCaptureDevice, AVMediaTypeAudio};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
+use objc2_ui_kit::{UIApplication, UIApplicationDidBecomeActiveNotification, UIApplicationState};
 use std::{
     cell::RefCell,
     ptr,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const CAPTURE: &str = "audio-capture";
@@ -160,17 +162,48 @@ fn open(
     }
 }
 
-pub(super) async fn record(
-    started: oneshot::Sender<()>,
-    stop: CancellationToken,
+struct Activation {
+    active: Arc<Notify>,
+    observer: Option<MainThreadBound<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+}
+
+impl Activation {
+    fn observe(mtm: MainThreadMarker) -> Self {
+        let active = Arc::new(Notify::new());
+        let wake = active.clone();
+        let block = RcBlock::new(move |_: ptr::NonNull<NSNotification>| wake.notify_one());
+        // SAFETY: UIKit notification constant; the copied block only signals a thread-safe Notify.
+        let observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(UIApplicationDidBecomeActiveNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        Self {
+            active,
+            observer: Some(MainThreadBound::new(observer, mtm)),
+        }
+    }
+}
+
+impl Drop for Activation {
+    fn drop(&mut self) {
+        let observer = self.observer.take().unwrap();
+        DispatchQueue::main().exec_async(move || {
+            let token = observer.into_inner(MainThreadMarker::new().expect("main queue"));
+            // SAFETY: this token was registered once on the default center.
+            unsafe { NSNotificationCenter::defaultCenter().removeObserver(token.as_ref()) };
+        });
+    }
+}
+
+async fn authorize(
     abort: CancellationToken,
     retired: CancellationToken,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<(), &'static str> {
     let (send, ready) = oneshot::channel();
-    let interrupted = CancellationToken::new();
-    let full = CancellationToken::new();
-    let failure = interrupted.clone();
-    let limit = full.clone();
     DispatchQueue::main().exec_async(move || {
         if send.is_closed() || abort.is_cancelled() || retired.is_cancelled() {
             return;
@@ -180,31 +213,62 @@ pub(super) async fn record(
             let _ = send.send(Err(CAPTURE));
             return;
         };
-        let pending = Mutex::new(Some((send, abort, retired, failure, limit)));
+        // TCC can grant access before UIKit even resigns active for the sheet.
+        // Observe before requesting: reactivation can also precede the reply.
+        // SAFETY: AVMediaTypeAudio is a supported capture authorization media type.
+        let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) };
+        let activation = (status == AVAuthorizationStatus::NotDetermined)
+            .then(|| Activation::observe(MainThreadMarker::new().expect("main queue")));
+        let (answer, permission) = oneshot::channel();
+        if send.send(Ok((activation, permission))).is_err() {
+            return;
+        }
+        let pending = Mutex::new(Some(answer));
         let handler = RcBlock::new(move |allowed: Bool| {
-            let Some((send, abort, retired, failure, limit)) =
-                pending.lock().expect("microphone permission").take()
-            else {
-                return;
-            };
-            let allowed = allowed.as_bool();
-            DispatchQueue::main().exec_async(move || {
-                if send.is_closed() || abort.is_cancelled() || retired.is_cancelled() {
-                    return;
-                }
-                let result = if allowed {
-                    open(failure, limit)
-                } else {
-                    Err("not-allowed")
-                };
-                let _ = send.send(result);
-            });
+            if let Some(answer) = pending.lock().expect("microphone permission").take() {
+                let _ = answer.send(allowed.as_bool());
+            }
         });
         // SAFETY: the shell declares microphone usage and the copied block
-        // transfers only Send values to the main queue.
+        // transfers only Send values through the single-use channel.
         unsafe {
             AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler);
         }
+    });
+    let (activation, permission) = ready.await.map_err(|_| CAPTURE)??;
+    if !permission.await.map_err(|_| CAPTURE)? {
+        return Err("not-allowed");
+    }
+    if let Some(activation) = activation {
+        tokio::time::timeout(Duration::from_secs(5), activation.active.notified())
+            .await
+            .map_err(|_| CAPTURE)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn record(
+    started: oneshot::Sender<()>,
+    stop: CancellationToken,
+    abort: CancellationToken,
+    retired: CancellationToken,
+) -> Result<Vec<u8>, &'static str> {
+    authorize(abort.clone(), retired.clone()).await?;
+    let (send, ready) = oneshot::channel();
+    let interrupted = CancellationToken::new();
+    let full = CancellationToken::new();
+    let failure = interrupted.clone();
+    let limit = full.clone();
+    DispatchQueue::main().exec_async(move || {
+        if send.is_closed() || abort.is_cancelled() || retired.is_cancelled() {
+            return;
+        }
+        let mtm = MainThreadMarker::new().expect("main queue");
+        if UIApplication::sharedApplication(mtm).applicationState() != UIApplicationState::Active {
+            let _ = send.send(Err(CAPTURE));
+            return;
+        }
+        let _ = send.send(open(failure, limit));
     });
     let recording = ready.await.map_err(|_| CAPTURE)??;
     started.send(()).map_err(|_| CAPTURE)?;
