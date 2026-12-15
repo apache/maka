@@ -1384,10 +1384,8 @@ mod tests {
         fx.watch_worker(&w_idle, Some(idle_run)).await;
         fx.watch_worker(&w_event, None).await;
 
-        let event_run = fx.admit_run(&w_event, 112).await;
-
-        // Wait for the real background start_bot_wake task started by Owner::activated() to settle.
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        // Wait for the initial start_bot_wake pass (triggered by open_bot) to settle and park idle.
+        tokio::time::sleep(Duration::from_millis(600)).await;
 
         // Archive w_idle (emits CommitTopic::Queue only, not BotWatches/RunFinished/bot_changes).
         // Under idle 0-polling, start_bot_wake must NOT sweep w_idle over POLL + 600ms.
@@ -1401,7 +1399,26 @@ mod tests {
             "idle start_bot_wake must not poll when no retryable work exists"
         );
 
-        // Terminating w_event emits CommitTopic::RunFinished and must wake immediately (< POLL).
+        // Admit and terminate w_event (emitting CommitTopic::RunFinished) while shielding the
+        // synthetic run from Owner::schedule() before termination; start_bot_wake must wake immediately (< POLL).
+        let event_shield =
+            futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
+                maka_plugin_core::operation::OperationCleanup,
+            >())
+                as futures_util::future::BoxFuture<
+                    'static,
+                    maka_plugin_core::operation::OperationCleanup,
+                >);
+        fx.owner.runs.lock().await.preparing.insert(
+            w_event.clone(),
+            crate::owner::PreparingRun {
+                run: RunId::new(),
+                cancellation: CancellationToken::new(),
+                completion: event_shield,
+            },
+        );
+        let event_run = fx.admit_run(&w_event, 129).await;
+        fx.owner.runs.lock().await.preparing.remove(&w_event);
         let wake_start = std::time::Instant::now();
         fx.finish_run(event_run, Terminal::Completed, 130).await;
         let event_identity = RequestId(

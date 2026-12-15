@@ -49,7 +49,10 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::task::JoinHandle;
@@ -127,7 +130,27 @@ struct ChannelPrompts {
 struct RunningWorker {
     generation: u64,
     stop: CancellationToken,
+    exited: Arc<AtomicBool>,
     task: JoinHandle<()>,
+}
+
+impl RunningWorker {
+    fn is_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire) || self.task.is_finished()
+    }
+}
+
+struct WorkerExitGuard {
+    exited: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        // Store before notify so supervisor sees exited even before Tokio marks JoinHandle finished.
+        self.exited.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
 }
 
 fn log_feedback(
@@ -256,13 +279,6 @@ impl Owner {
     }
 
     async fn channel_supervisor(self: Arc<Self>) {
-        struct NotifyOnDrop(Arc<tokio::sync::Notify>);
-        impl Drop for NotifyOnDrop {
-            fn drop(&mut self) {
-                self.0.notify_one();
-            }
-        }
-
         let mut config_changes = self.configuration.subscribe_changes();
         let mut running: BTreeMap<Uuid, RunningWorker> = BTreeMap::new();
         let worker_exited = Arc::new(tokio::sync::Notify::new());
@@ -289,7 +305,7 @@ impl Owner {
                     let obsolete: Vec<_> = running
                         .iter()
                         .filter(|(id, worker)| {
-                            worker.task.is_finished()
+                            worker.is_exited()
                                 || !accounts.iter().any(|account| {
                                     account.id == **id && account.generation == worker.generation
                                 })
@@ -313,12 +329,17 @@ impl Owner {
                         let stop = self.stop.child_token();
                         let owner = self.clone();
                         let worker_stop = stop.clone();
-                        let exited = worker_exited.clone();
+                        let exited = Arc::new(AtomicBool::new(false));
+                        let worker_guard = WorkerExitGuard {
+                            exited: exited.clone(),
+                            notify: worker_exited.clone(),
+                        };
                         entry.insert(RunningWorker {
                             generation: account.generation,
                             stop,
+                            exited,
                             task: tokio::spawn(async move {
-                                let _notify = NotifyOnDrop(exited);
+                                let _guard = worker_guard;
                                 owner.run_channel_bridge(account, worker_stop).await;
                             }),
                         });
@@ -1133,8 +1154,7 @@ impl Owner {
             }
             match self.dispatch_submitted_inbox(account, &mut item).await? {
                 DispatchOutcome::Progressed => return Ok(DispatchOutcome::Progressed),
-                DispatchOutcome::Idle => return Ok(DispatchOutcome::Idle),
-                DispatchOutcome::Waiting => {}
+                DispatchOutcome::Idle | DispatchOutcome::Waiting => {}
             }
         }
         Ok(DispatchOutcome::Waiting)
@@ -7194,6 +7214,172 @@ mod tests {
         ] {
             owner.runs.lock().await.preparing.remove(session);
         }
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn worker_exit_guard_establishes_happens_before_before_task_is_finished() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let exited = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let guard = WorkerExitGuard {
+            exited: exited.clone(),
+            notify: notify.clone(),
+        };
+        let worker = RunningWorker {
+            generation: 1,
+            stop: CancellationToken::new(),
+            exited,
+            task: tokio::spawn(async move {
+                // Drop guard while the task is still live to mirror the Tokio window between
+                // future drop and JoinHandle::is_finished() transitioning to true.
+                drop(guard);
+                let _ = release_rx.await;
+            }),
+        };
+
+        notify.notified().await;
+        assert!(
+            !worker.task.is_finished(),
+            "task must still be alive while held at the barrier"
+        );
+        assert!(
+            worker.is_exited(),
+            "supervisor must observe is_exited() immediately upon notify_one() even before JoinHandle::is_finished()"
+        );
+        let _ = release_tx.send(());
+        worker.task.await.expect("worker task finishes cleanly");
+
+        // Stress multi-threaded immediate-exit races: every wakeup must observe is_exited() == true.
+        for _ in 0..100 {
+            let exited = Arc::new(AtomicBool::new(false));
+            let guard = WorkerExitGuard {
+                exited: exited.clone(),
+                notify: notify.clone(),
+            };
+            let worker = RunningWorker {
+                generation: 1,
+                stop: CancellationToken::new(),
+                exited,
+                task: tokio::spawn(async move {
+                    let _guard = guard;
+                }),
+            };
+            notify.notified().await;
+            assert!(
+                worker.is_exited(),
+                "multi-threaded wakeup must never lose exited visibility before Harness::complete"
+            );
+            worker.task.await.expect("worker exit join");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_pending_once_preserves_waiting_across_later_dispatched_inboxes() {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "alice", PairingDecision::Approved, Some(true))
+            .await;
+
+        let accounts = h
+            .config
+            .channel_worker_accounts(
+                h.deployment,
+                None,
+                None,
+                Some(owner.data_source.namespace.clone()),
+            )
+            .await
+            .expect("worker accounts");
+        let account = accounts
+            .into_iter()
+            .find(|a| a.id == ch && a.generation == generation)
+            .expect("account");
+
+        // Hold producer_gate so the background bridge cannot advance these inboxes concurrently.
+        let _gate = owner.producer_gate.lock().await;
+        let seq_head = h
+            .accepted(ch, generation, "alice", "head msg", "tok-h1")
+            .await;
+        let seq_later = h
+            .accepted(ch, generation, "alice", "later msg", "tok-l1")
+            .await;
+
+        // Enqueue two real messages into Bot's queue while holding Bot busy so both stay
+        // TurnState::Pending (Waiting), and mark both channel inboxes as submitted.
+        let completion = futures_util::FutureExt::shared(Box::pin(futures_util::future::pending::<
+            OperationCleanup,
+        >())
+            as BoxFuture<'static, OperationCleanup>);
+        owner.runs.lock().await.preparing.insert(
+            bot.clone(),
+            crate::owner::PreparingRun {
+                run: maka_agent_facts::durable::RunId::new(),
+                cancellation: CancellationToken::new(),
+                completion,
+            },
+        );
+        let head_msg = h.post(&services, &bot, "head queued", "queue").await;
+        let later_msg = h.post(&services, &bot, "later queued", "queue").await;
+        assert!(
+            h.config
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_head, bot.clone(), 0)
+                .await
+                .expect("prepare head")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_head,
+                    bot.clone(),
+                    head_msg,
+                    0,
+                )
+                .await
+                .expect("submit head")
+        );
+        assert!(
+            h.config
+                .channel_inbox_prepare(h.deployment, ch, generation, seq_later, bot.clone(), 0)
+                .await
+                .expect("prepare later")
+        );
+        assert!(
+            h.config
+                .channel_inbox_submitted(
+                    h.deployment,
+                    ch,
+                    generation,
+                    seq_later,
+                    bot.clone(),
+                    later_msg,
+                    0,
+                )
+                .await
+                .expect("submit later")
+        );
+
+        let outcome = owner
+            .dispatch_pending_once(&account, seq_later, &CancellationToken::new())
+            .await
+            .expect("dispatch_pending_once");
+        assert_eq!(
+            outcome,
+            DispatchOutcome::Waiting,
+            "head inbox in Waiting state must keep dispatch_pending_once returning Waiting"
+        );
+
+        owner.runs.lock().await.preparing.remove(&bot);
+        drop(_gate);
         retire(&host).await;
         h.finish(mock).await;
     }
