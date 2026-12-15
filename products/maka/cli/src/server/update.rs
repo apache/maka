@@ -37,6 +37,7 @@ pub(super) async fn configure(
     if build.channel == Channel::Dev {
         return Ok((ServerUpdates::Development, receiver));
     }
+    tokio::task::spawn_blocking(maka_updater::remove_stale_leftovers).await?;
     let apply = if options.root.is_some() {
         Err("Stop the local Host and restart Maka Server without --with-host --root before updating.".into())
     } else if [
@@ -82,12 +83,12 @@ fn installer(
     paths: [Option<PathBuf>; 3],
     sender: mpsc::Sender<Handoff>,
 ) -> Result<ApplyServerUpdate, HostError> {
-    let exe = env::current_exe()?.canonicalize()?;
-    let installation = maka_updater::installation_for_executable(&exe)?;
-    if !installation.can_install() {
-        return Err("Maka installation is not writable; update manually.".into());
+    let installation = maka_updater::current_installation()?;
+    if let Some(state) = &paths[0] {
+        maka_event_log::root::prepare_directory(state)?;
     }
-    dedicated_installation(installation.root())?;
+    protect_installation(installation.root(), &paths, &env::current_dir()?)?;
+    installation.check_installable()?;
     let root = installation.root().to_owned();
     Ok(Box::new(move |version| {
         let sender = sender.clone();
@@ -107,7 +108,6 @@ fn installer(
             let cwd = tokio::task::spawn_blocking(move || {
                 let cwd = env::current_dir()?;
                 protect_installation(&root, &paths, &cwd)?;
-                dedicated_installation(&root)?;
                 Ok::<_, HostError>(cwd)
             })
             .await??;
@@ -121,58 +121,6 @@ fn installer(
             }) as CommitServerUpdate)
         })
     }))
-}
-
-#[cfg(target_os = "macos")]
-fn dedicated_installation(root: &Path) -> Result<(), HostError> {
-    if !Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict", "--deep"])
-        .arg(root)
-        .status()?
-        .success()
-    {
-        return Err("Server updates require an intact signed Maka.app bundle.".into());
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn dedicated_installation(root: &Path) -> Result<(), HostError> {
-    #[cfg(windows)]
-    let binaries = [
-        "maka.exe",
-        "maka-desktop-shell.exe",
-        "maka-python-worker.exe",
-        "maka-service.exe",
-    ];
-    #[cfg(not(windows))]
-    let binaries = ["maka", "maka-desktop-shell", "maka-python-worker"];
-    if !binaries.iter().all(|name| root.join(name).is_file()) {
-        return Err("Server updates require the complete Maka distribution.".into());
-    }
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let packaged = binaries.contains(&name.as_ref())
-            || matches!(
-                name.as_ref(),
-                "LICENSE" | "NOTICE" | "DISCLAIMER" | "THIRD_PARTY_NOTICES.txt"
-            )
-            || (!cfg!(windows) && matches!(name.as_ref(), "maka.png" | "install.sh"))
-            || (cfg!(windows)
-                && (matches!(
-                    name.as_ref(),
-                    "unins000.exe" | "unins000.dat" | "unins000.msg"
-                ) || name.starts_with(".nsh-updater-old-")));
-        if !packaged || !entry.file_type()?.is_file() {
-            return Err(
-                "Server updates require a dedicated Maka installation without additional files."
-                    .into(),
-            );
-        }
-    }
-    Ok(())
 }
 
 fn protect_installation(
@@ -256,25 +204,6 @@ pub(super) async fn restart(command: Command) -> Result<(), HostError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn shared_bin_directories_are_not_replaceable() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["maka", "maka-desktop-shell", "maka-python-worker"] {
-            std::fs::write(
-                dir.path()
-                    .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
-                b"fixture",
-            )
-            .unwrap();
-        }
-        #[cfg(windows)]
-        std::fs::write(dir.path().join("maka-service.exe"), b"fixture").unwrap();
-        dedicated_installation(dir.path()).unwrap();
-        std::fs::write(dir.path().join("start-server.sh"), b"custom script").unwrap();
-        assert!(dedicated_installation(dir.path()).is_err());
-    }
 
     #[test]
     fn replacement_excludes_live_server_state() {

@@ -1832,15 +1832,7 @@ impl Controller {
 
         self.persist_available_notes_before_swap().await;
 
-        // Confirm the staged directory is still intact on disk before stopping the Host.
-        if !staged.scratch_dir().is_dir() {
-            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            let message =
-                "Staged update files are no longer on disk; please download the update again."
-                    .to_owned();
-            self.set_error(&message);
-            return Err(message);
-        }
+        let staged = self.lock_update(staged).await?;
 
         // Pause Host reconnection before stopping the Host so follow() does not
         // spawn the old Host binary while we swap files; clearing resumes it on failure.
@@ -1853,7 +1845,7 @@ impl Controller {
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {
-                    state.staged = Some(staged);
+                    state.staged = Some(staged.unlock());
                     state.snapshot.status = Status::Ready;
                     state.snapshot.error = Some(message.clone());
                 });
@@ -1917,6 +1909,17 @@ impl Controller {
         self.emit(&snapshot);
     }
 
+    async fn lock_update(
+        &self,
+        staged: StagedUpdate,
+    ) -> Result<maka_updater::LockedUpdate, String> {
+        staged.lock().await.map_err(|error| {
+            let message = error.to_string();
+            self.set_error(&message);
+            message
+        })
+    }
+
     async fn install_and_restart_scheduled(
         &self,
         staged: StagedUpdate,
@@ -1928,14 +1931,7 @@ impl Controller {
 
         self.persist_available_notes_before_swap().await;
 
-        if !staged.scratch_dir().is_dir() {
-            let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
-            let message =
-                "Staged update files are no longer on disk; please download the update again."
-                    .to_owned();
-            self.set_error(&message);
-            return Err(message);
-        }
+        let staged = self.lock_update(staged).await?;
 
         self.updating.send_replace(true);
 
@@ -1945,7 +1941,7 @@ impl Controller {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.updating.send_replace(false);
-                self.rollback_busy_scheduled_attempt(staged, version, window_date)
+                self.rollback_busy_scheduled_attempt(staged.unlock(), version, window_date)
                     .await;
                 return Ok(());
             }
@@ -1953,7 +1949,7 @@ impl Controller {
                 self.updating.send_replace(false);
                 let message = error.to_string();
                 self.update_snapshot(|state| {
-                    state.staged = Some(staged);
+                    state.staged = Some(staged.unlock());
                     state.snapshot.status = Status::Ready;
                     state.snapshot.error = Some(message.clone());
                 });
@@ -1966,7 +1962,7 @@ impl Controller {
 
     async fn finish_swap_and_relaunch(
         &self,
-        staged: StagedUpdate,
+        staged: maka_updater::LockedUpdate,
         lease: maka_updater::RootLease,
     ) -> Result<(), String> {
         // Admit the swap only if desktop shutdown has not begun, then move both
@@ -1980,16 +1976,15 @@ impl Controller {
                 "Desktop is exiting; update installation cancelled before file swap.".into(),
             );
         };
-        let new_executable =
-            match maka_updater::finish_with_guard(staged, (lease, swap_guard)).await {
-                Ok(path) => path,
-                Err(error) => {
-                    self.updating.send_replace(false);
-                    let message = error.to_string();
-                    self.set_error(&message);
-                    return Err(message);
-                }
-            };
+        let new_executable = match staged.finish_with_guard((lease, swap_guard)).await {
+            Ok(path) => path,
+            Err(error) => {
+                self.updating.send_replace(false);
+                let message = error.to_string();
+                self.set_error(&message);
+                return Err(message);
+            }
+        };
         if let Err(error) = maka_updater::spawn_restarted_desktop(&new_executable, Some(&self.root))
         {
             self.updating.send_replace(false);

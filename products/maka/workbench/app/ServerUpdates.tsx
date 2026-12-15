@@ -41,9 +41,9 @@ export type ServerUpdateStatus = {
 
 export function ServerUpdates({
   send,
-  disconnected,
+  classify,
 }: {
-  disconnected(cause: unknown, request: ServerUpdateRequest): boolean;
+  classify(cause: unknown, request: ServerUpdateRequest): 'disconnected' | 'unsupported' | 'failed';
   send(request: ServerUpdateRequest): Promise<ServerUpdateStatus>;
 }) {
   const status = signal<ServerUpdateStatus | null>(null);
@@ -52,42 +52,68 @@ export function ServerUpdates({
   const error = signal('');
   const message = signal('');
   const waiting = signal(false);
+  const expected = signal<string | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let alive = true;
-  cleanup(() => {
-    alive = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  const clearDeadline = () => {
+    clearTimeout(deadline);
+    deadline = undefined;
+  };
+  const stop = () => {
+    generation++;
     clearTimeout(timer);
-  });
+    clearDeadline();
+    waiting.set(false);
+    operation.set(null);
+  };
+  cleanup(stop);
 
-  let expected: string | null = null;
+  const watchConnection = () => {
+    if (deadline === undefined) {
+      deadline = setTimeout(() => {
+        status.set(null);
+        if (!error()) error.set(tr('Connection timed out.'));
+        stop();
+      }, 120_000);
+    }
+  };
   const poll = () => {
     waiting.set(true);
     timer = setTimeout(() => void run({ kind: 'status' }), 3000);
   };
   const run = async (request: ServerUpdateRequest) => {
-    if (!alive || operation()) return;
+    if (operation()) return;
+    const current = generation;
     operation.set(request.kind);
     confirming.set(null);
     message.set('');
+    if (request.kind === 'apply') expected.set(request.version);
+    if (request.kind === 'status' && (waiting() || expected())) {
+      waiting.set(true);
+      watchConnection();
+    }
     try {
       const result = await send(request);
-      if (!alive) return;
+      if (current !== generation) return;
+      clearDeadline();
       status.set(result);
       error.set('');
-      if (request.kind === 'apply') expected = request.version;
-      if (result.phase === 'updating' || (request.kind === 'apply' && result.phase === 'idle')) {
+      if (result.phase === 'updating') {
+        expected.set(expected() ?? result.availableVersion);
         poll();
         return;
       }
+      const version = expected();
       if (result.phase === 'failed') {
         message.set(tr('Failed'));
-      } else if (expected) {
-        if (result.version === expected) {
+      } else if (version) {
+        if (result.version === version) {
           message.set(tr('Updated to {version}', { version: result.version }));
         } else {
           error.set(
             tr('Expected version {expected}, but the server is running {actual}.', {
-              expected,
+              expected: version,
               actual: result.version,
             }),
           );
@@ -95,21 +121,26 @@ export function ServerUpdates({
       } else if (request.kind === 'check' && !result.availableVersion) {
         message.set(tr('Already up to date.'));
       }
-      expected = null;
+      expected.set(null);
     } catch (cause) {
-      if (!alive) return;
-      const restarting = request.kind === 'apply' || waiting();
-      error.set(String(cause));
-      if (restarting && disconnected(cause, request)) {
-        if (request.kind === 'apply') expected = request.version;
+      if (current !== generation) return;
+      const kind = classify(cause, request);
+      error.set(
+        kind === 'unsupported'
+          ? tr('This Server version does not support remote updates.')
+          : String(cause),
+      );
+      if ((request.kind === 'apply' || waiting()) && kind === 'disconnected') {
+        watchConnection();
         poll();
         return;
       }
+      if (request.kind === 'apply') expected.set(null);
       status.set(null);
     } finally {
-      operation.set(null);
+      if (current === generation) operation.set(null);
     }
-    waiting.set(false);
+    stop();
   };
   void run({ kind: 'status' });
 
@@ -118,13 +149,6 @@ export function ServerUpdates({
     if (operation() === 'apply') return tr('Updating…');
     if (message()) return message();
     switch (status()?.mode) {
-      case 'standalone':
-        if (!status()?.canInstall) {
-          return tr(
-            'On the server, stop Maka Server, run maka update, then restart it with the same command.',
-          );
-        }
-        return undefined;
       case 'builtin':
         return tr('Update Maka Desktop to update this server.');
       case 'development':
@@ -155,6 +179,18 @@ export function ServerUpdates({
                 label={tr('Version {version}', { version: current().version })}
                 description={description()}
               />
+              <If
+                when={
+                  current().mode === 'standalone' &&
+                  !current().canInstall &&
+                  current().lastError === null
+                }
+              >
+                <SettingsRow
+                  label={tr('Only Admin and Control users can install Server updates.')}
+                  tone="muted"
+                />
+              </If>
               <If when={current().lastError}>
                 {(reason) => <SettingsProblem message={reason()} />}
               </If>
@@ -192,8 +228,19 @@ export function ServerUpdates({
             </>
           )}
         </If>
-        <If when={!status() && !!operation()}>
+        <If when={!status() && !waiting() && !!operation()}>
           <SettingsRow label={tr('Loading…')} />
+        </If>
+        <If when={!status() && waiting()}>
+          <SettingsRow label={tr('Reconnecting…')} />
+        </If>
+        <If when={error() && !waiting() && expected()}>
+          {(version) => (
+            <SettingsRow
+              label={tr('Could not confirm the update to {version}.', { version: version() })}
+              description={tr('Check the Server locally or over SSH, then retry the status check.')}
+            />
+          )}
         </If>
         <If when={error() && !waiting()}>
           <SettingsProblem message={error()} retry={() => void run({ kind: 'status' })} />
@@ -204,6 +251,9 @@ export function ServerUpdates({
           <SettingsConfirm
             title={tr('Update Maka Server to {version}?', { version: target().version })}
             body={tr('Restarting Maka Server will briefly disconnect all computers and devices.')}
+            note={tr(
+              'There is no automatic rollback. If the Server fails to restart, you must recover it locally or over SSH.',
+            )}
             confirm={tr('Update')}
             onConfirm={() => void run(target())}
             onCancel={() => confirming.set(null)}

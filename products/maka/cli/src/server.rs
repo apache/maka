@@ -317,7 +317,7 @@ pub(super) struct CreateInvite {
     max_uses: u32,
     #[arg(long)]
     label: Option<String>,
-    /// Let a device enrolled with this invite revoke devices.
+    /// Let this device revoke devices and update and restart the standalone Server.
     #[arg(long)]
     control: bool,
     #[command(flatten)]

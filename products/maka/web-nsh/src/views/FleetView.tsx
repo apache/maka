@@ -186,12 +186,15 @@ export function FleetView(props: { onOpenComputer(rootId: string): void }) {
           return (
             <ServerUpdates
               send={(request) => api.serverUpdate(request)}
-              disconnected={(cause, request) =>
-                cause instanceof TypeError ||
-                (request.kind === 'status' &&
-                  cause instanceof ApiError &&
-                  [502, 503, 504].includes(cause.status))
-              }
+              classify={(cause, request) => {
+                if (cause instanceof TypeError) return 'disconnected';
+                if (cause instanceof ApiError) {
+                  if ([404, 405].includes(cause.status)) return 'unsupported';
+                  if (request.kind === 'status' && [502, 503, 504].includes(cause.status))
+                    return 'disconnected';
+                }
+                return 'failed';
+              }}
             />
           );
         }}

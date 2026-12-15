@@ -1348,12 +1348,14 @@ function ExternalServerUpdates({ owner }: Props) {
       {(id) => (
         <ServerUpdates
           send={(request) => owner.serverUpdate(id(), request)}
-          disconnected={(cause) => {
+          classify={(cause) => {
             const message = cause instanceof Error ? cause.message : cause;
-            return (
-              message === 'Maka Server HTTP request failed' ||
+            if (message === 'This Server version does not support remote updates.')
+              return 'unsupported';
+            return message === 'Maka Server HTTP request failed' ||
               message === 'Maka Server temporarily unavailable'
-            );
+              ? 'disconnected'
+              : 'failed';
           }}
         />
       )}

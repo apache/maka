@@ -1067,6 +1067,9 @@ impl FleetClient {
             .server_update(request)
             .await
             .map_err(|err| match err {
+                ServerReadError::Status(code) if matches!(code.as_u16(), 404 | 405) => {
+                    "This Server version does not support remote updates.".to_owned()
+                }
                 ServerReadError::Status(code) if polling && matches!(code.as_u16(), 502..=504) => {
                     "Maka Server temporarily unavailable".to_owned()
                 }
