@@ -166,7 +166,7 @@ impl Cli {
         self.command.is_none() || matches!(self.command, Some(Command::TerminalShell(_)))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn is_host_service(&self) -> bool {
         matches!(
             self.command,

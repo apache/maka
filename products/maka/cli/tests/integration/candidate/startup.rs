@@ -19,6 +19,98 @@
 
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn service_run_imports_only_login_path_unless_skipped() -> crate::host_support::Result<()> {
+    use crate::host_support::{Host, Sandbox, command_for};
+    use maka_host_runtime::application::transport::wire::Reply;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new().await?;
+    let mut fixture = CandidateFixture::new(sandbox.root.clone());
+    let command = |exe: &Path| command_for(exe, &sandbox.home, &sandbox.workspace);
+    let install = command(&crate::maka_executable())
+        .args(["host", "install", "--mode", "supervised", "--root"])
+        .arg(&sandbox.root)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let deployment: Value = serde_json::from_slice(&install.stdout).unwrap();
+    let executable = Path::new(deployment["executable"].as_str().unwrap());
+    assert_eq!(deployment["rootId"], fixture.root_id);
+    let script = |name: &str, body: &str| {
+        let path = sandbox.home.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let shell = script(
+        "login-shell",
+        r#"
+        : > "$HOME/probed"
+        export PATH="$HOME/login:/usr/bin:/bin" MAKA_PROFILE_TEST=private
+        for script do :; done
+        exec /bin/sh -c "$script"
+    "#,
+    );
+    fs::create_dir_all(
+        sandbox
+            .root
+            .join("subagent-worktrees")
+            .join("a".repeat(64))
+            .join("worktree"),
+    )
+    .unwrap();
+    let path = |bin: &str| format!("{}/{bin}:/usr/bin:/bin", sandbox.home.display());
+    // /proc/<pid>/environ only reflects exec-time values. Observe a child of the running Host.
+    for (skip, bin) in [(true, "manager"), (false, "login")] {
+        fs::create_dir(sandbox.home.join(bin)).unwrap();
+        script(
+            &format!("{bin}/git"),
+            r#"printf '%s' "$PATH:${MAKA_PROFILE_TEST-unset}""#,
+        );
+        let mut service = command(executable);
+        service
+            .args(["host", "service-run", "--root-id", &fixture.root_id])
+            .env("SHELL", &shell)
+            .env("PATH", path("manager"));
+        if skip {
+            service.env("MAKA_SKIP_SHELL_ENV", "1");
+        }
+        let mut host = Host::spawn_service(service)?;
+        let (mut anchor, address) = tokio::time::timeout(STARTUP_WAIT, host.ready())
+            .await
+            .unwrap()?;
+        let mut call = anchor
+            .call(
+                "settings",
+                "storageWorktrees".into(),
+                serde_json::json!({}),
+                Default::default(),
+            )
+            .await?;
+        call.start().await?;
+        let Reply::Finished { result, cleanup } = call.receive().await? else {
+            panic!("settings.storageWorktrees did not finish");
+        };
+        cleanup?;
+        call.close().await?;
+        host.retire(&mut anchor, &address).await?;
+        assert_eq!(sandbox.home.join("probed").exists(), !skip);
+        assert_eq!(
+            result?["items"][0]["branch"],
+            format!("{}:unset", path(bin))
+        );
+    }
+    assert!(fixture.cleanup());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn wsl_stdio_starts_host_with_the_login_shell_path() {
