@@ -175,25 +175,25 @@ export function ChatSearchBar(props: {
             >
               {count()}
             </Text>
-          </If>
-          <Button
-            accessibilityLabel={tr('Previous match')}
-            disabled={!canMove()}
-            onPress={() => move(-1)}
-            style={button}
-          >
-            <View style={{ transform: [{ rotate: '180deg' }] }}>
+            <Button
+              accessibilityLabel={tr('Previous match')}
+              disabled={!canMove()}
+              onPress={() => move(-1)}
+              style={button}
+            >
+              <View style={{ transform: [{ rotate: '180deg' }] }}>
+                <Icon name="chevronDown" color={token('glass-foreground')} />
+              </View>
+            </Button>
+            <Button
+              accessibilityLabel={tr('Next match')}
+              disabled={!canMove()}
+              onPress={() => move(1)}
+              style={button}
+            >
               <Icon name="chevronDown" color={token('glass-foreground')} />
-            </View>
-          </Button>
-          <Button
-            accessibilityLabel={tr('Next match')}
-            disabled={!canMove()}
-            onPress={() => move(1)}
-            style={button}
-          >
-            <Icon name="chevronDown" color={token('glass-foreground')} />
-          </Button>
+            </Button>
+          </If>
           <Button accessibilityLabel={tr('Done')} onPress={props.onClose} style={button}>
             <Icon name="check" size={22} strokeWidth={2.5} color={token('glass-foreground')} />
           </Button>
