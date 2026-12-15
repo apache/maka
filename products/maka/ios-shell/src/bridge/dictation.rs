@@ -129,20 +129,21 @@ impl Target {
         use serde_json::json;
         use std::time::Duration;
         let (calls, retired) = {
+            let _edit = self.host.profile_edits.lock().await;
             let state = self.host.state.lock().await;
-            let active = state
-                .current(&self.root, self.generation)
-                .ok_or("unavailable")?;
-            if active.info["transport"] != "quic" || state.peer(&self.root).is_none() {
-                return Err("unavailable");
-            }
+            let active = state.dictation_target(
+                &self.root,
+                self.generation,
+                &self.connection,
+                self.revision,
+            )?;
             let root = self.root.parse().map_err(|_| "unavailable")?;
             (
                 self.host
                     .fleet
                     .remote_calls(&root)
                     .map_err(|_| "unavailable")?,
-                active.retired.clone(),
+                active.dictation.clone(),
             )
         };
         let request = async {
@@ -150,6 +151,9 @@ impl Target {
             let audio = tokio::task::spawn_blocking(move || STANDARD.encode(wav))
                 .await
                 .map_err(|_| "failed")?;
+            self.host
+                .verify_dictation(&self.root, self.generation, &self.connection, self.revision)
+                .await?;
             let mut input = json!({
                 "connection": { "connectionId": self.connection, "revision": self.revision }
             });

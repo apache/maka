@@ -19,9 +19,6 @@
 
 import { effect, setColorScheme, signal, Storage } from 'nsh';
 import { Haptics } from 'nsh/mobile';
-import { createDictationPreferences } from './dictationPreferences';
-
-export const dictationPreferences = createDictationPreferences(Storage);
 
 export type AppearancePreference = 'system' | 'light' | 'dark';
 

@@ -20,17 +20,27 @@
 import { cleanup, computed, effect, signal } from 'nsh';
 import { AlertDialog, MenuButton } from 'nsh/base';
 import { tr } from '../../locale';
-import { choiceId, connections, preferenceKey } from '../../state/dictation';
-import { activeHostInfo, hostById } from '../../state/hostPool';
-import { dictationPreferences } from '../../state/preferences';
+import { choiceId, connections } from '../../state/dictation';
+import { activeHostInfo, hostById, saveDictation } from '../../state/hostPool';
 import { GroupRow, InsetGroup } from '../../ui';
 
 export function DictationSetting(props: { rootId: string; active?: () => boolean }) {
-  const key = computed(() => preferenceKey(props.rootId));
-  const generation = computed(() => activeHostInfo(props.rootId)?.generation);
-  const selected = signal<string | null>(null);
+  const generation = computed(() => {
+    const host = activeHostInfo(props.rootId);
+    return host?.dictation === undefined ? undefined : host.generation;
+  });
+  const selected = computed(() => choiceId(activeHostInfo(props.rootId)?.dictation ?? null));
   const options = signal<Awaited<ReturnType<typeof connections>> | null>(null);
-  const loadError = signal<'storage' | 'connections' | 'missing' | null>(null);
+  const failed = signal(false);
+  const loadError = computed(() => {
+    if (failed()) return 'connections';
+    const items = options();
+    return items &&
+      selected() !== 'local' &&
+      !items.some((item) => choiceId(item.basis) === selected())
+      ? 'missing'
+      : null;
+  });
   const saveError = signal('');
   const revision = signal(0);
   const saving = signal(false);
@@ -38,40 +48,20 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
   cleanup(() => {
     alive = false;
   });
-  cleanup(
-    dictationPreferences.onClear((cleared) => {
-      if (cleared === key()) revision.update((value) => value + 1);
-    }),
-  );
   effect(() => {
-    const storage = key();
     const id = generation();
     revision();
     let current = true;
     options.set(null);
-    selected.set(null);
-    loadError.set(null);
+    failed.set(false);
     saveError.set('');
-    if (storage && id !== undefined) {
-      void dictationPreferences.read(storage).then(
-        (saved) => {
-          if (!current) return;
-          selected.set(saved ?? 'local');
-          return connections(props.rootId, id).then(
-            (items) => {
-              if (!current) return;
-              options.set(items);
-              if (selected() !== 'local' && !items.some((item) => choiceId(item) === selected())) {
-                loadError.set('missing');
-              }
-            },
-            () => {
-              if (current) loadError.set('connections');
-            },
-          );
+    if (id !== undefined) {
+      void connections(props.rootId, id).then(
+        (items) => {
+          if (current) options.set(items);
         },
         () => {
-          if (current) loadError.set('storage');
+          if (current) failed.set(true);
         },
       );
     }
@@ -81,15 +71,15 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
   });
 
   const items = () => [
-    { id: 'local', label: tr('This iPhone · On-device Speech') },
+    { id: 'local', basis: null, label: tr('This iPhone · On-device Speech') },
     ...(options() ?? []).map((item) => ({
-      id: choiceId(item),
+      id: choiceId(item.basis),
+      basis: item.basis,
       label: 'DeepSeek API · ' + item.name,
     })),
   ];
   const currentLabel = () => {
-    if (!loadError() && (!selected() || (selected() !== 'local' && !options())))
-      return tr('Loading…');
+    if (!loadError() && selected() !== 'local' && !options()) return tr('Loading…');
     return items().find((item) => item.id === selected())?.label ?? tr('Unavailable');
   };
   const notice = () =>
@@ -100,12 +90,9 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
       },
     );
   async function choose(id: string) {
-    const storage = key();
     const owner = generation();
-    const version = revision();
-    const current = () =>
-      alive && storage === key() && owner === generation() && version === revision();
-    if (!storage || saving() || id === selected()) return;
+    const current = () => alive && owner === generation();
+    if (owner === undefined || saving() || id === selected()) return;
     const option = items().find((item) => item.id === id);
     if (!option) return;
     saving.set(true);
@@ -122,12 +109,8 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
         if (action !== 'enable') return;
       }
       if (!current() || props.active?.() === false) return;
-      await dictationPreferences.save(storage, id === 'local' ? null : id);
-      if (current()) {
-        selected.set(id);
-        if (id === 'local' && loadError() === 'missing') loadError.set(null);
-        saveError.set('');
-      }
+      await saveDictation(props.rootId, owner, option.basis);
+      if (current()) saveError.set('');
     } catch {
       if (current()) saveError.set(tr('Could not save dictation settings.'));
     } finally {
@@ -135,30 +118,29 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
     }
   }
   return (
-    <If when={key()}>
+    <If when={generation() !== undefined}>
       <InsetGroup
         footer={
           saveError() ||
-          (loadError() === 'storage'
-            ? tr('Could not read or update settings.')
-            : loadError() === 'connections'
-              ? tr('Could not load DeepSeek connections.')
-              : loadError() === 'missing'
-                ? tr('Connection is unavailable')
-                : options()?.length === 0
-                  ? tr('Add a DeepSeek API connection on this computer to use cloud dictation.')
-                  : options() && selected() !== 'local'
-                    ? notice()
-                    : undefined)
+          (loadError() === 'connections'
+            ? tr('Could not load DeepSeek connections.')
+            : loadError() === 'missing'
+              ? tr('Connection is unavailable')
+              : options()?.length === 0
+                ? tr('Add a DeepSeek API connection on this computer to use cloud dictation.')
+                : options() && selected() !== 'local'
+                  ? notice()
+                  : undefined)
         }
       >
         <MenuButton
           title={tr('Dictation')}
           accessibilityLabel={tr('Dictation') + ', ' + currentLabel()}
-          disabled={!selected() || (!options() && !loadError()) || saving()}
-          items={items().map((item) => ({
-            ...item,
-            checked: item.id === selected(),
+          disabled={(!options() && !loadError()) || saving()}
+          items={items().map(({ id, label }) => ({
+            id,
+            label,
+            checked: id === selected(),
             singleSelection: true,
           }))}
           onSelect={({ id }) => void choose(id)}
@@ -166,8 +148,9 @@ export function DictationSetting(props: { rootId: string; active?: () => boolean
           <GroupRow
             title={tr('Dictation')}
             subtitle={currentLabel()}
+            divider={!!loadError()}
             chevron
-            disabled={!selected() || (!options() && !loadError()) || saving()}
+            disabled={(!options() && !loadError()) || saving()}
           />
         </MenuButton>
         <If when={loadError()}>

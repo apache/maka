@@ -1228,3 +1228,337 @@ async fn open_rpc(
     send_frame(&mut ws, json!({"kind":"ready"})).await;
     (call["method"].as_str().unwrap().to_owned(), ws)
 }
+
+async fn dictation_anchor(
+    bridge: &Arc<Bridge>,
+    root: &str,
+    authority: Authority,
+) -> (
+    u64,
+    Value,
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) {
+    let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/runtime-host", host.local_addr().unwrap());
+    let generation =
+        bridge
+            .state
+            .lock()
+            .await
+            .start_admission(root, CancellationToken::new(), authority);
+    let (connection, anchor) = tokio::join!(
+        RemoteHostConnection::connect_websocket(
+            &endpoint,
+            TlsTrust::System,
+            "fixture".into(),
+            root,
+            "test".into()
+        ),
+        admit_anchor(&host, root, Uuid::new_v4())
+    );
+    let snapshot = bridge
+        .install(generation, connection.unwrap(), "quic", None)
+        .await
+        .unwrap();
+    let choice = snapshot["connections"][root]["connection"]
+        .get("dictation")
+        .unwrap()
+        .clone();
+    (generation, choice, anchor)
+}
+
+#[tokio::test]
+async fn dictation_survives_reconnect_but_not_same_peer_redemption_or_cold_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = async || {
+        HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
+            .await
+            .unwrap()
+    };
+    let attached = open().await;
+    let bridge = &attached.bridge;
+    let peer = DeviceIdentity::generate().unwrap().public_key().to_string();
+    let redeem = async || {
+        let profile = serde_json::from_value(json!({
+            "rootId":"root", "hostName":"Paired Host", "hostPeerId":peer,
+            "pairingId":Uuid::new_v4(), "relays":[], "directEndpoints":[],
+        }))
+        .unwrap();
+        let id = {
+            let mut state = bridge.state.lock().await;
+            let id = state.next_generation();
+            state.redeeming.insert(
+                id,
+                Redeeming {
+                    root: "root".into(),
+                    pause_on_save: false,
+                },
+            );
+            id
+        };
+        bridge.save_redeemed(id, profile, None).await.unwrap();
+        bridge.state.lock().await.redeeming.remove(&id);
+    };
+    let cloud = json!({"connectionId":"deepseek","revision":7});
+    let enable = |generation| json!({"rootId":"root","generation":generation,"basis":cloud});
+    redeem().await;
+    let (first, choice, anchor) = dictation_anchor(bridge, "root", Authority::Independent).await;
+    assert_eq!(choice, Value::Null);
+    let saved = bridge
+        .dispatch("ios.setDictation", enable(first))
+        .await
+        .unwrap();
+    assert_eq!(
+        saved["connections"]["root"]["connection"]["dictation"],
+        cloud
+    );
+    bridge
+        .dispatch(
+            "ios.renameHost",
+            json!({"rootId":"root","hostName":"Studio"}),
+        )
+        .await
+        .unwrap();
+    bridge
+        .dispatch("ios.disconnectHost", json!({"rootId":"root"}))
+        .await
+        .unwrap();
+    drop(anchor);
+    let (second, choice, anchor) = dictation_anchor(bridge, "root", Authority::Independent).await;
+    assert_eq!(choice, cloud);
+    bridge
+        .verify_dictation("root", second, "deepseek", 7)
+        .await
+        .unwrap();
+    assert!(
+        bridge
+            .verify_dictation("root", second, "deepseek", 8)
+            .await
+            .is_err()
+    );
+
+    redeem().await;
+    drop(anchor);
+    assert!(
+        bridge
+            .dispatch("ios.setDictation", enable(second))
+            .await
+            .is_err()
+    );
+    let (third, choice, anchor) = dictation_anchor(bridge, "root", Authority::Independent).await;
+    assert_eq!(choice, Value::Null);
+    assert!(
+        bridge
+            .verify_dictation("root", third, "deepseek", 7)
+            .await
+            .is_err()
+    );
+    bridge
+        .dispatch("ios.setDictation", enable(third))
+        .await
+        .unwrap();
+    drop(anchor);
+    attached.close().await.unwrap();
+
+    let attached = open().await;
+    let bridge = &attached.bridge;
+    let (generation, choice, anchor) =
+        dictation_anchor(bridge, "root", Authority::Independent).await;
+    assert_eq!(choice, cloud);
+    let local = json!({"rootId":"root","generation":generation,"basis":null});
+    let path = dir.path().join("dictation.json");
+    let backup = dir.path().join("backup");
+    let (path, backup) = tokio::task::spawn_blocking(move || {
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        (path, backup)
+    })
+    .await
+    .unwrap();
+    assert!(
+        bridge
+            .dispatch("ios.setDictation", local.clone())
+            .await
+            .is_err()
+    );
+    let unchanged = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    assert_eq!(
+        unchanged["connections"]["root"]["connection"]["dictation"],
+        cloud
+    );
+    bridge
+        .verify_dictation("root", generation, "deepseek", 7)
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+    })
+    .await
+    .unwrap();
+    let saved = bridge.dispatch("ios.setDictation", local).await.unwrap();
+    assert_eq!(
+        saved["connections"]["root"]["connection"]["dictation"],
+        Value::Null
+    );
+    drop(anchor);
+    attached.close().await.unwrap();
+
+    let attached = open().await;
+    let bridge = &attached.bridge;
+    let (generation, choice, _anchor) =
+        dictation_anchor(bridge, "root", Authority::Independent).await;
+    assert_eq!(choice, Value::Null);
+    assert!(
+        bridge
+            .verify_dictation("root", generation, "deepseek", 7)
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(not(target_os = "ios"))]
+#[tokio::test]
+async fn dictation_rejects_a_directory_rejoin_even_if_the_phone_missed_revocation() {
+    use maka_remote_transport::maka_server::{
+        HeartbeatRequest, InviteRequest, InviteRole, MakaServer, MakaServerClient,
+        MakaServerConfig, RegisteredRootId,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let addr = Some(([127, 0, 0, 1], 0).into());
+    let (server, ready) = MakaServer::bind(MakaServerConfig {
+        state_dir: dir.path().join("server"),
+        relay_http: addr,
+        api_http: addr,
+        relay_https: None,
+        api_https: None,
+        quic: None,
+        advertise_host: None,
+        extra_advertise_hosts: vec![],
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: None,
+        limits: Default::default(),
+        web_origins: vec![],
+        web_limits: Default::default(),
+        web_ui: None,
+        allow_insecure_http: false,
+    })
+    .await
+    .unwrap();
+    let root: RegisteredRootId = "a".repeat(64).parse().unwrap();
+    let host = DeviceIdentity::generate().unwrap();
+    let join = async || {
+        server
+            .join_local_host(&host, root.clone(), "Desktop".into())
+            .await
+            .unwrap()
+    };
+    let joined = join().await;
+    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    let invite = server
+        .inviter()
+        .create_invite(InviteRequest {
+            role: InviteRole::Device,
+            label: None,
+            ttl_secs: 60,
+            max_uses: 1,
+            control: false,
+        })
+        .await
+        .unwrap();
+    let open = async || {
+        HostBridge::attach(
+            HostChannel::new(),
+            dir.path().join("phone"),
+            Handle::current(),
+        )
+        .await
+        .unwrap()
+    };
+    let attached = open().await;
+    let bridge = &attached.bridge;
+    let membership = bridge
+        .dispatch(
+            "ios.enrollServer",
+            json!({
+                "serverUrl":ready.server_url,"inviteToken":invite.token,"deviceName":"Phone"
+            }),
+        )
+        .await
+        .unwrap();
+    let refresh = json!({"generation":membership["server"]["generation"]});
+    bridge
+        .dispatch("ios.refreshServer", refresh.clone())
+        .await
+        .unwrap();
+    let (generation, _, anchor) = dictation_anchor(bridge, root.as_str(), Authority::Server).await;
+    let cloud = json!({"connectionId":"deepseek","revision":7});
+    bridge
+        .dispatch(
+            "ios.setDictation",
+            json!({"rootId":root, "generation":generation, "basis":cloud}),
+        )
+        .await
+        .unwrap();
+    client
+        .heartbeat(
+            &joined.host_token,
+            &HeartbeatRequest {
+                relay_urls: joined.relay_urls,
+                capabilities: vec!["native-peer".into()],
+                since_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let live = bridge.dispatch("ios.refreshServer", refresh).await.unwrap();
+    assert_eq!(
+        live["connections"][root.as_str()]["connection"]["dictation"],
+        cloud
+    );
+    bridge
+        .verify_dictation(root.as_str(), generation, "deepseek", 7)
+        .await
+        .unwrap();
+
+    assert!(
+        client
+            .revoke_host(ready.admin_token.as_deref().unwrap(), root.clone())
+            .await
+            .unwrap()
+            .revoked
+    );
+    join().await;
+    assert!(
+        bridge
+            .verify_dictation(root.as_str(), generation, "deepseek", 7)
+            .await
+            .is_err()
+    );
+    drop(anchor);
+    attached.close().await.unwrap();
+    let attached = open().await;
+    let bridge = &attached.bridge;
+    let snapshot = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
+    bridge
+        .dispatch(
+            "ios.refreshServer",
+            json!({"generation":snapshot["server"]["generation"]}),
+        )
+        .await
+        .unwrap();
+    let (next, choice, anchor) = dictation_anchor(bridge, root.as_str(), Authority::Server).await;
+    assert_eq!(choice, Value::Null);
+    assert!(
+        bridge
+            .verify_dictation(root.as_str(), next, "deepseek", 7)
+            .await
+            .is_err()
+    );
+    drop(anchor);
+    attached.close().await.unwrap();
+    server.shutdown().await.unwrap();
+}

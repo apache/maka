@@ -71,6 +71,11 @@ const MIGRATIONS: &[Migration] = &[
         "repair legacy default host display names from active companion devices",
         include_str!("../../migrations/0006_repair_default_host_display_name.sql"),
     ),
+    Migration::sql(
+        7,
+        "identify each Host authorization",
+        include_str!("../../migrations/0007_host_authorization.sql"),
+    ),
 ];
 
 pub(super) mod config;
@@ -566,9 +571,10 @@ pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult
     let device_role = consume_invite(db, invite, InviteRole::Host, now)?;
     let revision = advance(db)?;
     db.execute(
-        "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7)
+        "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision, authorization_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7, lower(hex(randomblob(16))))
          ON CONFLICT (root_id) DO UPDATE SET token_hash = excluded.token_hash,
+         authorization_id = excluded.authorization_id,
          display_name = excluded.display_name, relay_urls_json = excluded.relay_urls_json,
          capabilities_json = '[]', last_heartbeat_at_ms = NULL, liveness_online = 0, revoked_at_ms = NULL,
          revision = excluded.revision",
@@ -835,7 +841,7 @@ pub(super) fn snapshot(
         authenticate(db, token)?;
     }
     let hosts = db.prepare_cached(
-        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision, liveness_online != 0
+        "SELECT root_id, peer_id, display_name, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision, liveness_online != 0, authorization_id
          FROM hosts WHERE revoked_at_ms IS NULL ORDER BY root_id",
     )?.query_map([], |row| {
         let last_heartbeat_at_ms = row.get(5)?;
@@ -847,6 +853,7 @@ pub(super) fn snapshot(
             relay_urls: json_column(row, 3)?,
             capabilities: json_column(row, 4)?,
             last_heartbeat_at_ms,
+            authorization_id: Some(row.get(9)?),
             joined_at_ms: row.get(6)?,
             revoked_at_ms: None,
             revision: row.get(7)?,

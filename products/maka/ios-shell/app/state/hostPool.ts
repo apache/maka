@@ -47,6 +47,8 @@ import {
   onOperationRecovery,
   removeHost,
   renameHost,
+  setDictation,
+  type DictationBasis,
   type ActiveHostInfo,
   type HostConnectionState,
   type HostStateSnapshot,
@@ -58,7 +60,7 @@ import {
 import { tr } from '../locale';
 import { parseServerInviteLink, type ServerInvite } from '../../../../../plugins/shared/makaServer';
 import type { StatusKind } from '../ui/StatusDot';
-import { dictationPreferences, hapticNotification, hapticSelection } from './preferences';
+import { hapticNotification, hapticSelection } from './preferences';
 
 export const PAIR_URI_PREFIX = 'maka://pair/v1?payload=';
 
@@ -336,7 +338,6 @@ function applySnapshot(next: HostStateSnapshot) {
   const prev = snapshot();
   if (prev && next.revision <= prev.revision) return;
   batch(() => {
-    dictationPreferences.applySnapshot(prev, next);
     snapshot.set(next);
     paths.update((previous) =>
       Object.fromEntries(
@@ -766,16 +767,19 @@ export function disconnectSavedHost(rootId: string): Promise<boolean> {
 }
 
 export function removeSavedHost(rootId: string): Promise<boolean> {
-  const peerId = hostById(rootId)?.peerId;
   return manualHostAction(
     rootId,
-    async () => {
-      const next = await removeHost(rootId);
-      if (peerId) void dictationPreferences.clearDictationPreference(rootId, peerId);
-      return next;
-    },
+    () => removeHost(rootId),
     () => hapticNotification('warning'),
   );
+}
+
+export async function saveDictation(
+  rootId: string,
+  generation: number,
+  basis: DictationBasis | null,
+) {
+  applySnapshot(await setDictation(rootId, generation, basis));
 }
 
 export async function renameSavedHost(rootId: string, hostName: string): Promise<boolean> {

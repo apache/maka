@@ -18,22 +18,13 @@
  */
 
 import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods';
-import { hostQuery } from '../bridge';
+import { type DictationBasis, hostQuery } from '../bridge';
 import { tr } from '../locale';
-import { dictationStorageKey } from './dictationPreferences';
-import { activeHostInfo, hostById } from './hostPool';
-import { dictationPreferences } from './preferences';
+import { activeHostInfo } from './hostPool';
 
 type Connections = ServiceMethods['settings']['dictationConnections']['output'];
-export function choiceId({ basis }: Connections[number]) {
-  return JSON.stringify([basis.connectionId, basis.revision]);
-}
-
-export function preferenceKey(rootId: string) {
-  const peer = hostById(rootId)?.peerId;
-  return peer && activeHostInfo(rootId)?.transport === 'quic'
-    ? dictationStorageKey(rootId, peer)
-    : null;
+export function choiceId(basis: DictationBasis | null) {
+  return basis ? JSON.stringify([basis.connectionId, basis.revision]) : 'local';
 }
 
 export function connections(rootId: string, generation: number) {
@@ -41,12 +32,17 @@ export function connections(rootId: string, generation: number) {
 }
 
 export async function dictationSource(rootId: string, generation: number) {
-  const key = preferenceKey(rootId);
-  const saved = key && (await dictationPreferences.read(key));
-  if (saved == null) return null;
+  const saved = activeHostInfo(rootId)?.dictation;
+  if (!saved) return null;
   const options = await connections(rootId, generation);
-  const match = options.find((option) => choiceId(option) === saved);
-  if (!match || key !== preferenceKey(rootId) || activeHostInfo(rootId)?.generation !== generation)
+  const match = options.find((option) => choiceId(option.basis) === choiceId(saved));
+  const active = activeHostInfo(rootId);
+  if (
+    !match ||
+    active?.generation !== generation ||
+    !active.dictation ||
+    choiceId(active.dictation) !== choiceId(saved)
+  )
     throw new Error(tr('Connection is unavailable'));
   return match.basis;
 }
