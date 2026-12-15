@@ -39,7 +39,11 @@ type ReplyImage = {
   location: { kind: 'remote'; source: Extract<AgentAttachmentImageSource, { kind: 'artifact' }> };
   info?: never;
 };
-type Preview = (Attachment | ReplyImage) & { draftKey?: number; gallery?: Gallery };
+type Preview = (Attachment | ReplyImage) & {
+  draftKey?: number;
+  gallery?: Gallery;
+  zoomSource?: string;
+};
 type PreviewState =
   | { kind: 'loading' | 'failed'; request: Preview }
   | { kind: 'ready'; request: Preview & Attachment; url: string };

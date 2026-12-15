@@ -177,7 +177,14 @@ import { matchComposerCommand } from '../../../../workbench/app/composerCommands
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
-import { exceedsQuoteLimit, foldedReplySegment } from './quoteSelection';
+import {
+  exceedsQuoteLimit,
+  foldedReplySegment,
+  lastAnchoredRow,
+  replyAnchor,
+  replyQuoteRows,
+  rowAnchor,
+} from './quoteSelection';
 import { dedupePromptHistory } from '../../../../workbench/app/promptHistory';
 import {
   DraftQuoteStrip,
@@ -199,12 +206,7 @@ import { ComposerPendingDock, pendingDockLimits, type QueueEdit } from './Compos
 import { canMoveToGroup, MoveToGroupSheet } from './MoveToGroupSheet';
 import { ChatFamily, type FamilyTarget } from './ChatFamily';
 import { SideQuestionList } from './ChatSideQuestions';
-import {
-  createMessageSelection,
-  unchanged,
-  replySource,
-  type SelectionTurn,
-} from './messageSelection';
+import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
@@ -804,11 +806,23 @@ export function ChatScreen(
       ),
   );
   const familyOpen = signal(false);
-  const sessionTitle = () => (sideDraft ? tr('Side Question') : session().title);
+  const sessionTitle = () => {
+    if (pending) {
+      const source = pending.request.source;
+      if (sideDraft?.busy()) return tr('Side Question · {title}', { title: tr('Creating…') });
+      return source.kind === 'row' && source.preview
+        ? tr('Side Question · {title}', { title: source.preview })
+        : tr('Side Question');
+    }
+    return side() && !showContext()
+      ? tr('Side Question · {title}', { title: session().title })
+      : session().title;
+  };
   const hostName = () => hostById(rootId)?.hostName ?? props.item.hostName;
   const subtitleLine = () => {
     if (ctrl.forking()) return tr('Creating fork…');
-    const main = pending?.request.main ?? props.mainChat;
+    if (pending) return pending.request.main.session.title;
+    const main = props.mainChat;
     if (main) return tr('Side Question · {title}', { title: main.session.title });
     if (side()) return tr('Side Question');
     const workspace =
@@ -1082,10 +1096,10 @@ export function ChatScreen(
     },
     duration: attachmentPreview.duration,
   };
-  const openDraftPreview = (item: DraftAttachment) => {
+  const openDraftPreview = (item: DraftAttachment, zoomSource?: string) => {
     const draft = { info: item.info, draftKey: item.key };
     if (item.local) {
-      openPreview({ ...draft, location: { kind: 'local', url: item.local.url } });
+      openPreview({ ...draft, zoomSource, location: { kind: 'local', url: item.local.url } });
     } else if (item.kind === 'ready') {
       openPreview({
         ...draft,
@@ -1153,21 +1167,6 @@ export function ChatScreen(
       (session) => props.onFamily?.({ kind: 'session', session }),
     );
   };
-  const rowAnchor = (row: HistoryRow): SideAnchor | undefined => {
-    const body = row.first;
-    if (
-      body.position &&
-      body.role === 'assistant' &&
-      body.field === 'body' &&
-      !body.sourceCitation &&
-      (body.finalOutput || body.position.kind !== 'live')
-    )
-      return { position: body.position, order: body.order };
-  };
-  const replyAnchor = (rows: readonly HistoryRow[]) => {
-    const row = rows.findLast((row) => rowAnchor(row));
-    return row && rowAnchor(row);
-  };
   const messageQuote = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => {
     const reference = historyQuote(row, text);
     const anchor = combined
@@ -1191,7 +1190,8 @@ export function ChatScreen(
   const canAskFromTray = computed(() => canBranch() && !!sideDraftAnchor(traySource, quotes()));
   const askSide = (source: SideDraftSource, selected?: DraftQuote) => {
     const connection = generation();
-    if (!canBranch() || connection == null || !props.onAskSideQuestion) return false;
+    if (!props.active() || !canBranch() || connection == null || !props.onAskSideQuestion)
+      return false;
     const current = source.kind === 'row' ? quotes().filter(({ anchor }) => anchor) : quotes();
     const next =
       selected &&
@@ -1222,7 +1222,11 @@ export function ChatScreen(
     return (
       !!anchor &&
       askSide(
-        { kind: 'row', anchor },
+        {
+          kind: 'row',
+          anchor,
+          preview: (selection ?? row.text).match(/\S.{0,79}/su)?.[0].replace(/\s+/g, ' ') ?? '',
+        },
         selection ? draftQuote(row.key, historyQuote(row, selection), anchor) : undefined,
       )
     );
@@ -1232,8 +1236,8 @@ export function ChatScreen(
     return anchor ? { disabled: forkDisabled(), onPress: () => fork(anchor) } : undefined;
   };
   const askAboutReply = (rows: readonly HistoryRow[]) => {
-    const anchor = replyAnchor(rows);
-    if (anchor) askSide({ kind: 'row', anchor });
+    const row = canBranch() && lastAnchoredRow(rows);
+    return row ? () => askAboutRow(row) : undefined;
   };
 
   const sideList = signal<{ kind: 'all' } | { kind: 'anchor'; key: string } | null>(null);
@@ -1254,6 +1258,7 @@ export function ChatScreen(
     return list?.kind === 'anchor' ? (sideAtAnchor().get(list.key) ?? []) : sideCatalog.sessions();
   };
   const openSide = (sideSession: AgentSession) => {
+    if (!props.active()) return;
     sideList.set(null);
     inputRef?.blur();
     props.onOpenSideQuestion?.({ ...props.item, session: session() }, sideSession);
@@ -1336,6 +1341,7 @@ export function ChatScreen(
         (hasReferences() ? draftQuoteHeight() : 0),
   );
 
+  const showContext = () => !searching() && !compact() && !keyboardFrame().height;
   const backend = ctrl.selectedBackend;
   const selectedModelKey = () => {
     const selected = backend();
@@ -1738,14 +1744,9 @@ export function ChatScreen(
           ? await fullReply(turn.folded, turn.bodies, wanted, fence)
           : turn.bodies;
         if (!current()) return false;
-        const rows = bodies?.filter(replySource);
-        const fields = turn.folded && rows && new Set(rows.map(historyField));
-        if (
-          !wanted() ||
-          !rows?.length ||
-          !bodies?.every(isCompleteHistoryRow) ||
-          (fields && turn.bodies.some((row) => replySource(row) && !fields.has(historyField(row))))
-        ) {
+        const rows =
+          bodies && replyQuoteRows(bodies, turn.folded ? turn.bodies : undefined, historyField);
+        if (!wanted() || !rows?.length || !bodies?.every(isCompleteHistoryRow)) {
           showToast(tr('Refresh and try again.'));
           return false;
         }
@@ -2117,11 +2118,7 @@ export function ChatScreen(
                 limitReached={quoteLimitReached()}
                 onQuote={quoteMessage}
                 fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                onAskSide={
-                  canBranch() && replyAnchor(props.turn.bodies)
-                    ? () => askAboutReply(props.turn.bodies)
-                    : undefined
-                }
+                onAskSide={askAboutReply(props.turn.bodies)}
               />
             </If>
             <CollapsibleActivity
@@ -2445,7 +2442,7 @@ export function ChatScreen(
           <View
             accessible
             role="header"
-            accessibilityLabel={sessionTitle() + ' · ' + titleStatus()}
+            accessibilityLabel={headerTitle() + ' · ' + titleStatus()}
             style={{ flexShrink: 1, minWidth: 0 }}
           >
             <Text
@@ -2457,7 +2454,7 @@ export function ChatScreen(
                 textOverflow: 'ellipsis',
               }}
             >
-              {sessionTitle()}
+              {headerTitle()}
             </Text>
             <Text
               style={{
@@ -2546,7 +2543,6 @@ export function ChatScreen(
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
-    const showContext = () => !searching() && !compact() && !keyboardHeight();
     effect(() => {
       if (!props.active() || !showContext()) reading.end();
     });
@@ -2907,6 +2903,7 @@ export function ChatScreen(
         onShowAll={() => composerSheet.set('quotes')}
         onLocate={mainDraft() && !side() ? locateQuote : undefined}
         disabled={sideDraft?.busy()}
+        requireQuote={pending?.request.source.kind === 'tray'}
         onClearQuotes={() =>
           sideDraft ? sideDraft.quotes.set([]) : clearDraftQuotes(rootId, sessionId)
         }
@@ -3430,7 +3427,10 @@ export function ChatScreen(
                   />
                 )}
               </If>
-              <Each of={ctrl.roomWindow() ? [] : ctrl.optimisticSends()} key={(send) => send.id}>
+              <Each
+                of={sideDraft || ctrl.roomWindow() ? [] : ctrl.optimisticSends()}
+                key={(send) => send.id}
+              >
                 {(send) => {
                   const expanded = signal(false);
                   return (
@@ -3521,7 +3521,7 @@ export function ChatScreen(
                   <InlineInteractionCard
                     record={rec()}
                     hostName={hostName()}
-                    sessionTitle={sessionTitle()}
+                    sessionTitle={session().title}
                     accepted={
                       feedback.outcome()?.record.requestId === rec().requestId
                         ? feedback.outcome()?.accepted
@@ -4298,7 +4298,7 @@ export function ChatScreen(
             onClose={() => detailsOpen.set(false)}
           >
             <ChatDetails
-              title={sessionTitle()}
+              title={session().title}
               metrics={ctrl.lastObservation()?.metrics ?? null}
               cached={!ctrl.observation() && !!ctrl.lastObservation()}
             />

@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { exceedsQuoteLimit, foldedReplySegment } from '../app/screens/chats/quoteSelection.ts';
+import {
+  exceedsQuoteLimit,
+  foldedReplySegment,
+  lastAnchoredRow,
+  replyQuoteRows,
+} from '../app/screens/chats/quoteSelection.ts';
 import type { HistoryRow } from '../app/state/chat';
 
 const row = (key: string, role: 'user' | 'assistant', text: string): HistoryRow =>
@@ -48,4 +53,24 @@ test('quote budget counts only distinct trimmed additions', () => {
     true,
   );
   assert.equal(exceedsQuoteLimit(existing, [quote('one', 'text')], 1), false);
+});
+
+test('multi-reply quotes keep prose in order while side questions use the last anchored row', () => {
+  const reply = (key: string, sequence: number, finalOutput: boolean) => {
+    const body = row(key, 'assistant', key);
+    body.first.position = { kind: 'live', sequence, itemIndex: 0, fact: key };
+    body.first.finalOutput = finalOutput;
+    return body;
+  };
+  const first = reply('first', 1, true);
+  const citation = reply('source', 2, true);
+  citation.first.sourceCitation = true;
+  const last = reply('last', 3, true);
+  const live = reply('commentary', 4, false);
+  const bodies = [first, citation, last, live];
+
+  assert.deepEqual(replyQuoteRows(bodies, undefined, field), [first, last, live]);
+  assert.equal(lastAnchoredRow(bodies), last);
+  assert.equal(lastAnchoredRow([citation, live]), undefined);
+  assert.equal(replyQuoteRows([first], bodies, field), undefined);
 });

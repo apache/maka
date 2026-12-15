@@ -13,7 +13,9 @@ mod screens;
 use std::cell::{Cell, RefCell};
 
 use nsh_core::{
-    desktop::{Display, DisplayId, WindowFrame, WindowMode, WindowPlacement, WindowState},
+    desktop::{
+        Display, DisplayId, WindowFrame, WindowLevel, WindowMode, WindowPlacement, WindowState,
+    },
     geometry::{Bounds, Points, point},
 };
 pub(crate) use screens::{Screen, Screens};
@@ -690,18 +692,33 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     }
 }
 
+/// Whether `hwnd` is intentionally placed above the taskbar/dock (e.g.
+/// screenshot overlays at `WindowLevel::AboveDock` or `ScreenSaver`) and
+/// should therefore clamp to the full monitor bounds rather than `rcWork`.
+fn spans_full_display(hwnd: HWND) -> bool {
+    window::shell(hwnd).is_some_and(|shell| {
+        matches!(
+            shell.attrs().level,
+            WindowLevel::AboveDock | WindowLevel::ScreenSaver
+        )
+    })
+}
+
 /// The outer rectangle (pixels) that a window with content `content`
 /// (points) gets with its visible top left corner at `origin` (screen
-/// points; what shows of it centered on `center_on`'s work area, a
-/// rectangle in points, without it) on the display there, its frame
-/// `frame` pixels (left, top, right, bottom) at that display's scale, of
-/// which `hidden` do not show ([`visible_rect`]): what opening a window
-/// asks for.
+/// points; what shows of it centered on `center_on`'s area, a rectangle in
+/// points, without it) on the display there, its frame `frame` pixels (left,
+/// top, right, bottom) at that display's scale, of which `hidden` do not
+/// show ([`visible_rect`]): what opening a window asks for. When
+/// `full_display` is true (`WindowLevel::AboveDock` / `ScreenSaver`), the
+/// full display bounds are used instead of the work area so overlays can
+/// cover the taskbar.
 pub(crate) fn opening_rect(
     content: nsh_core::geometry::Size<Points>,
     origin: Option<nsh_core::geometry::Point<Points>>,
     center_on: Option<Bounds<Points>>,
     display: Option<DisplayId>,
+    full_display: bool,
     frame: impl Fn(f32) -> (Margins, Margins),
 ) -> Option<RECT> {
     with_screens(|screens| {
@@ -718,12 +735,16 @@ pub(crate) fn opening_rect(
         let shown = |a: i32, b: i32| Points((a - b).max(0) as f32 / screen.scale);
         let (l, t) = (shown(extents.0, hidden.0), shown(extents.1, hidden.1));
         let (r, b) = (shown(extents.2, hidden.2), shown(extents.3, hidden.3));
-        // An opening window stays inside its display's work area: one
-        // larger than it is shrunk ([`fit_size`]) and an origin that would
-        // put an edge off it moved in (the first window comes at the hidden
-        // host's size and origin, which a small or scaled display has no
-        // room for).
-        let work = screen.display.visible_bounds;
+        // An opening window stays inside its display's work area (or full
+        // display bounds for `AboveDock`/`ScreenSaver` overlays): one larger
+        // than it is shrunk ([`fit_size`]) and an origin that would put an
+        // edge off it moved in (the first window comes at the hidden host's
+        // size and origin, which a small or scaled display has no room for).
+        let work = if full_display {
+            screen.display.bounds
+        } else {
+            screen.display.visible_bounds
+        };
         let content = fit_size(content, work.size, (l, t, r, b));
         let (outer_w, outer_h) = (l + content.width + r, t + content.height + b);
         let area = center_on.unwrap_or(work);
@@ -769,10 +790,15 @@ pub(crate) fn open_in_work_area(hwnd: HWND, content: nsh_core::geometry::Size<Po
     let Some(rect) = visible_rect(hwnd) else {
         return;
     };
+    let full_display = spans_full_display(hwnd);
     let fits = with_screens(|screens| {
         let screen = screen_of(screens, hwnd, rect)?;
         let shown = screen.bounds(rect);
-        let area = screen.display.visible_bounds;
+        let area = if full_display {
+            screen.display.bounds
+        } else {
+            screen.display.visible_bounds
+        };
         let inside = shown.origin.x >= area.origin.x
             && shown.origin.y >= area.origin.y
             && shown.origin.x + shown.size.width <= area.origin.x + area.size.width
@@ -810,7 +836,9 @@ pub(crate) fn open_at(
             };
             (e(extents), e(hidden))
         };
-        let Some(rect) = opening_rect(content, origin, center_on, display, frame) else {
+        let full_display = spans_full_display(hwnd);
+        let Some(rect) = opening_rect(content, origin, center_on, display, full_display, frame)
+        else {
             return;
         };
         // SAFETY: a plain call on a live window.
@@ -1117,5 +1145,78 @@ mod tests {
             SetThreadDpiAwarenessContext(previous);
         }
         refresh();
+    }
+
+    #[test]
+    fn above_dock_opening_rect_spans_full_display_bounds() {
+        let Some(display) = displays().into_iter().next() else {
+            return;
+        };
+        let zero_frame = |_| ((0, 0, 0, 0), (0, 0, 0, 0));
+        let full = opening_rect(
+            display.bounds.size,
+            Some(display.bounds.origin),
+            None,
+            Some(display.id),
+            true,
+            zero_frame,
+        )
+        .expect("full display opening rect");
+        let work = opening_rect(
+            display.bounds.size,
+            Some(display.bounds.origin),
+            None,
+            Some(display.id),
+            false,
+            zero_frame,
+        )
+        .expect("work-area opening rect");
+        let (full_rect, work_rect) = with_screens(|screens| {
+            let screen = screens.by_id(display.id).expect("display screen");
+            (
+                screen.native_bounds(screen.display.bounds),
+                screen.native_bounds(screen.display.visible_bounds),
+            )
+        });
+        assert_eq!(full, full_rect);
+        assert_eq!(work, work_rect);
+    }
+
+    #[test]
+    fn above_dock_window_opens_to_full_display_instead_of_work_area() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let Some(display) = displays().into_iter().next() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let hwnd = window::create(&surface, "NSH aboveDock test", (300, 200), None, false).unwrap();
+        let shell = window::shell(hwnd).expect("window shell");
+        let mut attrs = shell.attrs();
+        attrs.level = WindowLevel::AboveDock;
+        attrs.frame = nsh_core::desktop::WindowFrameStyle::None;
+        shell.set(attrs);
+        crate::shell::sync(&surface, hwnd, None, attrs);
+
+        open_at(
+            hwnd,
+            display.bounds.size,
+            Some(display.bounds.origin),
+            None,
+            Some(display.id),
+        );
+        let got = state(hwnd).expect("window state").placement.bounds;
+        assert!(
+            (got.size.width.0 - display.bounds.size.width.0).abs() <= 1.0
+                && (got.size.height.0 - display.bounds.size.height.0).abs() <= 1.0
+                && (got.origin.x.0 - display.bounds.origin.x.0).abs() <= 1.0
+                && (got.origin.y.0 - display.bounds.origin.y.0).abs() <= 1.0,
+            "AboveDock window should cover full display {:?}, got {:?}",
+            display.bounds,
+            got
+        );
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }
