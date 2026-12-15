@@ -929,15 +929,7 @@ impl ApplicationHost {
                 .iter_mut()
                 .zip(&snapshot.snapshot.hosts)
             {
-                let fact = |prefix: &str| {
-                    host.capabilities
-                        .iter()
-                        .find_map(|cap| cap.strip_prefix(prefix))
-                };
-                entry["version"] = serde_json::json!(fact("maka-version:"));
-                entry["contractMismatch"] = fact("agent-contract:")
-                    .is_some_and(|digest| digest != maka_agent_api::CONTRACT_DIGEST.as_str())
-                    .into();
+                remote_access::project_host_build(entry, &host.capabilities);
             }
             Ok(directory)
         })
