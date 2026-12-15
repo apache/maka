@@ -178,6 +178,8 @@ import {
 import { ChatSheet } from './ChatSheet';
 import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
+import { ChatSearchBar, matchLabel } from './ChatSearchBar';
+import type { SearchHit } from '../../state/chatSearch';
 import { createReadingDrag } from './readingDrag';
 import { GoalContinuation, GoalSheet } from './GoalSheet';
 import { createDictation, DictationStatus } from './Dictation';
@@ -723,6 +725,12 @@ export function ChatScreen(
     composerSheet.set('pending');
   };
   const followLatest = signal(true);
+  const searching = signal(false);
+  const searchHit = signal<SearchHit | null>(null);
+  const closeSearch = () => {
+    if (searching() && awaySince() === null && !ctrl.roomWindow()) followLatest.set(true);
+    searching.set(false);
+  };
   const transcriptRef = signal<ListRef | undefined>(undefined);
   let pagingDrag: number | undefined;
   const reading = createReadingDrag();
@@ -960,6 +968,7 @@ export function ChatScreen(
 
   const attachmentPreview = createAttachmentPreview(rootId, sessionId, props.active, generation);
   const openPreview = (request: Parameters<typeof attachmentPreview.open>[0]) => {
+    closeSearch();
     inputRef?.blur();
     composerSheet.set(null);
     void attachmentPreview.open(request);
@@ -1411,12 +1420,14 @@ export function ChatScreen(
   );
   const openDetails = () => {
     if (!props.active()) return;
+    closeSearch();
     closeThinking();
     detailsOpen.set(true);
     if (!ctrl.isRoom()) void ctrl.refreshDetails();
   };
   effect(() => {
     if (!props.active()) {
+      closeSearch();
       detailsOpen.set(false);
       tocOpen.set(false);
     }
@@ -1428,6 +1439,7 @@ export function ChatScreen(
   const quoteJump = signal<QuoteJump | null>(null);
   const cancelJump = () => quoteJump.set(null);
   const scrollToBottom = (animated = true) => {
+    closeSearch();
     ctrl.leaveRoomWindow();
     cancelJump();
     followLatest.set(true);
@@ -1450,10 +1462,12 @@ export function ChatScreen(
     const connection = generation();
     followLatest.set(false);
     void ctrl.loadEarlier(retry).then(async () => {
-      if (!restoreShortTail || !props.active() || generation() !== connection) return;
+      if (!restoreShortTail || !props.active() || searching() || generation() !== connection)
+        return;
       const position = await transcriptRef()?.measureScrollPosition();
       if (
         props.active() &&
+        !searching() &&
         generation() === connection &&
         !ctrl.loadingEarlier() &&
         !reading.canScroll() &&
@@ -1470,7 +1484,7 @@ export function ChatScreen(
   effect(() => {
     if (openedTranscript || !ctrl.historyLoaded()) return;
     openedTranscript = true;
-    scrollToBottom(false);
+    if (!searching()) scrollToBottom(false);
   });
 
   const expandedUserMessages = signal<ReadonlySet<string>>(new Set());
@@ -1615,6 +1629,7 @@ export function ChatScreen(
   };
 
   const openFiles = () => {
+    closeSearch();
     hapticSelection();
     props.onOpenProjectFiles?.({
       ...props.item,
@@ -1876,6 +1891,7 @@ export function ChatScreen(
       const count = ctrl.queuedMessages().length;
       const actions = runActions();
       return [
+        { id: 'search', label: tr('Search in Chat'), icon: 'magnifyingglass' },
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
         ...(familyAvailable()
           ? [
@@ -1941,6 +1957,14 @@ export function ChatScreen(
   );
   const selectNavigationAction = (id: string) => {
     if (!props.active()) return;
+    if (id === 'search') {
+      inputRef?.blur();
+      cancelJump();
+      pagingDrag = undefined;
+      searching.set(true);
+      return;
+    }
+    closeSearch();
     switch (id) {
       case 'files':
         return openFiles();
@@ -2173,6 +2197,7 @@ export function ChatScreen(
     });
     const folded = signal(false);
     const pillHeight = signal(26);
+    const searchHeight = signal(0);
     const contextHeight = () =>
       contextPins().length ? contextPageHeight(false) + 2 * spacing.hairline : pillHeight();
     const contextGap = 6;
@@ -2181,7 +2206,7 @@ export function ChatScreen(
     // The keyboard frame already covers the home indicator; the page's safe area doesn't change.
     const bottomInset = () => keyboardHeight() || insets().bottom;
 
-    const showContext = () => !compact() && !keyboardHeight();
+    const showContext = () => !searching() && !compact() && !keyboardHeight();
     effect(() => {
       if (!props.active() || !showContext()) reading.end();
     });
@@ -2221,11 +2246,18 @@ export function ChatScreen(
         : tr('Scroll to latest');
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
 
-    const contextBottom = () => insets().top + contextHeight() + contextGap * 2;
-    const showRoomPins = () => !compact() && !ctrl.roomWindow() && roomPins().length > 0;
+    const contextBottom = () =>
+      insets().top + (searching() ? searchHeight() : contextHeight()) + contextGap * 2;
+    const showRoomPins = () =>
+      !searching() && !compact() && !ctrl.roomWindow() && roomPins().length > 0;
     const roomHeader = () => ctrl.jumping() || ctrl.roomWindow() || showRoomPins();
     const transcriptTop = () => (roomHeader() ? 8 : contextBottom());
+    const jumpToIndex = (index: number, animated = !reduceMotion()) => {
+      followLatest.set(false);
+      transcriptRef()?.scrollToIndex({ index, viewOffset: transcriptTop(), animated });
+    };
     const jumpTo = async (key: string, page = false) => {
+      closeSearch();
       detailsOpen.set(false);
       tocOpen.set(false);
       pagingDrag = undefined;
@@ -2237,12 +2269,7 @@ export function ChatScreen(
         index = find();
       }
       if (index < 0 || !props.active()) return;
-      followLatest.set(false);
-      transcriptRef()?.scrollToIndex({
-        index,
-        viewOffset: transcriptTop(),
-        animated: !replace && !reduceMotion(),
-      });
+      jumpToIndex(index, !replace && !reduceMotion());
     };
     cleanup(cancelJump);
     effect(() => {
@@ -2289,7 +2316,9 @@ export function ChatScreen(
         };
         const head = ctrl.chunks()[0];
         if (head && hasMoreBefore() && !reached(head)) {
-          const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), { reached, current });
+          const loaded = await ctrl.loadEarlier(ctrl.earlierFailed(), {
+            seek: { reached, current },
+          });
           if (!loaded || !current()) return;
           const ready = await list.measureScrollPosition();
           if (!current()) return;
@@ -2826,7 +2855,7 @@ export function ChatScreen(
             if (props.active() && showContext()) reading.start();
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
-              ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
+              searching() || ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
                 : generation();
             // UIKit reports a drag even when a short transcript only bounces.
@@ -2845,9 +2874,11 @@ export function ChatScreen(
                   : (ctrl.historyFence()?.through ?? 0),
               );
             }
-            if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
-            if (delta.y < 0 && !nearEnd) followLatest.set(false);
-            if (delta.y > 0 && nearEnd) followLatest.set(true);
+            if (!searchHit()) {
+              if (!reading.canScroll() && !ctrl.loadingEarlier()) followLatest.set(true);
+              if (delta.y < 0 && !nearEnd) followLatest.set(false);
+              if (delta.y > 0 && nearEnd) followLatest.set(true);
+            }
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
           onScrollEnd={() => {
@@ -2878,7 +2909,7 @@ export function ChatScreen(
           }
           header={
             <View style={{ gap: 8 }}>
-              <If when={ctrl.roomWindow()?.page.before}>
+              <If when={searching() ? null : ctrl.roomWindow()?.page.before}>
                 {(id) => (
                   <ActionButton
                     disabled={ctrl.jumping()}
@@ -2898,7 +2929,7 @@ export function ChatScreen(
                   />
                 )}
               </If>
-              <If when={!ctrl.roomWindow() && ctrl.loadingEarlier()}>
+              <If when={!searching() && !ctrl.roomWindow() && ctrl.loadingEarlier()}>
                 <Text
                   style={{
                     ...type.footnote,
@@ -2909,7 +2940,9 @@ export function ChatScreen(
                   {tr('Loading…')}
                 </Text>
               </If>
-              <If when={!ctrl.roomWindow() && ctrl.earlierFailed() && hasMoreBefore()}>
+              <If
+                when={!searching() && !ctrl.roomWindow() && ctrl.earlierFailed() && hasMoreBefore()}
+              >
                 <View style={{ alignItems: 'center' }}>
                   <ActionButton
                     title={tr('Retry')}
@@ -3039,42 +3072,96 @@ export function ChatScreen(
           {(item) => (
             <Each of={[item()]} key={(row) => row.key}>
               {(row) => (
-                <If
-                  when={row().kind === 'room'}
-                  else={
-                    <If
-                      when={(row() as DisplayTurn).goalObjective !== undefined}
-                      else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
-                    >
-                      <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
-                    </If>
-                  }
-                >
-                  <RoomTranscriptItem
-                    rootId={rootId}
-                    message={(row() as RoomTranscriptRow).message}
-                    members={transcriptMembers()}
-                    pinned={
-                      ctrl.roomState()
-                        ? pinIds().has(row().key)
-                        : !!(row() as RoomTranscriptRow).message.pinned
+                <View>
+                  <If
+                    when={row().kind === 'room'}
+                    else={
+                      <If
+                        when={(row() as DisplayTurn).goalObjective !== undefined}
+                        else={<AgentTranscriptItem turn={row() as DisplayTurn} />}
+                      >
+                        <GoalContinuation objective={(row() as DisplayTurn).goalObjective!} />
+                      </If>
                     }
-                    disabled={roomDisabled()}
-                    reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
-                    replyName={replyName}
-                    onJump={(id) => void jumpTo(id)}
-                    onReply={startReply}
-                    change={(action) => void ctrl.changeRoom(action)}
-                    onPreview={openRemotePreview}
-                    expanded={expandedUserMessages().has(row().key)}
-                    onToggle={() => toggleUserMessage(row().key)}
-                  />
-                </If>
+                  >
+                    <RoomTranscriptItem
+                      rootId={rootId}
+                      message={(row() as RoomTranscriptRow).message}
+                      members={transcriptMembers()}
+                      pinned={
+                        ctrl.roomState()
+                          ? pinIds().has(row().key)
+                          : !!(row() as RoomTranscriptRow).message.pinned
+                      }
+                      disabled={roomDisabled()}
+                      reply={replyFor((row() as RoomTranscriptRow).message.replyTo)}
+                      replyName={replyName}
+                      onJump={(id) => void jumpTo(id)}
+                      onReply={startReply}
+                      change={(action) => void ctrl.changeRoom(action)}
+                      onPreview={openRemotePreview}
+                      expanded={expandedUserMessages().has(row().key)}
+                      onToggle={() => toggleUserMessage(row().key)}
+                    />
+                  </If>
+                  <If when={searchHit()?.rowKey === row().key}>
+                    <View
+                      accessible
+                      accessibilityLabel={matchLabel(searchHit())}
+                      accessibilityState={{ selected: true }}
+                      style={{
+                        pointerEvents: 'none',
+                        position: 'absolute',
+                        top: -5,
+                        bottom: -5,
+                        left: -6,
+                        right: -6,
+                        borderColor: token('glass-accent'),
+                        borderRadius: spacing.groupRadius,
+                        borderWidth: 2,
+                        borderLeftWidth: 4,
+                      }}
+                    />
+                  </If>
+                </View>
               )}
             </Each>
           )}
         </List>
 
+        <If when={searching()}>
+          <View
+            onLayout={({ bounds }) => {
+              const height = Math.ceil(bounds.size.height);
+              const hit = searchHit();
+              const grew = height > searchHeight();
+              searchHeight.set(height);
+              if (grew && hit) jumpToIndex(hit.index, false);
+            }}
+            style={{
+              position: 'absolute',
+              top: insets().top + contextGap,
+              left: left(),
+              right: right(),
+            }}
+          >
+            <ChatSearchBar
+              rows={transcript()}
+              hasEarlier={hasMoreBefore()}
+              busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}
+              failed={ctrl.earlierFailed()}
+              offline={!hostOnline()}
+              onEarlier={(signal) => {
+                followLatest.set(false);
+                void ctrl.loadEarlier(ctrl.earlierFailed(), { signal });
+              }}
+              hit={searchHit()}
+              onMatch={searchHit.set}
+              onJump={jumpToIndex}
+              onClose={closeSearch}
+            />
+          </View>
+        </If>
         <If when={showContext()}>
           <View
             style={{
@@ -3279,6 +3366,7 @@ export function ChatScreen(
                 items={composerItems()}
                 onSelect={({ id }) => {
                   if (!composerAvailable() || dictation.active()) return;
+                  closeSearch();
                   if (id === 'reconnect' && canReconnect()) void connectSavedHost(rootId);
                   else if (id === 'dictate') dictation.start();
                   else if (id === 'commands') suggestions.trigger('/');
@@ -3346,6 +3434,7 @@ export function ChatScreen(
                   disabled={sideDraft?.busy()}
                   ios={sideDraft ? undefined : { inputAccessoryViewID: accessoryId }}
                   onFocus={() => {
+                    closeSearch();
                     suggestions.focused.set(true);
                     bindComposerSend();
                   }}

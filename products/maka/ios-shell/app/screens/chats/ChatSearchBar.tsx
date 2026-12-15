@@ -1,0 +1,202 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, computed, effect, keymap, signal, Text, token, untracked, View } from 'nsh';
+import { Input } from 'nsh/base';
+import { formatCount, tr } from '../../locale';
+import { createChatSearch, type SearchHit, type SearchRow } from '../../state/chatSearch';
+import { hapticSelection } from '../../state/preferences';
+import { spacing, type } from '../../theme/tokens';
+import { Button, glassSurfaceStyle, Icon } from '../../ui';
+
+export function matchLabel(hit: SearchHit | null) {
+  return hit
+    ? tr('Match {position} of {total}', {
+        position: formatCount(hit.position),
+        total: formatCount(hit.total),
+      })
+    : tr('No matches');
+}
+
+export function ChatSearchBar(props: {
+  rows: readonly SearchRow[];
+  hasEarlier: boolean;
+  busy: boolean;
+  failed: boolean;
+  offline: boolean;
+  onEarlier: (signal: AbortSignal) => void;
+  hit: SearchHit | null;
+  onMatch: (hit: SearchHit | null) => void;
+  onJump: (index: number) => void;
+  onClose: () => void;
+}) {
+  const pages = new AbortController();
+  cleanup(() => {
+    pages.abort();
+    props.onMatch(null);
+  });
+
+  const input = signal('');
+  const search = computed(() => createChatSearch(input()));
+  let previous: ReturnType<typeof createChatSearch> | undefined;
+  effect(() => {
+    const index = search();
+    const next = index.update(props.rows);
+    untracked(() => {
+      const jump =
+        index !== previous || next?.key !== props.hit?.key || next?.rowKey !== props.hit?.rowKey;
+      props.onMatch(next);
+      if (next && jump) props.onJump(next.index);
+    });
+    previous = index;
+  });
+  const move = (step: -1 | 1) => {
+    const next = search().move(step);
+    if (!next) return;
+    hapticSelection();
+    props.onMatch(next);
+    props.onJump(next.index);
+  };
+  cleanup(keymap.bind('escape', props.onClose, { when: 'always' }));
+  cleanup(keymap.bind('mod+g', () => move(1), { when: 'always' }));
+  cleanup(keymap.bind('mod+shift+g', () => move(-1), { when: 'always' }));
+
+  const count = () =>
+    formatCount(props.hit?.position ?? 0) + ' / ' + formatCount(props.hit?.total ?? 0);
+  const earlierTitle = () =>
+    props.busy ? tr('Loading…') : props.failed ? tr('Retry') : tr('Load earlier messages');
+  const button = {
+    width: spacing.rowMinHeight,
+    height: spacing.rowMinHeight,
+    borderRadius: spacing.pillRadius,
+    alignItems: 'center',
+    justifyContent: 'center',
+  } as const;
+
+  return (
+    <View
+      testID="chat-search"
+      style={{
+        ...glassSurfaceStyle(spacing.panelRadius),
+        paddingHorizontal: 6,
+        paddingVertical: 2,
+      }}
+    >
+      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
+        <View
+          style={{
+            flexGrow: 1,
+            flexBasis: 112,
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingLeft: 8,
+            gap: 6,
+          }}
+        >
+          <Icon name="search" size={16} color={token('glass-foreground')} />
+          <Input
+            autoFocus
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            accessibilityLabel={tr('Search in Chat')}
+            placeholder={tr('Search…')}
+            value={input()}
+            onChange={({ value }) => input.set(value)}
+            style={{
+              ...type.body,
+              minHeight: spacing.rowMinHeight,
+              minWidth: 0,
+              flex: 1,
+              backgroundColor: 'transparent',
+              color: token('glass-foreground'),
+              placeholderColor: token('glass-foreground'),
+            }}
+          />
+        </View>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            marginLeft: 'auto',
+            flexWrap: 'wrap',
+            maxWidth: '100%',
+          }}
+        >
+          <Text
+            accessible
+            accessibilityLabel={matchLabel(props.hit)}
+            style={{
+              ...type.footnote,
+              fontVariant: ['tabular-nums'],
+              color: token('glass-foreground'),
+              paddingHorizontal: 4,
+            }}
+          >
+            {count()}
+          </Text>
+          <Button
+            accessibilityLabel={tr('Previous match')}
+            disabled={!props.hit}
+            onPress={() => move(-1)}
+            style={button}
+          >
+            <View style={{ transform: [{ rotate: '180deg' }] }}>
+              <Icon name="chevronDown" color={token('glass-foreground')} />
+            </View>
+          </Button>
+          <Button
+            accessibilityLabel={tr('Next match')}
+            disabled={!props.hit}
+            onPress={() => move(1)}
+            style={button}
+          >
+            <Icon name="chevronDown" color={token('glass-foreground')} />
+          </Button>
+          <Button accessibilityLabel={tr('Done')} onPress={props.onClose} style={button}>
+            <Icon name="check" size={22} strokeWidth={2.5} color={token('glass-foreground')} />
+          </Button>
+        </View>
+      </View>
+      <If when={props.hasEarlier}>
+        <Button
+          accessibilityLabel={earlierTitle()}
+          disabled={props.busy || props.offline}
+          onPress={() => props.onEarlier(pages.signal)}
+          style={{
+            minHeight: spacing.rowMinHeight,
+            alignItems: 'center',
+            justifyContent: 'center',
+            borderRadius: spacing.controlRadius,
+          }}
+        >
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              textAlign: 'center',
+              color: token('glass-foreground'),
+            }}
+          >
+            {earlierTitle()}
+          </Text>
+        </Button>
+      </If>
+    </View>
+  );
+}
