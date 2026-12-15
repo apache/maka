@@ -27,6 +27,7 @@ import {
   keymap,
   lifecycle,
   List,
+  network,
   platform,
   reduceMotion,
   safeAreaInsets,
@@ -88,6 +89,7 @@ import {
   removeDraftQuote,
   setDraft,
   type DraftQuote,
+  type RunTarget,
   type SideAnchor,
   type HistoryRow,
   type HistoryFence,
@@ -164,6 +166,7 @@ import { TurnTocSheet } from './TurnTocSheet';
 import { ChatDetails } from './ChatDetails';
 import { UserMessageBody } from './UserMessageBody';
 import { PredictionRow } from './PredictionRow';
+import { ComputerPreview } from './ComputerPreview';
 import { ThinkingSlider } from './ThinkingSlider';
 import { navigationTriggers } from '../../../../../../plugins/agent/conversations/navigationTriggers';
 import {
@@ -1473,6 +1476,43 @@ export function ChatScreen(
         })
       : [],
   );
+  const computer = signal<RunTarget | null>(null);
+  const closeComputer = () => computer.set(null);
+  const previewRun = () =>
+    !pending &&
+    lifecycle() === 'active' &&
+    !isPairingModalOpen() &&
+    network().online &&
+    composerAvailable() &&
+    !attachmentPreview.state() &&
+    !replyImage() &&
+    !detailsOpen() &&
+    !tocOpen() &&
+    !goalOpen() &&
+    !familyOpen() &&
+    !sideList() &&
+    !thinkingOpen() &&
+    !composerSheet() &&
+    moving() === null &&
+    activeHostInfo(rootId)?.endpoints.includes('computer')
+      ? ctrl.runTarget()
+      : null;
+  effect(() => {
+    const open = computer();
+    if (!open) return;
+    const current = previewRun();
+    if (current?.runId !== open.runId || current.generation !== open.generation) closeComputer();
+  });
+  const computerAction = () => {
+    const run = previewRun();
+    if (!run) return null;
+    const hide = computer() !== null;
+    return {
+      id: (hide ? 'hide:' : 'preview:') + JSON.stringify(run),
+      label: hide ? tr('Hide computer preview') : tr('Computer preview'),
+      icon: 'laptopcomputer',
+    };
+  };
   const openDetails = () => {
     if (!props.active()) return;
     closeThinking();
@@ -2146,8 +2186,10 @@ export function ChatScreen(
     (): MenuButtonItem[] => {
       const count = ctrl.queuedMessages().length;
       const actions = runActions();
+      const previewAction = computerAction();
       return [
         { id: 'files', label: tr('Files & Changes'), icon: 'folder' },
+        ...(previewAction ? [previewAction] : []),
         ...(canSelect()
           ? [{ id: 'select-messages', label: tr('Select messages'), icon: 'checkmark.circle' }]
           : []),
@@ -2220,6 +2262,9 @@ export function ChatScreen(
         return startSelecting();
       case 'files':
         return openFiles();
+      case computerAction()?.id:
+        computer.set(computer() ? null : previewRun());
+        return;
       case 'family':
         if (familyAvailable()) familyOpen.set(true);
         return;
@@ -3631,6 +3676,23 @@ export function ChatScreen(
           </View>
         </If>
 
+        <If when={computer()}>
+          {(run) => (
+            <View
+              style={{
+                position: 'absolute',
+                top: transcriptTop(),
+                bottom: composerHeight() + 8,
+                marginBottom: keyboardHeight() > 0 ? 'env(keyboard-inset-height)' : insets().bottom,
+                left: left(),
+                right: right(),
+                pointerEvents: 'box-none',
+              }}
+            >
+              <ComputerPreview run={run()} close={closeComputer} />
+            </View>
+          )}
+        </If>
         <BottomDock>
           <If when={draft().reply}>
             {(reply) => (
