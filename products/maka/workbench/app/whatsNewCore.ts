@@ -77,3 +77,143 @@ export function summarizeReleaseNotes(raw: string | null | undefined, maxItems =
   }
   return bullets.length > 0 ? bullets : paragraphs.slice(0, maxItems);
 }
+
+export type WhatsNewBannerPlacement = 'sidebar' | 'top-right';
+
+export type WhatsNewBannerPlacementInput = {
+  /** Whether the left navigation sidebar is currently docked and visible on screen. */
+  sidebarDockedVisible: boolean;
+  /** Current viewport width in logical pixels. */
+  windowWidth: number;
+  /** Current viewport height in logical pixels. */
+  windowHeight: number;
+  /** Current sidebar width in logical pixels when known. */
+  sidebarWidth?: number;
+};
+
+export const WHATS_NEW_SIDEBAR_MIN_WIDTH = 180;
+export const WHATS_NEW_SIDEBAR_MIN_WINDOW_HEIGHT = 420;
+
+export const WHATS_NEW_FLOATING_MAX_WIDTH = 356;
+export const WHATS_NEW_FLOATING_FALLBACK_WIDTH = 260;
+export const WHATS_NEW_FLOATING_DEFAULT_TOP = 56;
+export const WHATS_NEW_FLOATING_DEFAULT_RIGHT = 24;
+export const WHATS_NEW_FLOATING_COMPACT_RIGHT = 12;
+export const WHATS_NEW_FLOATING_COMPACT_BREAKPOINT = 360;
+export const WHATS_NEW_FLOATING_MIN_TOP = 8;
+export const WHATS_NEW_FLOATING_HEIGHT_RESERVE = 160;
+
+export const WHATS_NEW_MODAL_SCROLL_MIN_HEIGHT = 160;
+export const WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT = 560;
+export const WHATS_NEW_MODAL_CHROME_RESERVE = 240;
+
+export function resolveWhatsNewBannerPlacement(
+  input: WhatsNewBannerPlacementInput,
+): WhatsNewBannerPlacement {
+  if (!input.sidebarDockedVisible) return 'top-right';
+  if (!Number.isFinite(input.windowWidth) || input.windowWidth <= 0) return 'top-right';
+  if (
+    !Number.isFinite(input.windowHeight) ||
+    input.windowHeight < WHATS_NEW_SIDEBAR_MIN_WINDOW_HEIGHT
+  ) {
+    return 'top-right';
+  }
+  if (
+    input.sidebarWidth !== undefined &&
+    (!Number.isFinite(input.sidebarWidth) || input.sidebarWidth < WHATS_NEW_SIDEBAR_MIN_WIDTH)
+  ) {
+    return 'top-right';
+  }
+  return 'sidebar';
+}
+
+export type WhatsNewTopRightLayoutInput = {
+  windowWidth: number;
+  windowHeight: number;
+  /** Base top offset clear of title bar and panel header (e.g. TOASTER_TOP). */
+  topOffset?: number;
+  /** Base right inset (e.g. PANEL_INSET + 16). */
+  rightInset?: number;
+  safeTop?: number;
+  safeRight?: number;
+};
+
+export type WhatsNewTopRightLayout = {
+  top: number;
+  right: number;
+  width: number;
+};
+
+export function computeWhatsNewTopRightLayout(
+  input: WhatsNewTopRightLayoutInput,
+): WhatsNewTopRightLayout {
+  const safeTop = Math.max(0, Number.isFinite(input.safeTop) ? Math.round(input.safeTop!) : 0);
+  const safeRight = Math.max(
+    0,
+    Number.isFinite(input.safeRight) ? Math.round(input.safeRight!) : 0,
+  );
+  const baseTop = Math.max(
+    0,
+    Number.isFinite(input.topOffset)
+      ? Math.round(input.topOffset!)
+      : WHATS_NEW_FLOATING_DEFAULT_TOP,
+  );
+  const baseRight = Math.max(
+    0,
+    Number.isFinite(input.rightInset)
+      ? Math.round(input.rightInset!)
+      : WHATS_NEW_FLOATING_DEFAULT_RIGHT,
+  );
+
+  const windowWidth = Number.isFinite(input.windowWidth) ? input.windowWidth : 0;
+  const windowHeight = Number.isFinite(input.windowHeight) ? input.windowHeight : 0;
+
+  const desiredTop = baseTop + safeTop;
+  const top =
+    windowHeight > 0
+      ? Math.min(
+          desiredTop,
+          Math.max(
+            WHATS_NEW_FLOATING_MIN_TOP,
+            Math.floor(windowHeight - WHATS_NEW_FLOATING_HEIGHT_RESERVE),
+          ),
+        )
+      : desiredTop;
+
+  const desiredRight = baseRight + safeRight;
+  const right =
+    windowWidth > 0 && windowWidth < WHATS_NEW_FLOATING_COMPACT_BREAKPOINT
+      ? Math.min(desiredRight, WHATS_NEW_FLOATING_COMPACT_RIGHT + safeRight)
+      : desiredRight;
+
+  const width =
+    windowWidth > 0
+      ? Math.min(WHATS_NEW_FLOATING_MAX_WIDTH, Math.max(0, Math.floor(windowWidth - right * 2)))
+      : WHATS_NEW_FLOATING_FALLBACK_WIDTH;
+
+  return { top, right, width };
+}
+
+export function computeWhatsNewModalScrollMaxHeight(
+  windowHeight: number,
+  options?: { safeTop?: number; safeBottom?: number },
+): number {
+  if (!Number.isFinite(windowHeight) || windowHeight <= 0) {
+    return WHATS_NEW_MODAL_SCROLL_MIN_HEIGHT;
+  }
+  const safeTop = Math.max(
+    0,
+    Number.isFinite(options?.safeTop) ? Math.round(options!.safeTop!) : 0,
+  );
+  const safeBottom = Math.max(
+    0,
+    Number.isFinite(options?.safeBottom) ? Math.round(options!.safeBottom!) : 0,
+  );
+  const available = Math.floor(
+    windowHeight - WHATS_NEW_MODAL_CHROME_RESERVE - safeTop - safeBottom,
+  );
+  return Math.min(
+    WHATS_NEW_MODAL_SCROLL_MAX_HEIGHT,
+    Math.max(WHATS_NEW_MODAL_SCROLL_MIN_HEIGHT, available),
+  );
+}

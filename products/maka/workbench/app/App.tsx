@@ -30,6 +30,7 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
   type JSX,
   type Signal,
 } from 'nsh';
@@ -111,7 +112,8 @@ import {
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
-import { WhatsNewOverlay } from './WhatsNew';
+import { WhatsNewOverlay, WhatsNewSidebarCard } from './WhatsNew';
+import { resolveWhatsNewBannerPlacement } from './whatsNewCore';
 import { ConversationSkeleton, SettingsSkeleton, SidebarListSkeleton } from './Loading';
 import { Icon } from './Icon';
 import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
@@ -2068,6 +2070,22 @@ function App(
   const conversationPaneVisible = () => shell.visible() && !previewFullscreen() && !previewDialog();
   const conversationSidebarDocked = () =>
     sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+  const whatsNewPlacement = () => {
+    const size = windowSize();
+    return resolveWhatsNewBannerPlacement({
+      sidebarDockedVisible:
+        !settingsOpened() &&
+        workspaceMode() === 'conversations' &&
+        sidebarExpanded() &&
+        canDockBrowser(
+          previewShown() && !previewFullscreen(),
+          previewFullscreen() ? 0 : sideCardBudget(),
+        ),
+      windowWidth: size.width,
+      windowHeight: size.height,
+      sidebarWidth: sidebarWidth(),
+    });
+  };
   const sidebarHover = createSidebarHover(
     () =>
       !sidebarExpanded() &&
@@ -2872,47 +2890,52 @@ function App(
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
           navigation={(peek) => (
-            <View style={{ flex: 1, minHeight: 0 }}>
-              <If
-                when={platform.os === 'web'}
-                else={
-                  <If when={runtime.ready()} else={<SidebarListSkeleton />}>
-                    {runtime.renderView(
-                      configuration.navigation,
-                      conversationNavigationView,
-                      {
-                        shell: localNavShell,
-                        openRooms: () => void switchWorkspace('rooms'),
-                        modeSwitch,
-                        fleet,
-                        pinSidebar: peek ? shell.showSidebar : undefined,
-                      },
-                      { loading: () => <SidebarListSkeleton /> },
-                    )}
-                  </If>
-                }
-              >
-                <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
-                  <Each
-                    of={activeViewOwner() ? [activeViewOwner()!] : []}
-                    key={(owner) => owner.key}
-                  >
-                    {(owner) =>
-                      owner().runtime.renderView(
+            <View style={{ flex: 1, minHeight: 0, backgroundColor: C.chrome }}>
+              <View style={{ flex: 1, minHeight: 0 }}>
+                <If
+                  when={platform.os === 'web'}
+                  else={
+                    <If when={runtime.ready()} else={<SidebarListSkeleton />}>
+                      {runtime.renderView(
                         configuration.navigation,
                         conversationNavigationView,
                         {
-                          shell,
+                          shell: localNavShell,
                           openRooms: () => void switchWorkspace('rooms'),
                           modeSwitch,
                           fleet,
                           pinSidebar: peek ? shell.showSidebar : undefined,
                         },
-                        { loading: () => renderWebFallbackSidebar() },
-                      )
-                    }
-                  </Each>
+                        { loading: () => <SidebarListSkeleton /> },
+                      )}
+                    </If>
+                  }
+                >
+                  <If when={activeViewOwner() !== null} else={renderWebFallbackSidebar()}>
+                    <Each
+                      of={activeViewOwner() ? [activeViewOwner()!] : []}
+                      key={(owner) => owner.key}
+                    >
+                      {(owner) =>
+                        owner().runtime.renderView(
+                          configuration.navigation,
+                          conversationNavigationView,
+                          {
+                            shell,
+                            openRooms: () => void switchWorkspace('rooms'),
+                            modeSwitch,
+                            fleet,
+                            pinSidebar: peek ? shell.showSidebar : undefined,
+                          },
+                          { loading: () => renderWebFallbackSidebar() },
+                        )
+                      }
+                    </Each>
+                  </If>
                 </If>
+              </View>
+              <If when={!peek}>
+                <WhatsNewSidebarCard visible={() => whatsNewPlacement() === 'sidebar'} />
               </If>
             </View>
           )}
@@ -3506,7 +3529,7 @@ function App(
       </HostProvider>
       <Toaster />
       <UpdateCountdownBanner />
-      <WhatsNewOverlay />
+      <WhatsNewOverlay placement={whatsNewPlacement} />
     </View>
   );
 }
