@@ -17,17 +17,33 @@
  * under the License.
  */
 
-import { platform, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  platform,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import {
   buildChoiceRespondInput,
   canSubmitChoice,
+  clampChoiceFocusIndex,
   createChoiceDraft,
+  createChoicePointerClickState,
   formatChoiceResolutionSummary,
+  handleBotChoiceOptionPress,
+  initialChoiceFocusIndex,
   mapBotChoiceErrorKey,
   setChoiceNote,
-  toggleChoiceOption,
+  stepBotChoiceKeyboard,
   type BotChoiceDraft,
+  type BotChoiceKeyboardKey,
+  type BotChoicePointerClickState,
   type BotChoicePromptLike,
   type BotChoiceRespondInput,
   type BotChoiceRespondResultLike,
@@ -35,6 +51,7 @@ import {
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   actionFocusStyle,
   Button,
@@ -43,6 +60,7 @@ import {
   captionTextStyle,
   cardFocusStyle,
   controlStyle,
+  focusRingColor,
   fontWeights,
   inputBorderRadius,
   inputTextStyle,
@@ -64,32 +82,45 @@ export function BotChoiceCard(props: {
   const draft = signal<BotChoiceDraft>(createChoiceDraft());
   const submitting = signal(false);
   const errorKey = signal<ReturnType<typeof mapBotChoiceErrorKey> | null>(null);
+  const optionListFocused = signal(false);
+  const focusedIndex = signal(-1);
+  const optionRefsVersion = signal(0);
+
+  const optionRefs = new Map<string, ViewRef>();
+  let optionListRef: ViewRef | null = null;
+  let pointerClickState: BotChoicePointerClickState = createChoicePointerClickState();
+  let noteComposing = false;
 
   const isTerminal = () => platform.idiom === 'terminal';
   const resolution = () => props.choices().resolution ?? null;
   const readOnly = () => !props.sessionId || !props.onSubmit;
   const controlsDisabled = () => submitting() || readOnly();
-  const modeLabel = () =>
-    props.choices().mode === 'single' ? tr('Single choice') : tr('Multiple choice');
+  const isMulti = () => props.choices().mode === 'multi';
+  const modeLabel = () => (isMulti() ? tr('Multiple choice') : tr('Single choice'));
 
   const canConfirm = () =>
-    Boolean(!controlsDisabled() && canSubmitChoice(props.choices(), draft()));
+    Boolean(!controlsDisabled() && !resolution() && canSubmitChoice(props.choices(), draft()));
 
-  const onToggleOption = (optionId: string) => {
-    if (controlsDisabled() || resolution()) return;
-    errorKey.set(null);
-    draft.set(toggleChoiceOption(props.choices(), draft(), optionId));
+  const activeDescendant = (): ViewRef | null => {
+    optionRefsVersion();
+    if (!optionListFocused() || controlsDisabled() || resolution()) return null;
+    const options = props.choices().options;
+    const index = clampChoiceFocusIndex(options.length, focusedIndex());
+    const option = index >= 0 ? options[index] : undefined;
+    return option ? (optionRefs.get(option.id) ?? null) : null;
   };
 
-  const onConfirm = async () => {
-    if (submitting() || !props.sessionId || !props.onSubmit) return;
+  const onConfirm = async (draftOverride?: BotChoiceDraft) => {
+    if (submitting() || readOnly() || resolution() || !props.sessionId || !props.onSubmit) return;
+    const activeDraft = draftOverride ?? draft();
     const payload = buildChoiceRespondInput(
       props.sessionId,
       props.sequence,
       props.choices(),
-      draft(),
+      activeDraft,
     );
     if (!payload) return;
+    pointerClickState = createChoicePointerClickState();
     submitting.set(true);
     errorKey.set(null);
     try {
@@ -103,6 +134,92 @@ export function BotChoiceCard(props: {
       submitting.set(false);
     }
   };
+
+  const onOptionPress = (optionId: string, optionIndex: number) => {
+    if (controlsDisabled() || resolution()) return;
+    focusedIndex.set(optionIndex);
+    if (!untracked(optionListFocused)) {
+      optionListRef?.focus();
+    }
+    const outcome = handleBotChoiceOptionPress(
+      props.choices(),
+      draft(),
+      pointerClickState,
+      optionId,
+      Date.now(),
+    );
+    pointerClickState = outcome.nextClickState;
+    errorKey.set(null);
+    draft.set(outcome.draft);
+    if (outcome.submit) {
+      void onConfirm(outcome.draft);
+    }
+  };
+
+  const onOptionListFocus = () => {
+    if (controlsDisabled() || resolution()) return;
+    const prompt = props.choices();
+    if (!untracked(optionListFocused)) {
+      const current = untracked(focusedIndex);
+      focusedIndex.set(
+        current >= 0 && current < prompt.options.length
+          ? current
+          : initialChoiceFocusIndex(prompt, untracked(draft)),
+      );
+    }
+    optionListFocused.set(true);
+  };
+
+  const onOptionListBlur = () => {
+    optionListFocused.set(false);
+    pointerClickState = createChoicePointerClickState();
+  };
+
+  const dispatchOptionKey = (key: BotChoiceKeyboardKey) => {
+    if (!optionListFocused() || controlsDisabled() || resolution()) return;
+    pointerClickState = createChoicePointerClickState();
+    const currentDraft = draft();
+    const transition = stepBotChoiceKeyboard(
+      props.choices(),
+      { focusedIndex: focusedIndex(), draft: currentDraft },
+      key,
+    );
+    if (!transition.handled) return;
+    focusedIndex.set(transition.focusedIndex);
+    if (transition.draft !== currentDraft) {
+      errorKey.set(null);
+      draft.set(transition.draft);
+    }
+    if (transition.submit) {
+      void onConfirm(transition.draft);
+    }
+  };
+
+  effect(() => {
+    if (
+      !optionListFocused() ||
+      controlsDisabled() ||
+      Boolean(resolution()) ||
+      hasOpenModalSurface() ||
+      props.choices().options.length === 0
+    ) {
+      return;
+    }
+    const navOpts = { when: 'notEditing', forFocus: true, repeat: true } as const;
+    const actionOpts = { when: 'notEditing', forFocus: true } as const;
+    cleanup(keymap.bind('up', () => dispatchOptionKey('up'), navOpts));
+    cleanup(keymap.bind('down', () => dispatchOptionKey('down'), navOpts));
+    cleanup(keymap.bind('enter', () => dispatchOptionKey('enter'), actionOpts));
+    cleanup(keymap.bind('space', () => dispatchOptionKey('space'), actionOpts));
+  });
+
+  effect(() => {
+    if (resolution() || controlsDisabled()) {
+      optionListFocused.set(false);
+      pointerClickState = createChoicePointerClickState();
+      noteComposing = false;
+    }
+  });
 
   return (
     <If
@@ -143,16 +260,60 @@ export function BotChoiceCard(props: {
             </Text>
           </View>
 
-          <View style={{ gap: isTerminal() ? 4 : 6 }}>
+          <View
+            ref={(node) => {
+              optionListRef = node;
+              cleanup(() => {
+                if (optionListRef === node) optionListRef = null;
+              });
+            }}
+            focusable={!controlsDisabled() && !resolution() && props.choices().options.length > 0}
+            accessible
+            role={isMulti() ? 'group' : 'radiogroup'}
+            accessibilityLabel={props.choices().prompt}
+            accessibilityActiveDescendant={activeDescendant()}
+            onFocus={onOptionListFocus}
+            onBlur={onOptionListBlur}
+            style={{ gap: isTerminal() ? 4 : 6 }}
+          >
             <Each of={props.choices().options} key={(option) => option.id}>
               {(option) => {
+                const optionIndex = () =>
+                  props.choices().options.findIndex((item) => item.id === option().id);
                 const selected = () => draft().selectedIds.includes(option().id);
+                const keyboardFocused = () =>
+                  optionListFocused() &&
+                  !controlsDisabled() &&
+                  clampChoiceFocusIndex(props.choices().options.length, focusedIndex()) ===
+                    optionIndex();
+                const fillColor = () =>
+                  selected()
+                    ? layered(C.card, 'selected')
+                    : keyboardFocused()
+                      ? isTerminal()
+                        ? C.raised
+                        : layered(C.background, 'hover')
+                      : C.background;
                 return (
                   <Button
+                    ref={(node) => {
+                      const id = option().id;
+                      optionRefs.set(id, node);
+                      optionRefsVersion.set(untracked(optionRefsVersion) + 1);
+                      cleanup(() => {
+                        if (optionRefs.get(id) === node) {
+                          optionRefs.delete(id);
+                          optionRefsVersion.set(untracked(optionRefsVersion) + 1);
+                        }
+                      });
+                    }}
+                    role={isMulti() ? 'checkbox' : 'radio'}
                     accessibilityLabel={option().label}
+                    accessibilityState={{ checked: selected(), disabled: controlsDisabled() }}
                     selected={selected()}
                     disabled={controlsDisabled()}
-                    onPress={() => onToggleOption(option().id)}
+                    focusable={false}
+                    onPress={() => onOptionPress(option().id, Math.max(0, optionIndex()))}
                     style={{
                       alignSelf: 'stretch',
                       flexDirection: 'row',
@@ -162,16 +323,23 @@ export function BotChoiceCard(props: {
                       paddingVertical: isTerminal() ? 4 : 8,
                       borderRadius: radius(6),
                       borderWidth: lineWidth(),
-                      borderColor: selected() ? C.accent : C.line,
-                      backgroundColor: selected() ? layered(C.card, 'selected') : C.background,
+                      borderColor: selected() || keyboardFocused() ? C.accent : C.line,
+                      backgroundColor: fillColor(),
+                      ...(keyboardFocused() && !isTerminal()
+                        ? {
+                            outlineStyle: 'solid' as const,
+                            outlineWidth: 2,
+                            outlineColor: focusRingColor(),
+                            outlineOffset: -2,
+                          }
+                        : {}),
                     }}
                     surface="filled"
-                    fill={selected() ? layered(C.card, 'selected') : C.background}
-                    focusVisibleStyle={cardFocusStyle()}
+                    fill={fillColor()}
                   >
                     <View style={{ paddingTop: isTerminal() ? 0 : 2 }}>
                       <ChoiceIndicator
-                        kind={props.choices().mode === 'single' ? 'radio' : 'checkbox'}
+                        kind={isMulti() ? 'checkbox' : 'radio'}
                         checked={selected()}
                         disabled={controlsDisabled()}
                       />
@@ -201,8 +369,16 @@ export function BotChoiceCard(props: {
                 errorKey.set(null);
                 draft.set(setChoiceNote(draft(), value));
               }}
+              onCompositionChange={({ composing }) => {
+                noteComposing = composing;
+              }}
+              onBlur={() => {
+                noteComposing = false;
+              }}
               onSubmit={() => {
-                if (canConfirm()) void onConfirm();
+                if (!noteComposing && canConfirm()) {
+                  void onConfirm();
+                }
               }}
               style={{
                 ...inputTextStyle,
@@ -220,26 +396,23 @@ export function BotChoiceCard(props: {
           </If>
 
           <If when={!readOnly()}>
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-              }}
-            >
-              <View style={{ flex: 1, flexShrink: 1 }}>
-                <If when={errorKey() !== null}>
-                  <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(errorKey()!)}</Text>
-                </If>
-              </View>
+            <View style={{ alignSelf: 'stretch', gap: isTerminal() ? 4 : 6 }}>
+              <If when={errorKey() !== null}>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(errorKey()!)}</Text>
+              </If>
               <Button
                 accessibilityLabel={tr('Submit decision')}
                 disabled={!canConfirm()}
                 onPress={() => void onConfirm()}
                 style={{
                   ...controlStyle(),
+                  alignSelf: 'stretch',
+                  width: '100%',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  minHeight: isTerminal() ? 24 : 34,
                   paddingHorizontal: 12,
+                  paddingVertical: isTerminal() ? 4 : 8,
                   backgroundColor: canConfirm() ? C.action : C.card,
                   borderWidth: lineWidth(),
                   borderColor: canConfirm() ? C.action : C.line,
@@ -266,7 +439,7 @@ export function BotChoiceCard(props: {
       {() => {
         const settled = resolution()!;
         const hasSelectedLabels = settled.selectedLabels.some((label) => label.trim().length > 0);
-        const summary = formatChoiceResolutionSummary(settled);
+        const summary = formatChoiceResolutionSummary(settled, props.choices());
         const note = settled.note?.trim() ?? '';
         return (
           <View

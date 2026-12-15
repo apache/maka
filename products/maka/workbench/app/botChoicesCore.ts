@@ -152,11 +152,78 @@ function collapseSingleLine(value: string): string {
   return value.trim().replace(/\s+/g, ' ');
 }
 
-export function formatChoiceResolutionSummary(resolution: BotChoiceResolutionLike): string {
-  const labels = resolution.selectedLabels
-    .map(collapseSingleLine)
-    .filter((label) => label.length > 0);
-  if (labels.length > 0) return labels.join(', ');
+/**
+ * Format settled option labels consistently with backend `MessageInput.display_text`:
+ * disambiguation is decided per duplicate-label group — a group uses `description` only
+ * when every option in that group has a non-empty, pairwise-distinct `description`;
+ * otherwise the entire group falls back to `id`.
+ */
+export function formatChoiceOptionDisplayLabels(
+  resolution: Pick<BotChoiceResolutionLike, 'selectedOptionIds' | 'selectedLabels'>,
+  prompt?: Pick<BotChoicePromptLike, 'options'> | null,
+): string[] {
+  if (!prompt || prompt.options.length === 0 || resolution.selectedOptionIds.length === 0) {
+    return resolution.selectedLabels.map(collapseSingleLine).filter((label) => label.length > 0);
+  }
+
+  const groups = new Map<string, BotChoiceOptionLike[]>();
+  const byId = new Map<string, BotChoiceOptionLike>();
+
+  for (const option of prompt.options) {
+    const normLabel = collapseSingleLine(option.label);
+    const members = groups.get(normLabel);
+    if (members) {
+      members.push(option);
+    } else {
+      groups.set(normLabel, [option]);
+    }
+    byId.set(option.id, option);
+  }
+
+  const groupUsesDescription = new Map<string, boolean>();
+  for (const [label, members] of groups) {
+    if (members.length <= 1) continue;
+    const seen = new Set<string>();
+    let allUniqueNonEmpty = true;
+    for (const member of members) {
+      const desc = member.description ? collapseSingleLine(member.description) : '';
+      if (!desc || seen.has(desc)) {
+        allUniqueNonEmpty = false;
+        break;
+      }
+      seen.add(desc);
+    }
+    groupUsesDescription.set(label, allUniqueNonEmpty);
+  }
+
+  const rendered: string[] = [];
+  for (let i = 0; i < resolution.selectedOptionIds.length; i += 1) {
+    const id = resolution.selectedOptionIds[i]!;
+    const option = byId.get(id);
+    const rawLabel = resolution.selectedLabels[i] ?? option?.label ?? '';
+    const label = collapseSingleLine(rawLabel);
+    if (!label) continue;
+    const useDescription = groupUsesDescription.get(label);
+    if (useDescription === undefined) {
+      rendered.push(label);
+      continue;
+    }
+    const desc = option?.description ? collapseSingleLine(option.description) : '';
+    if (useDescription && desc) {
+      rendered.push(`${label} (${desc})`);
+    } else {
+      rendered.push(`${label} (${id})`);
+    }
+  }
+  return rendered;
+}
+
+export function formatChoiceResolutionSummary(
+  resolution: BotChoiceResolutionLike,
+  prompt?: Pick<BotChoicePromptLike, 'options'> | null,
+): string {
+  const labels = formatChoiceOptionDisplayLabels(resolution, prompt);
+  if (labels.length > 0) return labels.join(' · ');
   return resolution.note?.trim() ?? '';
 }
 
@@ -250,4 +317,174 @@ export function mapBotChoiceErrorKey(error: unknown): BotChoiceErrorMessageKey {
     return 'Your note is too long. Shorten it and try again.';
   }
   return 'Could not submit your decision. Try again.';
+}
+
+export type BotChoiceKeyboardKey = 'up' | 'down' | 'enter' | 'space';
+
+export interface BotChoiceKeyboardState {
+  readonly focusedIndex: number;
+  readonly draft: BotChoiceDraft;
+}
+
+export interface BotChoiceKeyboardTransition {
+  readonly handled: boolean;
+  readonly focusedIndex: number;
+  readonly draft: BotChoiceDraft;
+  readonly submit: boolean;
+}
+
+export function clampChoiceFocusIndex(optionCount: number, focusedIndex: number): number {
+  if (optionCount <= 0) return -1;
+  if (!Number.isFinite(focusedIndex) || focusedIndex < 0) return 0;
+  if (focusedIndex >= optionCount) return optionCount - 1;
+  return Math.trunc(focusedIndex);
+}
+
+export function initialChoiceFocusIndex(
+  prompt: BotChoicePromptLike,
+  draft: BotChoiceDraft,
+): number {
+  if (prompt.options.length === 0) return -1;
+  if (draft.selectedIds.length > 0) {
+    const selectedIndex = prompt.options.findIndex((opt) => draft.selectedIds.includes(opt.id));
+    if (selectedIndex >= 0) return selectedIndex;
+  }
+  return 0;
+}
+
+export function stepBotChoiceKeyboard(
+  prompt: BotChoicePromptLike,
+  state: BotChoiceKeyboardState,
+  key: BotChoiceKeyboardKey,
+): BotChoiceKeyboardTransition {
+  const count = prompt.options.length;
+  if (count === 0 || prompt.resolution) {
+    return {
+      handled: false,
+      focusedIndex: state.focusedIndex,
+      draft: state.draft,
+      submit: false,
+    };
+  }
+
+  if (key === 'down') {
+    const nextIndex =
+      state.focusedIndex < 0 ? 0 : (clampChoiceFocusIndex(count, state.focusedIndex) + 1) % count;
+    return { handled: true, focusedIndex: nextIndex, draft: state.draft, submit: false };
+  }
+
+  if (key === 'up') {
+    const nextIndex =
+      state.focusedIndex < 0
+        ? count - 1
+        : (clampChoiceFocusIndex(count, state.focusedIndex) - 1 + count) % count;
+    return { handled: true, focusedIndex: nextIndex, draft: state.draft, submit: false };
+  }
+
+  const index = clampChoiceFocusIndex(count, state.focusedIndex);
+  const option = prompt.options[index]!;
+
+  if (key === 'space') {
+    return {
+      handled: true,
+      focusedIndex: index,
+      draft: toggleChoiceOption(prompt, state.draft, option.id),
+      submit: false,
+    };
+  }
+
+  const isFocusedSelected = state.draft.selectedIds.includes(option.id);
+  if (prompt.mode === 'single') {
+    if (!isFocusedSelected) {
+      return {
+        handled: true,
+        focusedIndex: index,
+        draft: { ...state.draft, selectedIds: [option.id] },
+        submit: false,
+      };
+    }
+    return {
+      handled: true,
+      focusedIndex: index,
+      draft: state.draft,
+      submit: canSubmitChoice(prompt, state.draft),
+    };
+  }
+
+  if (!isFocusedSelected && state.draft.selectedIds.length === 0) {
+    return {
+      handled: true,
+      focusedIndex: index,
+      draft: toggleChoiceOption(prompt, state.draft, option.id),
+      submit: false,
+    };
+  }
+  return {
+    handled: true,
+    focusedIndex: index,
+    draft: state.draft,
+    submit: canSubmitChoice(prompt, state.draft),
+  };
+}
+
+export const BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS = 400;
+
+export interface BotChoicePointerClickState {
+  readonly optionId: string | null;
+  readonly atMs: number;
+}
+
+export interface BotChoiceOptionPressResult {
+  readonly draft: BotChoiceDraft;
+  readonly nextClickState: BotChoicePointerClickState;
+  readonly submit: boolean;
+}
+
+export function createChoicePointerClickState(): BotChoicePointerClickState {
+  return { optionId: null, atMs: 0 };
+}
+
+export function handleBotChoiceOptionPress(
+  prompt: BotChoicePromptLike,
+  draft: BotChoiceDraft,
+  clickState: BotChoicePointerClickState,
+  optionId: string,
+  nowMs: number,
+  windowMs: number = BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
+): BotChoiceOptionPressResult {
+  const resetState = createChoicePointerClickState();
+  if (prompt.resolution || !prompt.options.some((opt) => opt.id === optionId)) {
+    return { draft, nextClickState: resetState, submit: false };
+  }
+
+  const isSingleDoubleClick =
+    prompt.mode === 'single' &&
+    clickState.optionId === optionId &&
+    Number.isFinite(nowMs) &&
+    nowMs >= clickState.atMs &&
+    nowMs - clickState.atMs <= windowMs;
+
+  if (isSingleDoubleClick) {
+    const selectedDraft: BotChoiceDraft = { ...draft, selectedIds: [optionId] };
+    return {
+      draft: selectedDraft,
+      nextClickState: resetState,
+      submit: canSubmitChoice(prompt, selectedDraft),
+    };
+  }
+
+  const nextDraft = toggleChoiceOption(prompt, draft, optionId);
+  if (prompt.mode === 'single' && nextDraft.selectedIds.includes(optionId)) {
+    return {
+      draft: nextDraft,
+      nextClickState: { optionId, atMs: nowMs },
+      submit: false,
+    };
+  }
+
+  return {
+    draft: nextDraft,
+    nextClickState: resetState,
+    submit: false,
+  };
 }
