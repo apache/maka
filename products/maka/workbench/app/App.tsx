@@ -2695,27 +2695,34 @@ function App(
       const expandRoots = options?.expandUnreadRoots ?? [];
       if (targets.length === 0 && expandRoots.length === 0) return;
       fleetMarkingRead.set(true);
-      const merged: FleetMarkReadTarget[] = [...targets];
-      const seenSessions = new Set(
-        targets
-          .filter(
-            (t): t is Extract<FleetMarkReadTarget, { kind: 'session' }> => t.kind === 'session',
-          )
-          .map((t) => `${t.rootId}\0${t.sessionId}`),
-      );
+      const expandSet = new Set(expandRoots);
+      const merged: FleetMarkReadTarget[] = targets.filter((t) => !expandSet.has(t.rootId));
       let expandError: unknown = null;
-      const botReadMarkedRoots = new Set(
-        merged.filter((t) => t.kind === 'bot' && t.markSessionRead).map((t) => t.rootId),
-      );
       for (const targetRootId of expandRoots) {
         if (!alive) break;
-        const botState = rootCatalog.botStates().get(targetRootId);
-        const botId = botState?.sessionId ?? null;
+        const cachedBot = rootCatalog.botStates().get(targetRootId);
+        let botId = cachedBot?.sessionId ?? null;
+        let botUnread = Boolean(cachedBot?.unread);
+        let botThrough = cachedBot?.unreadThrough ?? null;
+        if (!cachedBot?.ready) {
+          try {
+            const head = await rootClient(targetRootId).query('agent', 'botOutbox', { limit: 0 });
+            if (!alive) break;
+            botId = head.isBot ? (head.sessionId ?? null) : null;
+            botUnread = Boolean(head.isBot && botId && head.through > head.readThrough);
+            botThrough = botUnread ? head.through : null;
+          } catch (reason) {
+            if (expandError === null) expandError = reason;
+            continue;
+          }
+        }
         try {
           let after: string | null = null;
           let revision: string | undefined;
           const seenCursors = new Set<string>();
-          const rootExtra: FleetMarkReadTarget[] = [];
+          const seenSessionIds = new Set<string>();
+          const rootTargets: FleetMarkReadTarget[] = [];
+          let botRowUnread = false;
           for (;;) {
             const page: import('./host').Output<'agent', 'list'> = await rootClient(
               targetRootId,
@@ -2738,29 +2745,39 @@ function App(
               readThrough: 0,
             }).sessions;
             for (const session of eligible) {
-              if (!session.tailMessageId) continue;
-              const key = `${targetRootId}\0${session.id}`;
-              if (seenSessions.has(key)) continue;
-              seenSessions.add(key);
-              rootExtra.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
+              if (!session.tailMessageId || seenSessionIds.has(session.id)) continue;
+              seenSessionIds.add(session.id);
+              rootTargets.push({ kind: 'session', rootId: targetRootId, sessionId: session.id });
             }
-            if (botId && botState?.unread && !botReadMarkedRoots.has(targetRootId)) {
-              const botRow = page.sessions.find(
+            if (
+              botId &&
+              botUnread &&
+              !botRowUnread &&
+              page.sessions.some(
                 (s) => s.id === botId && !s.archived && s.hasUnread && s.tailMessageId,
-              );
-              if (botRow) {
-                botReadMarkedRoots.add(targetRootId);
-                rootExtra.push({ kind: 'session', rootId: targetRootId, sessionId: botId });
-              }
+              )
+            ) {
+              botRowUnread = true;
             }
             if (!page.after || seenCursors.has(page.after)) break;
             seenCursors.add(page.after);
             after = page.after;
           }
-          merged.push(...rootExtra);
+          if (botId && botUnread && botThrough != null) {
+            rootTargets.push({
+              kind: 'bot',
+              rootId: targetRootId,
+              sessionId: botId,
+              through: botThrough,
+              markSessionRead: botRowUnread,
+            });
+          }
+          merged.push(...rootTargets);
         } catch (reason) {
           const text = reason instanceof Error ? reason.message : String(reason);
-          if (!text.includes('active_or_unread') && expandError === null) {
+          if (text.includes('active_or_unread')) {
+            merged.push(...targets.filter((t) => t.rootId === targetRootId));
+          } else if (expandError === null) {
             expandError = reason;
           }
         }

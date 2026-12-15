@@ -53,6 +53,7 @@ import { collectUnread } from './unread';
 const PAGE_SIZE = 32;
 
 export type RootBotState = {
+  readonly ready: boolean;
   readonly sessionId: string | null;
   readonly unread: boolean;
   readonly unreadThrough: number | null;
@@ -842,6 +843,7 @@ export function createRootCatalog(
         botRow && !botRow.archived && botRow.hasUnread && botRow.tailMessageId,
       );
       map.set(rootId, {
+        ready: Boolean(read.botReady),
         sessionId: botId,
         unread: Boolean(read.botUnread),
         unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
@@ -871,8 +873,7 @@ export function createRootCatalog(
     const excluded = excludedCatalogRootId();
     const rows: ScopedCatalogRow[] = [];
     for (const [rootId, read] of sources) {
-      if (read.mirrored || rootId === excluded || !read.window) continue;
-      if (!read.botReady && !read.botError) continue;
+      if (read.mirrored || rootId === excluded || !read.window || !read.botReady) continue;
       if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
       if (scopedRoot !== null && rootId !== scopedRoot) continue;
       const eligible = collectUnread([...read.window.sessions.values()], {
