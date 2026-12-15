@@ -523,6 +523,7 @@
   "Rooms": "Stanze",
   "Root ID": "ID radice",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "L’ID radice può contenere solo lettere ASCII, cifre, trattini bassi o trattini.",
+  "Running in loaded chats": "In corso nelle chat caricate",
   "Running": "In corso",
   "Running now": "In esecuzione ora",
   "Running {count, plural, one {# tool} other {# tools}}…": "Esecuzione di {count, plural, one {# strumento} other {# strumenti}}…",

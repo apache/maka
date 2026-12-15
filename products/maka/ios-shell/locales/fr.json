@@ -523,6 +523,7 @@
   "Rooms": "Salons",
   "Root ID": "ID racine",
   "Root ID must contain only ASCII letters, digits, underscores, or hyphens.": "L’identifiant de racine ne peut contenir que des lettres ASCII, des chiffres, des tirets bas ou des traits d’union.",
+  "Running in loaded chats": "En cours dans les discussions chargées",
   "Running": "En cours",
   "Running now": "En cours d’exécution",
   "Running {count, plural, one {# tool} other {# tools}}…": "Exécution de {count, plural, one {# outil} other {# outils}}…",

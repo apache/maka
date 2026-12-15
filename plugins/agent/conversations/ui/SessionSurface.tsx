@@ -2735,32 +2735,11 @@ export function createConversationUi(
             !isBotFamilySession(row, botId, parents),
         );
       });
-      const pressed = signal<string | null>(null);
-      effect(() => {
-        const id = pressed();
-        const surface = shell();
-        if (!id || !surface || reloading()) return;
-        pressed.set(null);
-        untracked(() => {
-          withAutomationsLeave(() => {
-            void surface
-              .openSession(id)
-              .then((opened) => {
-                if (opened) {
-                  closeAutomations();
-                  overlay.set(null);
-                  if (resources.fullscreen()) resources.setFullscreen(false);
-                }
-              })
-              .catch(report);
-          });
-        });
-      });
       watchNotifications({
         sessions: notificationSessions,
         bot: botHead,
         viewing: (id) => viewing(id) || window.sideViewing(id),
-        open: (id) => pressed.set(id),
+        rootId: host.rootId,
         readSession: (sessionId) =>
           host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
@@ -3696,6 +3675,11 @@ export function createConversationUi(
           }}
         />
       ),
+    revealConversation() {
+      closeAutomations();
+      overlay.set(null);
+      if (resources.fullscreen()) resources.setFullscreen(false);
+    },
     async kind(sessionId) {
       const known = untracked(() =>
         resolveKnownSessionKind(sessionId, {
