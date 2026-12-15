@@ -45,14 +45,19 @@ import {
   type CatalogProject,
   type CatalogSession,
   type RootInfo,
+  type ScopedCatalogRow,
 } from './scopedRoots';
 import { isObservationCancelled, UiError } from './text';
+import { collectUnread } from './unread';
 
 const PAGE_SIZE = 32;
 
 export type RootBotState = {
+  readonly ready: boolean;
   readonly sessionId: string | null;
   readonly unread: boolean;
+  readonly unreadThrough: number | null;
+  readonly hasUnreadSessionRow: boolean;
   readonly workers: readonly CatalogSession[];
 };
 
@@ -70,8 +75,11 @@ type RootRead = {
   stream?: RootSubscription<AgentSessionPage>;
   botStream?: RootSubscription<Output<'agent', 'watchBotOutbox'>>;
   botTimer?: ReturnType<typeof setTimeout>;
+  botReady?: boolean;
+  botError?: boolean;
   botSessionId?: string | null;
   botUnread?: boolean;
+  botUnreadThrough?: number | null;
   botWorkerStream?: RootSubscription<AgentSessionPage>;
   botWorkerTimer?: ReturnType<typeof setTimeout>;
   botWorkerSessionId?: string | null;
@@ -464,10 +472,16 @@ export function createRootCatalog(
           delay = 250;
           const nextBotId = frame.isBot ? (frame.sessionId ?? null) : null;
           const nextUnread = Boolean(frame.isBot && nextBotId && frame.through > frame.readThrough);
+          const nextUnreadThrough = nextUnread ? frame.through : null;
+          const readyChanged = !read.botReady || Boolean(read.botError);
           const idChanged = read.botSessionId !== nextBotId;
           const unreadChanged = read.botUnread !== nextUnread;
+          const throughChanged = read.botUnreadThrough !== nextUnreadThrough;
+          read.botReady = true;
+          read.botError = false;
           read.botSessionId = nextBotId;
           read.botUnread = nextUnread;
+          read.botUnreadThrough = nextUnreadThrough;
           if (idChanged) {
             if (nextBotId && read.root.rootId !== excludedCatalogRootId()) {
               watchBotWorkers(read, nextBotId);
@@ -476,10 +490,13 @@ export function createRootCatalog(
               read.botWorkers = [];
             }
           }
-          if (idChanged || unreadChanged) publish();
+          if (readyChanged || idChanged || unreadChanged || throughChanged) publish();
         }
       } catch {
-        // Reconnect with bounded backoff while this Root remains active.
+        if (owns(read) && !read.botError) {
+          read.botError = true;
+          publish();
+        }
       } finally {
         if (stream && read.botStream === stream) {
           read.botStream = undefined;
@@ -820,18 +837,66 @@ export function createRootCatalog(
       ) {
         workers = [...workers, extra.session];
       }
+      const botId = read.botSessionId ?? null;
+      const botRow = botId ? read.window?.sessions.get(botId) : undefined;
+      const hasUnreadSessionRow = Boolean(
+        botRow && !botRow.archived && botRow.hasUnread && botRow.tailMessageId,
+      );
       map.set(rootId, {
-        sessionId: read.botSessionId ?? null,
+        ready: Boolean(read.botReady),
+        sessionId: botId,
         unread: Boolean(read.botUnread),
+        unreadThrough: read.botUnread ? (read.botUnreadThrough ?? null) : null,
+        hasUnreadSessionRow,
         workers,
       });
     }
     return map;
   });
 
+  const unreadReady = computed<boolean>(() => {
+    change();
+    const scopedRoot = computerFilter();
+    const excluded = excludedCatalogRootId();
+    for (const [rootId, read] of sources) {
+      if (read.mirrored || rootId === excluded) continue;
+      if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
+      if (scopedRoot !== null && rootId !== scopedRoot) continue;
+      if ((!read.window && !read.catalogError) || (!read.botReady && !read.botError)) return false;
+    }
+    return true;
+  });
+
+  const unreadSessions = computed<readonly ScopedCatalogRow[]>(() => {
+    change();
+    const scopedRoot = computerFilter();
+    const excluded = excludedCatalogRootId();
+    const rows: ScopedCatalogRow[] = [];
+    for (const [rootId, read] of sources) {
+      if (read.mirrored || rootId === excluded || !read.window || !read.botReady) continue;
+      if (!read.root.connected || !read.root.endpoints.includes('agent')) continue;
+      if (scopedRoot !== null && rootId !== scopedRoot) continue;
+      const eligible = collectUnread([...read.window.sessions.values()], {
+        isBot: false,
+        sessionId: read.botSessionId ?? null,
+        through: 0,
+        readThrough: 0,
+      }).sessions;
+      for (const session of eligible) {
+        rows.push({
+          ref: { rootId, sessionId: session.id, kind: session.kind },
+          session,
+        });
+      }
+    }
+    return rows;
+  });
+
   return {
     filter,
     merged,
+    unreadReady,
+    unreadSessions,
     botStates,
     groups: computed(() => {
       change();

@@ -921,7 +921,17 @@ impl ApplicationHost {
                 remote_access::sync_builtin_fleet(&owner).await?;
             }
             let snapshot = owner.fleet.server_directory(scope).await?;
-            serde_json::to_value(snapshot).map_err(|error| error.to_string())
+            let mut directory =
+                serde_json::to_value(&snapshot).map_err(|error| error.to_string())?;
+            for (entry, host) in directory["hosts"]
+                .as_array_mut()
+                .expect("directory hosts")
+                .iter_mut()
+                .zip(&snapshot.snapshot.hosts)
+            {
+                remote_access::project_host_build(entry, &host.capabilities);
+            }
+            Ok(directory)
         })
         .await
     }

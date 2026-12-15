@@ -18,14 +18,31 @@
  */
 
 import { trimHostWhitespace } from '../../hostText';
-import { Clipboard, computed, Image, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { ContextMenu, TextView, type TextViewImage, type TextViewImageContext } from 'nsh/base';
+import {
+  Clipboard,
+  computed,
+  fontScale,
+  Image,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  type ViewRef,
+} from 'nsh';
+import {
+  ContextMenu,
+  MenuButton,
+  type MenuButtonItem,
+  TextView,
+  type TextViewImage,
+  type TextViewImageContext,
+} from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
-import { tr } from '../../locale';
+import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
-  quoteLimit,
   type DraftLink,
   type DraftQuote,
   type HistoryRow,
@@ -35,7 +52,7 @@ import { openChatLink, showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
-import { isFinalBody, shareSelection, type ReplyShare } from './replyShare';
+import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));
@@ -160,6 +177,8 @@ export function MessageBody(props: {
   inlineImage?: ReplyImages['inlineImage'];
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
+  selecting?: boolean;
+  onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
   onAskSide?: (row: HistoryRow, text?: string) => boolean;
@@ -195,13 +214,13 @@ export function MessageBody(props: {
     <View>
       <View
         ref={(ref) => (area = ref)}
-        selectable
+        selectable={!props.selecting}
         onSelectionChange={({ text }) => {
           const excerpt = trimHostWhitespace(text);
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
         selectionMenu={
-          isQuotable(props.row)
+          !props.selecting && isQuotable(props.row)
             ? [
                 {
                   label: tr('Add to quotes'),
@@ -209,6 +228,15 @@ export function MessageBody(props: {
                   disabled: props.limitReached,
                   onSelect: quoteSelection,
                 },
+                ...(props.onSelectMessages
+                  ? [
+                      {
+                        label: tr('Select messages'),
+                        symbol: 'checkmark.circle',
+                        onSelect: props.onSelectMessages,
+                      },
+                    ]
+                  : []),
                 ...(props.share && isFinalBody(props.row)
                   ? [
                       {
@@ -218,7 +246,7 @@ export function MessageBody(props: {
                           const text = selectedExcerpt();
                           selection.set(null);
                           area?.clearSelection();
-                          void shareSelection(text);
+                          void props.share?.onSelection(text);
                         },
                       },
                     ]
@@ -269,7 +297,7 @@ export function MessageBody(props: {
           </Text>
         </If>
       </View>
-      <If when={selectedExcerpt()}>
+      <If when={!props.selecting && selectedExcerpt()}>
         <Button
           accessibilityLabel={tr('Add to quotes')}
           disabled={props.limitReached}
@@ -303,7 +331,8 @@ const replyActionStyle = {
 
 export function ReplyActions(props: {
   bodies: readonly HistoryRow[];
-  share: ReplyShare;
+  share?: ReplyShare;
+  onSelectMessages?: () => void;
   loadBodies?: () => Promise<HistoryRow[] | undefined>;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
@@ -342,91 +371,93 @@ export function ReplyActions(props: {
         );
     });
   };
-  const actions = (
-    <View style={{ flexDirection: 'row' }}>
-      <Button
-        accessibilityLabel={tr('Copy reply')}
-        class="active:opacity-60"
-        style={replyActionStyle}
-        onPress={copyReply}
-      >
-        <Icon name="copy" color={token('muted-foreground')} size={16} />
-      </Button>
-      <If when={props.fork}>
-        {(action) => (
-          <Button
-            accessibilityLabel={tr('Fork from this turn')}
-            disabled={action().disabled}
-            style={replyActionStyle}
-            onPress={() => action().onPress()}
-          >
-            <Icon name="fork" color={token('muted-foreground')} size={16} />
-          </Button>
-        )}
-      </If>
-      <If when={sources().length}>
-        <Button
-          accessibilityLabel={tr('Quote')}
-          disabled={!canQuote()}
-          class="active:opacity-60 disabled:opacity-45"
-          style={replyActionStyle}
-          onPress={quoteReply}
-        >
-          <Icon name="quote" color={token('muted-foreground')} size={16} />
-        </Button>
-      </If>
+  const items = computed(() => {
+    const menu: MenuButtonItem[] = [];
+    if (sources().length)
+      menu.push({
+        id: 'quote',
+        label: tr('Add to quotes'),
+        icon: 'quote.bubble',
+        disabled: !canQuote(),
+      });
+    menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' });
+    if (props.share)
+      menu.push({
+        id: props.share.id,
+        label: tr('Share or export full reply…'),
+        icon: 'square.and.arrow.up',
+      });
+    if (props.onAskSide)
+      menu.push({ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' });
+    if (props.fork)
+      menu.push({
+        id: 'fork',
+        label: tr('Fork from this turn'),
+        icon: 'arrow.triangle.branch',
+        disabled: props.fork.disabled,
+      });
+    if (props.onSelectMessages)
+      menu.push({ id: 'select-multiple', label: tr('Select messages'), icon: 'checkmark.circle' });
+    return menu;
+  });
+  const select = ({ id }: { id: string }) => {
+    if (id === 'quote') quoteReply();
+    else if (id === props.share?.id) void props.share.onSelect();
+    else if (id === 'copy') copyReply();
+    else if (id === 'ask-side') props.onAskSide?.();
+    else if (id === 'fork' && props.fork && !props.fork.disabled) props.fork.onPress();
+    else if (id === 'select-multiple') props.onSelectMessages?.();
+  };
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+      {/* Keep UIKit's context recognizer off the selectable text. */}
+      <View style={{ flex: 1 }}>
+        <ContextMenu
+          trigger={
+            <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+            </View>
+          }
+          preview={
+            <View style={{ width: 276, padding: 16, gap: 6, backgroundColor: token('surface') }}>
+              <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+              <Text
+                style={{
+                  ...type.body,
+                  color: token('foreground'),
+                  numberOfLines: 4,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {props.bodies.at(-1)?.text.slice(0, 256)}
+              </Text>
+            </View>
+          }
+          items={items()}
+          onSelect={select}
+        />
+      </View>
       <If when={props.share}>
         {(share) => (
           <Button
             accessibilityLabel={tr('Share or export full reply…')}
-            class="active:opacity-60"
             style={replyActionStyle}
             onPress={() => void share().onSelect()}
           >
-            <Icon name="share" color={token('muted-foreground')} size={16} />
+            <Icon name="share" color={token('muted-foreground')} size={18} />
           </Button>
         )}
       </If>
+      <MenuButton
+        accessibilityLabel={tr('More')}
+        style={{ ...replyActionStyle, borderRadius: 22 }}
+        activeStyle={{ backgroundColor: token('row-pressed') }}
+        items={items()}
+        onSelect={select}
+      >
+        <Icon name="more" color={token('muted-foreground')} size={20} />
+      </MenuButton>
     </View>
-  );
-  return (
-    <If when={props.onAskSide || props.share} else={actions}>
-      {/* Keep UIKit's context recognizer off the selectable text. */}
-      <ContextMenu
-        trigger={actions}
-        items={[
-          { id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' },
-          ...(sources().length
-            ? [
-                {
-                  id: 'quote',
-                  label: tr('Add to quotes'),
-                  icon: 'quote.bubble',
-                  disabled: !canQuote(),
-                },
-              ]
-            : []),
-          ...(props.share
-            ? [
-                {
-                  id: props.share.id,
-                  label: tr('Share or export full reply…'),
-                  icon: 'square.and.arrow.up',
-                },
-              ]
-            : []),
-          ...(props.onAskSide
-            ? [{ id: 'ask-side', label: tr('Ask Side Question'), icon: 'arrow.turn.down.right' }]
-            : []),
-        ]}
-        onSelect={({ id }) => {
-          if (id === props.share?.id) void props.share.onSelect();
-          else if (id === 'ask-side') props.onAskSide?.();
-          else if (id === 'quote') quoteReply();
-          else if (id === 'copy') copyReply();
-        }}
-      />
-    </If>
   );
 }
 
@@ -505,220 +536,162 @@ export function QuoteReturnButton(props: { seeking: boolean; onPress: () => void
   );
 }
 
+type DraftItem = DraftQuote | DraftLink;
+
+export const draftQuoteHeight = () =>
+  Math.max(
+    spacing.rowMinHeight,
+    Math.ceil((type.caption.lineHeight + type.footnote.lineHeight) * fontScale()) + 8,
+  );
+
 export function DraftQuoteStrip(props: {
+  items: readonly DraftItem[];
+  selected?: DraftItem['id'];
+  onSelect: (id: DraftItem['id']) => void;
+  sheet: boolean;
+  onShowAll: () => void;
   onLocate?: (anchor: SideAnchor) => void;
-  quotes: readonly DraftQuote[];
-  links: readonly DraftLink[];
   disabled?: boolean;
   onClearQuotes: () => void;
   onRemoveQuote: (id: number) => void;
   onRemoveLink: (id: string) => void;
   onAskSide?: () => void;
 }) {
-  const chips = computed(() => [...props.quotes, ...props.links]);
-  return (
-    <View
-      testID="chat-draft-quotes"
-      style={{ ...glassSurfaceStyle(20), marginBottom: 8, paddingHorizontal: 10, paddingBottom: 6 }}
-    >
-      <If when={props.quotes.length}>
-        <View style={{ minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <Text style={{ ...type.footnote, color: token('glass-muted'), flex: 1 }}>
-            {props.quotes.length >= quoteLimit
-              ? tr('Quote limit reached ({count})', { count: quoteLimit })
-              : tr('{count, plural, one {# quote} other {# quotes}}', {
-                  count: props.quotes.length,
-                })}
-          </Text>
-          <Button
-            accessibilityLabel={tr('Clear all quotes')}
-            disabled={props.disabled}
-            onPress={props.onClearQuotes}
-            hitSlop={{ top: 5, bottom: 5 }}
-            class="disabled:opacity-45"
-            activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-            style={{
-              borderRadius: 17,
-              minHeight: 34,
-              minWidth: 44,
-              paddingHorizontal: 8,
-              justifyContent: 'center',
-              alignItems: 'center',
-            }}
-          >
-            <Text style={{ ...type.footnote, color: token('glass-foreground') }}>
-              {tr('Clear')}
-            </Text>
-          </Button>
-        </View>
-      </If>
-      <Scroll
-        testID="chat-draft-quote-scroll"
-        contentStyle={{ flexGrow: 1 }}
-        scrollsToTop={false}
-        horizontal
-        scrollbar={false}
-        keyboardShouldPersistTaps="handled"
-        style={{ minHeight: 44, flexGrow: 0 }}
+  const width = signal(0);
+  const index = computed(() =>
+    Math.max(
+      0,
+      props.items.findIndex((item) => item.id === props.selected),
+    ),
+  );
+  const pageLabel = () => formatCount(index() + 1) + '/' + formatCount(props.items.length);
+  const count = () => props.items.filter((item) => 'reference' in item).length;
+  const row = (item: DraftItem) => {
+    const quote = 'reference' in item ? item : undefined;
+    const title = 'reference' in item ? item.reference.label || tr('Quote') : tr('Side Question');
+    const text = 'reference' in item ? item.reference.text : item.title;
+    const anchor = quote?.anchor;
+    const jump = () => anchor && props.onLocate;
+    const preview = () => (
+      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+        <Text
+          style={{
+            ...type.caption,
+            color: token('glass-accent'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {title}
+        </Text>
+        <Text
+          style={{
+            ...type.footnote,
+            color: token('glass-foreground'),
+            numberOfLines: props.sheet ? 3 : 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {text}
+        </Text>
+        <If when={props.sheet && quote?.reference.note}>
+          {(note) => (
+            <Text style={{ ...type.footnote, color: token('glass-muted') }}>{note()}</Text>
+          )}
+        </If>
+      </View>
+    );
+    return (
+      <View
+        style={{
+          width: props.sheet ? '100%' : width(),
+          minHeight: draftQuoteHeight(),
+          flexDirection: 'row',
+          alignItems: 'center',
+        }}
       >
         <View
-          style={{ flexGrow: 1, minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-        >
-          <Each of={chips()} key={(entry) => entry.id}>
-            {(entry) => {
-              const quote = () => {
-                const item = entry();
-                return 'reference' in item ? item.reference : undefined;
-              };
-              const target = () => {
-                const item = entry();
-                return props.onLocate && 'reference' in item ? item.anchor : undefined;
-              };
-              const link = () => {
-                const item = entry();
-                return 'title' in item ? item.title : undefined;
-              };
-              return (
-                <View
-                  style={{
-                    width: 168,
-                    flexGrow: target() && chips().length === 1 ? 1 : 0,
-                    minHeight: 40,
-                    paddingLeft: 8,
-                    paddingRight: 5,
-                    borderRadius: spacing.controlRadius,
-                    borderWidth: spacing.hairline,
-                    borderColor: token('glass-border'),
-                    borderLeftWidth: 2,
-                    borderLeftColor: token('glass-accent'),
-                    flexShrink: 0,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 4,
-                  }}
-                >
-                  <If
-                    when={quote()}
-                    else={
-                      <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Icon name="link" color={token('glass-muted')} size={14} />
-                        <Text
-                          style={{
-                            ...type.footnote,
-                            color: token('glass-foreground'),
-                            flex: 1,
-                            numberOfLines: 1,
-                            textOverflow: 'ellipsis',
-                          }}
-                        >
-                          {link()}
-                        </Text>
-                      </View>
-                    }
-                  >
-                    {(reference) => {
-                      const preview = () => (
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <Text
-                            style={{
-                              ...type.caption,
-                              fontWeight: '600',
-                              color: token('glass-muted'),
-                              numberOfLines: 1,
-                              textOverflow: 'ellipsis',
-                            }}
-                          >
-                            {reference().label || tr('Quote')}
-                          </Text>
-                          <Text
-                            style={{
-                              ...type.footnote,
-                              color: reference().note
-                                ? token('glass-muted')
-                                : token('glass-foreground'),
-                              numberOfLines: 1,
-                              textOverflow: 'ellipsis',
-                            }}
-                          >
-                            {reference().text}
-                          </Text>
-                          <If when={reference().note}>
-                            {(note) => (
-                              <Text
-                                style={{
-                                  ...type.footnote,
-                                  color: token('glass-foreground'),
-                                  numberOfLines: 1,
-                                  textOverflow: 'ellipsis',
-                                }}
-                              >
-                                {note()}
-                              </Text>
-                            )}
-                          </If>
-                        </View>
-                      );
-                      return (
-                        <If when={target()} else={preview()}>
-                          {(anchor) => (
-                            <Button
-                              accessibilityLabel={tr('Show original: {text}', {
-                                text: reference().text.slice(0, 80),
-                              })}
-                              disabled={props.disabled}
-                              onPress={() => props.onLocate?.(anchor())}
-                              activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-                              style={{
-                                flex: 1,
-                                minWidth: 0,
-                                minHeight: 44,
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                gap: 4,
-                                borderRadius: spacing.controlRadius,
-                              }}
-                            >
-                              {preview()}
-                              <Icon name="chevronRight" size={14} color={token('glass-muted')} />
-                            </Button>
-                          )}
-                        </If>
-                      );
-                    }}
-                  </If>
-                  <Button
-                    accessibilityLabel={
-                      quote()
-                        ? tr('Remove quote: {text}', { text: quote()!.text.slice(0, 80) })
-                        : tr('Remove conversation link: {title}', { title: link()! })
-                    }
-                    disabled={props.disabled}
-                    onPress={() => {
-                      const item = entry();
-                      if ('reference' in item) props.onRemoveQuote(item.id);
-                      else props.onRemoveLink(item.id);
-                    }}
-                    hitSlop={5}
-                    class="disabled:opacity-45"
-                    activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
-                    style={{
-                      borderRadius: 17,
-                      width: 34,
-                      height: 34,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <Icon name="close" size={14} color={token('glass-muted')} />
-                  </Button>
-                </View>
-              );
+          style={{
+            width: 3,
+            alignSelf: 'stretch',
+            marginVertical: 5,
+            marginRight: 8,
+            borderRadius: 2,
+            backgroundColor: token('glass-accent'),
+          }}
+        />
+        <If when={jump() || !props.sheet} else={preview()}>
+          <Button
+            accessibilityLabel={
+              jump()
+                ? tr('Show original: {text}', { text: text.slice(0, 80) })
+                : title + ' · ' + text.slice(0, 80)
+            }
+            disabled={props.disabled}
+            onPress={() => (anchor && props.onLocate ? props.onLocate(anchor) : props.onShowAll())}
+            activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 44,
+              flexDirection: 'row',
+              alignItems: 'center',
+              borderRadius: spacing.controlRadius,
             }}
-          </Each>
-        </View>
-      </Scroll>
-      <If when={props.onAskSide}>
-        <View style={{ alignItems: 'flex-start' }}>
+          >
+            {preview()}
+          </Button>
+        </If>
+        <Button
+          accessibilityLabel={
+            'reference' in item
+              ? tr('Remove quote: {text}', { text: text.slice(0, 80) })
+              : tr('Remove conversation link: {title}', { title: text })
+          }
+          disabled={props.disabled}
+          onPress={() =>
+            'reference' in item ? props.onRemoveQuote(item.id) : props.onRemoveLink(item.id)
+          }
+          activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+          style={{
+            width: 44,
+            height: 44,
+            borderRadius: 22,
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Icon name="close" size={16} color={token('glass-muted')} />
+        </Button>
+      </View>
+    );
+  };
+  if (props.sheet)
+    return (
+      <View style={{ gap: 8 }}>
+        <If when={count()}>
+          <View
+            style={{
+              flexDirection: 'row',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+            }}
+          >
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {tr('{count, plural, one {# quote} other {# quotes}}', { count: count() })}
+            </Text>
+            <ActionButton
+              title={tr('Clear all quotes')}
+              variant="glassQuiet"
+              compact
+              minHeight={44}
+              disabled={props.disabled}
+              onPress={props.onClearQuotes}
+            />
+          </View>
+        </If>
+        <If when={props.onAskSide}>
           <ActionButton
             title={tr('Ask Side Question')}
             variant="glassQuiet"
@@ -726,8 +699,69 @@ export function DraftQuoteStrip(props: {
             minHeight={44}
             onPress={() => props.onAskSide?.()}
           />
-        </View>
-      </If>
+        </If>
+        <Each of={props.items} key={(item) => item.id}>
+          {(item) => row(item())}
+        </Each>
+      </View>
+    );
+  const layout = () => JSON.stringify([width(), ...props.items.map((item) => item.id)]);
+  return (
+    <View
+      testID="chat-draft-quotes"
+      style={{ flexDirection: 'row', alignItems: 'center', height: draftQuoteHeight() }}
+    >
+      <View
+        style={{ flex: 1, minWidth: 0, height: draftQuoteHeight() }}
+        onLayout={({ bounds }) => width.set(bounds.size.width)}
+      >
+        <If when={width() > 0}>
+          <Each of={[layout()]} key={(key) => key}>
+            {() => (
+              <Scroll
+                testID="chat-draft-quote-scroll"
+                horizontal
+                pagingEnabled
+                scrollable={props.items.length > 1}
+                bounces={false}
+                scrollsToTop={false}
+                scrollbar={false}
+                keyboardShouldPersistTaps="handled"
+                style={{ flex: 1 }}
+                contentOffset={{ x: index() * width() }}
+                onScrollEnd={({ offset }) => {
+                  const item = props.items[Math.round(offset.x / width())];
+                  if (item) props.onSelect(item.id);
+                }}
+              >
+                <Each of={props.items} key={(item) => item.id}>
+                  {(item) => row(item())}
+                </Each>
+              </Scroll>
+            )}
+          </Each>
+        </If>
+      </View>
+      <Button
+        testID="chat-quote-overview"
+        accessibilityLabel={tr('Quote') + ' · ' + pageLabel()}
+        onPress={props.onShowAll}
+        activeStyle={{ backgroundColor: token('glass-pressed-bg') }}
+        style={{
+          minWidth: 44,
+          minHeight: 44,
+          borderRadius: 22,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <If
+          when={props.items.length > 1}
+          else={<Icon name="more" size={18} color={token('glass-muted')} />}
+        >
+          <Text style={{ ...type.caption, color: token('glass-accent') }}>{pageLabel()}</Text>
+        </If>
+      </Button>
     </View>
   );
 }

@@ -1242,6 +1242,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                 : tr('@ reference · $ skills · / commands')
                               : tr('Choose a workspace to begin…')
                         }
+                        fill={(owner !== null || local !== null) && suggestedMessage() !== null}
                         style={[
                           {
                             minHeight: 0,
@@ -1265,7 +1266,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       <If when={(owner !== null || local !== null) && suggestedMessage() !== null}>
                         <SuggestedMessageRise
                           text={() => suggestedMessage()?.text ?? ''}
-                          onFocus={inputAction(focusEditor, null)}
                           onAccept={inputAction(acceptSuggestedMessage, {
                             targetId: owner?.sessionId ?? local!.id,
                             sourceTurnId: suggestedMessage()!.sourceTurnId,
@@ -1639,13 +1639,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   );
 }
 
-function SuggestedMessageRise(props: {
-  text: () => string;
-  onFocus: () => void;
-  onAccept: () => void;
-}) {
+function SuggestedMessageRise(props: { text: () => string; onAccept: () => void }) {
   const rise = createRiseMotion({
-    distance: bodyTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
+    distance: inputTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
     initialVisible: false,
   });
   let lastText = '';
@@ -1657,28 +1653,71 @@ function SuggestedMessageRise(props: {
     rise.play();
   });
 
+  const terminal = platform.idiom === 'terminal';
+
   return (
-    <View style={{ opacity: rise.opacity, transform: [{ translateY: rise.translateY }] }}>
+    <View
+      style={[
+        {
+          opacity: rise.opacity,
+          transform: [{ translateY: rise.translateY }],
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          rowGap: terminal ? 0 : 4,
+          columnGap: 8,
+          minHeight: inputTextStyle.lineHeight,
+          maxHeight: compact() ? 64 : 144,
+          overflow: 'hidden',
+        },
+        { pointerEvents: 'box-none' },
+      ]}
+    >
       <Text
         accessibilityLabel={tr('Suggested message: {message}', {
           message: props.text(),
         })}
-        onPress={props.onFocus}
-        style={{ ...bodyTextStyle, color: `${C.muted}80`, minHeight: 24 }}
+        style={[
+          {
+            ...inputTextStyle,
+            color: `${C.muted}a6`,
+            flexShrink: 1,
+          },
+          {
+            numberOfLines: compact() ? (isTouchIdiom() ? 1 : 2) : 5,
+            textOverflow: 'ellipsis',
+            pointerEvents: 'none',
+          },
+        ]}
       >
-        {props.text()}{' '}
+        {props.text()}
+      </Text>
+      <View
+        role="button"
+        accessibilityLabel={tr('Use suggested message')}
+        onPress={props.onAccept}
+        style={{
+          paddingHorizontal: terminal ? 8 : 6,
+          paddingVertical: terminal ? 0 : 1,
+          borderRadius: radius(4),
+          borderWidth: terminal ? 0 : lineWidth(),
+          borderColor: C.line,
+          backgroundColor: C.raised,
+          justifyContent: 'center',
+          alignItems: 'center',
+        }}
+      >
         <Text
-          accessibilityLabel={tr('Use suggested message')}
-          onPress={props.onAccept}
           style={{
-            fontSize: captionTextStyle.fontSize,
-            borderRadius: radius(4),
-            backgroundColor: `${C.text}0f`,
+            fontSize: terminal ? inputTextStyle.fontSize : fontSizes.caption,
+            lineHeight: terminal ? inputTextStyle.lineHeight : fontSizes.caption + 4,
+            fontWeight: fontWeights.medium,
+            color: C.secondary,
           }}
         >
-          {`\u00a0\u00a0${tr('Press Tab to accept')}\u00a0\u00a0`}
+          {tr('Press Tab to accept')}
         </Text>
-      </Text>
+      </View>
     </View>
   );
 }

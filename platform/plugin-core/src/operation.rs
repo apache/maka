@@ -48,7 +48,6 @@ pub struct RecoveryContract {
 impl RecoveryContract {
     /// Called after validating the original service contract at admission.
     pub fn for_method(contract: &Contract, method: &str) -> Result<Self, crate::Error> {
-        use sha2::{Digest, Sha256};
         let Interface::Service { methods } = &contract.interface else {
             return Err(crate::Error::Contract(
                 "operation requires a service contract".into(),
@@ -60,19 +59,11 @@ impl RecoveryContract {
             .ok_or_else(|| {
                 crate::Error::Contract("operation requires a declared mutation method".into())
             })?;
-        fn digest(value: &impl Serialize) -> Result<String, crate::Error> {
-            let mut value =
-                serde_json::to_value(value).map_err(|e| crate::Error::Contract(e.to_string()))?;
-            value.sort_all_objects();
-            let bytes =
-                serde_json::to_vec(&value).map_err(|e| crate::Error::Contract(e.to_string()))?;
-            Ok(format!("sha256-{}", hex::encode(Sha256::digest(bytes))))
-        }
         Ok(Self {
             name: contract.name.clone(),
             version: contract.version,
             transport: contract.transport,
-            digest: digest(contract)?,
+            digest: contract.digest()?,
         })
     }
 

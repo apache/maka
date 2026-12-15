@@ -65,11 +65,12 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
     "AVMediaFormat", "AVMetadataObject", "block2", "dispatch2", "objc2-quartz-core",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSItemProvider", "NSProgress", "NSError", "NSObject", "NSString", "NSURL", "NSValue"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSItemProvider", "NSNotification", "NSOperation", "NSProgress", "NSError", "NSObject", "NSString", "NSURL", "NSValue", "block2"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
     "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
-    "UIPopoverPresentationController", "UIResponder", "UIView", "UIViewController", "UIWindowScene", "block2", "objc2-quartz-core",
+    "UIPopoverPresentationController", "UIResponder", "UIScene", "UIView", "UIViewController",
+    "UIViewControllerTransitionCoordinator", "UIWindowScene", "block2", "objc2-quartz-core",
 ] }
 core-foundation = "0.10.1"
 security-framework = "3.7.0"
@@ -79,6 +80,7 @@ nsh-platform-apple = { path = "../../../third-party/nsh/crates/nsh-platform-appl
 nsh-platform-ios = { path = "../../../third-party/nsh/crates/nsh-platform-ios", default-features = false, features = ["js", "math"] }
 
 [target.'cfg(not(target_os = "ios"))'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 nsh-testing = { path = "../../../third-party/nsh/crates/nsh-testing" }
 maka-ui-build.workspace = true
 maka-agent-api.workspace = true

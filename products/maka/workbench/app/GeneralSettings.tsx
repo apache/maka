@@ -31,7 +31,7 @@ import type {
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { tr, type MessageKey } from './locale';
+import { currentLocale, tr, type MessageKey } from './locale';
 import {
   assistantLanguages,
   type GeneralAction,
@@ -799,10 +799,12 @@ function UpdatesSection() {
   const availableVersion = () => appUpdater.snapshot()?.available?.version ?? '';
   const preUpdateHighlights = () =>
     isPreUpdateStatus()
-      ? extractPreUpdateHighlights(appUpdater.snapshot()?.available, 3).map((text, index) => ({
-          id: `${index}:${text}`,
-          text,
-        }))
+      ? extractPreUpdateHighlights(appUpdater.snapshot()?.available, 3, currentLocale()).map(
+          (text, index) => ({
+            id: `${index}:${text}`,
+            text,
+          }),
+        )
       : [];
   const preUpdateReleaseUrl = () =>
     isPreUpdateStatus() ? extractPreUpdateReleaseUrl(appUpdater.snapshot()?.available) : null;

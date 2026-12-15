@@ -148,7 +148,7 @@ impl Owner {
             if !effect.unsettled() {
                 continue;
             }
-            if !effect.admitted || effect.returned.is_some() {
+            if effect.returned.is_some() {
                 return Ok(None);
             }
             let key = ExternalEffectKey {

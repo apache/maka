@@ -166,6 +166,14 @@ impl Cli {
         self.command.is_none() || matches!(self.command, Some(Command::TerminalShell(_)))
     }
 
+    #[cfg(unix)]
+    pub(super) fn is_host_service(&self) -> bool {
+        matches!(
+            self.command,
+            Some(Command::Host(HostCommand::ServiceRun(_)))
+        )
+    }
+
     pub(super) fn is_relay(&self) -> bool {
         matches!(self.command, Some(Command::Relay(_)))
     }
