@@ -31,7 +31,10 @@ import {
   resolveWhatsNewTargetLocale,
   sanitizeTranslatedReleaseNotes,
   shouldTranslateWhatsNewNotes,
+  utf8ByteLength,
   WHATS_NEW_TRANSLATION_MAX_INPUT_CHARS,
+  WHATS_NEW_TRANSLATION_MAX_OUTPUT_CHARS,
+  WHATS_NEW_TRANSLATION_MAX_STORAGE_BYTES,
 } from '../app/whatsNewTranslationCore.ts';
 
 function makeSignal(initial) {
@@ -45,11 +48,14 @@ function makeSignal(initial) {
 
 function makeMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
+  const reads = [];
   const writes = [];
   return {
     map,
+    reads,
     writes,
     async getItem(key) {
+      reads.push(key);
       return map.has(key) ? map.get(key) : null;
     },
     async setItem(key, value) {
@@ -59,7 +65,7 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-function successReply(text) {
+function successReply(text, finishReason = 'stop') {
   return {
     receipt: {
       kind: 'recorded',
@@ -70,7 +76,7 @@ function successReply(text) {
           value: {
             modelId: 'test-model',
             text,
-            finishReason: 'stop',
+            finishReason,
             usage: {},
             durationMs: 42,
           },
@@ -597,4 +603,418 @@ test('translator supports toggling between original English and translated Chine
   view = translator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-TW' });
   assert.equal(view.showingOriginal, false);
   assert.equal(view.displayNotes, zhHant);
+});
+
+test('P1-1: cancelled old flight finally does not clear translatingKey set by a re-synced flight for the same key', async () => {
+  const storage = makeMemoryStorage();
+  const started1 = createDeferred();
+  const started2 = createDeferred();
+  const gate1 = createDeferred();
+  const gate2 = createDeferred();
+  let callIndex = 0;
+  const notes = '- Improved streaming stability (#8101)';
+  const translated = '- 优化了流式输出稳定性 (#8101)';
+
+  const translator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage,
+    beginSample: async () => {
+      const idx = ++callIndex;
+      if (idx === 1) {
+        started1.resolve();
+        return {
+          async next() {
+            await gate1.promise;
+            return { kind: 'finished', reply: successReply('- 旧结果'), cleanupError: null };
+          },
+          cancel() {},
+        };
+      }
+      started2.resolve();
+      return {
+        async next() {
+          await gate2.promise;
+          return { kind: 'finished', reply: successReply(translated), cleanupError: null };
+        },
+        cancel() {},
+      };
+    },
+  });
+
+  try {
+    const p1 = translator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' });
+    await started1.promise;
+    assert.equal(
+      translator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' }).translating,
+      true,
+    );
+
+    // Cancel flight #1 and immediately re-sync the exact same key (flight #2)
+    // before flight #1's async finally block runs.
+    translator.cancel();
+    const p2 = translator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' });
+    await started2.promise;
+    gate1.resolve();
+    await p1;
+
+    // Flight #1's finally MUST NOT have cleared flight #2's translating indicator.
+    const duringFlight2 = translator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' });
+    assert.equal(duringFlight2.translating, true);
+    assert.equal(duringFlight2.displayNotes, notes);
+
+    gate2.resolve();
+    assert.equal(await p2, translated);
+    const afterFlight2 = translator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' });
+    assert.equal(afterFlight2.translating, false);
+    assert.equal(afterFlight2.displayNotes, translated);
+  } finally {
+    translator.cancel();
+  }
+});
+
+test('P1-2: utf8ByteLength, per-entry char cap, and total byte budget enforce bounded LRU persistence', async () => {
+  assert.equal(utf8ByteLength('abc'), 3);
+  assert.equal(utf8ByteLength('é'), 2);
+  assert.equal(utf8ByteLength('中文'), 6);
+  assert.equal(utf8ByteLength('🚀'), 4);
+  assert.equal(utf8ByteLength('Hello 中文 🚀'), Buffer.byteLength('Hello 中文 🚀', 'utf8'));
+
+  // Per-entry output character cap rejects runaway model output.
+  const tooLong = '中'.repeat(WHATS_NEW_TRANSLATION_MAX_OUTPUT_CHARS + 1);
+  assert.equal(sanitizeTranslatedReleaseNotes(tooLong, '- Short note'), null);
+
+  // Byte budget evicts oldest LRU entries even below maxEntries count (default 128 KiB).
+  const storage = makeMemoryStorage();
+  const cache = createWhatsNewTranslationCache({
+    storage,
+    maxEntries: 5,
+    maxStorageBytes: WHATS_NEW_TRANSLATION_MAX_STORAGE_BYTES,
+  });
+  await cache.hydrate();
+
+  // Each entry is ~18,000 CJK chars => ~54 KiB UTF-8; 3 entries exceed 128 KiB.
+  const bigChunk = '更'.repeat(18_000);
+  cache.set({
+    key: '0.1.0::zh-Hans::h1',
+    version: '0.1.0',
+    locale: 'zh-Hans',
+    contentHash: 'h1',
+    translated: bigChunk,
+  });
+  cache.set({
+    key: '0.2.0::zh-Hans::h2',
+    version: '0.2.0',
+    locale: 'zh-Hans',
+    contentHash: 'h2',
+    translated: bigChunk,
+  });
+  cache.set({
+    key: '0.3.0::zh-Hans::h3',
+    version: '0.3.0',
+    locale: 'zh-Hans',
+    contentHash: 'h3',
+    translated: bigChunk,
+  });
+  await cache.flush();
+
+  assert.equal(cache.size(), 2);
+  assert.equal(cache.peek('0.1.0::zh-Hans::h1'), null);
+  assert.equal(cache.peek('0.2.0::zh-Hans::h2'), bigChunk);
+  assert.equal(cache.peek('0.3.0::zh-Hans::h3'), bigChunk);
+
+  const lastWrite = storage.writes[storage.writes.length - 1];
+  assert.ok(lastWrite);
+  assert.ok(utf8ByteLength(lastWrite.value) <= WHATS_NEW_TRANSLATION_MAX_STORAGE_BYTES);
+
+  // Hydrating a bloated/oversized persisted payload trims to maxOutputChars and byte budget.
+  const bloatedPayload = JSON.stringify({
+    v: 1,
+    entries: [
+      {
+        key: '0.0.1::zh-Hans::oversized',
+        version: '0.0.1',
+        locale: 'zh-Hans',
+        contentHash: 'oversized',
+        translated: tooLong,
+        updatedAt: 1,
+      },
+      {
+        key: '0.1.0::zh-Hans::a',
+        version: '0.1.0',
+        locale: 'zh-Hans',
+        contentHash: 'a',
+        translated: '甲'.repeat(200),
+        updatedAt: 2,
+      },
+      {
+        key: '0.2.0::zh-Hans::b',
+        version: '0.2.0',
+        locale: 'zh-Hans',
+        contentHash: 'b',
+        translated: '乙'.repeat(200),
+        updatedAt: 3,
+      },
+    ],
+  });
+  const constrainedStorage = makeMemoryStorage({
+    'maka.whatsNew.translations.v1': bloatedPayload,
+  });
+  const constrainedCache = createWhatsNewTranslationCache({
+    storage: constrainedStorage,
+    maxEntries: 5,
+    maxStorageBytes: 900,
+  });
+  await constrainedCache.hydrate();
+  assert.equal(constrainedCache.peek('0.0.1::zh-Hans::oversized'), null);
+  assert.equal(constrainedCache.peek('0.1.0::zh-Hans::a'), null);
+  assert.equal(constrainedCache.peek('0.2.0::zh-Hans::b'), '乙'.repeat(200));
+
+  // Translator refuses to cache an oversized model response and falls back to English.
+  const overflowStorage = makeMemoryStorage();
+  const translator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage: overflowStorage,
+    maxOutputChars: 20,
+    beginSample: async () => ({
+      async next() {
+        return {
+          kind: 'finished',
+          reply: successReply('这是一段超过单条长度上限的译文内容，应当被拒绝缓存'),
+          cleanupError: null,
+        };
+      },
+      cancel() {},
+    }),
+  });
+  const res = await translator.sync({
+    visible: true,
+    version: '0.4.0',
+    notes: '- Short English note',
+    uiLocale: 'zh-CN',
+  });
+  assert.equal(res, null);
+  assert.equal(overflowStorage.writes.length, 0);
+});
+
+test('P2-1: Chinese technical release notes with Conventional Commit prefixes, tech terms, and indented code fences skip translation', () => {
+  const chineseTechNotes = [
+    '## 更新日志',
+    '- feat(workbench): 新增 TypeScript、WebSocket 与 OAuth2 增量认证支持 (#8102)',
+    '  ```ts',
+    '  export async function connectWebSocketClient(token: string) {',
+    '    return new WebSocket("wss://example.com/ws?token=" + token);',
+    '  }',
+    '  ```',
+    '- fix(auth): 修复 macOS 下 GraphQL 订阅重连异常 (#8103)',
+  ].join('\n');
+
+  assert.equal(isChineseDominantNotes(chineseTechNotes), true);
+  assert.equal(shouldTranslateWhatsNewNotes(chineseTechNotes, 'zh-CN'), null);
+
+  // English technical notes with Conventional Commit prefix and a Chinese term still translate.
+  const englishWithChineseToken =
+    '- fix(i18n): improve 简体中文 fallback rendering in WebSocket diagnostics (#8104)';
+  assert.equal(isChineseDominantNotes(englishWithChineseToken), false);
+  assert.equal(shouldTranslateWhatsNewNotes(englishWithChineseToken, 'zh-CN'), 'zh-Hans');
+});
+
+test('P2-2: truncated model output (finishReason === length) is rejected and not cached', async () => {
+  assert.equal(extractSampleOutputText(successReply('- 被截断的译文', 'length')), null);
+
+  const storage = makeMemoryStorage();
+  const notes = '- Added full markdown viewer with search (#8105)';
+  const translator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage,
+    beginSample: async () => ({
+      async next() {
+        return {
+          kind: 'finished',
+          reply: successReply('- 新增支持搜索的完整', 'length'),
+          cleanupError: null,
+        };
+      },
+      cancel() {},
+    }),
+  });
+
+  const result = await translator.sync({
+    visible: true,
+    version: '0.4.0',
+    notes,
+    uiLocale: 'zh-CN',
+  });
+  assert.equal(result, null);
+  assert.equal(storage.writes.length, 0);
+  const view = translator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' });
+  assert.equal(view.displayNotes, notes);
+  assert.equal(view.isTranslated, false);
+});
+
+test("P2-3: clearFailed unlocks single retry for manual What's New open without breaking automatic no-retry guard", async () => {
+  const storage = makeMemoryStorage();
+  const notes = '- Added keyboard shortcut customization (#8106)';
+  const translated = '- 新增快捷键自定义功能 (#8106)';
+  let calls = 0;
+  let shouldFail = true;
+
+  const translator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage,
+    beginSample: async () => {
+      calls += 1;
+      return {
+        async next() {
+          if (shouldFail) {
+            return {
+              kind: 'finished',
+              reply: failureReply('agent_sample_model_unavailable'),
+              cleanupError: null,
+            };
+          }
+          return {
+            kind: 'finished',
+            reply: successReply(translated),
+            cleanupError: null,
+          };
+        },
+        cancel() {},
+      };
+    },
+  });
+
+  // Initial automatic attempt fails silently and locks the key.
+  assert.equal(
+    await translator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' }),
+    null,
+  );
+  assert.equal(calls, 1);
+
+  // Automatic re-sync does not retry.
+  assert.equal(
+    await translator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' }),
+    null,
+  );
+  assert.equal(calls, 1);
+
+  // Clearing an unrelated version does not unlock 0.4.0.
+  translator.clearFailed('0.3.0');
+  assert.equal(
+    await translator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' }),
+    null,
+  );
+  assert.equal(calls, 1);
+
+  // User configures a model and clicks What's New manually -> clearFailed('0.4.0') unlocks retry.
+  shouldFail = false;
+  translator.clearFailed('0.4.0');
+  const retried = await translator.sync({
+    visible: true,
+    version: '0.4.0',
+    notes,
+    uiLocale: 'zh-CN',
+  });
+  assert.equal(retried, translated);
+  assert.equal(calls, 2);
+  assert.equal(
+    translator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' }).displayNotes,
+    translated,
+  );
+});
+
+test('P2-5: non-Chinese UI performs zero storage reads/writes, empty output is not cached, and beginSample rejection or late resolve after cancel cleans up', async () => {
+  // 1. Non-Chinese locales perform zero storage reads, zero writes, and zero sample calls.
+  const nonZhStorage = makeMemoryStorage();
+  let nonZhSampleCalls = 0;
+  const nonZhTranslator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage: nonZhStorage,
+    beginSample: async () => {
+      nonZhSampleCalls += 1;
+      throw new Error('must not be called');
+    },
+  });
+  const notes = '- Improved performance (#8107)';
+  for (const locale of ['en', 'en-US', 'ja', 'ko', 'de']) {
+    await nonZhTranslator.sync({ visible: true, version: '0.4.0', notes, uiLocale: locale });
+  }
+  assert.equal(nonZhSampleCalls, 0);
+  assert.equal(nonZhStorage.reads.length, 0);
+  assert.equal(nonZhStorage.writes.length, 0);
+
+  // 2. Empty / whitespace-only model output is not cached.
+  const emptyStorage = makeMemoryStorage();
+  const emptyTranslator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage: emptyStorage,
+    beginSample: async () => ({
+      async next() {
+        return { kind: 'finished', reply: successReply('   \n  '), cleanupError: null };
+      },
+      cancel() {},
+    }),
+  });
+  assert.equal(
+    await emptyTranslator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' }),
+    null,
+  );
+  assert.equal(emptyStorage.writes.length, 0);
+  assert.equal(
+    emptyTranslator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' }).displayNotes,
+    notes,
+  );
+
+  // 3. beginSample throwing rejects silently and falls back to English.
+  const throwingTranslator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage: makeMemoryStorage(),
+    beginSample: async () => {
+      throw new Error('network offline');
+    },
+  });
+  assert.equal(
+    await throwingTranslator.sync({ visible: true, version: '0.4.0', notes, uiLocale: 'zh-CN' }),
+    null,
+  );
+  assert.equal(
+    throwingTranslator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' }).displayNotes,
+    notes,
+  );
+
+  // 4. beginSample resolving AFTER cancel() still cancels the late-resolved mutation cleanly.
+  const lateSample = createDeferred();
+  const began = createDeferred();
+  let lateCancelCount = 0;
+  const lateTranslator = createWhatsNewTranslator({
+    createSignal: makeSignal,
+    storage: makeMemoryStorage(),
+    beginSample: () => {
+      began.resolve();
+      return lateSample.promise;
+    },
+  });
+  const pending = lateTranslator.sync({
+    visible: true,
+    version: '0.4.0',
+    notes,
+    uiLocale: 'zh-CN',
+  });
+  await began.promise;
+  lateTranslator.cancel();
+  assert.equal(await pending, null);
+
+  lateSample.resolve({
+    async next() {
+      return { kind: 'finished', reply: successReply('- 迟到译文'), cleanupError: null };
+    },
+    cancel() {
+      lateCancelCount += 1;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(lateCancelCount, 1);
+  assert.equal(
+    lateTranslator.resolveView({ version: '0.4.0', notes, uiLocale: 'zh-CN' }).isTranslated,
+    false,
+  );
 });

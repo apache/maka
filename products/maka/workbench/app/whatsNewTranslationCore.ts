@@ -27,12 +27,17 @@ export const WHATS_NEW_TRANSLATION_MAX_CACHE_ENTRIES = 5;
 export const WHATS_NEW_TRANSLATION_TIMEOUT_MS = 30_000;
 export const WHATS_NEW_TRANSLATION_MAX_TOKENS = 4096;
 export const WHATS_NEW_TRANSLATION_MAX_INPUT_CHARS = 16_000;
+export const WHATS_NEW_TRANSLATION_MAX_OUTPUT_CHARS = 24_000;
+export const WHATS_NEW_TRANSLATION_MAX_STORAGE_BYTES = 128 * 1024;
 
-const CODE_FENCE_BLOCK_RE = /(?:^```[^\n]*\n[\s\S]*?^```\s*$|^~~~[^\n]*\n[\s\S]*?^~~~\s*$)/gm;
+const CODE_FENCE_BLOCK_RE =
+  /(?:^[ \t]*```[^\n]*\n[\s\S]*?^[ \t]*```\s*$|^[ \t]*~~~[^\n]*\n[\s\S]*?^[ \t]*~~~\s*$)/gm;
 const INLINE_CODE_RE = /`[^`]+`/g;
 const MARKDOWN_LINK_URL_RE = /\]\([^)]+\)/g;
 const BARE_URL_RE = /https?:\/\/\S+/gi;
 const HANDLE_RE = /(?:^|\s)@[A-Za-z0-9_-]+/g;
+const CONVENTIONAL_COMMIT_PREFIX_RE =
+  /(^|\n)[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?(?:feat|fix|chore|docs|style|refactor|perf|test|build|ci|revert)(?:\([^)\n]+\))?!?:\s*/gi;
 const HAN_CHAR_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/g;
 const LATIN_CHAR_RE = /[A-Za-z]/g;
 const OUTER_FENCE_RE = /^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/i;
@@ -136,7 +141,8 @@ function stripNonProseForLanguageCheck(notes: string): string {
     .replace(INLINE_CODE_RE, ' ')
     .replace(MARKDOWN_LINK_URL_RE, ']')
     .replace(BARE_URL_RE, ' ')
-    .replace(HANDLE_RE, ' ');
+    .replace(HANDLE_RE, ' ')
+    .replace(CONVENTIONAL_COMMIT_PREFIX_RE, '$1');
 }
 
 function countProseScripts(notes: string): { hanCount: number; latinCount: number } {
@@ -149,17 +155,23 @@ function countProseScripts(notes: string): { hanCount: number; latinCount: numbe
   };
 }
 
+function hasChineseDominantScripts(hanCount: number, latinCount: number): boolean {
+  if (hanCount === 0) return false;
+  if (latinCount === 0) return true;
+  if (hanCount >= 6) return hanCount * 4 >= latinCount;
+  return hanCount * 5 >= latinCount * 2;
+}
+
 /**
  * Returns true when the release notes prose is already primarily Chinese.
- * Technical acronyms/identifiers (PDF, API, TypeScript, macOS) are weighted
- * so Chinese release notes mentioning English terms are still treated as Chinese.
+ * Technical acronyms/identifiers (PDF, API, TypeScript, WebSocket, OAuth2, macOS)
+ * and Conventional Commit prefixes are accounted for so Chinese technical
+ * release notes are not misclassified as English.
  */
 export function isChineseDominantNotes(notes: string | null | undefined): boolean {
   if (typeof notes !== 'string' || !notes.trim()) return false;
   const { hanCount, latinCount } = countProseScripts(notes);
-  if (hanCount === 0) return false;
-  if (latinCount === 0) return true;
-  return hanCount * 5 >= latinCount * 2;
+  return hasChineseDominantScripts(hanCount, latinCount);
 }
 
 /**
@@ -177,7 +189,7 @@ export function shouldTranslateWhatsNewNotes(
   if (!trimmed || trimmed.length > WHATS_NEW_TRANSLATION_MAX_INPUT_CHARS) return null;
   const { hanCount, latinCount } = countProseScripts(trimmed);
   if (latinCount === 0) return null;
-  if (hanCount > 0 && hanCount * 5 >= latinCount * 2) return null;
+  if (hasChineseDominantScripts(hanCount, latinCount)) return null;
   return targetLocale;
 }
 
@@ -222,18 +234,47 @@ export function buildWhatsNewTranslationSystemPrompt(targetLocale: WhatsNewTarge
   ].join('\n');
 }
 
-export function sanitizeTranslatedReleaseNotes(raw: string, original: string): string | null {
+/** Pure JS UTF-8 byte counter (QuickJS/NSH and Node compatible). */
+export function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function sanitizeTranslatedReleaseNotes(
+  raw: string,
+  original: string,
+  maxOutputChars = WHATS_NEW_TRANSLATION_MAX_OUTPUT_CHARS,
+): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
+  let candidate = trimmed;
   const origTrimmed = original.trim();
   if (!origTrimmed.startsWith('```')) {
     const unwrapped = OUTER_FENCE_RE.exec(trimmed);
     if (unwrapped) {
-      const inner = unwrapped[1]!.trim();
-      return inner || null;
+      candidate = unwrapped[1]!.trim();
     }
   }
-  return trimmed;
+  if (!candidate || candidate.length > maxOutputChars) return null;
+  return candidate;
 }
 
 export function extractSampleOutputText(reply: OperationReply): string | null {
@@ -248,6 +289,9 @@ export function extractSampleOutputText(reply: OperationReply): string | null {
     'text' in value &&
     typeof (value as { text?: unknown }).text === 'string'
   ) {
+    if ((value as { finishReason?: unknown }).finishReason === 'length') {
+      return null;
+    }
     return (value as { text: string }).text;
   }
   return null;
@@ -257,9 +301,30 @@ function isValidTargetLocale(value: unknown): value is WhatsNewTargetLocale {
   return value === 'zh-Hans' || value === 'zh-Hant';
 }
 
+function serializeCacheEntries(entries: readonly WhatsNewTranslationCacheEntry[]): string {
+  return JSON.stringify({
+    v: 1,
+    entries,
+  });
+}
+
+function trimEntriesToStorageBudget(
+  list: WhatsNewTranslationCacheEntry[],
+  maxEntries: number,
+  maxStorageBytes: number,
+): WhatsNewTranslationCacheEntry[] {
+  const trimmed = list.slice(-maxEntries);
+  while (trimmed.length > 0 && utf8ByteLength(serializeCacheEntries(trimmed)) > maxStorageBytes) {
+    trimmed.shift();
+  }
+  return trimmed;
+}
+
 function parsePersistedEntries(
   raw: string | null,
   maxEntries: number,
+  maxOutputChars: number,
+  maxStorageBytes: number,
 ): WhatsNewTranslationCacheEntry[] {
   if (!raw) return [];
   let parsed: unknown;
@@ -285,6 +350,7 @@ function parsePersistedEntries(
       candidate.contentHash.length > 0 &&
       typeof candidate.translated === 'string' &&
       candidate.translated.trim().length > 0 &&
+      candidate.translated.length <= maxOutputChars &&
       typeof candidate.updatedAt === 'number' &&
       Number.isFinite(candidate.updatedAt)
     ) {
@@ -298,18 +364,28 @@ function parsePersistedEntries(
       });
     }
   }
-  return valid.slice(-maxEntries);
+  return trimEntriesToStorageBudget(valid, maxEntries, maxStorageBytes);
 }
 
 export function createWhatsNewTranslationCache(options: {
   readonly storage: WhatsNewTranslationStorage;
   readonly storageKey?: string;
   readonly maxEntries?: number;
+  readonly maxOutputChars?: number;
+  readonly maxStorageBytes?: number;
   readonly now?: () => number;
 }) {
   const storage = options.storage;
   const storageKey = options.storageKey ?? WHATS_NEW_TRANSLATION_STORAGE_KEY;
   const maxEntries = Math.max(1, options.maxEntries ?? WHATS_NEW_TRANSLATION_MAX_CACHE_ENTRIES);
+  const maxOutputChars = Math.max(
+    1,
+    options.maxOutputChars ?? WHATS_NEW_TRANSLATION_MAX_OUTPUT_CHARS,
+  );
+  const maxStorageBytes = Math.max(
+    1,
+    options.maxStorageBytes ?? WHATS_NEW_TRANSLATION_MAX_STORAGE_BYTES,
+  );
   const now = options.now ?? Date.now;
 
   // Map preserves insertion order: oldest at front, most recently used at back.
@@ -319,19 +395,25 @@ export function createWhatsNewTranslationCache(options: {
   let hydrationPromise: Promise<void> | null = null;
   let persistChain: Promise<void> = Promise.resolve();
 
-  const evictOverflow = () => {
+  const evictOverflow = (): string => {
     while (entries.size > maxEntries) {
       const oldestKey = entries.keys().next().value;
       if (oldestKey === undefined) break;
       entries.delete(oldestKey);
     }
+    let payload = serializeCacheEntries(Array.from(entries.values()));
+    while (entries.size > 0 && utf8ByteLength(payload) > maxStorageBytes) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      entries.delete(oldestKey);
+      payload = serializeCacheEntries(Array.from(entries.values()));
+    }
+    return payload;
   };
 
   const persist = () => {
-    const payload = JSON.stringify({
-      v: 1,
-      entries: Array.from(entries.values()),
-    });
+    const payload = evictOverflow();
+    if (utf8ByteLength(payload) > maxStorageBytes) return;
     persistChain = persistChain
       .then(() => storage.setItem(storageKey, payload))
       .catch(() => undefined);
@@ -344,7 +426,7 @@ export function createWhatsNewTranslationCache(options: {
       .getItem(storageKey)
       .then(
         (raw) => {
-          const loaded = parsePersistedEntries(raw, maxEntries);
+          const loaded = parsePersistedEntries(raw, maxEntries, maxOutputChars, maxStorageBytes);
           if (loaded.length > 0) {
             // Preserve pre-hydration writes at the MRU end, with hydrated entries behind them.
             const fresh = Array.from(entries.values());
@@ -388,10 +470,10 @@ export function createWhatsNewTranslationCache(options: {
   };
 
   const set = (entry: Omit<WhatsNewTranslationCacheEntry, 'updatedAt'>): void => {
+    if (entry.translated.length > maxOutputChars) return;
     if (!hydrated) writtenBeforeHydration.add(entry.key);
     entries.delete(entry.key);
     entries.set(entry.key, { ...entry, updatedAt: now() });
-    evictOverflow();
     persist();
   };
 
@@ -424,6 +506,8 @@ export interface CreateWhatsNewTranslatorDeps {
   readonly beginSample?: (input: WhatsNewSampleInput) => Promise<WhatsNewSampleMutation>;
   readonly storageKey?: string;
   readonly maxCacheEntries?: number;
+  readonly maxOutputChars?: number;
+  readonly maxStorageBytes?: number;
   readonly timeoutMs?: number;
   readonly now?: () => number;
 }
@@ -442,6 +526,8 @@ export function createWhatsNewTranslator(deps: CreateWhatsNewTranslatorDeps) {
     beginSample,
     storageKey,
     maxCacheEntries = WHATS_NEW_TRANSLATION_MAX_CACHE_ENTRIES,
+    maxOutputChars = WHATS_NEW_TRANSLATION_MAX_OUTPUT_CHARS,
+    maxStorageBytes = WHATS_NEW_TRANSLATION_MAX_STORAGE_BYTES,
     timeoutMs = WHATS_NEW_TRANSLATION_TIMEOUT_MS,
     now = Date.now,
   } = deps;
@@ -450,6 +536,8 @@ export function createWhatsNewTranslator(deps: CreateWhatsNewTranslatorDeps) {
     storage,
     storageKey,
     maxEntries: maxCacheEntries,
+    maxOutputChars,
+    maxStorageBytes,
     now,
   });
 
@@ -482,6 +570,20 @@ export function createWhatsNewTranslator(deps: CreateWhatsNewTranslatorDeps) {
   const cancel = () => {
     activeKey = null;
     cancelOtherFlights(null);
+  };
+
+  const clearFailed = (version?: string): void => {
+    const cleanVersion = typeof version === 'string' ? version.trim() : '';
+    if (!cleanVersion) {
+      failedKeys.clear();
+      return;
+    }
+    const prefix = `${cleanVersion}::`;
+    for (const key of Array.from(failedKeys)) {
+      if (key.startsWith(prefix)) {
+        failedKeys.delete(key);
+      }
+    }
   };
 
   const startFlight = (
@@ -608,7 +710,7 @@ export function createWhatsNewTranslator(deps: CreateWhatsNewTranslatorDeps) {
 
         if (!isStillCurrent()) return null;
         const sanitized = finalText
-          ? sanitizeTranslatedReleaseNotes(finalText, trimmedNotes)
+          ? sanitizeTranslatedReleaseNotes(finalText, trimmedNotes, maxOutputChars)
           : null;
         if (!sanitized) {
           failedKeys.add(key);
@@ -637,9 +739,9 @@ export function createWhatsNewTranslator(deps: CreateWhatsNewTranslatorDeps) {
         activeMutation = null;
         if (inFlight.get(key)?.id === flightId) {
           inFlight.delete(key);
-        }
-        if (translatingKey() === key) {
-          translatingKey.set(null);
+          if (translatingKey() === key) {
+            translatingKey.set(null);
+          }
         }
       }
     })();
@@ -736,6 +838,7 @@ export function createWhatsNewTranslator(deps: CreateWhatsNewTranslatorDeps) {
     sync,
     resolveView,
     toggleOriginal,
+    clearFailed,
     cancel,
     cache,
   };

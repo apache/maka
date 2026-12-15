@@ -51,10 +51,7 @@ export type WhatsNewOverlayProps = {
 export function WhatsNewOverlay(props: WhatsNewOverlayProps) {
   const controller = props.controller ?? whatsNew;
   const off = controller.init();
-  cleanup(() => {
-    controller.cancelTranslation();
-    off();
-  });
+  cleanup(off);
 
   const snap = () => controller.snapshot();
   const version = () => snap()?.currentVersion ?? '';

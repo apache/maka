@@ -112,6 +112,13 @@ export function createWhatsNewController(options?: {
     ensureNotesLoaded();
   };
 
+  const openManual = () => {
+    const current = snapshot();
+    if (!current) return;
+    translator.clearFailed(current.currentVersion);
+    openPanel();
+  };
+
   const dismiss = () => {
     dismissedLocally.set(true);
     panelOpen.set(false);
@@ -134,7 +141,7 @@ export function createWhatsNewController(options?: {
     bannerVisible,
     panelOpen,
     loadingNotes,
-    openManual: openPanel,
+    openManual,
     openFromBanner: openPanel,
     dismiss,
     closePanel,
