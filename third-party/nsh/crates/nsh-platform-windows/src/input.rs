@@ -1946,8 +1946,9 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         // it saw no other key: swallow the release once Alt + key was ours.
         return event.vk == VK_MENU && input.alt_combo.replace(false);
     }
+    let window = surface.input_root().id();
     if !MODIFIER_KEYS.contains(&event.vk)
-        && crate::text_input::focused(surface).is_some()
+        && crate::text_input::focused_in(surface, window).is_some()
         && !crate::text_input::focused_has_selection(surface)
         && (crate::text::has_selection(surface) || crate::selectable_view::has_selection(surface))
     {
@@ -1959,7 +1960,7 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
             && !m.alt
             && !m.shift
             && !m.meta
-            && !crate::text_input::composing_focused(surface);
+            && !crate::text_input::composing_focused_in(surface, window);
         if is_copy && crate::keymap::for_focus_copy(surface, &event) {
             return true;
         }
@@ -2042,10 +2043,11 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }
     let mut stops = Vec::new();
     collect_stops(&crate::navigation::focus_scope(surface), &mut stops);
-    let current = crate::keyboard::focused_in(surface, surface.input_root().id())
+    let window = surface.input_root().id();
+    let current = crate::keyboard::focused_in(surface, window)
         .and_then(|f| stops.iter().position(|v| *v == f))
         .or_else(|| {
-            crate::text_input::focused_view(surface)
+            crate::text_input::focused_in(surface, window)
                 .and_then(|f| stops.iter().position(|v| *v == f))
         });
     let Some(next) = input::tab_stop(current, stops.len(), m.shift, true) else {

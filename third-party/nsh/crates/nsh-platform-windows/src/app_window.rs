@@ -1811,7 +1811,7 @@ mod tests {
         // A newly created window detaches IME on its first WM_SETFOCUS when no
         // field is focused.
         let (hwnd_c, _root_c) = make_test_window(surface, 9);
-        crate::text_input::window_focus(surface, true);
+        crate::text_input::window_focus(surface, 9, true);
         assert!(!has_ime(hwnd_c), "new unfocused window C must detach IME");
 
         crate::text_input::stopped(surface);
@@ -1891,6 +1891,7 @@ mod tests {
 
         crate::text_input::start_ime_composition_for_test(surface, &input_a);
         let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            let _root = enter(surface, 20);
             assert!(crate::text_input::key(surface, &key_event(VK_RETURN.0)));
         });
         assert_eq!(log, vec![(hwnd_a, CPS_COMPLETE)]);
@@ -1898,6 +1899,7 @@ mod tests {
 
         crate::text_input::start_ime_composition_for_test(surface, &input_a);
         let (_, log) = crate::text_input::record_composition_notifications_for_test(true, || {
+            let _root = enter(surface, 20);
             assert!(crate::text_input::key(surface, &key_event(VK_ESCAPE.0)));
         });
         assert_eq!(log, vec![(hwnd_a, CPS_CANCEL)]);
@@ -3795,5 +3797,210 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn multi_window_text_input_focus_is_scoped_to_active_window() {
+        use nsh_core::InputConfig;
+        use windows::Win32::UI::{
+            Input::{
+                Ime::{ImmGetContext, ImmReleaseContext},
+                KeyboardAndMouse::{VK_APPS, VK_BACK, VK_RETURN},
+            },
+            WindowsAndMessaging::WM_IME_STARTCOMPOSITION,
+        };
+
+        let key_event = |vk: u16| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        let has_ime = |hwnd: HWND| -> bool {
+            // SAFETY: checks whether `hwnd` currently holds an associated IMC.
+            unsafe {
+                let himc = ImmGetContext(hwnd);
+                if himc.is_invalid() {
+                    return false;
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+                true
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        let (hwnd_a, root_a) = make_test_window(surface, 50);
+        let (hwnd_b, _root_b) = make_test_window(surface, 51);
+
+        let input_a = NshView::new(52, ViewKind::Input);
+        input_a.insert_before(&root_a, None);
+        crate::text_input::create(surface, &input_a);
+        crate::text_input::config(surface, &input_a, &InputConfig::default());
+
+        // Focus input_a inside active Window A.
+        crate::text_input::window_focus(surface, 50, true);
+        crate::text_input::focus(&input_a);
+        assert!(has_ime(hwnd_a), "active Window A must attach IME");
+        assert!(has_ime(host), "host must attach IME for Window A");
+        assert!(!has_ime(hwnd_b), "inactive Window B must not attach IME");
+        {
+            let _root = enter(surface, 50);
+            crate::text_input::char_input(surface, "hi");
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi".to_string())
+        );
+
+        // Switch Win32 focus to Window B (e.g. Alt+Tab or titlebar click).
+        crate::text_input::window_focus(surface, 50, false);
+        crate::text_input::window_focus(surface, 51, true);
+        assert!(
+            !has_ime(hwnd_a) && !has_ime(hwnd_b) && !has_ime(host),
+            "switching focus to Window B must detach IME from background Window A"
+        );
+
+        // Keys, characters, IME, and context menu in Window B must not reach Window A's input.
+        {
+            let _root = enter(surface, 51);
+            crate::text_input::char_input(surface, "leak");
+            assert!(
+                !crate::text_input::key(surface, &key_event(VK_BACK.0)),
+                "Backspace in Window B must not hit Window A's input"
+            );
+            assert!(
+                !crate::text_input::key(surface, &key_event(VK_RETURN.0)),
+                "Return in Window B must not submit Window A's input"
+            );
+            assert!(
+                crate::text_input::ime(
+                    surface,
+                    hwnd_b,
+                    WM_IME_STARTCOMPOSITION,
+                    WPARAM(0),
+                    LPARAM(0)
+                )
+                .is_none(),
+                "IME messages on Window B must not route to Window A's input"
+            );
+            assert!(
+                !crate::keyboard::context_menu(surface, &key_event(VK_APPS.0)),
+                "context menu key in Window B must not open Window A's field menu"
+            );
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi".to_string()),
+            "Window B input must leave Window A's text untouched"
+        );
+
+        // Switching focus back to Window A re-attaches IME and resumes editing.
+        crate::text_input::window_focus(surface, 51, false);
+        crate::text_input::window_focus(surface, 50, true);
+        assert!(has_ime(hwnd_a) && has_ime(host));
+        assert!(!has_ime(hwnd_b));
+
+        // A stale WM_KILLFOCUS from Window B must not deactivate Window A.
+        crate::text_input::window_focus(surface, 51, false);
+        assert!(has_ime(hwnd_a) && has_ime(host));
+        {
+            let _root = enter(surface, 50);
+            crate::text_input::char_input(surface, "!");
+        }
+        assert_eq!(
+            crate::text_input::accessible_value(&input_a).map(|v| v.text),
+            Some("hi!".to_string())
+        );
+
+        crate::text_input::stopped(surface);
+        // SAFETY: the test's own windows.
+        unsafe {
+            let _ = DestroyWindow(hwnd_a);
+            let _ = DestroyWindow(hwnd_b);
+        }
+        surface.windows.borrow_mut().clear();
+    }
+
+    #[test]
+    fn programmatic_text_input_focus_reclaims_win32_focus_from_child_hwnd() {
+        use nsh_core::InputConfig;
+        use windows::{
+            Win32::UI::{
+                Input::KeyboardAndMouse::{GetFocus, SetFocus},
+                WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_CHILD, WS_VISIBLE},
+            },
+            core::w,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = surface.hwnd();
+        // SAFETY: creates a child HWND owned by this test's host window.
+        let child = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                40,
+                40,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let input = NshView::new(60, ViewKind::Input);
+        input.insert_before(&surface.root, None);
+        crate::text_input::create(surface, &input);
+        crate::text_input::config(surface, &input, &InputConfig::default());
+
+        // Give the child HWND keyboard focus (as an embedded WebView2 child takes it).
+        // SAFETY: sets focus to a child window on this thread.
+        let child_focused = unsafe {
+            let _ = SetFocus(Some(child));
+            GetFocus() == child
+        };
+        if child_focused {
+            crate::text_input::focus(&input);
+            // SAFETY: plain query on this thread.
+            assert_eq!(
+                unsafe { GetFocus() },
+                host,
+                "programmatic TextInput focus must reclaim Win32 focus from a focused child HWND"
+            );
+
+            // Re-focusing an already focused TextInput after a child HWND stole Win32 focus
+            // must also reclaim Win32 focus.
+            // SAFETY: sets focus back to the child HWND.
+            unsafe {
+                let _ = SetFocus(Some(child));
+                assert_eq!(GetFocus(), child);
+            }
+            crate::text_input::focus(&input);
+            // SAFETY: plain query on this thread.
+            assert_eq!(
+                unsafe { GetFocus() },
+                host,
+                "re-focusing an already-focused TextInput must reclaim Win32 focus from child HWND"
+            );
+        }
+
+        crate::text_input::stopped(surface);
+        // SAFETY: destroys the child HWND owned by this test.
+        unsafe {
+            let _ = DestroyWindow(child);
+        }
     }
 }

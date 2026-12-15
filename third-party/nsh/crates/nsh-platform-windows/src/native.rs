@@ -761,21 +761,8 @@ impl Host {
 /// views: a page that had the focus gives it back to the window, as a web
 /// view resigns first responder when something is presented over it.
 pub(crate) fn take_keyboard(surface: &Surface) {
-    use windows::Win32::UI::{
-        Input::KeyboardAndMouse::{GetFocus, SetFocus},
-        WindowsAndMessaging::IsChild,
-    };
-    let hwnd = surface.hwnd();
-    if hwnd.is_invalid() {
-        return;
-    }
-    // SAFETY: plain calls on this thread's window.
-    unsafe {
-        let focus = GetFocus();
-        if !focus.is_invalid() && focus != hwnd && IsChild(hwnd, focus).as_bool() {
-            let _ = SetFocus(Some(hwnd));
-        }
-    }
+    let hwnd = crate::app_window::hwnd_showing(surface, &surface.input_root());
+    crate::window::reclaim_keyboard(hwnd);
 }
 
 /// The web view of node `id`.
