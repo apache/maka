@@ -58,6 +58,10 @@ type CategoryFilter = 'all' | 'approvals' | 'questions';
 export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
   const insets = safeAreaInsets();
   const category = signal<CategoryFilter>('all');
+  const selectCategory = (id: string) => {
+    hapticSelection(category(), id);
+    category.set(id as CategoryFilter);
+  };
   const listStatus = computed(() => hostListStatus(savedHosts()));
   const allCaughtUp = () =>
     (listStatus() === 'empty' || listStatus() === 'connected') &&
@@ -148,10 +152,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <ScopePills
                 items={categoryItems()}
                 selectedId={category()}
-                onSelect={(id) => {
-                  hapticSelection();
-                  category.set(id as CategoryFilter);
-                }}
+                onSelect={selectCategory}
               />
             }
           >
@@ -159,10 +160,7 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               <SegmentedControl
                 items={categoryItems().map((item) => ({ title: item.label }))}
                 selectedIndex={categoryItems().findIndex((item) => item.id === category())}
-                onChange={({ index }) => {
-                  hapticSelection();
-                  category.set(categoryItems()[index].id as CategoryFilter);
-                }}
+                onChange={({ index }) => selectCategory(categoryItems()[index].id)}
               />
             </View>
           </If>

@@ -57,8 +57,8 @@ export function currentLanguageDisplayName(): string {
 }
 
 export function onSelectLanguageId(id: string) {
-  if (!isLanguagePreference(id)) return;
-  hapticSelection();
+  if (!isLanguagePreference(id) || languagePreferenceBusy()) return;
+  hapticSelection(languagePreference(), id);
   void saveLanguagePreference(id);
 }
 

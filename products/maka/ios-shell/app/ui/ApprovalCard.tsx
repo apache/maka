@@ -20,7 +20,6 @@
 import { cleanup, reduceMotion, signal, Text, View, token } from 'nsh';
 import { spacing, type } from '../theme/tokens';
 import { tr } from '../locale';
-import { hapticImpact } from '../state/preferences';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
 import { StatusDot } from './StatusDot';
@@ -59,10 +58,7 @@ export function ApprovalButton(props: {
     <Button
       accessibilityLabel={props.title}
       disabled={props.busy}
-      onPress={() => {
-        hapticImpact('light');
-        props.onPress();
-      }}
+      onPress={props.onPress}
       class={
         props.floating
           ? 'disabled:opacity-45'

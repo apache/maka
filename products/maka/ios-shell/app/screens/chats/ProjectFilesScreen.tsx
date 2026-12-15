@@ -149,7 +149,6 @@ export function ProjectFilesScreen(props: {
     diffFiles().length > 0 ? tr('Changes ({count})', { count: diffFiles().length }) : tr('Changes');
 
   const enterDir = (entry: { name: string; path: string; kind: string }) => {
-    hapticSelection();
     if (entry.kind !== 'directory') {
       if (
         !canQuote ||
@@ -161,6 +160,7 @@ export function ProjectFilesScreen(props: {
       props.onQuotedBackToChat();
       return;
     }
+    hapticSelection();
     dirStack.update((s) => [...s, currentDir()]);
     currentDir.set(entry.path);
   };
@@ -269,7 +269,7 @@ export function ProjectFilesScreen(props: {
                 items={[{ title: changesLabel() }, { title: tr('Files') }]}
                 selectedIndex={segment()}
                 onChange={({ index }) => {
-                  hapticSelection();
+                  hapticSelection(segment(), index);
                   segment.set(index);
                 }}
                 style={{ minHeight: spacing.rowMinHeight }}

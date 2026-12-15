@@ -324,7 +324,6 @@ function MainTabShell() {
 
   const handleTabChange = (index: number) => {
     if (currentDeepLink()?.target === 'session') clearDeepLink();
-    hapticSelection();
     if (index === activeTab()) {
       if (index === 0) chatsNav.popToRoot();
       else if (index === 1) inboxNav.popToRoot();
@@ -332,6 +331,7 @@ function MainTabShell() {
       return;
     }
     selectTab(index);
+    hapticSelection();
   };
 
   const scoped = (rootId: string, hostName: string, session: AgentSession): ScopedSession => ({

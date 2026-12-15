@@ -56,10 +56,12 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
   });
 
   const handlePaste = async () => {
-    hapticSelection();
     try {
       const text = await Clipboard.readText();
-      if (text) uri.set(text.trim());
+      if (!text) return;
+      const next = text.trim();
+      hapticSelection(uri(), next);
+      uri.set(next);
     } catch {
       // Clipboard empty or denied.
     }

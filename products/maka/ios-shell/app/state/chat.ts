@@ -62,7 +62,7 @@ import { LivePreviewAccumulator, type LivePreviewSnapshot } from '../streaming';
 import { activeHostInfo, hostById, showToast } from './hostPool';
 import { createGoalController } from './goal';
 import { dismissInboxRequest, refreshHostInbox } from './inbox';
-import { hapticNotification, hapticSelection } from './preferences';
+import { hapticImpact, hapticNotification, hapticSelection } from './preferences';
 import {
   listHostModels,
   manageRoom,
@@ -911,7 +911,7 @@ export async function sendDraft(
     }
     if (result.kind === 'rejected') return fail(tr('Could not send the message.'));
     consumeDraft(rootId, sessionId, snapshot);
-    hapticSelection();
+    if (activeHostInfo(rootId)?.generation === connection.generation) hapticImpact('light');
     void refreshHostSessions(rootId, hostById(rootId)?.hostName ?? rootId);
     return true;
   } catch (cause) {
@@ -2245,8 +2245,8 @@ export function createConversationController(
         return false;
       }
       settle(terminal);
-      hapticSelection();
       if (isCurrent(generation)) {
+        if (active()) hapticImpact('light');
         void loadObserve();
         void loadHistory();
         if (result.kind === 'queued') void refreshQueue(generation);

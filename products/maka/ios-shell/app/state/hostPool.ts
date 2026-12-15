@@ -298,7 +298,7 @@ export function dismissRecoveryNotice(rootId: string) {
 }
 
 export function selectScope(scope: string | null) {
-  hapticSelection();
+  hapticSelection(selectedScope(), scope);
   selectedScope.set(scope);
 }
 

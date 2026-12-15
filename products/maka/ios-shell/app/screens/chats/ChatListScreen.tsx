@@ -58,6 +58,7 @@ import {
   selectedScopeRootId,
   selectScope,
 } from '../../state/hostPool';
+import { hapticSelection } from '../../state/preferences';
 import {
   changeSessionArchive,
   deleteSession,
@@ -941,7 +942,10 @@ export function ChatListScreen(props: {
             scroll={catalogOffset}
             selected={category()}
             counts={sections().counts}
-            onSelect={category.set}
+            onSelect={(next) => {
+              hapticSelection(category(), next);
+              category.set(next);
+            }}
           />
           <ProjectFilter projects={projects} />
 
