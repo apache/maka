@@ -107291,8 +107291,8 @@ export const contracts: {
                 items: {
                   $ref: '#/$defs/BrowserStep',
                 },
-                description: 'Up to 6 sequential steps. Omit to observe the active tab.',
-                maxItems: 6,
+                description:
+                  'Sequential steps; stops automatically on navigation, dialog, or user input. Omit to observe the active tab.',
                 default: [],
               },
               observe: {
@@ -107367,6 +107367,22 @@ export const contracts: {
                       },
                     },
                     required: ['op'],
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
+                        const: 'move',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                    },
+                    required: ['op', 'target'],
+                    description:
+                      'Move the pointer to an element or coordinate (hover menus, tooltips, or drawing while mouse is held).',
                   },
                   {
                     type: 'object',
@@ -107454,6 +107470,18 @@ export const contracts: {
                       target: {
                         type: 'string',
                       },
+                      at: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description:
+                          'Optional element or [x, y] coordinate to move to before pressing a mouse button.',
+                      },
                     },
                     required: ['op', 'target'],
                   },
@@ -107510,13 +107538,37 @@ export const contracts: {
                         const: 'drag',
                       },
                       from: {
-                        $ref: '#/$defs/ComputerTarget',
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag start (used with to, or prepended before path).',
                       },
                       to: {
-                        $ref: '#/$defs/ComputerTarget',
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag end (used with from, or appended after path).',
+                      },
+                      path: {
+                        type: ['array', 'null'],
+                        items: {
+                          $ref: '#/$defs/ComputerTarget',
+                        },
+                        description:
+                          'Ordered waypoints for a single continuous stroke without releasing the mouse button.',
                       },
                     },
-                    required: ['op', 'from', 'to'],
+                    required: ['op'],
                   },
                   {
                     type: 'object',
@@ -107725,7 +107777,7 @@ export const contracts: {
                     additionalProperties: false,
                     properties: {
                       id: {
-                        type: 'string',
+                        type: ['string', 'null'],
                       },
                       role: {
                         type: 'string',
@@ -107742,8 +107794,26 @@ export const contracts: {
                         minItems: 2,
                         maxItems: 2,
                       },
+                      value: {
+                        type: ['string', 'null'],
+                      },
+                      checked: {
+                        type: ['boolean', 'null'],
+                      },
+                      focused: {
+                        type: ['boolean', 'null'],
+                      },
+                      bounds: {
+                        type: ['array', 'null'],
+                        items: {
+                          type: 'integer',
+                          format: 'int32',
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                      },
                     },
-                    required: ['id', 'role', 'name', 'point'],
+                    required: ['role', 'name', 'point'],
                   },
                   {
                     type: 'object',
@@ -107912,8 +107982,8 @@ export const contracts: {
                 items: {
                   $ref: '#/$defs/DesktopStep',
                 },
-                description: 'Up to 6 sequential steps. Omit to observe the target.',
-                maxItems: 6,
+                description:
+                  'Sequential steps; stops automatically on context change or user input. Omit to observe the target.',
                 default: [],
               },
               observe: {
@@ -108006,6 +108076,22 @@ export const contracts: {
                     properties: {
                       op: {
                         type: 'string',
+                        const: 'move',
+                      },
+                      target: {
+                        $ref: '#/$defs/ComputerTarget',
+                      },
+                    },
+                    required: ['op', 'target'],
+                    description:
+                      'Move the pointer to an element or coordinate (hover menus, tooltips, aiming, or drawing while mouse is held).',
+                  },
+                  {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      op: {
+                        type: 'string',
                         const: 'click',
                       },
                       target: {
@@ -108091,6 +108177,18 @@ export const contracts: {
                         description:
                           'Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.',
                       },
+                      at: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description:
+                          'Optional element or [x, y] coordinate to move to before pressing a mouse button.',
+                      },
                     },
                     required: ['op', 'target'],
                   },
@@ -108151,13 +108249,37 @@ export const contracts: {
                         const: 'drag',
                       },
                       from: {
-                        $ref: '#/$defs/ComputerTarget',
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag start (used with to, or prepended before path).',
                       },
                       to: {
-                        $ref: '#/$defs/ComputerTarget',
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ComputerTarget',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        description: 'Drag end (used with from, or appended after path).',
+                      },
+                      path: {
+                        type: ['array', 'null'],
+                        items: {
+                          $ref: '#/$defs/ComputerTarget',
+                        },
+                        description:
+                          'Ordered waypoints for a single continuous stroke without releasing the mouse button.',
                       },
                     },
-                    required: ['op', 'from', 'to'],
+                    required: ['op'],
                   },
                   {
                     type: 'object',
@@ -108308,7 +108430,7 @@ export const contracts: {
                     additionalProperties: false,
                     properties: {
                       id: {
-                        type: 'string',
+                        type: ['string', 'null'],
                       },
                       role: {
                         type: 'string',
@@ -108325,8 +108447,26 @@ export const contracts: {
                         minItems: 2,
                         maxItems: 2,
                       },
+                      value: {
+                        type: ['string', 'null'],
+                      },
+                      checked: {
+                        type: ['boolean', 'null'],
+                      },
+                      focused: {
+                        type: ['boolean', 'null'],
+                      },
+                      bounds: {
+                        type: ['array', 'null'],
+                        items: {
+                          type: 'integer',
+                          format: 'int32',
+                        },
+                        minItems: 4,
+                        maxItems: 4,
+                      },
                     },
-                    required: ['id', 'role', 'name', 'point'],
+                    required: ['role', 'name', 'point'],
                   },
                   {
                     type: 'object',

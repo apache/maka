@@ -29,20 +29,15 @@ use std::collections::BTreeMap;
 mod steps;
 pub use steps::*;
 pub fn validate(name: &str, input: &Value) -> Result<(), String> {
-    let count = match name {
-        "Desktop" => serde_json::from_value::<DesktopRequest>(input.clone())
-            .map_err(|e| e.to_string())?
-            .steps
-            .len(),
-        "Browser" => serde_json::from_value::<BrowserRequest>(input.clone())
-            .map_err(|e| e.to_string())?
-            .steps
-            .len(),
+    match name {
+        "Desktop" => {
+            serde_json::from_value::<DesktopRequest>(input.clone()).map_err(|e| e.to_string())?;
+        }
+        "Browser" => {
+            serde_json::from_value::<BrowserRequest>(input.clone()).map_err(|e| e.to_string())?;
+        }
         _ => return Err("Unknown computer tool".into()),
     };
-    if count > 6 {
-        return Err("At most six steps per batch".into());
-    }
     Ok(())
 }
 pub const IMPLEMENTATION: &str = "maka.workspace.computer";

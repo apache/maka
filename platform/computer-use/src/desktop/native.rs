@@ -296,7 +296,7 @@ pub(super) struct Desktop {
 struct Input {
     evidence: Evidence,
     point: Point,
-    end: Option<Point>,
+    path: Vec<Point>,
     geometry: Geometry,
 }
 impl Desktop {
@@ -325,7 +325,24 @@ impl Desktop {
                 }
                 self.next += 1;
                 self.refs.insert(self.next, el.handle);
-                elements.push(json!({"id":format!("@{}",self.next),"role":el.role,"name":el.name,"point":point}))
+                let mut entry = serde_json::Map::new();
+                entry.insert("id".into(), json!(format!("@{}", self.next)));
+                entry.insert("role".into(), json!(el.role));
+                entry.insert("name".into(), json!(el.name));
+                entry.insert("point".into(), json!(point));
+                if el.focused {
+                    entry.insert("focused".into(), json!(true));
+                }
+                entry.insert(
+                    "bounds".into(),
+                    json!([
+                        el.bounds[0] - g.origin[0],
+                        el.bounds[1] - g.origin[1],
+                        el.bounds[2],
+                        el.bounds[3]
+                    ]),
+                );
+                elements.push(Value::Object(entry))
             }
             reply["elements"] = Value::Array(elements);
         }
@@ -335,38 +352,54 @@ impl Desktop {
         Ok(())
     }
     fn prepare(&self, id: &Identity, g: Geometry, step: &Step, held: &[String]) -> Result<Input> {
-        let (action, keys, target, to) = match step {
-            Step::Click { target, .. } => ("click", String::new(), Some(target), None),
-            Step::Drag { from, to } => ("drag", String::new(), Some(from), Some(to)),
-            Step::Type { target, submit, .. } => (
-                if *submit { "submit" } else { "type" },
-                String::new(),
-                target.as_ref(),
-                None,
-            ),
-            Step::Scroll { target, .. } => ("scroll", String::new(), target.as_ref(), None),
-            Step::Press { keys, .. } => (
-                "press",
-                if held.is_empty() {
-                    keys.clone()
-                } else {
-                    format!("{}+{keys}", held.join("+"))
-                },
-                None,
-                None,
-            ),
-            Step::Hold { target } => {
-                let key = target.to_ascii_lowercase();
-                let action = match key.as_str() {
-                    "mouse_left" | "mouse_right" | "mouse_middle" => "click",
-                    "ctrl" | "control" | "shift" | "alt" | "option" | "cmd" | "win" | "super"
-                    | "meta" => "modifier",
-                    _ => bail!("Hold requires a modifier or mouse button"),
-                };
-                (action, key, None, None)
-            }
-            _ => unreachable!(),
-        };
+        let (action, keys, target, extra): (&'static str, String, Option<&Target>, Vec<&Target>) =
+            match step {
+                Step::Move { target } => ("move", String::new(), Some(target), Vec::new()),
+                Step::Click { target, .. } => ("click", String::new(), Some(target), Vec::new()),
+                Step::Drag { from, to, path } => {
+                    let mut all: Vec<&Target> = from
+                        .iter()
+                        .chain(path.iter().flatten())
+                        .chain(to.iter())
+                        .collect();
+                    ensure!(
+                        all.len() >= 2,
+                        "Drag requires from+to or a path with at least two points"
+                    );
+                    let first = all.remove(0);
+                    ("drag", String::new(), Some(first), all)
+                }
+                Step::Type { target, submit, .. } => (
+                    if *submit { "submit" } else { "type" },
+                    String::new(),
+                    target.as_ref(),
+                    Vec::new(),
+                ),
+                Step::Scroll { target, .. } => {
+                    ("scroll", String::new(), target.as_ref(), Vec::new())
+                }
+                Step::Press { keys, .. } => (
+                    "press",
+                    if held.is_empty() {
+                        keys.clone()
+                    } else {
+                        format!("{}+{keys}", held.join("+"))
+                    },
+                    None,
+                    Vec::new(),
+                ),
+                Step::Hold { target, at } => {
+                    let key = target.to_ascii_lowercase();
+                    let action = match key.as_str() {
+                        "mouse_left" | "mouse_right" | "mouse_middle" => "click",
+                        "ctrl" | "control" | "shift" | "alt" | "option" | "cmd" | "win"
+                        | "super" | "meta" => "modifier",
+                        _ => bail!("Hold requires a modifier or mouse button"),
+                    };
+                    (action, key, at.as_ref(), Vec::new())
+                }
+                _ => unreachable!(),
+            };
         let actual;
         let window = if id.id == 0 {
             let front = os::front()?;
@@ -430,10 +463,14 @@ impl Desktop {
             name: el.map(|e| e.name.clone()).unwrap_or_default(),
             secure: el.is_some_and(|e| e.secure),
         };
+        let mut path = vec![point];
+        for t in extra {
+            path.push(resolve(t)?.0);
+        }
         Ok(Input {
             evidence,
             point,
-            end: to.map(resolve).transpose()?.map(|v| v.0),
+            path,
             geometry: g,
         })
     }
@@ -482,6 +519,7 @@ impl HeldState {
     fn dispatch(&mut self, step: &Step, input: &Input, cancel: &CancellationToken) -> Result<()> {
         let p = input.point;
         match step {
+            Step::Move { .. } => os::move_to(p),
             Step::Click { button, count, .. } => os::click(p, *button, count.unwrap_or(1)),
             Step::Type {
                 text,
@@ -534,9 +572,9 @@ impl HeldState {
                 }
                 Ok(())
             }
-            Step::Hold { target } => self.down(&target.to_ascii_lowercase(), p),
+            Step::Hold { target, .. } => self.down(&target.to_ascii_lowercase(), p),
             Step::Scroll { dx, dy, .. } => os::scroll(p, *dx, *dy),
-            Step::Drag { .. } => os::drag(p, input.end.unwrap()),
+            Step::Drag { .. } => os::drag_path(&input.path),
             _ => unreachable!(),
         }
     }
@@ -560,9 +598,6 @@ impl Desktop {
         epoch: NativeEpochId,
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
-        if request.steps.len() > 6 {
-            return Err(failed("Desktop accepts at most six steps"));
-        }
         let rt = Handle::current();
         let cancel = cancel.child_token();
         let mut results = vec![];
@@ -656,30 +691,22 @@ impl Desktop {
                         return Err(e);
                     }
                 };
-                let coords = matches!(
-                    step,
-                    Step::Inspect { .. }
-                        | Step::Click {
-                            target: Target::Point(_),
-                            ..
-                        }
-                        | Step::Type {
-                            target: Some(Target::Point(_)),
-                            ..
-                        }
-                        | Step::Scroll {
-                            target: Some(Target::Point(_)),
-                            ..
-                        }
-                        | Step::Drag {
-                            from: Target::Point(_),
-                            ..
-                        }
-                        | Step::Drag {
-                            to: Target::Point(_),
-                            ..
-                        }
-                );
+                let coords = match &step {
+                    Step::Inspect { .. } => true,
+                    Step::Move { target } | Step::Click { target, .. } => {
+                        matches!(target, Target::Point(_))
+                    }
+                    Step::Type { target, .. } | Step::Scroll { target, .. } => {
+                        matches!(target, Some(Target::Point(_)))
+                    }
+                    Step::Hold { at, .. } => matches!(at, Some(Target::Point(_))),
+                    Step::Drag { from, to, path } => from
+                        .iter()
+                        .chain(path.iter().flatten())
+                        .chain(to.iter())
+                        .any(|t| matches!(t, Target::Point(_))),
+                    _ => false,
+                };
                 let initial = initial_geometry.get_or_insert_with(|| {
                     if self.current.as_ref() == Some(id) {
                         self.geometry.unwrap_or(g)

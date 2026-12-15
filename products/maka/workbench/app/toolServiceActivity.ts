@@ -431,6 +431,8 @@ function formatComputerStep(raw: unknown): string {
       return [step.action ?? 'list', typeof step.tab === 'string' ? step.tab : '']
         .filter(Boolean)
         .join(' ');
+    case 'move':
+      return `move ${formatComputerTarget(step.target)}`.trim();
     case 'click':
       return `click ${formatComputerTarget(step.target)}`.trim();
     case 'type': {
@@ -441,13 +443,31 @@ function formatComputerStep(raw: unknown): string {
     }
     case 'press':
       return typeof step.keys === 'string' ? `press ${step.keys}` : 'press';
-    case 'hold':
+    case 'hold': {
+      const target = typeof step.target === 'string' ? step.target : '';
+      const at = formatComputerTarget(step.at);
+      return `hold ${target}${at ? ` @ ${at}` : ''}`.trim();
+    }
     case 'release':
-      return typeof step.target === 'string' ? `${step.op} ${step.target}` : step.op;
+      return typeof step.target === 'string' ? `release ${step.target}` : 'release';
     case 'scroll':
       return `scroll (${Number(step.dx ?? 0)}, ${Number(step.dy ?? 0)})`;
-    case 'drag':
-      return `drag ${formatComputerTarget(step.from)} → ${formatComputerTarget(step.to)}`;
+    case 'drag': {
+      const pts: string[] = [];
+      const from = formatComputerTarget(step.from);
+      if (from) pts.push(from);
+      if (Array.isArray(step.path)) {
+        for (const p of step.path) {
+          const s = formatComputerTarget(p);
+          if (s) pts.push(s);
+        }
+      }
+      const to = formatComputerTarget(step.to);
+      if (to) pts.push(to);
+      return pts.length > 3
+        ? `drag ${pts[0]} → … (${pts.length} pts) → ${pts[pts.length - 1]}`
+        : `drag ${pts.join(' → ')}`.trim();
+    }
     case 'inspect':
       return Array.isArray(step.rect) ? `inspect [${step.rect.join(', ')}]` : 'inspect';
     case 'wait':

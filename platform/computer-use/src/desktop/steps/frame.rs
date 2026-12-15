@@ -112,6 +112,44 @@ impl Source {
             }
             img
         };
+        // Overlay any open popup/context menu windows owned by the same PID so dropdowns and right-click menus stay visible.
+        if rect.is_none()
+            && matches!(self.id.target, FrameTarget::Window(_))
+            && self.id.pid != 0
+            && let Ok(win_bounds) = self.id.target.bounds()
+        {
+            let menus = platform_macos::windows::open_menu_windows(self.id.pid);
+            if !menus.is_empty() {
+                let mut canvas = image.to_rgba8();
+                let sx = if win_bounds.width > 0.0 {
+                    canvas.width() as f64 / win_bounds.width
+                } else {
+                    1.0
+                };
+                let sy = if win_bounds.height > 0.0 {
+                    canvas.height() as f64 / win_bounds.height
+                } else {
+                    1.0
+                };
+                for menu in menus {
+                    let Ok(bytes) = capture::screenshot_window_bytes(menu.window_id) else {
+                        continue;
+                    };
+                    let Ok(m_img) = image::load_from_memory(&bytes) else {
+                        continue;
+                    };
+                    let target_w = (menu.bounds.width * sx).round().max(1.0) as u32;
+                    let target_h = (menu.bounds.height * sy).round().max(1.0) as u32;
+                    let m_rgba = m_img
+                        .resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+                        .to_rgba8();
+                    let ox = ((menu.bounds.x - win_bounds.x) * sx).round() as i64;
+                    let oy = ((menu.bounds.y - win_bounds.y) * sy).round() as i64;
+                    image::imageops::overlay(&mut canvas, &m_rgba, ox, oy);
+                }
+                image = DynamicImage::ImageRgba8(canvas);
+            }
+        }
         self.id.check()?;
         let mut bytes = Vec::new();
         if image.color() != image::ColorType::Rgb8 {

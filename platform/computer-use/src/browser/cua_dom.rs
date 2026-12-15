@@ -33,7 +33,7 @@ const SNAPSHOT: &str = concat!(
 const MAX_ELEMENTS: usize = 200;
 const MAX_CHARS: usize = 20_000;
 const FRAME_BUDGET: Duration = Duration::from_secs(1);
-const CAPTURE_METADATA: &str = r#"function(){return {viewport:this.viewport,clip:this.clip,items:this.items.map(({order,point,role,name})=>({point,role,name,order})),frames:this.frames.map(({rect,size,order})=>({rect,size,order}))};}"#;
+const CAPTURE_METADATA: &str = r#"function(){return {viewport:this.viewport,clip:this.clip,items:this.items.map(({order,point,role,name,value,checked,focused,bounds})=>({point,role,name,order,value,checked,focused,bounds})),frames:this.frames.map(({rect,size,order})=>({rect,size,order}))};}"#;
 
 fn shared_child_deadline(
     deadline: &mut Option<tokio::time::Instant>,
@@ -56,6 +56,14 @@ struct Row {
     role: String,
     name: String,
     order: usize,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    checked: Option<bool>,
+    #[serde(default)]
+    focused: Option<bool>,
+    #[serde(default)]
+    bounds: Option<[i32; 4]>,
 }
 #[derive(Deserialize)]
 struct Child {
@@ -204,8 +212,35 @@ impl Tab {
                     let length=row.name.encode_utf16().count()+row.role.encode_utf16().count();
                     if length>limit-characters || elements.len()>=MAX_ELEMENTS {stopped=Some(row.order);break;}
                     self.refs.insert(id,ElementRef::DomCua(DomCuaElement{element,used:scope.used.clone()}));
-                        elements.push(json!({"id":format!("@{id}"),"role":row.role,"name":row.name,
-                            "point":[scope.offset[0]+row.point[0], scope.offset[1]+row.point[1]]}));
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".into(), json!(format!("@{id}")));
+                    entry.insert("role".into(), json!(row.role));
+                    entry.insert("name".into(), json!(row.name));
+                    entry.insert(
+                        "point".into(),
+                        json!([scope.offset[0] + row.point[0], scope.offset[1] + row.point[1]]),
+                    );
+                    if let Some(v) = &row.value {
+                        entry.insert("value".into(), json!(v));
+                    }
+                    if let Some(c) = row.checked {
+                        entry.insert("checked".into(), json!(c));
+                    }
+                    if row.focused == Some(true) {
+                        entry.insert("focused".into(), json!(true));
+                    }
+                    if let Some([bx, by, bw, bh]) = row.bounds {
+                        entry.insert(
+                            "bounds".into(),
+                            json!([
+                                (scope.offset[0] + bx as f64).round() as i32,
+                                (scope.offset[1] + by as f64).round() as i32,
+                                bw,
+                                bh
+                            ]),
+                        );
+                    }
+                    elements.push(Value::Object(entry));
                 characters+=length;
                 }
                 // Ordinary children get one shared window after the main

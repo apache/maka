@@ -37,9 +37,8 @@ pub struct DesktopRequest {
     pub target: Option<DesktopTarget>,
     /// Latest observation ID from a prior reply; aborts with stale_observation if the target changed.
     pub observation: Option<String>,
-    /// Up to 6 sequential steps. Omit to observe the target.
+    /// Sequential steps; stops automatically on context change or user input. Omit to observe the target.
     #[serde(default)]
-    #[schemars(length(max = 6))]
     pub steps: VecDeque<DesktopStep>,
     /// Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).
     #[serde(default)]
@@ -73,6 +72,10 @@ pub enum DesktopStep {
         #[serde(default)]
         include: DesktopObserve,
     },
+    /// Move the pointer to an element or coordinate (hover menus, tooltips, aiming, or drawing while mouse is held).
+    Move {
+        target: Target,
+    },
     Click {
         target: Target,
         #[serde(default)]
@@ -97,6 +100,8 @@ pub enum DesktopStep {
     Hold {
         /// Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.
         target: String,
+        /// Optional element or [x, y] coordinate to move to before pressing a mouse button.
+        at: Option<Target>,
     },
     Release {
         /// Previously held key or mouse button to release.
@@ -111,8 +116,12 @@ pub enum DesktopStep {
         target: Option<Target>,
     },
     Drag {
-        from: Target,
-        to: Target,
+        /// Drag start (used with to, or prepended before path).
+        from: Option<Target>,
+        /// Drag end (used with from, or appended after path).
+        to: Option<Target>,
+        /// Ordered waypoints for a single continuous stroke without releasing the mouse button.
+        path: Option<Vec<Target>>,
     },
     Inspect {
         /// Logical pixel crop rectangle [x, y, width, height] within the current frame.
@@ -129,9 +138,8 @@ pub struct BrowserRequest {
     pub tab: Option<String>,
     /// Latest observation ID from a prior reply; aborts with stale_observation if the document changed.
     pub observation: Option<String>,
-    /// Up to 6 sequential steps. Omit to observe the active tab.
+    /// Sequential steps; stops automatically on navigation, dialog, or user input. Omit to observe the active tab.
     #[serde(default)]
-    #[schemars(length(max = 6))]
     pub steps: VecDeque<BrowserStep>,
     /// Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).
     #[serde(default)]
@@ -190,6 +198,10 @@ pub enum BrowserStep {
         #[serde(default)]
         include: BrowserInclude,
     },
+    /// Move the pointer to an element or coordinate (hover menus, tooltips, or drawing while mouse is held).
+    Move {
+        target: Target,
+    },
     Click {
         target: Target,
         #[serde(default)]
@@ -211,6 +223,8 @@ pub enum BrowserStep {
     },
     Hold {
         target: String,
+        /// Optional element or [x, y] coordinate to move to before pressing a mouse button.
+        at: Option<Target>,
     },
     Release {
         target: String,
@@ -225,8 +239,12 @@ pub enum BrowserStep {
         target: Option<Target>,
     },
     Drag {
-        from: Target,
-        to: Target,
+        /// Drag start (used with to, or prepended before path).
+        from: Option<Target>,
+        /// Drag end (used with from, or appended after path).
+        to: Option<Target>,
+        /// Ordered waypoints for a single continuous stroke without releasing the mouse button.
+        path: Option<Vec<Target>>,
     },
     Inspect {
         /// Logical pixel crop rectangle [x, y, width, height] within the current frame.
@@ -254,7 +272,8 @@ impl BrowserStep {
     pub fn input(&self) -> bool {
         matches!(
             self,
-            Self::Click { .. }
+            Self::Move { .. }
+                | Self::Click { .. }
                 | Self::Type { .. }
                 | Self::Press { .. }
                 | Self::Hold { .. }
@@ -264,14 +283,20 @@ impl BrowserStep {
                 | Self::Wait { .. }
         )
     }
-    pub fn targets(&self) -> [Option<&Target>; 2] {
+    pub fn targets(&self) -> Vec<&Target> {
         match self {
-            Self::Click { target, .. }
+            Self::Move { target }
+            | Self::Click { target, .. }
             | Self::Upload { target, .. }
-            | Self::Download { target, .. } => [Some(target), None],
-            Self::Type { target, .. } | Self::Scroll { target, .. } => [target.as_ref(), None],
-            Self::Drag { from, to } => [Some(from), Some(to)],
-            _ => [None, None],
+            | Self::Download { target, .. } => vec![target],
+            Self::Type { target, .. } | Self::Scroll { target, .. } => target.iter().collect(),
+            Self::Hold { at, .. } => at.iter().collect(),
+            Self::Drag { from, to, path } => from
+                .iter()
+                .chain(path.iter().flatten())
+                .chain(to.iter())
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -352,11 +377,20 @@ pub struct ComputerFrame {
 #[serde(untagged, deny_unknown_fields)]
 pub enum ComputerElement {
     Control {
-        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         role: String,
         name: String,
         #[serde(deserialize_with = "deserialize_numbers")]
         point: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checked: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focused: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds: Option<[i32; 4]>,
     },
     Dialog {
         role: String,
@@ -392,13 +426,15 @@ mod tests {
         };
         assert_eq!(methods.len(), 6);
         assert_eq!(methods["browser"].output, methods["desktop"].output);
-        assert_eq!(
-            methods["desktop"].input["properties"]["steps"]["maxItems"],
-            6
+        assert!(
+            methods["desktop"].input["properties"]["steps"]
+                .get("maxItems")
+                .is_none()
         );
-        assert_eq!(
-            methods["browser"].input["properties"]["steps"]["maxItems"],
-            6
+        assert!(
+            methods["browser"].input["properties"]["steps"]
+                .get("maxItems")
+                .is_none()
         );
     }
 

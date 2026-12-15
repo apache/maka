@@ -156,7 +156,34 @@ function visibleDom(request, protectedInput) {
           (Math.max(rect[0], clip[0]) + Math.min(rect[2], clip[2])) / 2,
           (Math.max(rect[1], clip[1]) + Math.min(rect[3], clip[3])) / 2,
         ];
-        items.push({ element, role, name: description, point, order: ordinal });
+        const row = {
+          element,
+          role,
+          name: description,
+          point,
+          order: ordinal,
+          bounds: [
+            Math.round(rect[0]),
+            Math.round(rect[1]),
+            Math.round(rect[2] - rect[0]),
+            Math.round(rect[3] - rect[1]),
+          ],
+        };
+        if (document.activeElement === element) row.focused = true;
+        const inputType = tag === 'input' ? (element.getAttribute('type') || '').toLowerCase() : '';
+        if (inputType === 'checkbox' || inputType === 'radio') {
+          row.checked = Boolean(element.checked);
+        } else if (element.hasAttribute('aria-checked')) {
+          const ac = element.getAttribute('aria-checked');
+          if (ac === 'true' || ac === 'false') row.checked = ac === 'true';
+        } else if (
+          !protectedInput(element) &&
+          (tag === 'input' || tag === 'textarea' || tag === 'select')
+        ) {
+          const val = String(element.value ?? '').trim();
+          if (val) row.value = val.slice(0, 120);
+        }
+        items.push(row);
         characters += length;
       }
     }

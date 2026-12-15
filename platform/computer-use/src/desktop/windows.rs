@@ -259,18 +259,46 @@ pub(super) fn click([x, y]: Point, b: Button, count: u8) -> Result<()> {
         &[],
     )
 }
-pub(super) fn drag([x, y]: Point, [a, b]: Point) -> Result<()> {
-    mouse::send_drag_synthesized_active(
-        mouse::foreground_window()?,
-        x,
-        y,
-        a,
-        b,
-        180,
-        12,
-        "left",
-        &[],
-    )
+pub(super) fn move_to([x, y]: Point) -> Result<()> {
+    mouse::move_cursor_desktop(x, y)
+}
+pub(super) fn drag_path(points: &[Point]) -> Result<()> {
+    ensure!(points.len() >= 2, "Drag requires at least two points");
+    if points.len() == 2 {
+        let ([x, y], [a, b]) = (points[0], points[1]);
+        return mouse::send_drag_synthesized_active(
+            mouse::foreground_window()?,
+            x,
+            y,
+            a,
+            b,
+            180,
+            12,
+            "left",
+            &[],
+        );
+    }
+    let mut device = Device;
+    device.edge("mouse_left", points[0], true)?;
+    let result = (|| -> Result<()> {
+        let segments = points.len() - 1;
+        let max_per_seg = (120usize / segments).clamp(2, 16);
+        for pair in points.windows(2) {
+            let ([x0, y0], [x1, y1]) = (pair[0], pair[1]);
+            let dist = (((x1 - x0) as f64).hypot((y1 - y0) as f64)).ceil() as usize;
+            let steps = (dist / 12).clamp(2, max_per_seg);
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let px = x0 + ((x1 - x0) as f64 * t).round() as i32;
+                let py = y0 + ((y1 - y0) as f64 * t).round() as i32;
+                mouse::move_cursor_desktop(px, py)?;
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        Ok(())
+    })();
+    let release = device.edge("mouse_left", *points.last().unwrap(), false);
+    result.and(release)
 }
 pub(super) fn scroll([x, y]: Point, dx: i32, dy: i32) -> Result<()> {
     let r = mouse::send_pixel_wheel_synthesized(x, y, dx, dy)?;

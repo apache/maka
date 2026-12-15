@@ -254,7 +254,11 @@ async fn connection(
         let (state, upgrade) = (state.clone(), accepted.clone());
         async move {
             let path = request.uri().path().to_owned();
-            assert_eq!(request.method(), hyper::Method::GET);
+            if path == "/v1/decisions" {
+                assert_eq!(request.method(), hyper::Method::POST);
+            } else {
+                assert_eq!(request.method(), hyper::Method::GET);
+            }
             if path.starts_with("/devtools/") {
                 assert!(matches!(
                     path.as_str(),
@@ -292,6 +296,15 @@ async fn connection(
                         "application/json",
                     ),
                     "/fixture" => (format!("<button>{}</button>", peer.marker), "text/html"),
+                    "/v1/decisions" => (
+                        json!({
+                            "model": "test-risk",
+                            "answers": [{"type": "predicate", "name": "confirm", "probability": 0.95}],
+                            "usage": {"input_tokens": 10, "output_tokens": 1}
+                        })
+                        .to_string(),
+                        "application/json",
+                    ),
                     other => return Err(format!("unexpected CDP HTTP path {other}")),
                 }
             };
@@ -701,6 +714,63 @@ async fn scenario(
         Attachments::from([("secret".into(), secret)]),
     )
     .await?;
+    if !code_mode {
+        let decisions_url = format!("{}/v1/decisions", peer.lock().unwrap().origin);
+        let snap = client.query("decisions_api", "snapshot", json!({})).await?;
+        let saved = mutate(
+            client,
+            "decisions_api",
+            "save",
+            json!({
+                "revision": snap["revision"],
+                "settings": {
+                    "protocol": "openai_decisions",
+                    "enabled": true,
+                    "url": decisions_url,
+                    "model": "test-risk",
+                    "timeoutMs": 2000
+                }
+            }),
+            Attachments::new(),
+        )
+        .await?;
+        assert_eq!(saved["kind"], "updated", "{saved}");
+        let cred = mutate(
+            client,
+            "decisions_api",
+            "credential",
+            json!({
+                "url": decisions_url,
+                "revision": saved["snapshot"]["credentialRevision"],
+                "target": {"kind": "api_key"},
+                "change": "replace"
+            }),
+            Attachments::from([(
+                "secret".into(),
+                Arc::new(FixtureKey) as Arc<dyn ReadResource>,
+            )]),
+        )
+        .await?;
+        assert_eq!(cred["kind"], "updated", "{cred}");
+        let prefs = client
+            .query("settings", "assistantPreferences", json!({}))
+            .await?;
+        let updated = mutate(
+            client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation": {
+                    "kind": "decisions",
+                    "value": { "recommendTools": false, "recommendSkills": false, "computerRisk": true }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await?;
+        assert_eq!(updated["kind"], "committed", "{updated}");
+    }
     let created=mutate(client,"agent","create",json!({"title":"Browser normal Host worker regression","automaticTitle":false,"labels":[],"tools":["Browser","Desktop","Read"],
         "workspace":{"kind":"directory","path":sandbox.workspace},"backend":{"kind":"model","connectionId":id,"modelId":"gpt-4.1","thinkingLevel":null}}),Attachments::new()).await?;
     let session = &created["session"];
@@ -752,7 +822,7 @@ async fn scenario(
             );
         } else {
             assert_eq!(request["toolName"], "Browser");
-            assert_eq!(request["method"], "Click “send”");
+            assert_eq!(request["method"], "Click “Send”");
             assert_eq!(request["service"], origin);
             assert!(
                 request["binding"]

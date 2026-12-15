@@ -79,7 +79,7 @@ impl Evidence {
         &self,
         language: maka_agent_facts::language::Language,
         tool: &str,
-        control: Option<&'static str>,
+        control: Option<&str>,
     ) -> ConfirmPrompt {
         use crate::language::i18n_catalog::confirmation as labels;
         let action = match self.action {

@@ -105,7 +105,7 @@ pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::T
             (false, "observe") => (t::observe_desktop, target),
             (true, "observe") => (t::observe_page, target),
             (_, "inspect") => (t::inspect_region, target),
-            (_, "click") => (
+            (_, "click" | "move") => (
                 t::click,
                 target.or_else(|| format_step_target(&step["target"])),
             ),

@@ -294,9 +294,6 @@ impl Browsers {
         call: BrowserCall<'_>,
         cursor: &crate::cursor::Spec,
     ) -> Result<Value, ToolError> {
-        if request.steps.len() > 6 {
-            return Err(failed("Browser accepts at most six steps"));
-        }
         if let Some(tab) = request.tab.take() {
             if !self.targets.contains_key(&tab) {
                 return Err(failed("Tab is not attached"));
@@ -457,7 +454,6 @@ impl Browsers {
                             let points: Vec<_> = std::iter::once(&step)
                                 .chain(&request.steps)
                                 .flat_map(Step::targets)
-                                .flatten()
                                 .filter_map(|target| match target {
                                     Target::Point(point) => Some(point),
                                     Target::Id(_) => None,

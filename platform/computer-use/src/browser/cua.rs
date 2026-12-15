@@ -71,7 +71,6 @@ impl Batch {
         let refs = steps
             .iter()
             .flat_map(Step::targets)
-            .flatten()
             .filter_map(Target::id)
             .filter_map(|id| tab.refs.get(&id).map(|r| (id, r.clone())))
             .collect();
@@ -112,8 +111,7 @@ impl Batch {
                             input.dispatched = false;
                             let coordinates = step
                                 .targets()
-                                .iter()
-                                .flatten()
+                                .into_iter()
                                 .any(|t| matches!(t, Target::Point(_)));
                             input.watch.check(&input.page, coordinates).await?;
                             if let Step::EvalJs { script } = step {
@@ -177,15 +175,21 @@ impl Input {
         step: &Step,
     ) -> Result<(crate::Evidence, Option<[f64; 2]>), ToolError> {
         let (action, target, mut keys) = match step {
+            Step::Move { target } => ("move", Some(target), String::new()),
             Step::Click { target, .. } => ("click", Some(target), String::new()),
-            Step::Drag { from, .. } => ("drag", Some(from), String::new()),
+            Step::Drag { from, path, .. } => (
+                "drag",
+                from.as_ref()
+                    .or_else(|| path.as_ref().and_then(|p| p.first())),
+                String::new(),
+            ),
             Step::Type { target, submit, .. } => (
                 if *submit { "submit" } else { "type" },
                 target.as_ref(),
                 String::new(),
             ),
             Step::Press { keys, .. } => ("press", None, keys.clone()),
-            Step::Hold { .. } => ("click", None, String::new()),
+            Step::Hold { at, .. } => ("click", at.as_ref(), String::new()),
             _ => unreachable!(),
         };
         if action == "press" {
@@ -251,8 +255,8 @@ impl Input {
     ) -> Result<(), ToolError> {
         if matches!(
             step,
-            Step::Wait { .. } | Step::Release { .. } | Step::Scroll { .. }
-        ) || matches!(step,Step::Hold{target} if !target.starts_with("mouse_"))
+            Step::Wait { .. } | Step::Release { .. } | Step::Scroll { .. } | Step::Move { .. }
+        ) || matches!(step, Step::Hold { target, .. } if !target.starts_with("mouse_"))
         {
             return Ok(());
         }
@@ -448,7 +452,7 @@ impl Input {
         Ok(())
     }
 
-    async fn hold(&mut self, target: String) -> Result<(), ToolError> {
+    async fn hold(&mut self, target: String, at: Option<Target>) -> Result<(), ToolError> {
         if self.held.contains_key(&target) {
             return Err(failed("Input is already held"));
         }
@@ -459,7 +463,11 @@ impl Input {
             _ => None,
         };
         let entry = if let Some(button) = button {
-            let point = self.center();
+            let point = match at {
+                Some(t) => self.point(&t).await?,
+                None => self.center(),
+            };
+            self.move_to(point).await?;
             let held = self.down(point, button, 1).await?;
             self.pointer = Some((point, button, held));
             (held, 0)
@@ -487,7 +495,11 @@ impl Input {
     async fn dispatch(&mut self, step: Step) -> Result<(), ToolError> {
         match step {
             Step::Wait { ms } => self.watch.wait(ms, &self.cancel).await?,
-            Step::Hold { target } => self.hold(target).await?,
+            Step::Move { target } => {
+                let point = self.point(&target).await?;
+                self.move_to(point).await?;
+            }
+            Step::Hold { target, at } => self.hold(target, at).await?,
             Step::Release { target } => {
                 let (held, mask) = self
                     .held
@@ -540,18 +552,57 @@ impl Input {
                     "type":"mouseWheel","x":point[0],"y":point[1],"deltaX":dx,"deltaY":dy,"modifiers":self.modifiers()
                 })).await?;
             }
-            Step::Drag { from, to } => {
-                let start = self.point(&from).await?;
-                let end = self.point(&to).await?;
+            Step::Drag { from, to, path } => {
+                let mut points = Vec::new();
+                if let Some(t) = from {
+                    points.push(self.point(&t).await?);
+                }
+                if let Some(waypoints) = path {
+                    for t in waypoints {
+                        points.push(self.point(&t).await?);
+                    }
+                }
+                if let Some(t) = to {
+                    points.push(self.point(&t).await?);
+                }
+                if points.len() < 2 {
+                    return Err(failed(
+                        "Drag requires from+to or a path with at least two points",
+                    ));
+                }
+                let start = points[0];
                 self.move_to(start).await?;
-                if self.pointer.is_some() {
-                    self.move_to(end).await?;
+                let owned = if self.pointer.is_some() {
+                    None
                 } else {
                     let held = self.down(start, Button::Left, 1).await?;
                     self.pointer = Some((start, Button::Left, held));
-                    self.move_to(end).await?;
-                    self.sequence.release(held).await?;
+                    Some(held)
+                };
+                let segments = points.len() - 1;
+                let max_per_seg = (80usize / segments).clamp(1, 12);
+                let mut move_err = Ok(());
+                'stroke: for pair in points.windows(2) {
+                    let [x0, y0] = pair[0];
+                    let [x1, y1] = pair[1];
+                    let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+                    let steps = ((dist / 24.0).ceil() as usize).clamp(1, max_per_seg);
+                    for i in 1..=steps {
+                        let t = i as f64 / steps as f64;
+                        if let Err(e) = self.move_to([x0 + (x1 - x0) * t, y0 + (y1 - y0) * t]).await
+                        {
+                            move_err = Err(e);
+                            break 'stroke;
+                        }
+                    }
+                }
+                if let Some(held) = owned {
                     self.pointer = None;
+                    let rel = self.sequence.release(held).await;
+                    move_err?;
+                    rel?;
+                } else {
+                    move_err?;
                 }
             }
             _ => unreachable!(),

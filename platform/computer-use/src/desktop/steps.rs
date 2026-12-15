@@ -21,7 +21,9 @@ use super::*;
 use crate::{Decision, Evidence, Safety, preview::PreviewKind};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use cua_driver_core::{security_prompt::PromptInput, snapshot_store::SnapshotPayload};
+use cua_driver_core::{
+    security_prompt::PromptInput, snapshot_store::SnapshotPayload, walk_budget::WalkBudget,
+};
 use maka_workspace_api::computer::{
     Button, DesktopObserve as Include, DesktopStep as Step, DesktopTarget, StageMode, Target,
 };
@@ -29,7 +31,7 @@ use platform_macos::{
     ax::{
         bindings as ax, exact_target,
         snapshot::{AxSnapshot, RetainedElement},
-        tree::walk_tree,
+        tree::{DEFAULT_MAX_DEPTH, walk_tree_budgeted},
     },
     capture::stream::{FrameGeometry, FrameTarget},
     input::desktop::{DesktopBatch, DesktopInput, ElementAction, Route, Stop, TargetedDelivery},
@@ -172,7 +174,9 @@ impl ContextState {
             unsafe {
                 let app = ax::AXUIElementCreateApplication(id.pid);
                 if !app.is_null() {
+                    let _ = ax::AXUIElementSetMessagingTimeout(app, 0.35);
                     for window in ax::copy_ax_windows(app) {
+                        let _ = ax::AXUIElementSetMessagingTimeout(window, 0.35);
                         if ax::copy_bool_attr(window, "AXModal") == Some(true)
                             || ax::copy_string_attr(window, "AXRole").as_deref() == Some("AXSheet")
                         {
@@ -254,11 +258,18 @@ impl Desktop {
         let FrameTarget::Window(window) = id.target else {
             return vec![];
         };
-        let tree = walk_tree(id.pid, Some(window), None);
+        let tree = walk_tree_budgeted(
+            id.pid,
+            Some(window),
+            None,
+            DEFAULT_MAX_DEPTH,
+            WalkBudget::new(450, 800),
+        );
         let snapshot = AxSnapshot::from_nodes(&tree.nodes);
         let mut elements = Vec::new();
+        let mut readonly_text = 0usize;
         for node in tree.nodes {
-            let (Some(index), Some([x, y, w, h])) = (node.element_index, node.frame) else {
+            let Some([x, y, w, h]) = node.frame else {
                 continue;
             };
             if node.enabled == Some(false) || w <= 0. || h <= 0. {
@@ -268,19 +279,76 @@ impl Desktop {
             if g.screen_point(point).is_err() {
                 continue;
             }
-            self.next += 1;
-            self.refs.insert(
-                self.next,
-                snapshot.retain(index).expect("AX snapshot index"),
-            );
+            let bounds = [
+                (x - g.bounds.x).round() as i32,
+                (y - g.bounds.y).round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+            ];
             let name = node
                 .title
                 .or(node.description)
                 .or(node.placeholder)
                 .unwrap_or_default();
-            elements.push(
-                json!({"id":format!("@{}",self.next),"role":node.role,"name":name,"point":point}),
-            );
+            let raw_val = node
+                .value_description
+                .or(node.value)
+                .or(node.value_state)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if let Some(index) = node.element_index {
+                self.next += 1;
+                self.refs.insert(
+                    self.next,
+                    snapshot.retain(index).expect("AX snapshot index"),
+                );
+                let checked = match node.role.as_str() {
+                    "AXCheckBox" | "AXRadioButton" | "AXSwitch" => raw_val
+                        .as_deref()
+                        .and_then(|v| match v {
+                            "1" | "true" => Some(true),
+                            "0" | "false" => Some(false),
+                            _ => None,
+                        })
+                        .or(node.selected),
+                    _ => None,
+                };
+                let value = if checked.is_some() {
+                    None
+                } else {
+                    raw_val.filter(|v| v != &name)
+                };
+                let mut entry = serde_json::Map::new();
+                entry.insert("id".into(), json!(format!("@{}", self.next)));
+                entry.insert("role".into(), json!(node.role));
+                entry.insert("name".into(), json!(name));
+                entry.insert("point".into(), json!(point));
+                if let Some(v) = value {
+                    entry.insert("value".into(), json!(v));
+                }
+                if let Some(c) = checked {
+                    entry.insert("checked".into(), json!(c));
+                }
+                if node.focused == Some(true) {
+                    entry.insert("focused".into(), json!(true));
+                }
+                entry.insert("bounds".into(), json!(bounds));
+                elements.push(Value::Object(entry));
+            } else if readonly_text < 40
+                && matches!(node.role.as_str(), "AXStaticText" | "AXHeading")
+                && (raw_val.is_some() || !name.is_empty())
+            {
+                readonly_text += 1;
+                let mut entry = serde_json::Map::new();
+                entry.insert("role".into(), json!(node.role));
+                entry.insert("name".into(), json!(name));
+                entry.insert("point".into(), json!(point));
+                if let Some(v) = raw_val.filter(|v| v != &name) {
+                    entry.insert("value".into(), json!(v));
+                }
+                entry.insert("bounds".into(), json!(bounds));
+                elements.push(Value::Object(entry));
+            }
         }
         elements
     }
@@ -339,23 +407,29 @@ fn locate<'a>(
         }
     }
 }
-fn targets(step: &Step) -> [Option<&Target>; 2] {
+fn targets(step: &Step) -> Vec<&Target> {
     match step {
-        Step::Click { target, .. } => [Some(target), None],
-        Step::Type { target, .. } | Step::Scroll { target, .. } => [target.as_ref(), None],
-        Step::Drag { from, to } => [Some(from), Some(to)],
-        _ => [None, None],
+        Step::Move { target } | Step::Click { target, .. } => vec![target],
+        Step::Type { target, .. } | Step::Scroll { target, .. } => target.iter().collect(),
+        Step::Hold { at, .. } => at.iter().collect(),
+        Step::Drag { from, to, path } => from
+            .iter()
+            .chain(path.iter().flatten())
+            .chain(to.iter())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evidence> {
     let (action, keys) = match step {
+        Step::Move { .. } => ("move", String::new()),
         Step::Press { keys, .. } => ("press", keys.clone()),
         Step::Type { submit: true, .. } => ("submit", String::new()),
         Step::Type { .. } => ("type", String::new()),
         Step::Click { .. } => ("click", String::new()),
         Step::Drag { .. } => ("drag", String::new()),
         Step::Scroll { .. } => ("scroll", String::new()),
-        Step::Hold { target } if target.starts_with("mouse") => ("click", target.clone()),
+        Step::Hold { target, .. } if target.starts_with("mouse") => ("click", target.clone()),
         _ => ("modifier", String::new()),
     };
     let actual;
@@ -414,11 +488,12 @@ fn evidence(step: &Step, id: &Identity, point: Option<[f64; 2]>) -> Result<Evide
 fn dispatch(
     batch: &mut DesktopBatch<'_>,
     step: &Step,
-    hit: Option<&Hit<'_>>,
-    end: Option<&Hit<'_>>,
+    hits: &[Hit<'_>],
     center: [f64; 2],
 ) -> Result<()> {
+    let hit = hits.first();
     match step {
+        Step::Move { .. } => batch.move_to(hit.unwrap().point),
         Step::Click { button, count, .. } => {
             let hit = hit.unwrap();
             if *button == Button::Left
@@ -475,15 +550,22 @@ fn dispatch(
             Ok(())
         }
         Step::Press { keys, duration_ms } => batch.press(keys, *duration_ms),
-        Step::Hold { target } => {
-            if target.starts_with("mouse_") {
-                batch.move_to(center)?
-            }
-            batch.hold(target)
+        Step::Hold { target, .. } => {
+            let point = target
+                .starts_with("mouse_")
+                .then(|| hit.map_or(center, |h| h.point));
+            batch.hold_at(target, point)
         }
         Step::Release { target } => batch.release(target),
         Step::Scroll { dx, dy, .. } => batch.scroll(hit.map_or(center, |h| h.point), *dx, *dy),
-        Step::Drag { .. } => batch.drag(hit.unwrap().point, end.unwrap().point),
+        Step::Drag { .. } => {
+            let points: Vec<[f64; 2]> = hits.iter().map(|h| h.point).collect();
+            ensure!(
+                points.len() >= 2,
+                "Drag requires from+to or a path with at least two points"
+            );
+            batch.drag_path(&points)
+        }
         Step::Wait { ms } => batch.wait(Duration::from_millis(*ms)),
         _ => unreachable!(),
     }
@@ -501,9 +583,7 @@ impl Desktop {
     ) -> Result<Value, ToolError> {
         crate::macos::ensure_background_process();
         let rt = Handle::current();
-        if request.steps.len() > 6 {
-            return Err(failed("Desktop accepts at most six steps"));
-        }
+
         let mut results = vec![];
         let mut stop = None;
         let mut error = None;
@@ -730,7 +810,15 @@ impl Desktop {
                                 stop = Some(reason);
                                 break;
                             }
-                            let [a, b] = targets(step);
+                            let step_targets = targets(step);
+                            if matches!(step, Step::Drag { .. }) && step_targets.len() < 2 {
+                                error = Some(
+                                    "Drag requires from+to or a path with at least two points"
+                                        .into(),
+                                );
+                                stop = Some("step_failed");
+                                break;
+                            }
                             let now = FrameGeometry {
                                 bounds: id.target.bounds()?,
                                 display_scale: stream
@@ -740,25 +828,29 @@ impl Desktop {
                                     .flatten()
                                     .map_or(geometry.display_scale, |f| f.geometry.display_scale),
                             };
-                            if [a, b].iter().any(|t| matches!(t, Some(Target::Point(_))))
+                            if step_targets.iter().any(|t| matches!(t, Target::Point(_)))
                                 && self.geometry.as_ref().unwrap_or(&geometry) != &now
                             {
                                 stop = Some("geometry_changed");
                                 break;
                             }
-                            let hit = |t: Option<&Target>| {
-                                t.map(|t| locate(&self.refs, t, &now, &id)).transpose()
-                            };
-                            let (first, second) = match (hit(a), hit(b)) {
-                                (Ok(first), Ok(second)) => (first, second),
-                                (Err(e), _) | (_, Err(e)) => {
+                            let hits = match step_targets
+                                .iter()
+                                .map(|t| locate(&self.refs, t, &now, &id))
+                                .collect::<Result<Vec<_>>>()
+                            {
+                                Ok(hits) => hits,
+                                Err(e) => {
                                     error = Some(e.to_string());
                                     stop = Some("element_unavailable");
                                     break;
                                 }
                             };
                             let center = [now.bounds.width / 2., now.bounds.height / 2.];
-                            let point=first.as_ref().map(|h|h.point).or_else(||matches!(step,Step::Hold{target} if target.starts_with("mouse_")).then_some(center));
+                            let point = hits.first().map(|h| h.point).or_else(|| {
+                                matches!(step, Step::Hold { target, .. } if target.starts_with("mouse_"))
+                                    .then_some(center)
+                            });
                             let screen = point.map(|p| now.screen_point(p)).transpose()?;
                             if !matches!(step, Step::Wait { .. } | Step::Release { .. }) {
                                 let mut ev = evidence(step, &id, screen)?;
@@ -827,13 +919,13 @@ impl Desktop {
                             ensure!(!cancel.is_cancelled(), "Cancelled");
                             let route = batch.route()?;
                             sent = true;
-                            dispatch(batch, step, first.as_ref(), second.as_ref(), center)?;
+                            dispatch(batch, step, &hits, center)?;
                             sent = false;
                             if !matches!(step, Step::Wait { .. }) {
                                 acted = true;
                             }
                             match step {
-                                Step::Hold { target } => held.push(target.clone()),
+                                Step::Hold { target, .. } => held.push(target.clone()),
                                 Step::Release { target } => held.retain(|h| h != target),
                                 _ => {}
                             }

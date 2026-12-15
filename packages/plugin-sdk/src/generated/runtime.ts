@@ -1127,6 +1127,10 @@ export type DesktopStep =
       include?: DesktopObserve;
     }
   | {
+      op: 'move';
+      target: ComputerTarget;
+    }
+  | {
       op: 'click';
       target: ComputerTarget;
       button?: ComputerButton;
@@ -1156,6 +1160,10 @@ export type DesktopStep =
        * Key or mouse button to hold within this batch (e.g. "shift", "cmd", "mouse_left"); auto-released on batch end.
        */
       target: string;
+      /**
+       * Optional element or [x, y] coordinate to move to before pressing a mouse button.
+       */
+      at?: ComputerTarget | null;
     }
   | {
       op: 'release';
@@ -1178,8 +1186,18 @@ export type DesktopStep =
     }
   | {
       op: 'drag';
-      from: ComputerTarget;
-      to: ComputerTarget;
+      /**
+       * Drag start (used with to, or prepended before path).
+       */
+      from?: ComputerTarget | null;
+      /**
+       * Drag end (used with from, or appended after path).
+       */
+      to?: ComputerTarget | null;
+      /**
+       * Ordered waypoints for a single continuous stroke without releasing the mouse button.
+       */
+      path?: ComputerTarget[] | null;
     }
   | {
       op: 'inspect';
@@ -1220,6 +1238,10 @@ export type BrowserStep =
       include?: BrowserInclude;
     }
   | {
+      op: 'move';
+      target: ComputerTarget;
+    }
+  | {
       op: 'click';
       target: ComputerTarget;
       button?: ComputerButton;
@@ -1240,6 +1262,10 @@ export type BrowserStep =
   | {
       op: 'hold';
       target: string;
+      /**
+       * Optional element or [x, y] coordinate to move to before pressing a mouse button.
+       */
+      at?: ComputerTarget | null;
     }
   | {
       op: 'release';
@@ -1253,8 +1279,18 @@ export type BrowserStep =
     }
   | {
       op: 'drag';
-      from: ComputerTarget;
-      to: ComputerTarget;
+      /**
+       * Drag start (used with to, or prepended before path).
+       */
+      from?: ComputerTarget | null;
+      /**
+       * Drag end (used with from, or appended after path).
+       */
+      to?: ComputerTarget | null;
+      /**
+       * Ordered waypoints for a single continuous stroke without releasing the mouse button.
+       */
+      path?: ComputerTarget[] | null;
     }
   | {
       op: 'inspect';
@@ -1291,7 +1327,7 @@ export type ComputerTabs = 'list' | 'attach' | 'release';
 export type BrowserInclude = 'auto' | 'screenshot' | 'dom' | 'both' | 'none';
 export type ComputerElement =
   | {
-      id: string;
+      id?: string | null;
       role: string;
       name: string;
       /**
@@ -1299,6 +1335,14 @@ export type ComputerElement =
        * @maxItems 2
        */
       point: [number, number];
+      value?: string | null;
+      checked?: boolean | null;
+      focused?: boolean | null;
+      /**
+       * @minItems 4
+       * @maxItems 4
+       */
+      bounds?: [number, number, number, number] | null;
     }
   | {
       role: string;
@@ -6957,18 +7001,9 @@ export interface DesktopRequest {
    */
   observation?: string | null;
   /**
-   * Up to 6 sequential steps. Omit to observe the target.
-   *
-   * @maxItems 6
+   * Sequential steps; stops automatically on context change or user input. Omit to observe the target.
    */
-  steps?:
-    | []
-    | [DesktopStep]
-    | [DesktopStep, DesktopStep]
-    | [DesktopStep, DesktopStep, DesktopStep]
-    | [DesktopStep, DesktopStep, DesktopStep, DesktopStep]
-    | [DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep]
-    | [DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep, DesktopStep];
+  steps?: DesktopStep[];
   /**
    * Post-batch capture mode ("auto" returns screenshot + AX elements; "none" skips capture and frame emission).
    */
@@ -6984,18 +7019,9 @@ export interface BrowserRequest {
    */
   observation?: string | null;
   /**
-   * Up to 6 sequential steps. Omit to observe the active tab.
-   *
-   * @maxItems 6
+   * Sequential steps; stops automatically on navigation, dialog, or user input. Omit to observe the active tab.
    */
-  steps?:
-    | []
-    | [BrowserStep]
-    | [BrowserStep, BrowserStep]
-    | [BrowserStep, BrowserStep, BrowserStep]
-    | [BrowserStep, BrowserStep, BrowserStep, BrowserStep]
-    | [BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep]
-    | [BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep, BrowserStep];
+  steps?: BrowserStep[];
   /**
    * Post-batch capture mode ("auto" returns screenshot + DOM elements; "none" skips capture and frame emission).
    */
