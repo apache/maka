@@ -525,6 +525,10 @@ mod tests {
 
     #[test]
     fn isolates_dev_windows_app_id_from_release_and_nightly() {
+        assert_ne!(
+            windows_app_id_for_channel(maka_updater::Channel::Dev),
+            windows_app_id_for_channel(maka_updater::Channel::Release)
+        );
         assert_eq!(
             windows_app_id_for_channel(maka_updater::Channel::Dev),
             DEV_APP_ID
